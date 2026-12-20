@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "identifier": "com.ideadig.desktop",
   "build": {
+    "beforeBuildCommand": {
+      "script": "bash scripts/fetch-local-model.sh",
+      "cwd": "../../.."
+    },
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -30,7 +34,17 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "../../../data/blink-multilingual-64M-int8/config.json": "models/blink-multilingual-64M-int8/config.json",
+      "../../../data/blink-multilingual-64M-int8/model.safetensors": "models/blink-multilingual-64M-int8/model.safetensors",
+      "../../../data/blink-multilingual-64M-int8/tokenizer.json": "models/blink-multilingual-64M-int8/tokenizer.json"
+    },
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
     ]
   }

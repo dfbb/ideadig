@@ -32,6 +32,44 @@ import type {
 } from "../lib/types";
 import { MarkdownView } from "../components/MarkdownView";
 
+/**
+ * Splits reasoning blocks (`<think>...</think>`, orphan `...</think>` from servers that
+ * inject `<think>` in the prompt template, or unclosed `<think>...`) out of visible text.
+ */
+function splitThinkContent(raw: string): { thinking: string; content: string } {
+  const thoughtParts: string[] = [];
+  let text = raw;
+
+  // 1. Matched <think>...</think> blocks
+  let openIdx = text.indexOf("<think>");
+  while (openIdx !== -1) {
+    const closeIdx = text.indexOf("</think>", openIdx + 7);
+    if (closeIdx !== -1) {
+      thoughtParts.push(text.slice(openIdx + 7, closeIdx));
+      text = text.slice(0, openIdx) + text.slice(closeIdx + 8);
+      openIdx = text.indexOf("<think>");
+    } else {
+      // Unclosed <think>... still streaming
+      thoughtParts.push(text.slice(openIdx + 7));
+      text = text.slice(0, openIdx);
+      break;
+    }
+  }
+
+  // 2. Orphan ...</think> prefix (local SGLang/vLLM prompt-template <think>)
+  let orphanClose = text.indexOf("</think>");
+  while (orphanClose !== -1) {
+    thoughtParts.push(text.slice(0, orphanClose));
+    text = text.slice(orphanClose + 8);
+    orphanClose = text.indexOf("</think>");
+  }
+
+  return {
+    thinking: thoughtParts.join("\n").trim(),
+    content: text.replace(/^\s+/, ""),
+  };
+}
+
 interface ChatToolCall {
   name: string;
   args: string;
@@ -75,6 +113,7 @@ export function ChatView({
   onNotify,
 }: ChatViewProps) {
   const [sessions, setSessions] = useState<PiSessionSummary[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({
     "sess-default": [
@@ -113,13 +152,27 @@ export function ChatView({
       if ((prev[session.session_id]?.length ?? 0) > 0) return prev;
       return {
         ...prev,
-        [session.session_id]: history.map((m) => ({
-          id: m.id,
-          role: m.role === "user" ? "user" : "assistant",
-          content: m.content,
-          tools: [],
-          citations: [],
-        })),
+        [session.session_id]: history.map((m) => {
+          const role = m.role === "user" ? "user" : "assistant";
+          if (role === "assistant") {
+            const parsed = splitThinkContent(m.content);
+            return {
+              id: m.id,
+              role,
+              content: parsed.content,
+              thinking: parsed.thinking || undefined,
+              tools: [],
+              citations: [],
+            };
+          }
+          return {
+            id: m.id,
+            role,
+            content: m.content,
+            tools: [],
+            citations: [],
+          };
+        }),
       };
     });
   }, []);
@@ -132,16 +185,37 @@ export function ChatView({
     [hydrateSessionHistory]
   );
 
+  // Load skills and historical sessions independently so the chat shell renders immediately.
   useEffect(() => {
-    Promise.all([piListSessions(), piListSkills()])
-      .then(([sessList, skillList]) => {
+    let cancelled = false;
+    setLoadingSessions(true);
+
+    piListSkills()
+      .then((skillList) => {
+        if (!cancelled) setSkills(skillList);
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载 Pi Skills 失败：${String(err)}`);
+      });
+
+    piListSessions()
+      .then((sessList) => {
+        if (cancelled) return;
         setSessions(sessList);
-        setSkills(skillList);
         if (!activeSessionRef.current && sessList[0]) {
           handleSelectSession(sessList[0]);
         }
       })
-      .catch((err) => onNotify(`初始化对话环境失败：${String(err)}`));
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载历史对话失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSessions(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [handleSelectSession, onNotify]);
 
   // Accept cross-view seed (e.g. from Feed "用 Pi 追问" or Wiki "就本页向 Pi 发问")
@@ -180,7 +254,12 @@ export function ChatView({
         const msg = { ...list[idx], tools: [...list[idx].tools], citations: [...list[idx].citations] };
 
         if (ev.kind === "delta" && ev.text) {
-          msg.content += ev.text;
+          const combined = msg.content + ev.text;
+          const parsed = splitThinkContent(combined);
+          if (parsed.thinking) {
+            msg.thinking = msg.thinking ? `${msg.thinking}\n${parsed.thinking}` : parsed.thinking;
+          }
+          msg.content = parsed.content;
         } else if (ev.kind === "thinking" && ev.text) {
           msg.thinking = (msg.thinking ?? "") + ev.text;
         } else if (ev.kind === "tool_start" && ev.tool_name) {
@@ -201,6 +280,13 @@ export function ChatView({
           msg.content += `\n\n> 错误：${ev.error}`;
           setStreaming(false);
         } else if (ev.kind === "done") {
+          if (ev.text && ev.text.trim()) {
+            const parsed = splitThinkContent(ev.text);
+            msg.content = parsed.content;
+          } else if (msg.content) {
+            const parsed = splitThinkContent(msg.content);
+            msg.content = parsed.content;
+          }
           setStreaming(false);
         }
 
@@ -385,23 +471,29 @@ export function ChatView({
           </button>
         </div>
         <div className="scroll-region flex-1 space-y-0.5 p-2">
-          {sessions.map((s) => (
-            <button
-              key={s.session_id}
-              type="button"
-              aria-selected={s.session_id === activeSessionId}
-              onClick={() => handleSelectSession(s)}
-              className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
-            >
-              <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
-                {s.title}
-              </span>
-              <span className="mt-0.5 flex items-center justify-between text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                <span>{s.active_skill ? `/${s.active_skill}` : "WikiChat"}</span>
-                <span>{s.message_count} 条</span>
-              </span>
-            </button>
-          ))}
+          {loadingSessions && sessions.length === 0 ? (
+            <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+              正在加载历史对话…
+            </div>
+          ) : (
+            sessions.map((s) => (
+              <button
+                key={s.session_id}
+                type="button"
+                aria-selected={s.session_id === activeSessionId}
+                onClick={() => handleSelectSession(s)}
+                className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
+              >
+                <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
+                  {s.title}
+                </span>
+                <span className="mt-0.5 flex items-center justify-between text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                  <span>{s.active_skill ? `/${s.active_skill}` : "WikiChat"}</span>
+                  <span>{s.message_count} 条</span>
+                </span>
+              </button>
+            ))
+          )}
         </div>
       </div>
 

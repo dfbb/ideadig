@@ -64,6 +64,21 @@ function itemKey(item) {
   return `${content.type || ''}:${content.id || content.url || JSON.stringify(content).slice(0, 80)}`;
 }
 
+function extractCreatedAt(item, content) {
+  if (typeof item?.created === 'string' && item.created.trim()) {
+    return item.created.trim();
+  }
+  const ts = Number(item?.created || content?.updated || content?.updated_time || content?.created || content?.created_time || 0);
+  if (Number.isFinite(ts) && ts > 0) {
+    const ms = ts > 1e12 ? ts : ts * 1000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toISOString();
+    }
+  }
+  return '';
+}
+
 function mapCollectionItem(item, rank) {
   const content = item?.content || {};
   const type = String(content.type || '');
@@ -110,6 +125,7 @@ function mapCollectionItem(item, rank) {
     title: cleanTitle,
     author,
     votes,
+    created_at: extractCreatedAt(item, content),
     excerpt: body.substring(0, 150),
     content: body,
     url,

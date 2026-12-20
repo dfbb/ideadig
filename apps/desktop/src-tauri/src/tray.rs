@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ideadig_core::SyncTrigger;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Window, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tracing::warn;
 
 use crate::state::AppState;
@@ -117,9 +117,19 @@ fn trigger_tray_sync(app: &AppHandle) {
         return;
     };
     let state = Arc::clone(state.inner());
+    let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(err) = state.run_daily_sync_with_events(SyncTrigger::Manual).await {
             warn!("tray manual sync failed: {err}");
+            let _ = app_handle.emit(
+                "job_error",
+                crate::commands::JobErrorEvent {
+                    job_id: format!("tray_{}", uuid::Uuid::new_v4().simple()),
+                    job_kind: crate::commands::JobKind::DailySync,
+                    message: err,
+                    recoverable: true,
+                },
+            );
         }
     });
 }

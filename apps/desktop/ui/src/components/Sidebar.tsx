@@ -140,8 +140,18 @@ export function Sidebar({
           <span>Wiki {status?.wiki_page_count ?? 0}</span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="truncate text-[11px]">
-            {status?.chrome_bridge_connected ? "Chrome 19825 已连接" : "Chrome 桥未连接"}
+          <span className="flex min-w-0 items-center gap-1.5 truncate text-[11px]">
+            <span
+              className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{
+                backgroundColor: status?.chrome_bridge_connected
+                  ? "var(--success)"
+                  : "var(--ink-muted)",
+              }}
+            />
+            <span className="truncate">
+              {status?.chrome_bridge_connected ? "Chrome 19825 已连接" : "Chrome 桥未连接"}
+            </span>
           </span>
           <button
             type="button"

@@ -123,6 +123,7 @@ fn ranking_formula_and_mmr_diversity() {
             cluster_id: Some("c1".to_owned()),
             matched_node: Some("node_agent".to_owned()),
             score: 0.92,
+            embedding: None,
         },
         RankedFeedItem {
             id: "a2".to_owned(),
@@ -132,6 +133,7 @@ fn ranking_formula_and_mmr_diversity() {
             cluster_id: Some("c1".to_owned()),
             matched_node: Some("node_agent".to_owned()),
             score: 0.91,
+            embedding: None,
         },
         RankedFeedItem {
             id: "b1".to_owned(),
@@ -140,6 +142,7 @@ fn ranking_formula_and_mmr_diversity() {
             cluster_id: Some("c2".to_owned()),
             matched_node: Some("node_hw".to_owned()),
             score: 0.86,
+            embedding: None,
         },
     ];
 
@@ -168,8 +171,6 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
                 id: "node_agent".to_owned(),
                 name: "Local Agents".to_owned(),
                 description: "Embedded local agents".to_owned(),
-                keywords_zh: vec!["本地 Agent".to_owned()],
-                keywords_en: vec!["local agent".to_owned()],
                 weight: 0.50,
                 source: "seed".to_owned(),
             }],
@@ -647,7 +648,6 @@ async fn profile_reconcile_updates_only_impacted_claims() {
     let before = ProfileConfig {
         stances: vec![StanceItem {
             id: "st_1".to_owned(),
-            topic: "本地 Agent".to_owned(),
             position: "必须纯离线本地运行".to_owned(),
             confidence: 0.80,
             source_doc_ids: vec!["d1".to_owned()],
@@ -657,7 +657,6 @@ async fn profile_reconcile_updates_only_impacted_claims() {
     let after = ProfileConfig {
         stances: vec![StanceItem {
             id: "st_1".to_owned(),
-            topic: "本地 Agent".to_owned(),
             position: "本地优先配合按需云端同步是最佳平衡".to_owned(),
             confidence: 0.95,
             source_doc_ids: vec!["d1".to_owned()],
@@ -898,7 +897,7 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
                             }
                         }
                         let map_json = json!({
-                            "topics": [{ "domain": "AI Infra", "subtopic": "Local Agents", "keywords_zh": ["本地 Agent"], "keywords_en": ["local agent"], "doc_ids": ["doc1"] }],
+                            "topics": [{ "domain": "AI Infra", "keywords": ["本地 Agent", "Local Agents"], "doc_ids": ["doc1"] }],
                             "stances": [{ "claim": "本地优先架构沉淀长期复利", "confidence": 0.88, "evidence_quote": "本地优先架构与个人长期记忆复利", "doc_id": "doc1" }],
                             "worldview_signals": [{ "principle": "数据主权优先", "doc_id": "doc1" }],
                             "decision_criteria": [{ "criterion": "重一手实测数据", "doc_id": "doc1" }],
@@ -920,21 +919,17 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
                                     "id": "dir_ai_infra",
                                     "name": "AI 基础设施",
                                     "description": "本地智能体与检索系统",
-                                    "weight": 0.9,
                                     "nodes": [{
                                         "id": "node_agent",
                                         "name": "本地优先 Agent",
                                         "description": "Local-first AI agents and embedded engines",
-                                        "keywords_zh": ["本地 Agent"],
-                                        "keywords_en": ["local-first agent"],
-                                        "weight": 0.85,
                                         "source": "seed"
                                     }]
                                 }]
                             },
                             "profile": {
                                 "worldview": [{ "id": "wv_1", "statement": "数据主权优先", "source_doc_ids": ["doc1"] }],
-                                "stances": [{ "id": "st_1", "topic": "本地 Agent", "position": "本地优先架构沉淀长期复利", "confidence": 0.88, "source_doc_ids": ["doc1"] }],
+                                "stances": [{ "id": "st_1", "position": "本地优先架构沉淀长期复利", "confidence": 0.88, "source_doc_ids": ["doc1"] }],
                                 "criteria": [{ "id": "cr_1", "name": "一手数据", "description": "重实测基准", "source_doc_ids": ["doc1"] }],
                                 "writing_style": {
                                     "summary": "简洁直接",
@@ -963,8 +958,6 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
                                 "suggested_direction_id": "dir_ai_infra",
                                 "name": "SIMD 零拷贝全文检索",
                                 "description": "桌面端零拷贝索引与 SIMD 向量化检索技术",
-                                "keywords_zh": ["零拷贝索引", "SIMD 检索"],
-                                "keywords_en": ["zero-copy search", "simd inverted index"],
                                 "reason": "JEV novel_topic_signal >= 0.75 且当前兴趣树未覆盖"
                             }
                         });
@@ -1024,7 +1017,11 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
         .with_state(state);
 
     let base_url = spawn_router(app).await;
-    let llm = LlmClient::new(base_url.clone(), "test-token", "qwen/qwen4-35b-a3b").expect("llm");
+    // Pin concurrency to 1 in this test so a single simulated batch-2 failure surfaces immediately
+    // for SQLite checkpoint-resume verification (adaptive 8->6->4->2->1 backoff is tested separately).
+    let llm = LlmClient::new(base_url.clone(), "test-token", "qwen/qwen4-35b-a3b")
+        .expect("llm")
+        .with_initial_concurrency(1);
     let jev = JevClient::new(
         JevMode::OpenRouterDecisions {
             base_url: base_url.clone(),
@@ -1050,16 +1047,27 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
     );
 
     // 1. First cold-start run fails deliberately on batch 2 (batch_size = 1 for 2 docs).
+    let (prog_tx1, mut prog_rx1) = tokio::sync::mpsc::channel(64);
     let err = cold_start
-        .run_cold_start(ColdStartOptions {
-            corpus_dirs: vec![personal_dir.clone()],
-            batch_size: 1,
-            initial_wiki_seed_limit: 1,
-            ..Default::default()
-        })
+        .run_cold_start_with_progress(
+            ColdStartOptions {
+                corpus_dirs: vec![personal_dir.clone()],
+                batch_size: 1,
+                initial_wiki_seed_limit: 1,
+                ..Default::default()
+            },
+            Some(prog_tx1),
+        )
         .await
         .expect_err("first run should fail on batch 2");
     assert!(err.to_string().contains("500"));
+    let mut run1_stages = Vec::new();
+    while let Ok(p) = prog_rx1.try_recv() {
+        run1_stages.push(p.stage);
+    }
+    assert!(run1_stages.iter().any(|s| s == "corpus_scan"));
+    assert!(run1_stages.iter().any(|s| s == "bookmark_cluster"));
+    assert!(run1_stages.iter().any(|s| s == "doc_map"));
 
     let failed_job = db
         .get_latest_job_run("cold_start")
@@ -1071,16 +1079,28 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
     assert_eq!(saved_cp.completed_doc_batches, 1);
 
     // 2. Resume with `resume_job_id` — must skip batch 1 and complete cleanly!
+    let (prog_tx2, mut prog_rx2) = tokio::sync::mpsc::channel(64);
     let cs_res = cold_start
-        .run_cold_start(ColdStartOptions {
-            corpus_dirs: vec![personal_dir.clone()],
-            batch_size: 1,
-            resume_job_id: Some(failed_job.id.clone()),
-            initial_wiki_seed_limit: 1,
-            ..Default::default()
-        })
+        .run_cold_start_with_progress(
+            ColdStartOptions {
+                corpus_dirs: vec![personal_dir.clone()],
+                batch_size: 1,
+                resume_job_id: Some(failed_job.id.clone()),
+                initial_wiki_seed_limit: 1,
+                ..Default::default()
+            },
+            Some(prog_tx2),
+        )
         .await
         .expect("resumed cold start must succeed");
+    let mut run2_stages = Vec::new();
+    while let Ok(p) = prog_rx2.try_recv() {
+        run2_stages.push(p.stage);
+    }
+    assert!(run2_stages.iter().any(|s| s == "doc_map"));
+    assert!(run2_stages.iter().any(|s| s == "profile_reduce"));
+    assert!(run2_stages.iter().any(|s| s == "wiki_seed"));
+    assert!(run2_stages.iter().any(|s| s == "finalize"));
     assert_eq!(cs_res.job_id, failed_job.id);
     assert_eq!(cs_res.directions_count, 1);
     assert_eq!(cs_res.interest_nodes_count, 1);
@@ -1543,8 +1563,6 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
                     id: "node_local_ai".to_owned(),
                     name: "Local AI".to_owned(),
                     description: "Embedded AI".to_owned(),
-                    keywords_zh: vec!["本地".to_owned()],
-                    keywords_en: vec!["local".to_owned()],
                     weight: 0.9,
                     source: "seed".to_owned(),
                 }],
@@ -1714,4 +1732,379 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
         .await
         .expect("run 3");
     assert_eq!(s3.rss_fetched, 0, "platforms filter must skip RSS when unlisted");
+}
+
+#[tokio::test]
+async fn daily_sync_blocks_when_no_interest_nodes_exist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    let rss_calls = Arc::new(AtomicUsize::new(0));
+    let jev_calls = Arc::new(AtomicUsize::new(0));
+    let rss_c = Arc::clone(&rss_calls);
+    let jev_c = Arc::clone(&jev_calls);
+
+    let app = Router::new()
+        .route(
+            "/feed.xml",
+            get(move || {
+                let c = Arc::clone(&rss_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    "<rss version=\"2.0\"><channel><title>Mock</title></channel></rss>"
+                }
+            }),
+        )
+        .route(
+            "/decisions",
+            post(move || {
+                let c = Arc::clone(&jev_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "answers": {} }))
+                }
+            }),
+        );
+    let base_url = spawn_router(app).await;
+
+    db.upsert_source(&SourceRow {
+        id: "rss_blocked".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({ "xml_url": format!("{base_url}/feed.xml") }).to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss source");
+
+    let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model").expect("llm");
+    let jev = JevClient::new(
+        JevMode::OpenRouterDecisions {
+            base_url: base_url.clone(),
+            model: "cloudflare/clef-flash".to_owned(),
+        },
+        Some("test-token".to_owned()),
+    )
+    .expect("jev");
+    let sync = DailySyncService::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        jev,
+        RssConnector::new().expect("rss"),
+        None,
+        None,
+        None,
+    );
+
+    let err = sync
+        .run_daily_sync(SyncTrigger::Manual, None)
+        .await
+        .expect_err("daily sync must reject when interests have no nodes");
+    assert!(
+        err.to_string().contains("尚未生成关注点"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(rss_calls.load(Ordering::SeqCst), 0, "must not fetch RSS");
+    assert_eq!(jev_calls.load(Ordering::SeqCst), 0, "must not invoke JEV");
+    assert!(
+        db.list_job_runs(Some("daily_sync"), 10)
+            .expect("list runs")
+            .is_empty(),
+        "must not record a daily_sync job when gated"
+    );
+}
+
+#[tokio::test]
+async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
+    use axum::http::StatusCode;
+    use ideadig_core::FeedFilter;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+
+    let interests = InterestsConfig {
+        directions: vec![
+            Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI 基础设施".to_owned(),
+                description: "端侧大模型推理、量化部署与 Agent 运行时".to_owned(),
+                weight: 0.9,
+                nodes: vec![InterestNode {
+                    id: "node_infer".to_owned(),
+                    name: "端侧大模型推理优化".to_owned(),
+                    description: "4-bit 量化、KV Cache 压缩、MLX 与低延迟本地推理".to_owned(),
+                    weight: 0.9,
+                    source: "seed".to_owned(),
+                }],
+            },
+            Direction {
+                id: "dir_global".to_owned(),
+                name: "出海与全球化产品".to_owned(),
+                description: "海外市场分层、区域定价与增长".to_owned(),
+                weight: 0.85,
+                nodes: vec![InterestNode {
+                    id: "node_tier".to_owned(),
+                    name: "出海市场分层匹配".to_owned(),
+                    description: "北美高客单付费与东南亚拉美新兴市场分层切入策略".to_owned(),
+                    weight: 0.85,
+                    source: "seed".to_owned(),
+                }],
+            },
+        ],
+        pending_candidates: Vec::new(),
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = Arc::clone(&llm_calls);
+    let jev_calls = Arc::new(AtomicUsize::new(0));
+    let jev_calls_c = Arc::clone(&jev_calls);
+
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Bilingual Test Feed</title><link>https://example.com</link>
+<item>
+  <guid>zh-ai-1</guid>
+  <title>Apple Silicon MLX 4-bit 量化与 KV Cache 压缩实测</title>
+  <link>https://example.com/zh-ai-1</link>
+  <description>详细对比端侧大模型推理引擎在本地部署中的吞吐与延迟优化表现。</description>
+</item>
+<item>
+  <guid>en-global-1</guid>
+  <title>Tiered SaaS pricing strategies across North America and Southeast Asia</title>
+  <link>https://example.com/en-global-1</link>
+  <description>Regional purchasing power parity and subscription monetization benchmarks in US, LATAM, and SEA emerging markets.</description>
+</item>
+<item>
+  <guid>zh-cook-1</guid>
+  <title>春季家常红烧排骨怎么炖更软烂入味</title>
+  <link>https://example.com/zh-cook-1</link>
+  <description>冷水焯水去腥，冰糖炒糖色，小火慢炖四十分钟收汁。</description>
+</item>
+</channel></rss>"#;
+
+    let app = Router::new()
+        .route(
+            "/feed.xml",
+            get(move || {
+                let xml = rss_xml.to_owned();
+                async move { (StatusCode::OK, [("content-type", "application/rss+xml")], xml) }
+            }),
+        )
+        .route(
+            "/decisions",
+            post(move || {
+                let jev_calls = Arc::clone(&jev_calls_c);
+                async move {
+                    jev_calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(move |Json(_body): Json<Value>| {
+                let llm_calls = Arc::clone(&llm_calls_c);
+                async move {
+                    llm_calls.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({
+                        "summary_one_liner": "核心摘要",
+                        "summary_md": "## 要点\n- 本地 CPU 排序放行",
+                        "recommend_reason": "命中核心关注点",
+                        "methodology_notes": [],
+                        "novel_interest_candidate": null
+                    })
+                    .to_string();
+                    Json(json!({
+                        "choices": [{ "message": { "content": content } }]
+                    }))
+                }
+            }),
+        );
+    let base_url = spawn_router(app).await;
+
+    db.upsert_source(&SourceRow {
+        id: "rss_local_cpu".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({ "xml_url": format!("{base_url}/feed.xml") }).to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss source");
+
+    let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model")
+        .expect("llm")
+        .with_initial_concurrency(4);
+    let jev = JevClient::local_cpu().expect("local_cpu client");
+    let sync = DailySyncService::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        jev,
+        RssConnector::new().expect("rss"),
+        None,
+        None,
+        None,
+    );
+
+    let stats = sync
+        .run_daily_sync_with_options(
+            SyncTrigger::Manual,
+            SyncOptions {
+                force: true,
+                platforms: Some(vec!["rss".to_owned()]),
+            },
+            None,
+        )
+        .await
+        .expect("local cpu daily sync");
+
+    assert_eq!(stats.rss_fetched, 3);
+    assert_eq!(jev_calls.load(Ordering::SeqCst), 0, "LocalCpu must make ZERO cloud JEV requests");
+    assert!(!stats.jev_degraded, "LocalCpu must not mark jev_degraded");
+    assert_eq!(
+        stats.jev_passed, 2,
+        "relevant ZH + cross-lingual EN items should pass while cooking recipe is filtered out"
+    );
+    assert_eq!(stats.summarized, 2);
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 2, "P06 LLM should run only on the 2 passed items");
+
+    let feed = db
+        .query_feed(&FeedFilter {
+            limit: Some(10),
+            ..Default::default()
+        })
+        .expect("query feed");
+    assert_eq!(feed.len(), 2);
+    let urls: Vec<&str> = feed.iter().map(|f| f.canonical_url.as_str()).collect();
+    assert!(urls.contains(&"https://example.com/zh-ai-1"));
+    assert!(urls.contains(&"https://example.com/en-global-1"));
+    assert!(!urls.contains(&"https://example.com/zh-cook-1"));
+
+    // Verify embeddings were cached in SQLite text_embeddings for nodes and persisted feed items.
+    let mut keys: Vec<String> = vec!["node:node_infer".to_owned(), "node:node_tier".to_owned()];
+    for item in &feed {
+        keys.push(format!("feed:{}", item.id));
+    }
+    let cached = db
+        .get_embeddings_batch(ideadig_core::BUNDLED_MODEL_NAME, &keys)
+        .expect("read cached embeddings");
+    assert_eq!(cached.len(), 4, "expected 2 node + 2 feed embeddings cached in SQLite");
+}
+
+#[tokio::test]
+async fn cold_start_preserves_existing_profile_edits() {
+    use ideadig_core::{WorldviewItem, WritingStyle, load_profile, save_profile};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let personal_dir = dir.path().join("personal");
+    fs::create_dir_all(&personal_dir).expect("mkdir personal");
+    fs::write(
+        personal_dir.join("note.md"),
+        "# 架构笔记\n\n本地优先软件沉淀长期复利。",
+    )
+    .expect("write note");
+
+    let paths = AppPaths::new(&data_dir);
+    ensure_default_configs(&paths).expect("ensure configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+
+    let edited_profile = ProfileConfig {
+        worldview: vec![WorldviewItem {
+            id: "wv_user".to_owned(),
+            statement: "用户手动编辑的世界观".to_owned(),
+            source_doc_ids: vec!["manual".to_owned()],
+        }],
+        stances: vec![StanceItem {
+            id: "st_user".to_owned(),
+            position: "用户手动编辑的个人立场".to_owned(),
+            confidence: 0.95,
+            source_doc_ids: vec!["manual".to_owned()],
+        }],
+        criteria: vec![],
+        writing_style: WritingStyle {
+            summary: "用户自定义文风".to_owned(),
+            ..Default::default()
+        },
+    };
+    save_profile(&paths, &edited_profile).expect("save user-edited profile");
+
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+            let content = if sys.contains("Reduce 阶段") {
+                json!({
+                    "interests": {
+                        "directions": [{
+                            "id": "dir_ai",
+                            "name": "AI 工程",
+                            "description": "AI engineering",
+                            "nodes": [{
+                                "id": "node_local",
+                                "name": "本地优先",
+                                "description": "Local-first",
+                                "source": "seed"
+                            }]
+                        }]
+                    },
+                    "profile": {
+                        "worldview": [{ "id": "wv_ai", "statement": "AI 覆盖世界观", "source_doc_ids": ["doc1"] }],
+                        "stances": [{ "id": "st_ai", "position": "AI 覆盖立场", "confidence": 0.5, "source_doc_ids": ["doc1"] }],
+                        "criteria": [],
+                        "writing_style": { "summary": "AI 覆盖文风" }
+                    }
+                })
+                .to_string()
+            } else {
+                json!({
+                    "topics": [{ "domain": "AI", "keywords": ["本地优先"], "doc_ids": ["doc1"] }],
+                    "stances": [],
+                    "worldview_signals": [],
+                    "decision_criteria": [],
+                    "style_observations": {}
+                })
+                .to_string()
+            };
+            Json(json!({ "choices": [{ "message": { "content": content } }] }))
+        }),
+    );
+
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "test-token", "mock-model")
+        .expect("llm")
+        .with_initial_concurrency(1);
+    let cold_start = ColdStartService::new(paths.clone(), db, llm, None, None);
+
+    let res = cold_start
+        .run_cold_start(ColdStartOptions {
+            corpus_dirs: vec![personal_dir],
+            batch_size: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("cold start should succeed");
+    assert_eq!(res.directions_count, 1);
+    assert_eq!(res.interest_nodes_count, 1);
+
+    let after_profile = load_profile(&paths).expect("load profile after cold start");
+    assert_eq!(
+        after_profile, edited_profile,
+        "non-empty existing profile.yaml must be preserved untouched across cold-start re-runs"
+    );
 }

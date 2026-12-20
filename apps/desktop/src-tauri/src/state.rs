@@ -13,10 +13,11 @@ use ideadig_agent::{
 };
 use ideadig_connectors::{RssConnector, SocialConnector};
 use ideadig_core::{
-    AppPaths, ColdStartService, DailyScheduler, DailySyncService, Database, DocStudioService,
-    FeedbackService, JevClient, JevMode, LlmClient, SchedulerHandle, SecretStore, Settings,
-    SyncProgress, SyncTrigger, WikiStore, WikiUpdater, ensure_default_configs, load_settings,
-    write_file_atomic,
+    AppPaths, ColdStartOptions, ColdStartResult, ColdStartService, DEFAULT_JEV_MODEL,
+    DailyScheduler, DailySyncService, Database, DocStudioService, FeedbackService, JevClient,
+    JevMode, LlmClient, MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, SchedulerHandle, SecretStore,
+    Settings, SyncProgress, SyncTrigger, WikiStore, WikiUpdater, default_openrouter_base_url,
+    ensure_default_configs, load_interests, load_settings, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -90,6 +91,65 @@ pub struct SyncRuntimeState {
     pub last_sync_at: Option<String>,
 }
 
+/// Request describing an interest-generation or follow-up update trigger.
+#[derive(Debug, Clone, Default)]
+pub struct InterestGenTrigger {
+    pub reason: String,
+    pub corpus_dirs: Vec<PathBuf>,
+    pub include_bookmarks: bool,
+    pub bookmark_platforms: Vec<String>,
+    pub max_bookmarks_per_platform: usize,
+    pub resume_incomplete: bool,
+}
+
+/// Public snapshot of the exclusive singleton interest-generation coordinator.
+#[derive(Debug, Clone, Default)]
+pub struct InterestGenRuntimeState {
+    pub running: bool,
+    pub queued_count: u32,
+    pub stage: Option<String>,
+    pub last_completed_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default)]
+struct InterestGenQueueInner {
+    running: bool,
+    pending: Option<InterestGenTrigger>,
+    queued_count: u32,
+    stage: Option<String>,
+    last_completed_at: Option<String>,
+    last_error: Option<String>,
+    waiters: Vec<oneshot::Sender<Result<ColdStartResult, String>>>,
+}
+
+impl InterestGenTrigger {
+    fn merge_from(&mut self, next: InterestGenTrigger) {
+        if !next.reason.trim().is_empty() && !self.reason.contains(next.reason.trim()) {
+            if self.reason.is_empty() {
+                self.reason = next.reason;
+            } else {
+                self.reason = format!("{}；{}", self.reason, next.reason);
+            }
+        }
+        for dir in next.corpus_dirs {
+            if !self.corpus_dirs.contains(&dir) {
+                self.corpus_dirs.push(dir);
+            }
+        }
+        self.include_bookmarks |= next.include_bookmarks;
+        for plat in next.bookmark_platforms {
+            if !self.bookmark_platforms.contains(&plat) {
+                self.bookmark_platforms.push(plat);
+            }
+        }
+        if next.max_bookmarks_per_platform > self.max_bookmarks_per_platform {
+            self.max_bookmarks_per_platform = next.max_bookmarks_per_platform;
+        }
+        self.resume_incomplete &= next.resume_incomplete;
+    }
+}
+
 /// In-memory & persisted summary of a Pi Agent chat/studio session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PiSessionRecord {
@@ -113,6 +173,7 @@ pub struct StudioPptxMeta {
 /// Shared Tauri managed state owning all IdeaDig services.
 pub struct AppState {
     pub paths: AppPaths,
+    pub resource_dir: Option<PathBuf>,
     pub secrets: SecretStore,
     pub db: Arc<Database>,
     pub wiki_store: Arc<WikiStore>,
@@ -127,6 +188,7 @@ pub struct AppState {
     pub pi_host: Arc<PiAgentHost>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub sync_status: Arc<Mutex<SyncRuntimeState>>,
+    interest_queue: Arc<Mutex<InterestGenQueueInner>>,
     pub pi_sessions: Arc<Mutex<HashMap<String, PiSessionRecord>>>,
     pub studio_pptx_meta: Arc<Mutex<HashMap<String, StudioPptxMeta>>>,
     pub ui_prefs: Arc<Mutex<UiPrefs>>,
@@ -142,6 +204,17 @@ impl AppState {
         paths: AppPaths,
         secrets: SecretStore,
         tokio_handle: tokio::runtime::Handle,
+    ) -> Result<Self, StateError> {
+        Self::bootstrap_with_resources(paths, secrets, tokio_handle, None)
+    }
+
+    /// Bootstraps all local IdeaDig services with an optional Tauri packaged `resource_dir`
+    /// used to locate bundled models such as `blink-multilingual-64M-int8`.
+    pub fn bootstrap_with_resources(
+        paths: AppPaths,
+        secrets: SecretStore,
+        tokio_handle: tokio::runtime::Handle,
+        resource_dir: Option<PathBuf>,
     ) -> Result<Self, StateError> {
         ensure_default_configs(&paths)?;
 
@@ -189,7 +262,8 @@ impl AppState {
             Some((*social).clone()),
             Some(Arc::clone(&wiki_store)),
             Some(feedback.clone()),
-        );
+        )
+        .with_resource_dir(resource_dir.clone());
         let doc_studio = DocStudioService::new(
             paths.clone(),
             Arc::clone(&db),
@@ -235,6 +309,7 @@ impl AppState {
 
         Ok(Self {
             paths,
+            resource_dir,
             secrets,
             db,
             wiki_store,
@@ -252,6 +327,7 @@ impl AppState {
                 last_sync_at,
                 ..Default::default()
             })),
+            interest_queue: Arc::new(Mutex::new(InterestGenQueueInner::default())),
             pi_sessions: Arc::new(Mutex::new(pi_sessions)),
             studio_pptx_meta: Arc::new(Mutex::new(studio_pptx_meta)),
             ui_prefs: Arc::new(Mutex::new(ui_prefs)),
@@ -351,7 +427,8 @@ impl AppState {
             Some((*self.social).clone()),
             Some(Arc::clone(&self.wiki_store)),
             Some(new_feedback.clone()),
-        );
+        )
+        .with_resource_dir(self.resource_dir.clone());
         let new_doc_studio = DocStudioService::new(
             self.paths.clone(),
             Arc::clone(&self.db),
@@ -392,14 +469,107 @@ impl AppState {
 
     /// Resolves current OpenRouter/LLM client for connectivity checks.
     pub fn build_current_llm_client(&self) -> Result<LlmClient, StateError> {
+        self.build_llm_client_with_overrides(None, None, None)
+    }
+
+    /// Resolves an LLM client applying optional unsaved form overrides without persisting them.
+    pub fn build_llm_client_with_overrides(
+        &self,
+        base_url: Option<&str>,
+        model: Option<&str>,
+        api_key_input: Option<&str>,
+    ) -> Result<LlmClient, StateError> {
         let settings = load_settings(&self.paths)?;
-        build_llm_client(&settings, &self.secrets)
+        let saved_base_url = settings.llm_base_url;
+        let base_url_override = base_url.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_base_url = base_url_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| saved_base_url.clone());
+        let resolved_model = model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(settings.llm_model);
+        let allow_saved_secret =
+            base_url_override.is_none() || same_origin(&resolved_base_url, &saved_base_url);
+        let resolved_api_key = api_key_input
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                allow_saved_secret
+                    .then(|| self.secrets.get_openrouter_token())
+                    .flatten()
+            })
+            .unwrap_or_default();
+        Ok(LlmClient::new(
+            resolved_base_url,
+            resolved_api_key,
+            resolved_model,
+        )?
+        .with_initial_concurrency(1))
     }
 
     /// Resolves current JEV client for connectivity checks.
     pub fn build_current_jev_client(&self) -> Result<JevClient, StateError> {
+        self.build_jev_client_with_overrides(None, None, None, None)
+    }
+
+    /// Resolves a JEV client applying optional unsaved form overrides without persisting them.
+    pub fn build_jev_client_with_overrides(
+        &self,
+        is_typesafe: Option<bool>,
+        base_url: Option<&str>,
+        model: Option<&str>,
+        api_key_input: Option<&str>,
+    ) -> Result<JevClient, StateError> {
         let settings = load_settings(&self.paths)?;
-        build_jev_client(&settings, &self.secrets)
+        let (saved_is_typesafe, saved_base_url, saved_model) = match settings.jev_mode {
+            JevMode::LocalCpu { .. } => (
+                false,
+                default_openrouter_base_url(),
+                DEFAULT_JEV_MODEL.to_owned(),
+            ),
+            JevMode::OpenRouterDecisions { base_url, model } => (false, base_url, model),
+            JevMode::TypeSafeDirect { base_url } => {
+                (true, base_url, DEFAULT_JEV_MODEL.to_owned())
+            }
+        };
+        let use_typesafe = is_typesafe.unwrap_or(saved_is_typesafe);
+        let base_url_override = base_url.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_base_url = base_url_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| saved_base_url.clone());
+        let resolved_model = model
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(saved_model);
+        let allow_saved_secret = use_typesafe == saved_is_typesafe
+            && (base_url_override.is_none() || same_origin(&resolved_base_url, &saved_base_url));
+        let effective_mode = if use_typesafe {
+            JevMode::TypeSafeDirect {
+                base_url: resolved_base_url,
+            }
+        } else {
+            JevMode::OpenRouterDecisions {
+                base_url: resolved_base_url,
+                model: resolved_model,
+            }
+        };
+        let resolved_api_key = api_key_input
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if !allow_saved_secret {
+                    return None;
+                }
+                match &effective_mode {
+                    JevMode::LocalCpu { .. } => None,
+                    JevMode::OpenRouterDecisions { .. } => self.secrets.get_jev_api_key(),
+                    JevMode::TypeSafeDirect { .. } => self.secrets.get_typesafe_api_key(),
+                }
+            });
+        Ok(JevClient::new(effective_mode, resolved_api_key)?)
     }
 
     /// Builds an in-memory `PiProviderConfig` for a Pi Agent turn (never persisted to disk).
@@ -451,6 +621,13 @@ impl AppState {
                     info!("skipping catch-up daily sync (disabled in settings)");
                     return;
                 }
+                if !state.has_interests_ready() {
+                    info!(
+                        trigger = trigger.as_str(),
+                        "skipping scheduled daily sync: no interest nodes generated yet"
+                    );
+                    return;
+                }
                 if let Err(err) = state.run_daily_sync_with_events(trigger).await {
                     warn!("scheduled daily sync failed: {err}");
                 }
@@ -466,9 +643,191 @@ impl AppState {
         }
     }
 
+    /// Returns `true` if `interests.yaml` contains at least one active interest node.
+    pub fn has_interests_ready(&self) -> bool {
+        load_interests(&self.paths)
+            .map(|i| i.has_interest_nodes())
+            .unwrap_or(false)
+    }
+
+    /// Returns a snapshot of the exclusive singleton interest-generation worker & queue.
+    pub fn interest_gen_runtime(&self) -> InterestGenRuntimeState {
+        let q = self
+            .interest_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        InterestGenRuntimeState {
+            running: q.running,
+            queued_count: q.queued_count,
+            stage: q.stage.clone(),
+            last_completed_at: q.last_completed_at.clone(),
+            last_error: q.last_error.clone(),
+        }
+    }
+
+    /// Enqueues an interest-generation / update job in the background.
+    ///
+    /// - If idle, starts the exclusive singleton worker immediately and returns `false`.
+    /// - If already running, coalesces the request into the follow-up queue (never running in
+    ///   parallel) and returns `true`.
+    pub fn enqueue_interest_generation_background(
+        self: &Arc<Self>,
+        req: InterestGenTrigger,
+    ) -> bool {
+        let (should_spawn, queued_count) = {
+            let mut q = self
+                .interest_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if q.running {
+                q.queued_count = q.queued_count.saturating_add(1);
+                match q.pending.as_mut() {
+                    Some(existing) => existing.merge_from(req.clone()),
+                    None => q.pending = Some(req.clone()),
+                }
+                (false, q.queued_count)
+            } else {
+                q.running = true;
+                q.queued_count = 0;
+                q.last_error = None;
+                q.stage = Some(format!("正在生成关注点（{}）", req.reason));
+                (true, 0)
+            }
+        };
+
+        if should_spawn {
+            self.emit_interest_event(crate::commands::InterestGenerationEvent {
+                kind: crate::commands::InterestGenerationEventKind::Started,
+                stage: "corpus_scan".to_owned(),
+                detail: format!("已自动启动关注点生成：{}", req.reason),
+                completed: 0,
+                total: 1,
+                queued_count: 0,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: self.has_interests_ready(),
+                error: None,
+            });
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                run_interest_generation_loop(state, req, Vec::new()).await;
+            });
+            false
+        } else {
+            self.emit_interest_event(crate::commands::InterestGenerationEvent {
+                kind: crate::commands::InterestGenerationEventKind::Queued,
+                stage: "interest_queue".to_owned(),
+                detail: format!(
+                    "关注点生成进行中，已加入后续更新队列（待执行 {queued_count} 项）：{}",
+                    req.reason
+                ),
+                completed: 0,
+                total: 1,
+                queued_count,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: self.has_interests_ready(),
+                error: None,
+            });
+            true
+        }
+    }
+
+    /// Enqueues an interest-generation request on the exclusive singleton worker and awaits its
+    /// completion (sharing the queue cleanly with any in-flight automatic update).
+    pub async fn enqueue_interest_generation_and_wait(
+        self: &Arc<Self>,
+        req: InterestGenTrigger,
+    ) -> Result<ColdStartResult, String> {
+        let (tx, rx) = oneshot::channel();
+        let (spawn_tx, queued_count) = {
+            let mut q = self
+                .interest_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if q.running {
+                q.queued_count = q.queued_count.saturating_add(1);
+                match q.pending.as_mut() {
+                    Some(existing) => existing.merge_from(req.clone()),
+                    None => q.pending = Some(req.clone()),
+                }
+                q.waiters.push(tx);
+                (None, q.queued_count)
+            } else {
+                q.running = true;
+                q.queued_count = 0;
+                q.last_error = None;
+                q.stage = Some(format!("正在生成关注点（{}）", req.reason));
+                (Some(tx), 0)
+            }
+        };
+
+        if let Some(tx) = spawn_tx {
+            self.emit_interest_event(crate::commands::InterestGenerationEvent {
+                kind: crate::commands::InterestGenerationEventKind::Started,
+                stage: "corpus_scan".to_owned(),
+                detail: format!("开始生成关注点：{}", req.reason),
+                completed: 0,
+                total: 1,
+                queued_count: 0,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: self.has_interests_ready(),
+                error: None,
+            });
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                run_interest_generation_loop(state, req, vec![tx]).await;
+            });
+        } else {
+            self.emit_interest_event(crate::commands::InterestGenerationEvent {
+                kind: crate::commands::InterestGenerationEventKind::Queued,
+                stage: "interest_queue".to_owned(),
+                detail: format!(
+                    "关注点生成进行中，已加入后续更新队列（待执行 {queued_count} 项）：{}",
+                    req.reason
+                ),
+                completed: 0,
+                total: 1,
+                queued_count,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: self.has_interests_ready(),
+                error: None,
+            });
+        }
+
+        rx.await
+            .map_err(|_| "关注点生成任务已中断".to_owned())?
+    }
+
+    pub(crate) fn emit_interest_event(&self, event: crate::commands::InterestGenerationEvent) {
+        if let Some(app) = self.app_handle() {
+            let _ = app.emit("interest_generation_event", event);
+        }
+    }
+
     /// Starts (or restarts) the 2s-debounced `notify` watcher on `corpus_dirs`.
-    pub fn restart_watcher(&self, dirs: Vec<PathBuf>) {
-        let new_handle = start_corpus_watcher(self.paths.clone(), Arc::clone(&self.db), dirs);
+    pub fn restart_watcher(self: &Arc<Self>, dirs: Vec<PathBuf>) {
+        let state_cb = Arc::clone(self);
+        let watched_for_cb = dirs.clone();
+        let on_ingested: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |count| {
+            state_cb.enqueue_interest_generation_background(InterestGenTrigger {
+                reason: format!("本地写作目录检测到 {count} 篇文档更新"),
+                corpus_dirs: watched_for_cb.clone(),
+                include_bookmarks: false,
+                bookmark_platforms: Vec::new(),
+                max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
+                resume_incomplete: false,
+            });
+        });
+
+        let new_handle = start_corpus_watcher(
+            self.paths.clone(),
+            Arc::clone(&self.db),
+            dirs,
+            Some(on_ingested),
+        );
         let mut guard = self
             .watcher_handle
             .lock()
@@ -501,7 +860,7 @@ impl AppState {
     /// Runs `DailySyncService::run_daily_sync_with_options`, updating `sync_status` and forwarding
     /// `sync_progress` / `job_error` Tauri events.
     pub async fn run_daily_sync_with_events(
-        &self,
+        self: &Arc<Self>,
         trigger: SyncTrigger,
     ) -> Result<ideadig_core::DailySyncStats, String> {
         self.run_daily_sync_with_options_and_events(
@@ -515,10 +874,20 @@ impl AppState {
     }
 
     pub async fn run_daily_sync_with_options_and_events(
-        &self,
+        self: &Arc<Self>,
         trigger: SyncTrigger,
         options: ideadig_core::daily_sync::SyncOptions,
     ) -> Result<ideadig_core::DailySyncStats, String> {
+        if !self.has_interests_ready() {
+            let running = self.interest_gen_runtime().running;
+            let msg = if running {
+                "正在生成关注点，请等待关注点生成就绪后再开始抓取。".to_owned()
+            } else {
+                NO_INTERESTS_ERROR.to_owned()
+            };
+            return Err(msg);
+        }
+
         {
             let mut st = self
                 .sync_status
@@ -532,7 +901,7 @@ impl AppState {
             st.sync_progress_pct = Some(0);
         }
 
-        let (tx, mut rx) = mpsc::channel::<SyncProgress>(32);
+        let (tx, mut rx) = mpsc::channel::<SyncProgress>(256);
         let sync_status_clone = Arc::clone(&self.sync_status);
         let app_handle_clone = self.app_handle();
         let temp_job_id = format!("sync_{}", Uuid::new_v4().simple());
@@ -542,12 +911,16 @@ impl AppState {
             while let Some(prog) = rx.recv().await {
                 let total = prog.total.max(1);
                 let pct = ((prog.current.min(total) * 100) / total) as u32;
+                let degraded_hint = prog.message.contains("降级") || prog.message.contains("P05");
                 let degraded = {
                     let mut st = sync_status_clone
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
                     st.sync_stage = Some(prog.stage.clone());
                     st.sync_progress_pct = Some(pct);
+                    if degraded_hint {
+                        st.jev_degraded = true;
+                    }
                     st.jev_degraded
                 };
                 if let Some(ref app) = app_handle_clone {
@@ -598,6 +971,16 @@ impl AppState {
                             jev_degraded: stats.jev_degraded,
                         },
                     );
+                }
+                if stats.bookmarks_fetched > 0 {
+                    self.enqueue_interest_generation_background(InterestGenTrigger {
+                        reason: format!("每日同步新增 {} 条社媒收藏", stats.bookmarks_fetched),
+                        corpus_dirs: Vec::new(),
+                        include_bookmarks: false,
+                        bookmark_platforms: Vec::new(),
+                        max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
+                        resume_incomplete: false,
+                    });
                 }
                 Ok(stats)
             }
@@ -677,7 +1060,8 @@ fn build_llm_client(settings: &Settings, secrets: &SecretStore) -> Result<LlmCli
 
 fn build_jev_client(settings: &Settings, secrets: &SecretStore) -> Result<JevClient, StateError> {
     let api_key = match &settings.jev_mode {
-        JevMode::OpenRouterDecisions { .. } => secrets.get_openrouter_token(),
+        JevMode::LocalCpu { .. } => None,
+        JevMode::OpenRouterDecisions { .. } => secrets.get_jev_api_key(),
         JevMode::TypeSafeDirect { .. } => secrets.get_typesafe_api_key(),
     };
     Ok(JevClient::new(settings.jev_mode.clone(), api_key)?)
@@ -771,4 +1155,220 @@ fn load_all_studio_pptx_meta(paths: &AppPaths) -> HashMap<String, StudioPptxMeta
         }
     }
     map
+}
+
+async fn run_interest_generation_loop(
+    state: Arc<AppState>,
+    mut current_req: InterestGenTrigger,
+    mut current_waiters: Vec<oneshot::Sender<Result<ColdStartResult, String>>>,
+) {
+    loop {
+        let settings = load_settings(&state.paths).unwrap_or_default();
+        let mut merged_dirs = settings.corpus_dirs.clone();
+        for dir in &current_req.corpus_dirs {
+            if !merged_dirs.contains(dir) {
+                merged_dirs.push(dir.clone());
+            }
+        }
+
+        let bookmark_platforms = if current_req.include_bookmarks {
+            if current_req.bookmark_platforms.is_empty() {
+                settings.enabled_bookmark_platforms.clone()
+            } else {
+                current_req.bookmark_platforms.clone()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let max_bm = if current_req.max_bookmarks_per_platform > 0 {
+            current_req
+                .max_bookmarks_per_platform
+                .clamp(1, MAX_BOOKMARKS_HARD_CAP)
+        } else {
+            settings
+                .max_bookmarks_per_platform
+                .clamp(1, MAX_BOOKMARKS_HARD_CAP)
+        };
+
+        let svc = state.cold_start_service();
+        let resume_job_id = if current_req.resume_incomplete && !state.has_interests_ready() {
+            svc.find_best_resumable_job_id().ok().flatten()
+        } else {
+            None
+        };
+
+        let opts = ColdStartOptions {
+            corpus_dirs: merged_dirs,
+            bookmark_platforms,
+            max_bookmarks_per_platform: max_bm,
+            resume_job_id,
+            ..Default::default()
+        };
+
+        let (prog_tx, mut prog_rx) = mpsc::channel::<SyncProgress>(256);
+        let state_prog = Arc::clone(&state);
+        let prog_forwarder = tokio::spawn(async move {
+            while let Some(prog) = prog_rx.recv().await {
+                let queued_count = {
+                    let mut q = state_prog
+                        .interest_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    q.stage = Some(prog.message.clone());
+                    q.queued_count
+                };
+                state_prog.emit_interest_event(crate::commands::InterestGenerationEvent {
+                    kind: crate::commands::InterestGenerationEventKind::Progress,
+                    stage: prog.stage,
+                    detail: prog.message,
+                    completed: prog.current as u32,
+                    total: prog.total as u32,
+                    queued_count,
+                    directions_count: 0,
+                    nodes_count: 0,
+                    interests_ready: state_prog.has_interests_ready(),
+                    error: None,
+                });
+            }
+        });
+
+        let run_result = svc
+            .run_cold_start_with_progress(opts, Some(prog_tx))
+            .await
+            .map_err(|e| e.to_string());
+        let _ = prog_forwarder.await;
+
+        if let Ok(ref res) = run_result
+            && res.wiki_commits > 0
+            && let Some(app) = state.app_handle()
+        {
+            let _ = app.emit(
+                "wiki_evolved",
+                crate::commands::WikiEvolvedEvent {
+                    commit_oid: res.job_id.clone(),
+                    summary: format!("冷启动/关注点更新演化 {} 篇 Wiki", res.wiki_commits),
+                    touched_pages: Vec::new(),
+                    trigger_kind: "cold_start".to_owned(),
+                },
+            );
+        }
+
+        for tx in current_waiters.drain(..) {
+            let _ = tx.send(run_result.clone());
+        }
+
+        let next_batch = {
+            let mut q = state
+                .interest_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(next_req) = q.pending.take() {
+                let next_waiters = std::mem::take(&mut q.waiters);
+                q.queued_count = 0;
+                q.stage = Some(format!("执行队列中的关注点更新（{}）", next_req.reason));
+                Some((next_req, next_waiters))
+            } else {
+                q.running = false;
+                q.queued_count = 0;
+                q.stage = None;
+                match &run_result {
+                    Ok(_) => {
+                        q.last_completed_at = Some(Utc::now().to_rfc3339());
+                        q.last_error = None;
+                    }
+                    Err(msg) => {
+                        q.last_error = Some(msg.clone());
+                    }
+                }
+                None
+            }
+        };
+
+        if let Some((next_req, next_waiters)) = next_batch {
+            state.emit_interest_event(crate::commands::InterestGenerationEvent {
+                kind: crate::commands::InterestGenerationEventKind::Started,
+                stage: "corpus_scan".to_owned(),
+                detail: format!(
+                    "上一轮完成，开始处理队列中的关注点更新：{}",
+                    next_req.reason
+                ),
+                completed: 0,
+                total: 1,
+                queued_count: 0,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: state.has_interests_ready(),
+                error: None,
+            });
+            current_req = next_req;
+            current_waiters = next_waiters;
+            continue;
+        }
+
+        match run_result {
+            Ok(res) => {
+                let ready = state.has_interests_ready();
+                let detail = if ready {
+                    format!(
+                        "关注点已生成就绪（{} 个方向 / {} 个关注点），可点击「立即同步」开始抓取或等待定时任务触发",
+                        res.directions_count, res.interest_nodes_count
+                    )
+                } else {
+                    "关注点生成已完成，但尚未产出有效关注点，请补充更多个人文档或社媒收藏后重试"
+                        .to_owned()
+                };
+                state.emit_interest_event(crate::commands::InterestGenerationEvent {
+                    kind: crate::commands::InterestGenerationEventKind::Completed,
+                    stage: "finalize".to_owned(),
+                    detail,
+                    completed: 1,
+                    total: 1,
+                    queued_count: 0,
+                    directions_count: res.directions_count as u32,
+                    nodes_count: res.interest_nodes_count as u32,
+                    interests_ready: ready,
+                    error: None,
+                });
+            }
+            Err(msg) => {
+                state.emit_interest_event(crate::commands::InterestGenerationEvent {
+                    kind: crate::commands::InterestGenerationEventKind::Failed,
+                    stage: "interest_gen".to_owned(),
+                    detail: msg.clone(),
+                    completed: 0,
+                    total: 1,
+                    queued_count: 0,
+                    directions_count: 0,
+                    nodes_count: 0,
+                    interests_ready: state.has_interests_ready(),
+                    error: Some(msg.clone()),
+                });
+                if let Some(app) = state.app_handle() {
+                    let _ = app.emit(
+                        "job_error",
+                        crate::commands::JobErrorEvent {
+                            job_id: format!("cold_{}", Uuid::new_v4().simple()),
+                            job_kind: crate::commands::JobKind::ColdStart,
+                            message: msg,
+                            recoverable: true,
+                        },
+                    );
+                }
+            }
+        }
+        break;
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a.trim()), url::Url::parse(b.trim())) {
+        (Ok(ua), Ok(ub)) => {
+            ua.host_str().is_some()
+                && ua.scheme() == ub.scheme()
+                && ua.host_str() == ub.host_str()
+                && ua.port_or_known_default() == ub.port_or_known_default()
+        }
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
 }

@@ -56,16 +56,20 @@ export function WikiView({
   refreshToken,
 }: WikiViewProps) {
   const [pages, setPages] = useState<WikiPageSummary[]>([]);
+  const [loadingList, setLoadingList] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<string[] | null>(null);
   const [collapsedTypes, setCollapsedTypes] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(initialPageId ?? null);
   const [pageDetail, setPageDetail] = useState<WikiPageDetail | null>(null);
+  const [loadingPage, setLoadingPage] = useState(false);
 
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("graph");
   const [graph, setGraph] = useState<WikiGraph | null>(null);
+  const [loadingGraph, setLoadingGraph] = useState(false);
   const [commits, setCommits] = useState<WikiCommitEntry[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const [expandedCommit, setExpandedCommit] = useState<string | null>(null);
 
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -74,6 +78,7 @@ export function WikiView({
   const [uploading, setUploading] = useState(false);
 
   const loadList = useCallback(async () => {
+    setLoadingList(true);
     try {
       const list = await wikiList();
       setPages(list);
@@ -84,6 +89,8 @@ export function WikiView({
       });
     } catch (err) {
       onNotify(`加载知识库目录失败：${String(err)}`);
+    } finally {
+      setLoadingList(false);
     }
   }, [initialPageId, onNotify]);
 
@@ -112,32 +119,80 @@ export function WikiView({
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
-  // Load selected page detail + graph + git2 history
+  // Load selected page Markdown immediately without waiting for graph or git2 history.
   useEffect(() => {
     if (!selectedId) {
       setPageDetail(null);
+      setGraph(null);
+      setCommits([]);
+      setExpandedCommit(null);
+      setLoadingPage(false);
       return;
     }
     let cancelled = false;
-    Promise.all([
-      wikiRead(selectedId),
-      wikiGraph({ center_id: selectedId, depth: 2 }),
-      wikiHistory({ page_id: selectedId, limit: 15 }),
-    ])
-      .then(([detail, g, hist]) => {
-        if (cancelled) return;
-        setPageDetail(detail);
-        setGraph(g);
-        setCommits(hist);
-        setExpandedCommit(hist[0]?.oid ?? null);
+    setLoadingPage(true);
+    setGraph(null);
+    setCommits([]);
+    setExpandedCommit(null);
+
+    wikiRead(selectedId)
+      .then((detail) => {
+        if (!cancelled) setPageDetail(detail);
       })
       .catch((err) => {
         if (!cancelled) onNotify(`读取 Wiki 页面失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPage(false);
       });
+
     return () => {
       cancelled = true;
     };
   }, [selectedId, refreshToken, onNotify]);
+
+  // Lazily load concept graph independently when the graph tab is visible.
+  useEffect(() => {
+    if (!selectedId || !drawerOpen || drawerTab !== "graph") return;
+    let cancelled = false;
+    setLoadingGraph(true);
+    wikiGraph({ center_id: selectedId, depth: 2 })
+      .then((g) => {
+        if (!cancelled) setGraph(g);
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载概念图谱失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGraph(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, drawerOpen, drawerTab, refreshToken, onNotify]);
+
+  // Lazily load git2 history independently when the history tab is visible.
+  useEffect(() => {
+    if (!selectedId || !drawerOpen || drawerTab !== "history") return;
+    let cancelled = false;
+    setLoadingHistory(true);
+    wikiHistory({ page_id: selectedId, limit: 15 })
+      .then((hist) => {
+        if (!cancelled) {
+          setCommits(hist);
+          setExpandedCommit(hist[0]?.oid ?? null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`读取 Git 提交历史失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, drawerOpen, drawerTab, refreshToken, onNotify]);
 
   const visiblePages = useMemo(() => {
     if (searchHits === null) return pages;
@@ -269,11 +324,15 @@ export function WikiView({
               </div>
             );
           })}
-          {visiblePages.length === 0 && (
+          {loadingList && pages.length === 0 ? (
+            <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+              正在加载知识库目录…
+            </div>
+          ) : visiblePages.length === 0 ? (
             <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
               未找到匹配的 Wiki 页面。
             </div>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -325,7 +384,11 @@ export function WikiView({
         </div>
 
         <div className="scroll-region flex-1 px-7 py-5">
-          {!pageDetail ? (
+          {loadingPage && !pageDetail ? (
+            <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
+              正在读取 Wiki 页面…
+            </div>
+          ) : !pageDetail ? (
             <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
               从左侧目录选择一篇 AI 维护的只读 Wiki 页面。
             </div>
@@ -392,13 +455,18 @@ export function WikiView({
           </div>
 
           <div className="scroll-region flex-1">
-            {drawerTab === "graph" && (
-              <WikiGraphPanel
-                graph={graph}
-                activePageId={selectedId}
-                onSelectPage={(id) => setSelectedId(id)}
-              />
-            )}
+            {drawerTab === "graph" &&
+              (loadingGraph && !graph ? (
+                <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+                  正在加载概念图谱…
+                </div>
+              ) : (
+                <WikiGraphPanel
+                  graph={graph}
+                  activePageId={selectedId}
+                  onSelectPage={(id) => setSelectedId(id)}
+                />
+              ))}
 
             {drawerTab === "sources" && (
               <div className="space-y-2 p-3">
@@ -448,7 +516,11 @@ export function WikiView({
 
             {drawerTab === "history" && (
               <div className="space-y-2 p-3">
-                {commits.length === 0 ? (
+                {loadingHistory && commits.length === 0 ? (
+                  <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
+                    正在读取内嵌 git2 提交历史…
+                  </div>
+                ) : commits.length === 0 ? (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
                     暂无内嵌 git2 提交记录。
                   </div>

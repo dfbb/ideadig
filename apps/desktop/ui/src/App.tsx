@@ -12,6 +12,7 @@ import {
 import {
   getAppStatus,
   getSettings,
+  onInterestGeneration,
   onJobError,
   onPiApprovalRequest,
   onSyncProgress,
@@ -23,8 +24,10 @@ import {
 import type {
   AppStatus,
   FeedItem,
+  InterestGenerationEvent,
   PiApprovalRequestEvent,
   PiReferenceContext,
+  SyncLogEntry,
   SyncProgressEvent,
   ViewId,
   WikiPageDetail,
@@ -50,6 +53,13 @@ export function App() {
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [liveProgress, setLiveProgress] = useState<SyncProgressEvent | null>(null);
+  const [liveInterestProgress, setLiveInterestProgress] = useState<InterestGenerationEvent | null>(
+    null
+  );
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const [settingsSectionSeed, setSettingsSectionSeed] = useState<
+    "sources" | "progress" | "chrome" | "corpus" | "models" | "schedule" | null
+  >(null);
   const [refreshToken, setRefreshToken] = useState(0);
 
   // Cross-view handoff seeds
@@ -82,6 +92,14 @@ export function App() {
       });
   }, []);
 
+  const handleBridgeStatusChange = useCallback((connected: boolean) => {
+    setStatus((prev) =>
+      prev && prev.chrome_bridge_connected !== connected
+        ? { ...prev, chrome_bridge_connected: connected }
+        : prev
+    );
+  }, []);
+
   // Desktop shell initialization + theme load
   useEffect(() => {
     const cleanupShell = initDesktopShell();
@@ -94,6 +112,24 @@ export function App() {
       .catch(() => applyTheme("light"));
     return cleanupShell;
   }, [refreshStatus]);
+
+  // Keep sidebar Chrome bridge & vault status in sync after extension connects or window regains focus.
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (!document.hidden) refreshStatus();
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    const intervalMs = status?.chrome_bridge_connected ? 30_000 : 3_000;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshStatus();
+    }, intervalMs);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.clearInterval(timer);
+    };
+  }, [refreshStatus, status?.chrome_bridge_connected]);
 
   const handleThemeChange = useCallback((next: ThemePreference) => {
     setTheme(next);
@@ -136,9 +172,28 @@ export function App() {
 
     onSyncProgress((ev) => {
       setLiveProgress(ev);
-      const finished = ev.total > 0 && ev.completed >= ev.total;
-      setSyncing(!finished);
-      if (finished) {
+      const isTerminal = ev.stage === "同步完成" || ev.stage === "done";
+      setSyncing(!isTerminal);
+      const isWarn =
+        ev.detail.includes("失败") ||
+        ev.detail.includes("降级") ||
+        ev.detail.includes("未连接");
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: ev.job_id,
+          category: "daily_sync",
+          stage: ev.stage,
+          detail: ev.detail,
+          completed: ev.completed,
+          total: ev.total,
+          level: isWarn ? "warn" : "info",
+          jev_degraded: ev.jev_degraded,
+        },
+      ]);
+      if (isTerminal) {
         setRefreshToken((n) => n + 1);
         refreshStatus();
       }
@@ -156,7 +211,75 @@ export function App() {
 
     onJobError((err) => {
       notify(`后台任务失败 [${err.job_kind}]：${err.message}`, true);
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: err.job_id,
+          category: err.job_kind === "cold_start" ? "interest_gen" : "daily_sync",
+          stage: err.job_kind,
+          detail: err.message,
+          completed: 0,
+          total: 0,
+          level: "error",
+          jev_degraded: false,
+        },
+      ]);
       setSyncing(false);
+    }).then((fn) => unlisteners.push(fn));
+
+    onInterestGeneration((ev) => {
+      setLiveInterestProgress(ev);
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              interests_ready: ev.interests_ready,
+              interest_gen_running:
+                ev.kind === "started" || ev.kind === "queued"
+                  ? true
+                  : ev.kind === "completed" || ev.kind === "failed"
+                    ? false
+                    : prev.interest_gen_running || ev.stage !== "bookmark_cluster",
+              interest_gen_queued: ev.queued_count,
+              interest_gen_stage:
+                ev.kind === "started" || ev.kind === "progress" || ev.kind === "queued"
+                  ? ev.detail || ev.stage
+                  : null,
+            }
+          : prev
+      );
+      const isWarn =
+        ev.detail.includes("跳过") ||
+        ev.detail.includes("未连接") ||
+        ev.detail.includes("失败") ||
+        ev.detail.includes("不存在");
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: "interest_gen",
+          category: "interest_gen",
+          stage: ev.stage || "interest_gen",
+          detail: ev.detail,
+          completed: ev.completed,
+          total: ev.total,
+          level: ev.kind === "failed" ? "error" : isWarn ? "warn" : "info",
+          jev_degraded: false,
+        },
+      ]);
+      if (ev.kind === "completed") {
+        setRefreshToken((n) => n + 1);
+        refreshStatus();
+        notify(ev.detail, !ev.interests_ready);
+      } else if (ev.kind === "failed") {
+        refreshStatus();
+        notify(`关注点生成失败：${ev.error ?? ev.detail}`, true);
+      } else if (ev.kind === "started" || ev.kind === "queued") {
+        notify(ev.detail);
+      }
     }).then((fn) => unlisteners.push(fn));
 
     return () => {
@@ -166,6 +289,17 @@ export function App() {
 
   const handleTriggerSync = async () => {
     if (syncing) return;
+    if (status && !status.interests_ready) {
+      if (status.interest_gen_running) {
+        notify("正在生成关注点，请等待关注点生成就绪后再开始抓取", true);
+      } else {
+        notify(
+          "尚未生成关注点：请先选择本地个人文档目录、上传写作内容或抓取社媒收藏，待关注点生成后再开始抓取",
+          true
+        );
+      }
+      return;
+    }
     setSyncing(true);
     try {
       const res = await triggerDailySync({ force: true });
@@ -228,8 +362,17 @@ export function App() {
           activeView={activeView}
           status={status}
           liveProgress={liveProgress}
+          liveInterestProgress={liveInterestProgress}
           syncing={syncing}
           onTriggerSync={() => void handleTriggerSync()}
+          onOpenSyncProgress={() => {
+            setSettingsSectionSeed("progress");
+            setActiveView("settings");
+          }}
+          onOpenInterestSetup={() => {
+            setSettingsSectionSeed("corpus");
+            setActiveView("settings");
+          }}
         />
 
         <main className="relative min-h-0 flex-1 overflow-hidden">
@@ -272,9 +415,25 @@ export function App() {
               onNotify={notify}
             />
           )}
-          {activeView === "profile" && <ProfileView onNotify={notify} />}
+          {activeView === "profile" && (
+            <ProfileView onNotify={notify} refreshToken={refreshToken} />
+          )}
           {activeView === "settings" && (
-            <SettingsView onThemeChange={handleThemeChange} onNotify={notify} />
+            <SettingsView
+              onThemeChange={handleThemeChange}
+              onBridgeStatusChange={handleBridgeStatusChange}
+              onSettingsSaved={refreshStatus}
+              onNotify={notify}
+              status={status}
+              syncing={syncing}
+              liveProgress={liveProgress}
+              liveInterestProgress={liveInterestProgress}
+              syncLogs={syncLogs}
+              onClearSyncLogs={() => setSyncLogs([])}
+              onTriggerSync={() => void handleTriggerSync()}
+              initialSection={settingsSectionSeed}
+              onConsumeInitialSection={() => setSettingsSectionSeed(null)}
+            />
           )}
 
           {/* Selectable toast status / error notifications (DN-04) */}

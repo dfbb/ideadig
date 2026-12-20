@@ -19,13 +19,28 @@ use crate::state::AppState;
 /// Callers (`main.rs`) must invoke `ideadig_agent::configure_pi_process_env(...)`
 /// single-threaded BEFORE calling this function.
 pub fn run(paths: AppPaths) {
-    let _ = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::INFO)
+        .with_target("fsqlite", tracing::Level::WARN)
+        .with_target("fsqlite_planner", tracing::Level::WARN)
+        .with_target("fsqlite_wal", tracing::Level::WARN);
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
         .try_init();
+
+    #[cfg(debug_assertions)]
+    if let Some(log_path) = ideadig_core::llm_log::current_log_path() {
+        tracing::info!(path = %log_path.display(), "debug LLM request log ready");
+    }
 
     let specta_builder = commands::build_specta_builder();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
@@ -39,8 +54,10 @@ pub fn run(paths: AppPaths) {
             let tokio_handle = tauri::async_runtime::handle().inner().clone();
             let _enter = tokio_handle.enter();
 
+            let secrets = SecretStore::encrypted_file(paths.secrets_path());
+            let resource_dir = app.path().resource_dir().ok();
             let state = Arc::new(
-                AppState::bootstrap(paths, SecretStore::system(), tokio_handle.clone())
+                AppState::bootstrap_with_resources(paths, secrets, tokio_handle.clone(), resource_dir)
                     .map_err(|err| std::io::Error::other(err.to_string()))?,
             );
             state.attach_app_handle(app.handle().clone());

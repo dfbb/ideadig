@@ -21,12 +21,14 @@ import type {
   HydrateItemResult,
   ImportOpmlRequest,
   ImportOpmlResult,
+  InterestGenerationEvent,
   InterestsConfig,
   JobErrorEvent,
   JobRunRecord,
   LoadCommentsRequest,
   MethodologyDoc,
   OpenExternalPathRequest,
+  PickDirectoryRequest,
   PiAbortSessionRequest,
   PiApprovalRequestEvent,
   PiChatEvent,
@@ -47,7 +49,9 @@ import type {
   StudioProject,
   SubmitFeedbackRequest,
   SubmitFeedbackResult,
+  SyncBookmarksResult,
   SyncProgressEvent,
+  TestApiConnectivityRequest,
   TriggerDailySyncRequest,
   TriggerPlatformLoginRequest,
   TriggerPlatformLoginResult,
@@ -76,6 +80,7 @@ type EventMap = {
   pi_approval_request: PiApprovalRequestEvent;
   studio_event: StudioEvent;
   job_error: JobErrorEvent;
+  interest_generation_event: InterestGenerationEvent;
 };
 
 type EventName = keyof EventMap;
@@ -362,17 +367,11 @@ let previewInterests: InterestsConfig = {
         {
           id: "node-llm-wiki",
           name: "LLM Wiki 演化",
-          weight: 0.92,
-          queries_zh: ["个人知识库 LLM Wiki", "认知隔离 知识图谱"],
-          queries_en: ["LLM wiki knowledge graph", "epistemic separation personal agent"],
           origin: "seed",
         },
         {
           id: "node-local-first",
           name: "Local-First 桌面架构",
-          weight: 0.84,
-          queries_zh: ["本地优先 Tauri Rust 桌面应用"],
-          queries_en: ["local-first desktop sqlite tauri"],
           origin: "user",
         },
       ],
@@ -385,9 +384,6 @@ let previewInterests: InterestsConfig = {
         {
           id: "node-ranking",
           name: "JEV 决策初筛与排序",
-          weight: 0.81,
-          queries_zh: ["信息增量 排序算法", "结构化决策模型"],
-          queries_en: ["calibrated decision model feed ranking", "MMR diversity rerank"],
           origin: "seed",
         },
       ],
@@ -414,16 +410,12 @@ let previewProfile: ProfileConfig = {
   stances: [
     {
       id: "st-1",
-      topic: "个人知识库维护方式",
-      position: "由 AI 串行维护底层 Markdown 与 Git 留痕，用户只做高杠杆的反馈、对话追问与原则确认。",
-      confidence: 0.9,
+      position: "个人知识库应由 AI 串行维护底层 Markdown 与 Git 留痕，用户只做高杠杆的反馈、对话追问与原则确认。",
       evidence_refs: ["personal/notes/wiki-evolution.md"],
     },
     {
       id: "st-2",
-      topic: "外部收藏语义边界",
       position: "外部收藏只强化关注方向，绝不自动写入个人立场。",
-      confidence: 0.95,
       evidence_refs: ["claims/epistemic-separation"],
     },
   ],
@@ -508,10 +500,10 @@ let previewSettings: SettingsConfig = {
   llm_base_url: "https://openrouter.ai/api/v1",
   llm_model: "qwen/qwen4-35b-a3b",
   llm_api_key_configured: true,
-  jev_mode: "openrouter_decisions",
+  jev_mode: "local_cpu",
   jev_base_url: "https://openrouter.ai/api/v1",
-  jev_model: "cloudflare/clef-flash",
-  jev_api_key_configured: true,
+  jev_model: "blink-multilingual-64M-int8",
+  jev_api_key_configured: false,
   schedule_cron: "0 7 * * *",
   schedule_time_label: "每日 07:00",
   tray_enabled: true,
@@ -609,6 +601,10 @@ async function callCommand<T>(cmd: string, args?: Record<string, unknown>, fallb
 export function getAppStatus(): Promise<AppStatus> {
   return callCommand("get_app_status", undefined, () => ({
     initialized: true,
+    interests_ready: previewInterests.directions.some((d) => d.nodes.length > 0),
+    interest_gen_running: false,
+    interest_gen_queued: 0,
+    interest_gen_stage: null,
     data_dir: "~/Library/Application Support/IdeaDig",
     corpus_count: 67,
     wiki_page_count: Object.keys(previewWikiPages).length,
@@ -686,6 +682,10 @@ export function listFeed(filter: FeedFilterRequest): Promise<FeedItem[]> {
     else if (filter.tab === "bookmarks") items = items.filter((i) => i.is_bookmark);
     else if (filter.tab === "direction" && filter.direction_id) {
       items = items.filter((i) => i.jev_matched_direction === filter.direction_id);
+    }
+    if (filter.platform && filter.platform.trim()) {
+      const target = filter.platform.trim().toLowerCase();
+      items = items.filter((i) => i.platform.toLowerCase() === target);
     }
     if (filter.query && filter.query.trim()) {
       const q = filter.query.toLowerCase();
@@ -1207,9 +1207,6 @@ export function acceptInterestCandidate(req: AcceptInterestCandidateRequest): Pr
         targetDir.nodes.push({
           id: `node-${Date.now()}`,
           name: cand.proposed_name,
-          weight: 0.72,
-          queries_zh: [cand.proposed_name],
-          queries_en: [cand.proposed_name],
           origin: "discovered",
         });
       }
@@ -1283,14 +1280,19 @@ export function importOpml(req: ImportOpmlRequest): Promise<ImportOpmlResult> {
 }
 
 // 37. test_api_connectivity
-export function testApiConnectivity(): Promise<ApiConnectivityResult> {
-  return callCommand("test_api_connectivity", undefined, () => ({
+export function testApiConnectivity(
+  req?: TestApiConnectivityRequest
+): Promise<ApiConnectivityResult> {
+  return callCommand("test_api_connectivity", { req: req ?? null }, () => ({
     llm_ok: true,
     llm_latency_ms: 420,
-    llm_message: `${previewSettings.llm_model} 响应正常`,
+    llm_message: `${req?.llm_model?.trim() || previewSettings.llm_model} 响应正常`,
     jev_ok: true,
-    jev_latency_ms: 195,
-    jev_message: `${previewSettings.jev_model} /decisions 返回有效校准分`,
+    jev_latency_ms: req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu") ? 14 : 195,
+    jev_message:
+      req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu")
+        ? "本地 CPU 排序引擎就绪：blink-multilingual-64M-int8（256维，跨语言语义校验 0.56）"
+        : `${req?.jev_model?.trim() || previewSettings.jev_model} /decisions 返回有效校准分`,
     jev_degraded: false,
   }));
 }
@@ -1354,6 +1356,23 @@ export function openExternalPath(req: OpenExternalPathRequest): Promise<void> {
   });
 }
 
+// 42. pick_directory
+export function pickDirectory(req?: PickDirectoryRequest): Promise<string | null> {
+  return callCommand("pick_directory", { req: req ?? null }, () => null);
+}
+
+// 43. sync_social_bookmarks
+export function syncSocialBookmarks(): Promise<SyncBookmarksResult> {
+  return callCommand("sync_social_bookmarks", undefined, () => ({
+    fetched_count: 12,
+    total_bookmarks: 42,
+    bridge_connected: true,
+    interest_gen_enqueued: true,
+    interest_gen_queued_behind_active: false,
+    message: "已抓取 12 条新收藏（累计 42 条），已自动启动关注点生成",
+  }));
+}
+
 // ---------------------------------------------------------------------------
 // 6 Frozen Tauri Events
 // ---------------------------------------------------------------------------
@@ -1383,3 +1402,5 @@ export const onPiChatEvent = (h: (e: PiChatEvent) => void) => subscribeEvent("pi
 export const onPiApprovalRequest = (h: (e: PiApprovalRequestEvent) => void) => subscribeEvent("pi_approval_request", h);
 export const onStudioEvent = (h: (e: StudioEvent) => void) => subscribeEvent("studio_event", h);
 export const onJobError = (h: (e: JobErrorEvent) => void) => subscribeEvent("job_error", h);
+export const onInterestGeneration = (h: (e: InterestGenerationEvent) => void) =>
+  subscribeEvent("interest_generation_event", h);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   ExternalLink,
@@ -43,6 +43,16 @@ const FILTER_TABS: Array<{ id: FeedTabFilter; label: string }> = [
   { id: "direction", label: "按方向" },
 ];
 
+const BOOKMARK_PLATFORM_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "全部平台" },
+  { value: "twitter", label: "Twitter / X" },
+  { value: "zhihu", label: "知乎" },
+  { value: "weibo", label: "微博" },
+  { value: "reddit", label: "Reddit" },
+];
+
+const FEED_PAGE_SIZE = 100;
+
 function formatAge(iso: string | null): string {
   if (!iso) return "近期";
   const ts = Date.parse(iso);
@@ -56,8 +66,10 @@ function formatAge(iso: string | null): string {
 export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewProps) {
   const [tab, setTab] = useState<FeedTabFilter>("all");
   const [directionId, setDirectionId] = useState<string>("");
+  const [bookmarkPlatform, setBookmarkPlatform] = useState<string>("");
   const [directions, setDirections] = useState<InterestDirection[]>([]);
   const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState<number>(FEED_PAGE_SIZE);
   const [items, setItems] = useState<FeedItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -66,44 +78,59 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
   const [commentsByItem, setCommentsByItem] = useState<Record<string, FeedComment[]>>({});
   const [loadingComments, setLoadingComments] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const feedReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    setLimit(FEED_PAGE_SIZE);
+  }, [tab, directionId, bookmarkPlatform, query]);
 
   const loadFeedList = useCallback(async () => {
+    const seq = ++feedReqSeqRef.current;
     setLoading(true);
     try {
       const list = await listFeed({
         tab,
         direction_id: tab === "direction" ? directionId || null : null,
+        platform: tab === "bookmarks" && bookmarkPlatform ? bookmarkPlatform : null,
         query: query.trim() || null,
-        limit: 100,
+        limit,
       });
+      if (seq !== feedReqSeqRef.current) return;
       setItems(list);
       setSelectedId((prev) => {
         if (prev && list.some((i) => i.id === prev)) return prev;
         return list[0]?.id ?? null;
       });
     } catch (err) {
-      onNotify(`加载阅读流失败：${String(err)}`);
+      if (seq === feedReqSeqRef.current) {
+        onNotify(`加载阅读流失败：${String(err)}`);
+      }
     } finally {
-      setLoading(false);
+      if (seq === feedReqSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [tab, directionId, query, onNotify]);
+  }, [tab, directionId, bookmarkPlatform, query, limit, onNotify]);
 
   useEffect(() => {
     void loadFeedList();
   }, [loadFeedList, refreshToken]);
 
   useEffect(() => {
+    let cancelled = false;
     getInterests()
       .then((cfg) => {
+        if (cancelled) return;
         setDirections(cfg.directions);
-        if (!directionId && cfg.directions[0]) {
-          setDirectionId(cfg.directions[0].id);
-        }
+        setDirectionId((prev) => prev || cfg.directions[0]?.id || "");
       })
       .catch(() => {
         // non-fatal
       });
-  }, [directionId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshToken]);
 
   const selectedIndex = useMemo(
     () => items.findIndex((i) => i.id === selectedId),
@@ -251,6 +278,21 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
             ))}
           </div>
 
+          {tab === "bookmarks" && (
+            <select
+              value={bookmarkPlatform}
+              onChange={(e) => setBookmarkPlatform(e.target.value)}
+              className="input-desktop"
+              aria-label="按平台筛选收藏"
+            >
+              {BOOKMARK_PLATFORM_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          )}
+
           {tab === "direction" && directions.length > 0 && (
             <select
               value={directionId}
@@ -365,6 +407,17 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
                 </button>
               );
             })
+          )}
+          {!loading && items.length >= limit && (
+            <div className="p-3 text-center">
+              <button
+                type="button"
+                onClick={() => setLimit((prev) => prev + FEED_PAGE_SIZE)}
+                className="btn-base btn-secondary btn-sm"
+              >
+                加载更多（当前已展示 {items.length} 条）
+              </button>
+            </div>
           )}
         </div>
 

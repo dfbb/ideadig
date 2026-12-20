@@ -2,22 +2,24 @@ use crate::RawFeedItem;
 use crate::adapters::materialize_tier1_adapters;
 use crate::error::ConnectorError;
 use crate::rss::{FULL_TEXT_MIN_CHARS, parse_feed_bytes, strip_html};
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 use webcli::{
     AccessPolicy, AuthLoginOptions, AuthLoginResult, AuthStatusMode, AuthStatusOptions,
-    AuthStatusRow, BridgeStatus, Comment, CommentsQuery, CommentsTarget, FsPolicy, ReadTarget,
-    SearchItem, SearchQuery, WebCli, WebCliError, WindowMode,
+    AuthStatusRow, BridgeStatus, BrowserConnectKind, Comment, CommentsQuery, CommentsTarget,
+    FsPolicy, ReadTarget, SearchItem, SearchQuery, WebCli, WebCliError, WindowMode,
 };
 
 pub const MAX_BOOKMARKS_PER_PLATFORM: usize = 500;
 pub const BOOKMARK_EARLY_STOP_CONSECUTIVE_SEEN: usize = 5;
 const HTTP_TIMEOUT_SECS: u64 = 60;
+const BRIDGE_CONNECT_TIMEOUT_SECS: u64 = 12;
+const AUTH_STATUS_TIMEOUT_SECS: u64 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BookmarkSyncReport {
@@ -80,6 +82,84 @@ pub fn apply_bookmark_early_stop(
     (collected, truncated_at_cap)
 }
 
+/// Applies independent early-stop per sub-stream (e.g. favorites + likes), deduplicates by
+/// `external_id`, orders newest-first by ISO-8601 `published_at`, and clamps to `cap <= 500`.
+pub fn merge_bookmark_streams(
+    streams: Vec<Vec<RawFeedItem>>,
+    seen_ids: &HashSet<String>,
+    cap: usize,
+) -> (Vec<RawFeedItem>, bool) {
+    let effective_cap = clamp_bookmark_limit(cap);
+    if effective_cap == 0 {
+        let non_empty = streams.iter().any(|s| !s.is_empty());
+        return (Vec::new(), non_empty);
+    }
+
+    let mut merged = Vec::new();
+    let mut local_seen = HashSet::new();
+    let mut any_truncated = false;
+
+    for stream in streams {
+        let (filtered, truncated) = apply_bookmark_early_stop(stream, seen_ids, effective_cap);
+        any_truncated |= truncated;
+        for item in filtered {
+            if local_seen.insert(item.external_id.clone()) {
+                merged.push(item);
+            }
+        }
+    }
+
+    merged.sort_by(|a, b| {
+        let ka = iso_sort_key(a.published_at.as_deref());
+        let kb = iso_sort_key(b.published_at.as_deref());
+        kb.cmp(ka)
+    });
+
+    if merged.len() > effective_cap {
+        any_truncated = true;
+        merged.truncate(effective_cap);
+    }
+    if merged.len() >= effective_cap && effective_cap == MAX_BOOKMARKS_PER_PLATFORM {
+        any_truncated = true;
+    }
+
+    (merged, any_truncated)
+}
+
+fn iso_sort_key(ts: Option<&str>) -> &str {
+    match ts {
+        Some(s) if is_iso8601_prefix(s) => s,
+        _ => "",
+    }
+}
+
+fn is_iso8601_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+pub(crate) fn normalize_timestamp(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&trimmed) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(&trimmed, "%a %b %d %H:%M:%S %z %Y") {
+        return Some(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(&trimmed) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    Some(trimmed)
+}
+
 impl SocialConnector {
     pub fn new(state_dir: PathBuf, adapters_dir: PathBuf) -> Result<Self, ConnectorError> {
         materialize_tier1_adapters(&adapters_dir)?;
@@ -87,6 +167,7 @@ impl SocialConnector {
             .access_policy(AccessPolicy::ReadOnly)
             .window_mode(WindowMode::Background)
             .fs_policy(FsPolicy::NoDiskIo)
+            .connect_timeout(Duration::from_secs(BRIDGE_CONNECT_TIMEOUT_SECS))
             .state_dir(state_dir)
             .external_adapters_dir(adapters_dir)
             .build()?;
@@ -118,6 +199,43 @@ impl SocialConnector {
         }
     }
 
+    /// Returns whether `platform` depends on the Chrome Extension bridge
+    /// (as opposed to direct HTTP sources like `hackernews` or `arxiv`).
+    pub fn platform_requires_browser(platform: &str) -> bool {
+        !matches!(normalize_platform(platform).as_str(), "hackernews" | "arxiv")
+    }
+
+    /// Returns true when `err` indicates the Chrome Extension bridge is disconnected/unavailable.
+    pub fn is_bridge_unavailable_error(err: &ConnectorError) -> bool {
+        matches!(
+            err,
+            ConnectorError::WebCli(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::ExtensionNotConnected
+                    | BrowserConnectKind::DaemonUnavailable
+                    | BrowserConnectKind::ProfileDisconnected,
+                ..
+            })
+        )
+    }
+
+    /// Checks bridge connectivity, briefly waiting up to `max_wait` for a waking extension.
+    pub async fn wait_for_bridge_connected(&self, max_wait: Duration) -> BridgeStatus {
+        let mut status = self.bridge_status().await;
+        if status.connected || max_wait.is_zero() {
+            return status;
+        }
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
+            status = self.bridge_status().await;
+            if status.connected {
+                break;
+            }
+        }
+        status
+    }
+
     pub async fn auth_status(
         &self,
         sites: &[&str],
@@ -129,9 +247,33 @@ impl SocialConnector {
                 Some(sites.iter().map(|s| (*s).to_string()).collect())
             },
             mode: AuthStatusMode::Quick,
+            timeout: Some(Duration::from_secs(AUTH_STATUS_TIMEOUT_SECS)),
             ..Default::default()
         };
-        Ok(self.webcli.auth_status(opts).await?)
+        let mut rows = self.webcli.auth_status(opts).await?;
+        let fallback_sites: Vec<String> = rows
+            .iter()
+            .filter(|r| r.logged_in.is_none() && r.checked == "skipped")
+            .map(|r| r.site.clone())
+            .collect();
+        if !fallback_sites.is_empty()
+            && let Ok(full_rows) = self
+                .webcli
+                .auth_status(AuthStatusOptions {
+                    sites: Some(fallback_sites),
+                    mode: AuthStatusMode::Full,
+                    timeout: Some(Duration::from_secs(AUTH_STATUS_TIMEOUT_SECS)),
+                    ..Default::default()
+                })
+                .await
+        {
+            for full in full_rows {
+                if let Some(slot) = rows.iter_mut().find(|r| r.site == full.site) {
+                    *slot = full;
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub async fn auth_login(&self, site: &str) -> Result<AuthLoginResult, ConnectorError> {
@@ -191,11 +333,30 @@ impl SocialConnector {
             });
         }
 
-        let (raw_items, skipped_unsupported) = match normalized.as_str() {
-            "twitter" => (self.fetch_twitter_bookmarks(cap).await?, 0),
-            "weibo" => (self.fetch_weibo_favorites(cap).await?, 0),
-            "reddit" => (self.fetch_reddit_saved(cap).await?, 0),
-            "zhihu" => self.fetch_zhihu_bookmarks(cap, seen_ids).await?,
+        let (items, skipped_unsupported, early_truncated, raw_count) = match normalized.as_str() {
+            "twitter" => {
+                let streams = self.fetch_twitter_bookmarks_and_likes(cap).await?;
+                let raw_count: usize = streams.iter().map(Vec::len).sum();
+                let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
+                (items, 0, trunc, raw_count)
+            }
+            "weibo" => {
+                let streams = self.fetch_weibo_favorites_and_likes(cap).await?;
+                let raw_count: usize = streams.iter().map(Vec::len).sum();
+                let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
+                (items, 0, trunc, raw_count)
+            }
+            "reddit" => {
+                let raw = self.fetch_reddit_saved(cap).await?;
+                let raw_count = raw.len();
+                let (items, trunc) = apply_bookmark_early_stop(raw, seen_ids, cap);
+                (items, 0, trunc, raw_count)
+            }
+            "zhihu" => {
+                let (items, skipped, trunc, raw_count) =
+                    self.fetch_zhihu_bookmarks(cap, seen_ids).await?;
+                (items, skipped, trunc, raw_count)
+            }
             other => {
                 return Err(ConnectorError::Unsupported(format!(
                     "bookmark sync is not supported for platform '{other}'"
@@ -203,8 +364,6 @@ impl SocialConnector {
             }
         };
 
-        let raw_count = raw_items.len();
-        let (items, early_truncated) = apply_bookmark_early_stop(raw_items, seen_ids, cap);
         let truncated_at_cap =
             early_truncated || (requested_over_cap && (raw_count >= cap || items.len() >= cap));
 
@@ -377,10 +536,28 @@ impl SocialConnector {
         Ok(items)
     }
 
-    async fn fetch_twitter_bookmarks(&self, cap: usize) -> Result<Vec<RawFeedItem>, ConnectorError> {
+    async fn fetch_twitter_bookmarks_and_likes(
+        &self,
+        cap: usize,
+    ) -> Result<Vec<Vec<RawFeedItem>>, ConnectorError> {
+        let bm_res = self.fetch_twitter_stream("bookmarks", cap).await;
+        if let Err(ref err) = bm_res
+            && Self::is_bridge_unavailable_error(err)
+        {
+            return Err(bm_res.unwrap_err());
+        }
+        let likes_res = self.fetch_twitter_stream("likes", cap).await;
+        combine_dual_streams("twitter/bookmarks", bm_res, "twitter/likes", likes_res)
+    }
+
+    async fn fetch_twitter_stream(
+        &self,
+        command: &str,
+        cap: usize,
+    ) -> Result<Vec<RawFeedItem>, ConnectorError> {
         let res = match self
             .webcli
-            .call("twitter", "bookmarks", json!({ "limit": cap }))
+            .call("twitter", command, json!({ "limit": cap }))
             .await
         {
             Ok(res) => res,
@@ -403,7 +580,7 @@ impl SocialConnector {
                 .or_else(|| value_as_string(row.get("name")))
                 .filter(|s| !s.is_empty());
             let title = title_from_text(&content, author.as_deref(), &url);
-            let published_at = value_as_string(row.get("created_at")).filter(|s| !s.is_empty());
+            let published_at = normalize_timestamp(value_as_string(row.get("created_at")));
             let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
 
             items.push(RawFeedItem {
@@ -421,10 +598,28 @@ impl SocialConnector {
         Ok(items)
     }
 
-    async fn fetch_weibo_favorites(&self, cap: usize) -> Result<Vec<RawFeedItem>, ConnectorError> {
+    async fn fetch_weibo_favorites_and_likes(
+        &self,
+        cap: usize,
+    ) -> Result<Vec<Vec<RawFeedItem>>, ConnectorError> {
+        let likes_res = self.fetch_weibo_stream("likes", cap).await;
+        if let Err(ref err) = likes_res
+            && Self::is_bridge_unavailable_error(err)
+        {
+            return Err(likes_res.unwrap_err());
+        }
+        let fav_res = self.fetch_weibo_stream("favorites", cap).await;
+        combine_dual_streams("weibo/likes", likes_res, "weibo/favorites", fav_res)
+    }
+
+    async fn fetch_weibo_stream(
+        &self,
+        command: &str,
+        cap: usize,
+    ) -> Result<Vec<RawFeedItem>, ConnectorError> {
         let res = match self
             .webcli
-            .call("weibo", "favorites", json!({ "limit": cap }))
+            .call("weibo", command, json!({ "limit": cap }))
             .await
         {
             Ok(res) => res,
@@ -445,9 +640,10 @@ impl SocialConnector {
             let content = value_as_string(row.get("text")).unwrap_or_default();
             let author = value_as_string(row.get("author")).filter(|s| !s.is_empty());
             let title = title_from_text(&content, author.as_deref(), &url);
-            let published_at = value_as_string(row.get("time"))
-                .or_else(|| value_as_string(row.get("created_at")))
-                .filter(|s| !s.is_empty());
+            let published_at = normalize_timestamp(
+                value_as_string(row.get("time"))
+                    .or_else(|| value_as_string(row.get("created_at"))),
+            );
             let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
 
             items.push(RawFeedItem {
@@ -522,14 +718,14 @@ impl SocialConnector {
         &self,
         cap: usize,
         seen_ids: &HashSet<String>,
-    ) -> Result<(Vec<RawFeedItem>, usize), ConnectorError> {
+    ) -> Result<(Vec<RawFeedItem>, usize, bool, usize), ConnectorError> {
         let collections_res = match self
             .webcli
             .call("zhihu", "collections", json!({ "limit": 50 }))
             .await
         {
             Ok(res) => res,
-            Err(WebCliError::EmptyResult { .. }) => return Ok((Vec::new(), 0)),
+            Err(WebCliError::EmptyResult { .. }) => return Ok((Vec::new(), 0, false, 0)),
             Err(err) => return Err(err.into()),
         };
 
@@ -542,15 +738,18 @@ impl SocialConnector {
             })
             .collect();
 
-        let mut all_items = Vec::new();
+        let mut collected = Vec::new();
+        let mut local_seen = HashSet::new();
         let mut skipped_unsupported = 0usize;
-        let mut consecutive_seen = 0usize;
+        let mut any_truncated = false;
+        let mut raw_count = 0usize;
 
         for cid in collection_ids {
-            if all_items.len() >= cap {
+            let remaining = cap.saturating_sub(collected.len());
+            if remaining == 0 {
+                any_truncated = true;
                 break;
             }
-            let remaining = cap.saturating_sub(all_items.len());
             let res = match self
                 .webcli
                 .call(
@@ -567,6 +766,7 @@ impl SocialConnector {
 
             skipped_unsupported += parse_skipped_unsupported(&res.warnings, &res.data);
 
+            let mut col_items = Vec::new();
             for row in extract_rows(&res.data) {
                 let url = value_as_string(row.get("url")).unwrap_or_default();
                 let external_id = value_as_string(row.get("id"))
@@ -583,39 +783,39 @@ impl SocialConnector {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| value_as_string(row.get("excerpt")))
                     .unwrap_or_default();
+                let published_at = normalize_timestamp(value_as_string(row.get("created_at")));
                 let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
 
-                if seen_ids.contains(&external_id) {
-                    consecutive_seen += 1;
-                } else {
-                    consecutive_seen = 0;
-                }
-
-                all_items.push(RawFeedItem {
+                col_items.push(RawFeedItem {
                     external_id,
                     url,
                     title,
                     author,
                     platform: "zhihu".to_string(),
-                    published_at: None,
+                    published_at,
                     content,
                     is_bookmark: true,
                     needs_full_text,
                 });
-
-                if consecutive_seen >= BOOKMARK_EARLY_STOP_CONSECUTIVE_SEEN
-                    || all_items.len() >= cap
-                {
-                    break;
-                }
             }
-
-            if consecutive_seen >= BOOKMARK_EARLY_STOP_CONSECUTIVE_SEEN {
-                break;
+            raw_count += col_items.len();
+            let (filtered, col_truncated) = apply_bookmark_early_stop(col_items, seen_ids, remaining);
+            any_truncated |= col_truncated;
+            for item in filtered {
+                if local_seen.insert(item.external_id.clone()) {
+                    collected.push(item);
+                    if collected.len() >= cap {
+                        break;
+                    }
+                }
             }
         }
 
-        Ok((all_items, skipped_unsupported))
+        if collected.len() >= cap && cap == MAX_BOOKMARKS_PER_PLATFORM {
+            any_truncated = true;
+        }
+
+        Ok((collected, skipped_unsupported, any_truncated, raw_count))
     }
 
     async fn hydrate_youtube_text(&self, url: &str) -> Result<String, ConnectorError> {
@@ -654,6 +854,26 @@ impl SocialConnector {
         }
 
         Ok(sections.join("\n\n"))
+    }
+}
+
+fn combine_dual_streams(
+    first_label: &str,
+    first: Result<Vec<RawFeedItem>, ConnectorError>,
+    second_label: &str,
+    second: Result<Vec<RawFeedItem>, ConnectorError>,
+) -> Result<Vec<Vec<RawFeedItem>>, ConnectorError> {
+    match (first, second) {
+        (Ok(a), Ok(b)) => Ok(vec![a, b]),
+        (Ok(a), Err(err)) => {
+            tracing::warn!(error = %err, "{second_label} failed; keeping {first_label} items");
+            Ok(vec![a])
+        }
+        (Err(err), Ok(b)) => {
+            tracing::warn!(error = %err, "{first_label} failed; keeping {second_label} items");
+            Ok(vec![b])
+        }
+        (Err(err_a), Err(_err_b)) => Err(err_a),
     }
 }
 

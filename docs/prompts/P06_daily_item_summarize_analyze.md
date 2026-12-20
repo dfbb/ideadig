@@ -72,10 +72,8 @@
   ],
   "novel_interest_candidate": {
     "suggested_direction_id": "dir_ai_infra",
-    "name": "新发现的细分兴趣点名称",
+    "name": "新发现的简洁兴趣关键词",
     "description": "一句话说明边界与为何值得持续关注",
-    "keywords_zh": ["中文词"],
-    "keywords_en": ["en keyword"],
     "reason": "触发理由"
   }
 }

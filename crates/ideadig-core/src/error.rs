@@ -24,11 +24,11 @@ pub enum CoreError {
     #[error("TOML deserialization error: {0}")]
     TomlDeserialize(#[from] toml::de::Error),
 
-    #[error("HTTP request error: {0}")]
+    #[error("HTTP request error: {}", format_http_error(.0))]
     Http(#[from] reqwest::Error),
 
-    #[error("Keyring error: {0}")]
-    Keyring(String),
+    #[error("Secret store error: {0}")]
+    SecretStore(String),
 
     #[error("Config error: {0}")]
     Config(String),
@@ -50,4 +50,36 @@ pub enum CoreError {
 
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+fn format_http_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut tags = Vec::new();
+    if err.is_timeout() {
+        tags.push("timeout");
+    }
+    if err.is_connect() {
+        tags.push("connect");
+    }
+    if err.is_body() {
+        tags.push("body");
+    }
+
+    let mut out = if tags.is_empty() {
+        err.to_string()
+    } else {
+        format!("[{}] {}", tags.join(","), err)
+    };
+
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && !out.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        cur = src.source();
+    }
+    out
 }

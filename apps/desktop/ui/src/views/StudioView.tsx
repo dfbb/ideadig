@@ -69,6 +69,7 @@ export function StudioView({
   onNotify,
 }: StudioViewProps) {
   const [projects, setProjects] = useState<StudioProject[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(true);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [mode, setMode] = useState<StudioMode>("doc");
 
@@ -135,24 +136,30 @@ export function StudioView({
     }
   }, []);
 
-  const loadProjects = useCallback(async () => {
-    try {
-      const list = await studioListProjects();
-      setProjects(list);
-      if (!initializedRef.current) {
-        initializedRef.current = true;
-        if (list[0] && !seedTopicRef.current && !activeProjectIdRef.current) {
-          selectProject(list[0]);
-        }
-      }
-    } catch (err) {
-      onNotify(`加载创作项目失败：${String(err)}`);
-    }
-  }, [onNotify, selectProject]);
-
   useEffect(() => {
-    void loadProjects();
-  }, [loadProjects]);
+    let cancelled = false;
+    setLoadingProjects(true);
+    studioListProjects()
+      .then((list) => {
+        if (cancelled) return;
+        setProjects(list);
+        if (!initializedRef.current) {
+          initializedRef.current = true;
+          if (list[0] && !seedTopicRef.current && !activeProjectIdRef.current) {
+            selectProject(list[0]);
+          }
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载创作项目失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingProjects(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [onNotify, selectProject]);
 
   useEffect(() => {
     if (!seedTopic) return;
@@ -449,24 +456,30 @@ export function StudioView({
         </div>
 
         <div className="scroll-region flex-1 space-y-0.5 p-2">
-          {projects.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              disabled={isBusy}
-              aria-selected={p.id === activeProjectId}
-              onClick={() => selectProject(p)}
-              className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
-            >
-              <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
-                {p.topic}
-              </span>
-              <span className="mt-0.5 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                <span className="uppercase">{p.output_kind}</span>
-                <span className="tabular-nums">{p.updated_at.slice(5, 10)}</span>
-              </span>
-            </button>
-          ))}
+          {loadingProjects && projects.length === 0 ? (
+            <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+              正在加载创作项目…
+            </div>
+          ) : (
+            projects.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                disabled={isBusy}
+                aria-selected={p.id === activeProjectId}
+                onClick={() => selectProject(p)}
+                className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
+              >
+                <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
+                  {p.topic}
+                </span>
+                <span className="mt-0.5 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  <span className="uppercase">{p.output_kind}</span>
+                  <span className="tabular-nums">{p.updated_at.slice(5, 10)}</span>
+                </span>
+              </button>
+            ))
+          )}
         </div>
       </div>
 

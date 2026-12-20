@@ -73,6 +73,10 @@ impl AppPaths {
         self.config_dir().join("settings.toml")
     }
 
+    pub fn secrets_path(&self) -> PathBuf {
+        self.config_dir().join("secrets.enc")
+    }
+
     pub fn profile_path(&self) -> PathBuf {
         self.config_dir().join("profile.yaml")
     }

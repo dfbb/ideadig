@@ -1,16 +1,17 @@
 //! JEV (`/decisions` & TypeSafe `/v1/systemone`) relevance & info-gain client with automatic
 //! `P05` LLM fallback on 403/429/5xx/network/unconfigured errors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::config::{DEFAULT_JEV_MODEL, default_openrouter_base_url};
 use crate::error::{CoreError, Result};
-use crate::llm::LlmClient;
+use crate::llm::{ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit};
+use crate::llm_log;
+use crate::local_ranker::BUNDLED_MODEL_NAME;
 use crate::prompts::{
     P04_JEV_INFO_GAIN_CRITERIA, P04_JEV_INFO_GAIN_INSTRUCTIONS, P04_JEV_IS_RELEVANT_INSTRUCTIONS,
     P04_JEV_MATCHED_NODE_INSTRUCTIONS, P04_JEV_NONE_CRITERION, P04_JEV_NOVEL_TOPIC_INSTRUCTIONS,
@@ -23,19 +24,31 @@ const FALLBACK_SNIPPET_MAX_CHARS: usize = 1200;
 const FALLBACK_BATCH_SIZE: usize = 8;
 const DEFAULT_JEV_TIMEOUT_SECS: u64 = 30;
 
-/// JEV routing mode configured in `Settings`.
+fn default_local_cpu_model_name() -> String {
+    BUNDLED_MODEL_NAME.to_owned()
+}
+
+/// Relevance filtering & ranking routing mode configured in `Settings`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JevMode {
-    OpenRouterDecisions { base_url: String, model: String },
-    TypeSafeDirect { base_url: String },
+    LocalCpu {
+        #[serde(default = "default_local_cpu_model_name")]
+        model_name: String,
+    },
+    OpenRouterDecisions {
+        base_url: String,
+        model: String,
+    },
+    TypeSafeDirect {
+        base_url: String,
+    },
 }
 
 impl Default for JevMode {
     fn default() -> Self {
-        Self::OpenRouterDecisions {
-            base_url: default_openrouter_base_url(),
-            model: DEFAULT_JEV_MODEL.to_owned(),
+        Self::LocalCpu {
+            model_name: default_local_cpu_model_name(),
         }
     }
 }
@@ -95,9 +108,19 @@ pub struct JevClient {
 
 impl JevClient {
     pub fn new(mode: JevMode, api_key: Option<String>) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_JEV_TIMEOUT_SECS))
-            .build()?;
+        let base_url = match &mode {
+            JevMode::LocalCpu { .. } => None,
+            JevMode::OpenRouterDecisions { base_url, .. }
+            | JevMode::TypeSafeDirect { base_url } => Some(base_url.as_str()),
+        };
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(DEFAULT_JEV_TIMEOUT_SECS));
+        if let Some(url) = base_url
+            && crate::llm::is_loopback_url(url)
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
             mode: Some(mode),
@@ -105,6 +128,16 @@ impl JevClient {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         })
+    }
+
+    /// Creates a client configured for the bundled local CPU semantic + BM25F ranker.
+    pub fn local_cpu() -> Result<Self> {
+        Self::new(JevMode::default(), None)
+    }
+
+    /// Returns the configured routing mode, if any.
+    pub fn mode(&self) -> Option<&JevMode> {
+        self.mode.as_ref()
     }
 
     /// Creates an unconfigured JEV client that immediately degrades to `P05` LLM fallback.
@@ -152,34 +185,237 @@ impl JevClient {
         items: &[JevInput],
         fallback_llm: Option<&LlmClient>,
     ) -> Result<Vec<(String, JevEvaluation)>> {
+        self.evaluate_batch_with_progress(items, fallback_llm, |_, _, _, _| {})
+            .await
+    }
+
+    /// Evaluates a slice of items while invoking `on_progress(done, total, degraded, detail)`.
+    pub async fn evaluate_batch_with_progress<F>(
+        &self,
+        items: &[JevInput],
+        fallback_llm: Option<&LlmClient>,
+        mut on_progress: F,
+    ) -> Result<Vec<(String, JevEvaluation)>>
+    where
+        F: FnMut(usize, usize, bool, String),
+    {
         if items.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut results = Vec::with_capacity(items.len());
+        const JEV_CONCURRENCY: usize = 4;
+        let total = items.len();
+        let mut results = Vec::with_capacity(total);
         let mut fallback_start_idx: Option<usize> = None;
 
-        for (idx, item) in items.iter().enumerate() {
-            match self.evaluate_jev_only(item).await {
-                Ok(eval) => results.push((item.item_id.clone(), eval)),
-                Err(err) => {
-                    if fallback_llm.is_some() {
-                        warn!(
-                            "JEV batch circuit-breaker triggered at item {}: {err}; switching remainder to P05 LLM",
-                            item.item_id
-                        );
-                        fallback_start_idx = Some(idx);
-                        break;
-                    }
+        // Probe first item sequentially so an unconfigured/failing endpoint trips immediately.
+        match self.evaluate_jev_only(&items[0]).await {
+            Ok(eval) => {
+                results.push((items[0].item_id.clone(), eval));
+                on_progress(1, total, false, format!("JEV 筛选 1/{total}"));
+            }
+            Err(err) => {
+                if fallback_llm.is_some() {
+                    let msg = format!(
+                        "JEV 触发降级（{}）：{err}，剩余 {total} 条切换至 P05 LLM 批量筛选",
+                        items[0].item_id
+                    );
+                    warn!(
+                        "JEV batch circuit-breaker triggered at item {}: {err}; switching remainder to P05 LLM",
+                        items[0].item_id
+                    );
+                    on_progress(0, total, true, msg);
+                    fallback_start_idx = Some(0);
+                } else {
                     return Err(err);
                 }
             }
         }
 
+        if fallback_start_idx.is_none() && total > 1 {
+            let mut offset = 1usize;
+            while offset < total {
+                let end = (offset + JEV_CONCURRENCY).min(total);
+                let mut set = tokio::task::JoinSet::new();
+                for (local_idx, item) in items[offset..end].iter().enumerate() {
+                    let client = self.clone();
+                    let cloned = item.clone();
+                    set.spawn(async move {
+                        let res = client.evaluate_jev_only(&cloned).await;
+                        (local_idx, cloned.item_id, res)
+                    });
+                }
+
+                let mut chunk_res: Vec<Option<(String, Result<JevEvaluation>)>> =
+                    (0..(end - offset)).map(|_| None).collect();
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((local_idx, item_id, res)) = joined {
+                        chunk_res[local_idx] = Some((item_id, res));
+                    }
+                }
+
+                for (local_idx, entry) in chunk_res.into_iter().enumerate() {
+                    let abs_idx = offset + local_idx;
+                    match entry {
+                        Some((item_id, Ok(eval))) => results.push((item_id, eval)),
+                        Some((item_id, Err(err))) => {
+                            if fallback_llm.is_some() {
+                                let rem = total - abs_idx;
+                                let msg = format!(
+                                    "JEV 触发降级（{item_id}）：{err}，剩余 {rem} 条切换至 P05 LLM 批量筛选"
+                                );
+                                warn!(
+                                    "JEV batch circuit-breaker triggered at item {item_id}: {err}; switching remainder to P05 LLM"
+                                );
+                                on_progress(results.len(), total, true, msg);
+                                fallback_start_idx = Some(abs_idx);
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        None => {
+                            let err = CoreError::Jev("JEV worker task panicked".to_owned());
+                            if fallback_llm.is_some() {
+                                on_progress(
+                                    results.len(),
+                                    total,
+                                    true,
+                                    format!("JEV 任务异常：{err}，剩余项切换至 P05 LLM"),
+                                );
+                                fallback_start_idx = Some(abs_idx);
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                if fallback_start_idx.is_some() {
+                    break;
+                }
+                offset = end;
+                on_progress(results.len(), total, false, format!("JEV 筛选 {}/{total}", results.len()));
+            }
+        }
+
         if let (Some(start), Some(llm)) = (fallback_start_idx, fallback_llm) {
-            for chunk in items[start..].chunks(FALLBACK_BATCH_SIZE) {
-                let mut map = evaluate_batch_with_llm(chunk, llm).await?;
-                for item in chunk {
+            let fallback_chunks: Vec<&[JevInput]> =
+                items[start..].chunks(FALLBACK_BATCH_SIZE).collect();
+            let mut chunk_maps: Vec<Option<HashMap<String, JevEvaluation>>> =
+                vec![None; fallback_chunks.len()];
+            let mut pending: VecDeque<usize> = (0..fallback_chunks.len()).collect();
+            let base_done = results.len();
+            type FallbackEvalTask = (
+                usize,
+                LlmConcurrencyPermit,
+                Result<HashMap<String, JevEvaluation>>,
+            );
+            let mut fallback_items_done = 0usize;
+            let mut set: tokio::task::JoinSet<FallbackEvalTask> = tokio::task::JoinSet::new();
+            let mut last_logged_lowered: Option<(usize, usize)> = None;
+
+            while !pending.is_empty() || !set.is_empty() {
+                tokio::select! {
+                    biased;
+
+                    Some(joined) = set.join_next(), if !set.is_empty() => {
+                        match joined {
+                            Ok((cidx, permit, Ok(map))) => {
+                                drop(permit);
+                                fallback_items_done += fallback_chunks[cidx].len();
+                                chunk_maps[cidx] = Some(map);
+                                let global_limit = llm.current_concurrency();
+                                let global_in_flight = llm.in_flight_concurrency();
+                                on_progress(
+                                    base_done + fallback_items_done,
+                                    total,
+                                    true,
+                                    format!(
+                                        "P05 LLM 降级筛选（全局并发 {global_in_flight}/{global_limit}） {}/{total}",
+                                        base_done + fallback_items_done
+                                    ),
+                                );
+                            }
+                            Ok((cidx, permit, Err(err))) => {
+                                let backoff = llm.backoff_concurrency_from(permit.acquired_limit());
+                                drop(permit);
+                                match backoff {
+                                    ConcurrencyBackoff::SteppedDown { prev, next } => {
+                                        last_logged_lowered = Some((prev, next));
+                                        warn!(
+                                            chunk_idx = cidx + 1,
+                                            prev_concurrency = prev,
+                                            next_concurrency = next,
+                                            error = %err,
+                                            "P05 LLM fallback batch failed; stepping down global concurrency and retrying"
+                                        );
+                                        on_progress(
+                                            base_done + fallback_items_done,
+                                            total,
+                                            true,
+                                            format!(
+                                                "P05 LLM 降级筛选出错，全局并发上限由 {prev} 降至 {next} 后重试：{err}"
+                                            ),
+                                        );
+                                        pending.push_front(cidx);
+                                    }
+                                    ConcurrencyBackoff::AlreadyLowered { prev, current } => {
+                                        warn!(
+                                            chunk_idx = cidx + 1,
+                                            observed_concurrency = prev,
+                                            current_concurrency = current,
+                                            error = %err,
+                                            "P05 LLM fallback batch failed after global concurrency was lowered; retrying"
+                                        );
+                                        if last_logged_lowered != Some((prev, current)) {
+                                            last_logged_lowered = Some((prev, current));
+                                            on_progress(
+                                                base_done + fallback_items_done,
+                                                total,
+                                                true,
+                                                format!(
+                                                    "P05 LLM 降级筛选出错（全局并发已由 {prev} 降至 {current}），重试：{err}"
+                                                ),
+                                            );
+                                        }
+                                        pending.push_front(cidx);
+                                    }
+                                    ConcurrencyBackoff::AtMinimum => {
+                                        set.abort_all();
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            Err(join_err) => {
+                                set.abort_all();
+                                return Err(CoreError::Jev(format!(
+                                    "P05 LLM fallback worker panicked: {join_err}"
+                                )));
+                            }
+                        }
+                    }
+
+                    permit = llm.acquire_concurrency_permit(), if !pending.is_empty() => {
+                        let Some(cidx) = pending.pop_front() else {
+                            drop(permit);
+                            continue;
+                        };
+                        let chunk_owned = fallback_chunks[cidx].to_vec();
+                        let llm_clone = llm.clone();
+                        set.spawn(async move {
+                            let (permit, res) = LlmClient::run_with_permit(permit, async move {
+                                evaluate_batch_with_llm(&chunk_owned, &llm_clone).await
+                            })
+                            .await;
+                            (cidx, permit, res)
+                        });
+                    }
+                }
+            }
+
+            for (cidx, chunk) in fallback_chunks.iter().enumerate() {
+                let mut map = chunk_maps[cidx].take().unwrap_or_default();
+                for item in *chunk {
                     let eval = map.remove(&item.item_id).unwrap_or(JevEvaluation {
                         is_relevant: 0.0,
                         matched_node: "none".to_owned(),
@@ -199,21 +435,51 @@ impl JevClient {
         let Some(mode) = &self.mode else {
             return Err(CoreError::Jev("JEV mode is not configured".to_owned()));
         };
+        if matches!(mode, JevMode::LocalCpu { .. }) {
+            return Err(CoreError::Jev(
+                "local_cpu mode is evaluated via LocalSemanticRanker".to_owned(),
+            ));
+        }
 
         let (endpoint, payload) = build_jev_request(mode, item);
+        let payload_json = serde_json::to_string(&payload)?;
+        let (kind, model_label) = match mode {
+            JevMode::LocalCpu { model_name } => ("local_cpu", model_name.as_str()),
+            JevMode::OpenRouterDecisions { model, .. } => ("jev.decisions", model.as_str()),
+            JevMode::TypeSafeDirect { .. } => ("jev.typesafe", "typesafe/systemone"),
+        };
+        let req_id = llm_log::next_request_id();
+        llm_log::log_request(req_id, kind, 1, 1, &endpoint, model_label, &payload_json);
+        let started = Instant::now();
 
-        let mut req = self.http.post(&endpoint).json(&payload);
+        let mut req = self
+            .http
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload_json);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CoreError::Jev(format!("JEV network error: {e}")))?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = CoreError::Jev(format!("JEV network error: {}", CoreError::Http(e)));
+                llm_log::log_error(req_id, kind, 1, started.elapsed().as_millis(), &err.to_string());
+                return Err(err);
+            }
+        };
 
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        llm_log::log_response(
+            req_id,
+            kind,
+            1,
+            status.as_u16(),
+            started.elapsed().as_millis(),
+            &body,
+        );
         if !status.is_success() {
             return Err(CoreError::Jev(format!(
                 "JEV HTTP {}: {}",
@@ -246,12 +512,16 @@ pub fn build_jev_request(mode: &JevMode, item: &JevInput) -> (String, Value) {
 
     let mut choice_criteria: BTreeMap<String, String> = BTreeMap::new();
     for node in item.nodes.iter().take(MAX_JEV_NODE_CRITERIA) {
+        let id = node.id.trim();
+        if id.is_empty() || id == "none" {
+            continue;
+        }
         let desc = if node.description.trim().is_empty() {
             node.name.clone()
         } else {
             node.description.clone()
         };
-        choice_criteria.insert(node.id.clone(), desc);
+        choice_criteria.insert(id.to_owned(), desc);
     }
     choice_criteria.insert("none".to_owned(), P04_JEV_NONE_CRITERION.to_owned());
 
@@ -268,28 +538,52 @@ pub fn build_jev_request(mode: &JevMode, item: &JevInput) -> (String, Value) {
         }
     });
 
-    let questions = json!({
-        "is_relevant": {
+    let mut questions_map = serde_json::Map::new();
+    questions_map.insert(
+        "is_relevant".to_owned(),
+        json!({
             "type": "noul",
             "instructions": P04_JEV_IS_RELEVANT_INSTRUCTIONS,
-        },
-        "matched_node": {
-            "type": "choice",
-            "instructions": P04_JEV_MATCHED_NODE_INSTRUCTIONS,
-            "criteria": choice_criteria,
-        },
-        "info_gain": {
+        }),
+    );
+    // Cloudflare clef-flash /decisions requires `choice.criteria` to contain >= 2 entries.
+    // Omit `matched_node` when no interest nodes are configured yet (parser defaults to "none").
+    if choice_criteria.len() >= 2 {
+        questions_map.insert(
+            "matched_node".to_owned(),
+            json!({
+                "type": "choice",
+                "instructions": P04_JEV_MATCHED_NODE_INSTRUCTIONS,
+                "criteria": choice_criteria,
+            }),
+        );
+    }
+    questions_map.insert(
+        "info_gain".to_owned(),
+        json!({
             "type": "score",
             "instructions": P04_JEV_INFO_GAIN_INSTRUCTIONS,
             "criteria": P04_JEV_INFO_GAIN_CRITERIA,
-        },
-        "novel_topic_signal": {
+        }),
+    );
+    questions_map.insert(
+        "novel_topic_signal".to_owned(),
+        json!({
             "type": "noul",
             "instructions": P04_JEV_NOVEL_TOPIC_INSTRUCTIONS,
-        }
-    });
+        }),
+    );
+    let questions = Value::Object(questions_map);
 
     match mode {
+        JevMode::LocalCpu { model_name } => {
+            let body = json!({
+                "model": model_name,
+                "state": state,
+                "questions": questions,
+            });
+            ("local://cpu".to_owned(), body)
+        }
         JevMode::OpenRouterDecisions { base_url, model } => {
             let trimmed = base_url.trim().trim_end_matches('/');
             let endpoint = if trimmed.ends_with("/decisions") {

@@ -591,17 +591,8 @@ fn scalar_string(v: &Value) -> Option<String> {
 }
 
 fn extract_identity(data: &Value) -> String {
-    let obj = match data {
-        Value::Object(m) => m,
-        Value::Array(arr) if arr.len() == 1 => match arr[0].as_object() {
-            Some(m) => m,
-            None => return String::new(),
-        },
-        _ => return String::new(),
-    };
-
     let blocked = blocked_identity_key_regex();
-    for key in [
+    let priority_keys = [
         "username",
         "screen_name",
         "handle",
@@ -611,7 +602,41 @@ fn extract_identity(data: &Value) -> String {
         "id",
         "url_token",
         "url",
-    ] {
+    ];
+
+    if let Value::Array(arr) = data {
+        if arr.len() > 1 {
+            // Key-value rows like [{ field: "Username", value: "u/alice" }, ...]
+            for key in priority_keys {
+                if blocked.is_match(key) {
+                    continue;
+                }
+                for row in arr {
+                    if let Some(obj) = row.as_object() {
+                        if let Some(field) = obj.get("field").and_then(Value::as_str) {
+                            if field.trim().eq_ignore_ascii_case(key) {
+                                if let Some(val) = obj.get("value").and_then(scalar_string) {
+                                    return val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return String::new();
+        }
+    }
+
+    let obj = match data {
+        Value::Object(m) => m,
+        Value::Array(arr) if arr.len() == 1 => match arr[0].as_object() {
+            Some(m) => m,
+            None => return String::new(),
+        },
+        _ => return String::new(),
+    };
+
+    for key in priority_keys {
         if blocked.is_match(key) {
             continue;
         }
@@ -883,6 +908,14 @@ mod tests {
         assert_eq!(rows[2].site, "zhihu");
         assert_eq!(rows[2].status, "unknown");
         assert_eq!(rows[2].checked, "skipped");
+
+        assert_eq!(
+            extract_identity(&json!([
+                { "field": "Username", "value": "u/alice" },
+                { "field": "ID", "value": "t2_123" }
+            ])),
+            "u/alice"
+        );
     }
 
     #[tokio::test]

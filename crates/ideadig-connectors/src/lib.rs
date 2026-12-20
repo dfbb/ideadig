@@ -8,14 +8,15 @@ pub mod social;
 pub mod video;
 
 pub use adapters::{
-    REDDIT_SAVED_JS, WEIBO_FAVORITES_JS, ZHIHU_COLLECTION_JS, materialize_tier1_adapters,
+    REDDIT_SAVED_JS, WEIBO_FAVORITES_JS, WEIBO_LIKES_JS, ZHIHU_COLLECTION_JS,
+    materialize_tier1_adapters,
 };
 pub use error::ConnectorError;
 pub use opml::{OpmlFeed, parse_opml};
 pub use rss::{DEFAULT_RSS_TIMEOUT_SECS, FULL_TEXT_MIN_CHARS, RssConnector, RssFetchResult};
 pub use social::{
     BOOKMARK_EARLY_STOP_CONSECUTIVE_SEEN, BookmarkSyncReport, MAX_BOOKMARKS_PER_PLATFORM,
-    SocialConnector, apply_bookmark_early_stop, clamp_bookmark_limit,
+    SocialConnector, apply_bookmark_early_stop, clamp_bookmark_limit, merge_bookmark_streams,
 };
 pub use video::{AudioTranscriber, NoopVideoConnector, VideoConnector, VideoMetadata};
 

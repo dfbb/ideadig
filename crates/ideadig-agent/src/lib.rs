@@ -19,7 +19,7 @@ pub use config_sync::{configure_pi_process_env, pi_env_test_lock, sync_pi_models
 pub use error::AgentError;
 pub use host::{
     ApprovalCallback, ApprovalPrompt, ChatTurnRequest, PiAgentHost, PiHistoryMessage,
-    PiProviderConfig, PiStreamEvent,
+    PiProviderConfig, PiStreamEvent, set_debug_llm_log_path,
 };
 pub use sandbox::{SandboxExecResult, run_sandboxed_pptx_python};
 pub use skills::{LoadedSkills, SkillSummary, install_builtin_skills};

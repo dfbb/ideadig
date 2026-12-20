@@ -2,6 +2,11 @@ import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/err
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { redditFetchJson, throwRedditFetchFailure } from './api.js';
 
+async function hasRedditSessionCookie(page) {
+    const cookies = await page.getCookies({ url: 'https://www.reddit.com' });
+    return { logged_in: cookies.some(c => c.name === 'reddit_session' && c.value) };
+}
+
 cli({
     site: 'reddit',
     name: 'whoami',
@@ -12,6 +17,7 @@ cli({
     browser: true,
     args: [],
     columns: ['field', 'value'],
+    authStatus: { quickCheck: hasRedditSessionCookie },
     func: async (page) => {
         await page.goto('https://www.reddit.com');
         // Probe identity via /api/me.json. Reddit returns 200 with an empty

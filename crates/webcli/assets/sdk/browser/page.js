@@ -21,6 +21,20 @@ function isStalePageIdentityError(err) {
     const message = legacyErrorMessage(err);
     return /^Page not found:\s*\S+(?: — stale page identity)?\s*$/.test(message);
 }
+function isHttpUrl(value) {
+    return typeof value === 'string' && /^https?:\/\//i.test(value);
+}
+function extractNavigatedUrl(result) {
+    return result && result.data && typeof result.data === 'object' && typeof result.data.url === 'string'
+        ? result.data.url
+        : null;
+}
+function isUncommittedHttpNavigation(targetUrl, result) {
+    if (!isHttpUrl(targetUrl)) return false;
+    const landedUrl = extractNavigatedUrl(result);
+    if (landedUrl !== null && !isHttpUrl(landedUrl)) return true;
+    return result?.data?.timedOut === true && !isHttpUrl(landedUrl);
+}
 export class Page extends CDPBasePage {
     session;
     contextId;
@@ -99,7 +113,28 @@ export class Page extends CDPBasePage {
         if (result.page) {
             this._page = result.page;
         }
-        this._lastUrl = url;
+        if (isUncommittedHttpNavigation(url, result)) {
+            const firstUrl = extractNavigatedUrl(result);
+            if (!firstUrl || firstUrl.startsWith('chrome-error://')) {
+                this._page = undefined;
+            }
+            result = await sendCommandFull('navigate', {
+                url,
+                ...this._cmdOpts()
+            });
+            if (result.page) {
+                this._page = result.page;
+            }
+            if (isUncommittedHttpNavigation(url, result)) {
+                const finalUrl = extractNavigatedUrl(result) || 'blank';
+                throw new CommandExecutionError(
+                    `Navigation to ${url} did not commit (tab remained on ${finalUrl})`,
+                    'Check network/proxy connectivity to the site and retry.',
+                );
+            }
+        }
+        const landedUrl = extractNavigatedUrl(result);
+        this._lastUrl = landedUrl && isHttpUrl(landedUrl) ? landedUrl : url;
         if (options?.waitUntil !== 'none') {
             const maxMs = options?.settleMs ?? 1000;
             const combinedCode = `${generateStealthJs()};\n${waitForDomStableJs(maxMs, Math.min(500, maxMs))}`;

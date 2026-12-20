@@ -1503,20 +1503,60 @@ impl ProfileDiff {
 
     fn impact_keywords(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let push_terms = |text: &str, out: &mut Vec<String>| {
+            for seg in text.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '，' | '。'
+                            | '；'
+                            | '：'
+                            | '、'
+                            | '！'
+                            | '？'
+                            | '（'
+                            | '）'
+                            | '「'
+                            | '」'
+                            | '『'
+                            | '』'
+                            | '《'
+                            | '》'
+                            | '【'
+                            | '】'
+                            | ','
+                            | '.'
+                            | ';'
+                            | ':'
+                            | '!'
+                            | '?'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '"'
+                            | '\''
+                    )
+            }) {
+                let seg = seg.trim();
+                let len = seg.chars().count();
+                if (2..=16).contains(&len) {
+                    out.push(seg.to_owned());
+                } else if len > 16 {
+                    let prefix: String = seg.chars().take(8).collect();
+                    out.push(prefix);
+                }
+            }
+        };
         for item in self
             .added_stances
             .iter()
             .chain(self.modified_stances.iter())
             .chain(self.removed_stances.iter())
         {
-            if let Some(topic) = item.get("topic").and_then(Value::as_str) {
-                for tok in topic.split_whitespace() {
-                    if tok.chars().count() >= 2 {
-                        out.push(tok.to_owned());
-                    }
-                }
-                if !topic.trim().is_empty() {
-                    out.push(topic.trim().to_owned());
+            for key in ["position", "after", "before"] {
+                if let Some(text) = item.get(key).and_then(Value::as_str) {
+                    push_terms(text, &mut out);
                 }
             }
         }
@@ -1525,10 +1565,8 @@ impl ProfileDiff {
                 .get("after")
                 .or_else(|| item.get("before"))
                 .and_then(Value::as_str)
-                && let Some(first) = s.split_whitespace().next()
-                && first.chars().count() >= 2
             {
-                out.push(first.to_owned());
+                push_terms(s, &mut out);
             }
         }
         for item in &self.criteria_changes {
@@ -1562,18 +1600,12 @@ fn compute_profile_diff(before: &ProfileConfig, after: &ProfileConfig) -> Profil
         match before_stances.get(*id) {
             None => added_stances.push(json!({
                 "id": a.id,
-                "topic": a.topic,
                 "position": a.position,
                 "confidence": a.confidence,
             })),
-            Some(b)
-                if b.position != a.position
-                    || b.topic != a.topic
-                    || (b.confidence - a.confidence).abs() > 1e-6 =>
-            {
+            Some(b) if b.position != a.position || (b.confidence - a.confidence).abs() > 1e-6 => {
                 modified_stances.push(json!({
                     "id": a.id,
-                    "topic": a.topic,
                     "before": b.position,
                     "after": a.position,
                     "before_confidence": b.confidence,
@@ -1588,7 +1620,6 @@ fn compute_profile_diff(before: &ProfileConfig, after: &ProfileConfig) -> Profil
         if !after_stances.contains_key(id) {
             removed_stances.push(json!({
                 "id": b.id,
-                "topic": b.topic,
                 "before": b.position,
             }));
         }

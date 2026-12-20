@@ -117,8 +117,8 @@
     {
       "kind": "stance_update",
       "payload": {
-        "topic": "本地优先 Agent",
-        "proposed_position": "...",
+        "stance_id": "st_1",
+        "proposed_position": "完整、独立成句的新个人论点陈述",
         "reason": "..."
       },
       "source_ref": "claims/local-first-agents"
@@ -130,4 +130,4 @@
 ## Runtime Notes
 
 - `WikiUpdater` 落盘前须同步执行两道校验：① `llm-wiki-engine` `type_registry` JSON Schema 校验；② 四层分区完整性及 `trigger_kind` 立场权限校验（若 `external_bookmark`/`cold_start_bookmark`/`daily_high_gain_read` 修改了 `[MY_STANCE]` 直接判失败）。校验不通过时触发最多 1 次 `P08` 定点修复。
-- `profile_suggestions[].kind` 取值：`stance_add | stance_update | worldview_hint | style_update`；无建议时返回 `[]`。
+- `profile_suggestions[].kind` 取值：`stance_add | stance_update | criterion_add | criterion_update | worldview_hint | style_update`（`stance_*` 填 `proposed_position`，`criterion_*` 填 `name` + `description`，`worldview_hint` 填 `statement`，`style_update` 填 `tone`，均可附 `reason`）；无建议时返回 `[]`。

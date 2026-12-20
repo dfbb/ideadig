@@ -11,26 +11,29 @@ use chrono::Utc;
 use ideadig_agent::{AgentMode, ChatTurnRequest, PiStreamEvent, StudioPptxPhase};
 use ideadig_connectors::parse_opml;
 use ideadig_core::{
-    BlueprintCounterargument, BlueprintReference, BlueprintRequest, BlueprintSection,
-    ColdStartOptions, CriterionItem, Direction, DocumentBlueprint, FeedFilter, FeedbackAction,
-    InterestNode, InterestsConfig, JevInput, JevMode, JevNodeSpec, MAX_BOOKMARKS_HARD_CAP,
-    ProfileConfig, SourceRow, StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger,
-    WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle,
-    load_interests, load_methodology, load_profile, load_settings, next_run_after,
-    save_interests as core_save_interests, save_methodology as core_save_methodology,
-    save_profile as core_save_profile, save_settings as core_save_settings,
+    BUNDLED_MODEL_NAME, BlueprintCounterargument, BlueprintReference, BlueprintRequest,
+    BlueprintSection, CriterionItem, DEFAULT_LLM_INITIAL_CONCURRENCY, Direction, DocumentBlueprint,
+    FeedFilter, FeedbackAction, InterestNode, InterestsConfig, JevInput, JevMode, JevNodeSpec,
+    LlmConcurrencyLimiter, LocalEmbedder, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, SourceRow,
+    StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger, WikiEvolveJob,
+    WikiSourcePayload, WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle,
+    default_openrouter_base_url, load_interests, load_methodology, load_profile, load_settings,
+    next_run_after, save_interests as core_save_interests,
+    save_methodology as core_save_methodology, save_profile as core_save_profile,
+    save_settings as core_save_settings, strip_think_tags,
 };
 use ideadig_ingest::parse_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use specta_typescript::Typescript;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_specta::{Builder as SpectaBuilder, collect_commands};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::state::{AppState, PiSessionRecord, StudioPptxMeta};
+use crate::state::{AppState, InterestGenTrigger, PiSessionRecord, StudioPptxMeta};
 
 // ---------------------------------------------------------------------------
 // Enums (snake_case parity with types.ts)
@@ -111,6 +114,7 @@ pub enum AgentModeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum JevProviderMode {
+    LocalCpu,
     OpenrouterDecisions,
     TypesafeDirect,
 }
@@ -178,6 +182,8 @@ pub enum ExportFormatDto {
 pub enum ProfileSuggestionKind {
     StanceAdd,
     StanceUpdate,
+    CriterionAdd,
+    CriterionUpdate,
     WorldviewHint,
     StyleUpdate,
 }
@@ -245,6 +251,10 @@ pub enum StudioEventKind {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct AppStatus {
     pub initialized: bool,
+    pub interests_ready: bool,
+    pub interest_gen_running: bool,
+    pub interest_gen_queued: u32,
+    pub interest_gen_stage: Option<String>,
     pub data_dir: String,
     pub corpus_count: u32,
     pub wiki_page_count: u32,
@@ -299,6 +309,8 @@ pub struct FeedFilterRequest {
     pub tab: FeedTabFilter,
     #[serde(default)]
     pub direction_id: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -730,9 +742,7 @@ pub struct StartPptxResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ProfileStance {
     pub id: String,
-    pub topic: String,
     pub position: String,
-    pub confidence: f64,
     pub evidence_refs: Vec<String>,
 }
 
@@ -749,6 +759,8 @@ pub struct ProfileSuggestionDto {
     pub id: String,
     pub kind: ProfileSuggestionKind,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub detail_json: String,
     pub source_ref: String,
     pub status: ProfileSuggestionStatus,
@@ -774,9 +786,6 @@ pub struct ResolveProfileSuggestionRequest {
 pub struct InterestNodeDto {
     pub id: String,
     pub name: String,
-    pub weight: f64,
-    pub queries_zh: Vec<String>,
-    pub queries_en: Vec<String>,
     pub origin: InterestNodeOrigin,
 }
 
@@ -876,6 +885,24 @@ pub struct ImportOpmlResult {
     pub total_feeds: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct TestApiConnectivityRequest {
+    #[serde(default)]
+    pub llm_base_url: Option<String>,
+    #[serde(default)]
+    pub llm_model: Option<String>,
+    #[serde(default)]
+    pub llm_api_key_input: Option<String>,
+    #[serde(default)]
+    pub jev_mode: Option<JevProviderMode>,
+    #[serde(default)]
+    pub jev_base_url: Option<String>,
+    #[serde(default)]
+    pub jev_model: Option<String>,
+    #[serde(default)]
+    pub jev_api_key_input: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ApiConnectivityResult {
     pub llm_ok: bool,
@@ -933,6 +960,49 @@ pub struct OpenExternalPathRequest {
     pub target: String,
     #[serde(default)]
     pub reveal_in_folder: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct PickDirectoryRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub default_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SyncBookmarksResult {
+    pub fetched_count: u32,
+    pub total_bookmarks: u32,
+    pub bridge_connected: bool,
+    pub interest_gen_enqueued: bool,
+    pub interest_gen_queued_behind_active: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum InterestGenerationEventKind {
+    Started,
+    Progress,
+    Queued,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct InterestGenerationEvent {
+    pub kind: InterestGenerationEventKind,
+    pub stage: String,
+    pub detail: String,
+    pub completed: u32,
+    pub total: u32,
+    pub queued_count: u32,
+    pub directions_count: u32,
+    pub nodes_count: u32,
+    pub interests_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,29 +1096,59 @@ pub struct JobErrorEvent {
 // 1. get_app_status
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus, String> {
-    let settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
-    let corpus_count = state
-        .db
-        .list_corpus_docs(Some("active"))
-        .map(|v| v.len() as u32)
-        .unwrap_or(0);
-    let wiki_page_count = state
-        .wiki_store
-        .list(None, 1, 1000)
-        .map(|v| v.len() as u32)
-        .unwrap_or(0);
-    let unread_feed_count = state
-        .db
-        .query_feed(&FeedFilter {
-            read_state: Some("unread".to_owned()),
-            exclude_useless: true,
-            limit: Some(5000),
-            ..Default::default()
-        })
-        .map(|v| v.len() as u32)
-        .unwrap_or(0);
+    let st = Arc::clone(state.inner());
+    let (
+        settings,
+        interests_ready,
+        corpus_count,
+        wiki_page_count,
+        unread_feed_count,
+        runtime,
+        interest_runtime,
+    ) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let settings = load_settings(&st.paths).map_err(|e| e.to_string())?;
+        let interests_ready = st.has_interests_ready();
+        let corpus_count = st
+            .db
+            .list_corpus_docs(Some("active"))
+            .map(|v| v.len() as u32)
+            .unwrap_or(0);
+        let wiki_page_count = st
+            .wiki_store
+            .list(None, 1, 1000)
+            .map(|v| v.len() as u32)
+            .unwrap_or(0);
+        let unread_feed_count = st
+            .db
+            .query_feed(&FeedFilter {
+                read_state: Some("unread".to_owned()),
+                exclude_useless: true,
+                limit: Some(5000),
+                ..Default::default()
+            })
+            .map(|v| v.len() as u32)
+            .unwrap_or(0);
+        let runtime = st
+            .sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let interest_runtime = st.interest_gen_runtime();
+        Ok((
+            settings,
+            interests_ready,
+            corpus_count,
+            wiki_page_count,
+            unread_feed_count,
+            runtime,
+            interest_runtime,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let (jev_mode, jev_model) = match &settings.jev_mode {
+        JevMode::LocalCpu { model_name } => (JevProviderMode::LocalCpu, model_name.clone()),
         JevMode::OpenRouterDecisions { model, .. } => {
             (JevProviderMode::OpenrouterDecisions, model.clone())
         }
@@ -1063,14 +1163,13 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string());
 
     let bridge = state.social.bridge_status().await;
-    let runtime = state
-        .sync_status
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
 
     Ok(AppStatus {
-        initialized: corpus_count > 0 || wiki_page_count > 0,
+        initialized: interests_ready || corpus_count > 0 || wiki_page_count > 0,
+        interests_ready,
+        interest_gen_running: interest_runtime.running,
+        interest_gen_queued: interest_runtime.queued_count,
+        interest_gen_stage: interest_runtime.stage,
         data_dir: state.paths.root.display().to_string(),
         corpus_count,
         wiki_page_count,
@@ -1091,71 +1190,40 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
 #[tauri::command(rename_all = "snake_case")]
 pub async fn run_cold_start(
     req: RunColdStartRequest,
-    app: AppHandle,
+    _app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ColdStartResultDto, String> {
-    let dirs: Vec<PathBuf> = req.corpus_dirs.iter().map(PathBuf::from).collect();
-    let resume_job_id = state
-        .db
-        .find_latest_incomplete_job("cold_start")
-        .ok()
-        .flatten();
-    let opts = ColdStartOptions {
-        corpus_dirs: dirs.clone(),
-        bookmark_platforms: if req.include_bookmarks {
-            req.bookmark_platforms
-        } else {
-            Vec::new()
-        },
+    let dirs: Vec<PathBuf> = dedup_dir_paths(&req.corpus_dirs);
+    if !dirs.is_empty()
+        && let Ok(mut settings) = load_settings(&state.paths)
+    {
+        settings.corpus_dirs = dirs.clone();
+        let _ = core_save_settings(&state.paths, &settings);
+        state.inner().restart_watcher(dirs.clone());
+    }
+
+    let trigger = InterestGenTrigger {
+        reason: "手动执行认知冷启动与关注点生成".to_owned(),
+        corpus_dirs: dirs,
+        include_bookmarks: req.include_bookmarks,
+        bookmark_platforms: req.bookmark_platforms,
         max_bookmarks_per_platform: (req.max_bookmarks_per_platform as usize)
             .clamp(1, MAX_BOOKMARKS_HARD_CAP),
-        resume_job_id,
-        ..Default::default()
+        resume_incomplete: true,
     };
 
-    let svc = state.cold_start_service();
-    match svc.run_cold_start(opts).await {
-        Ok(res) => {
-            if !dirs.is_empty()
-                && let Ok(mut settings) = load_settings(&state.paths)
-            {
-                settings.corpus_dirs = dirs.clone();
-                let _ = core_save_settings(&state.paths, &settings);
-                state.restart_watcher(dirs);
-            }
-            if res.wiki_commits > 0 {
-                let _ = app.emit(
-                    "wiki_evolved",
-                    WikiEvolvedEvent {
-                        commit_oid: res.job_id.clone(),
-                        summary: format!("冷启动初始化 {} 篇 Wiki", res.wiki_commits),
-                        touched_pages: Vec::new(),
-                        trigger_kind: "cold_start".to_owned(),
-                    },
-                );
-            }
-            Ok(ColdStartResultDto {
-                job_id: res.job_id,
-                ingested_docs: res.docs_ingested as u32,
-                bookmark_items: res.bookmarks_ingested as u32,
-                directions_created: res.directions_count as u32,
-                wiki_pages_created: res.wiki_commits as u32,
-            })
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            let _ = app.emit(
-                "job_error",
-                JobErrorEvent {
-                    job_id: format!("cold_{}", Uuid::new_v4().simple()),
-                    job_kind: JobKind::ColdStart,
-                    message: msg.clone(),
-                    recoverable: true,
-                },
-            );
-            Err(msg)
-        }
-    }
+    let res = state
+        .inner()
+        .enqueue_interest_generation_and_wait(trigger)
+        .await?;
+
+    Ok(ColdStartResultDto {
+        job_id: res.job_id,
+        ingested_docs: res.docs_ingested as u32,
+        bookmark_items: res.bookmarks_ingested as u32,
+        directions_created: res.directions_count as u32,
+        wiki_pages_created: res.wiki_commits as u32,
+    })
 }
 
 // 3. trigger_daily_sync
@@ -1169,6 +1237,7 @@ pub async fn trigger_daily_sync(
         platforms: req.platforms.clone(),
     };
     let stats = state
+        .inner()
         .run_daily_sync_with_options_and_events(SyncTrigger::Manual, options)
         .await?;
     Ok(DailySyncResultDto {
@@ -1187,98 +1256,111 @@ pub async fn list_feed(
     filter: FeedFilterRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FeedItemDto>, String> {
-    let interests = load_interests(&state.paths).unwrap_or_default();
-    let mut node_to_dir: HashMap<String, String> = HashMap::new();
-    for dir in &interests.directions {
-        for node in &dir.nodes {
-            node_to_dir.insert(node.id.clone(), dir.id.clone());
-        }
-    }
-
-    let matched_nodes = if filter.tab == FeedTabFilter::Direction {
-        if let Some(ref target_dir) = filter.direction_id {
-            let node_ids: Vec<String> = interests
-                .directions
-                .iter()
-                .filter(|d| d.id == *target_dir)
-                .flat_map(|d| d.nodes.iter().map(|n| n.id.clone()))
-                .collect();
-            if node_ids.is_empty() {
-                return Ok(Vec::new());
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let interests = load_interests(&state.paths).unwrap_or_default();
+        let mut node_to_dir: HashMap<String, String> = HashMap::new();
+        for dir in &interests.directions {
+            for node in &dir.nodes {
+                node_to_dir.insert(node.id.clone(), dir.id.clone());
             }
-            Some(node_ids)
+        }
+
+        let matched_nodes = if filter.tab == FeedTabFilter::Direction {
+            if let Some(ref target_dir) = filter.direction_id {
+                let node_ids: Vec<String> = interests
+                    .directions
+                    .iter()
+                    .filter(|d| d.id == *target_dir)
+                    .flat_map(|d| d.nodes.iter().map(|n| n.id.clone()))
+                    .collect();
+                if node_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(node_ids)
+            } else {
+                None
+            }
         } else {
             None
+        };
+
+        let platform = filter
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase());
+
+        let db_filter = FeedFilter {
+            read_state: match filter.tab {
+                FeedTabFilter::Unread => Some("unread".to_owned()),
+                _ => None,
+            },
+            exclude_useless: true,
+            is_bookmark: match filter.tab {
+                FeedTabFilter::Bookmarks => Some(true),
+                _ => None,
+            },
+            platform,
+            min_info_gain: match filter.tab {
+                FeedTabFilter::HighGain => Some(0.75),
+                _ => None,
+            },
+            matched_nodes,
+            search_query: filter.query.clone(),
+            limit: Some(filter.limit.unwrap_or(100) as usize),
+            offset: Some(filter.offset.unwrap_or(0) as usize),
+            ..Default::default()
+        };
+
+        let rows = state.db.query_feed(&db_filter).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            let matched_dir = row
+                .jev_matched_node
+                .as_ref()
+                .and_then(|n| node_to_dir.get(n).cloned());
+
+            let methodology_notes = parse_methodology_notes(row.methodology_notes_json.as_deref());
+            let is_arxiv = row.platform.eq_ignore_ascii_case("arxiv")
+                || row.canonical_url.contains("arxiv.org");
+
+            out.push(FeedItemDto {
+                id: row.id,
+                source_id: row.source_id.unwrap_or_default(),
+                external_id: row.external_id,
+                canonical_url: row.canonical_url,
+                cluster_id: row.cluster_id,
+                cluster_sources: vec![row.platform.clone()],
+                title: row.title,
+                author: row.author,
+                platform: row.platform,
+                published_at: row.published_at,
+                fetched_at: row.fetched_at,
+                raw_text: row.raw_text,
+                full_text_fetched: row.full_text_fetched,
+                summary_md: row.summary_md.unwrap_or_default(),
+                recommend_reason: row.recommend_reason.unwrap_or_default(),
+                methodology_notes,
+                jev_relevant: row.jev_relevant.unwrap_or(0.0),
+                jev_info_gain: row.jev_info_gain.unwrap_or(0.0),
+                jev_matched_node: row.jev_matched_node,
+                jev_matched_direction: matched_dir,
+                jev_novel_signal: row.jev_novel_signal.unwrap_or(0.0),
+                jev_degraded: row.jev_degraded,
+                rank_score: row.rank_score,
+                is_bookmark: row.is_bookmark,
+                read_state: parse_read_state(&row.read_state),
+                is_arxiv,
+            });
         }
-    } else {
-        None
-    };
 
-    let db_filter = FeedFilter {
-        read_state: match filter.tab {
-            FeedTabFilter::Unread => Some("unread".to_owned()),
-            _ => None,
-        },
-        exclude_useless: true,
-        is_bookmark: match filter.tab {
-            FeedTabFilter::Bookmarks => Some(true),
-            _ => None,
-        },
-        min_info_gain: match filter.tab {
-            FeedTabFilter::HighGain => Some(0.75),
-            _ => None,
-        },
-        matched_nodes,
-        search_query: filter.query.clone(),
-        limit: Some(filter.limit.unwrap_or(100) as usize),
-        offset: Some(filter.offset.unwrap_or(0) as usize),
-        ..Default::default()
-    };
-
-    let rows = state.db.query_feed(&db_filter).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        let matched_dir = row
-            .jev_matched_node
-            .as_ref()
-            .and_then(|n| node_to_dir.get(n).cloned());
-
-        let methodology_notes = parse_methodology_notes(row.methodology_notes_json.as_deref());
-        let is_arxiv = row.platform.eq_ignore_ascii_case("arxiv")
-            || row.canonical_url.contains("arxiv.org");
-
-        out.push(FeedItemDto {
-            id: row.id,
-            source_id: row.source_id.unwrap_or_default(),
-            external_id: row.external_id,
-            canonical_url: row.canonical_url,
-            cluster_id: row.cluster_id,
-            cluster_sources: vec![row.platform.clone()],
-            title: row.title,
-            author: row.author,
-            platform: row.platform,
-            published_at: row.published_at,
-            fetched_at: row.fetched_at,
-            raw_text: row.raw_text,
-            full_text_fetched: row.full_text_fetched,
-            summary_md: row.summary_md.unwrap_or_default(),
-            recommend_reason: row.recommend_reason.unwrap_or_default(),
-            methodology_notes,
-            jev_relevant: row.jev_relevant.unwrap_or(0.0),
-            jev_info_gain: row.jev_info_gain.unwrap_or(0.0),
-            jev_matched_node: row.jev_matched_node,
-            jev_matched_direction: matched_dir,
-            jev_novel_signal: row.jev_novel_signal.unwrap_or(0.0),
-            jev_degraded: row.jev_degraded,
-            rank_score: row.rank_score,
-            is_bookmark: row.is_bookmark,
-            read_state: parse_read_state(&row.read_state),
-            is_arxiv,
-        });
-    }
-
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 5. submit_feedback
@@ -1422,50 +1504,55 @@ pub async fn wiki_list(
     req: WikiListRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<WikiPageSummaryDto>, String> {
-    let type_str = req.page_type.map(wiki_page_type_str);
-    let listed = state
-        .wiki_store
-        .list(type_str, 1, 500)
-        .map_err(|e| e.to_string())?;
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let type_str = req.page_type.map(wiki_page_type_str);
+        let listed = state
+            .wiki_store
+            .list(type_str, 1, 500)
+            .map_err(|e| e.to_string())?;
 
-    let dir_filter = req
-        .direction
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        let dir_filter = req
+            .direction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-    let mut out = Vec::with_capacity(listed.len());
-    for summary in listed {
-        let detail = state.wiki_store.read(&summary.slug).ok();
-        let (directions, updated_at, source_count) = if let Some(ref page) = detail {
-            (
-                extract_string_list(&page.frontmatter, "directions"),
-                extract_string(&page.frontmatter, "updated_at").unwrap_or_default(),
-                extract_sources(&page.frontmatter).len() as u32,
-            )
-        } else {
-            (Vec::new(), String::new(), 0)
-        };
+        let mut out = Vec::with_capacity(listed.len());
+        for summary in listed {
+            let detail = state.wiki_store.read(&summary.slug).ok();
+            let (directions, updated_at, source_count) = if let Some(ref page) = detail {
+                (
+                    extract_string_list(&page.frontmatter, "directions"),
+                    extract_string(&page.frontmatter, "updated_at").unwrap_or_default(),
+                    extract_sources(&page.frontmatter).len() as u32,
+                )
+            } else {
+                (Vec::new(), String::new(), 0)
+            };
 
-        if let Some(dir) = dir_filter
-            && !directions.iter().any(|d| d.eq_ignore_ascii_case(dir) || d.contains(dir))
-        {
-            continue;
+            if let Some(dir) = dir_filter
+                && !directions.iter().any(|d| d.eq_ignore_ascii_case(dir) || d.contains(dir))
+            {
+                continue;
+            }
+
+            out.push(WikiPageSummaryDto {
+                id: summary.slug.clone(),
+                path: format!("{}.md", summary.slug),
+                page_type: parse_wiki_page_type(&summary.page_type),
+                title: summary.title,
+                directions,
+                confidence: f64::from(summary.confidence),
+                updated_at,
+                source_count,
+            });
         }
 
-        out.push(WikiPageSummaryDto {
-            id: summary.slug.clone(),
-            path: format!("{}.md", summary.slug),
-            page_type: parse_wiki_page_type(&summary.page_type),
-            title: summary.title,
-            directions,
-            confidence: f64::from(summary.confidence),
-            updated_at,
-            source_count,
-        });
-    }
-
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 9. wiki_read
@@ -1474,29 +1561,34 @@ pub async fn wiki_read(
     page_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<WikiPageDetail, String> {
-    let page = state
-        .wiki_store
-        .read(&page_id)
-        .map_err(|e| e.to_string())?;
-    let fm = &page.frontmatter;
-    let confidence = fm
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.75);
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let page = state
+            .wiki_store
+            .read(&page_id)
+            .map_err(|e| e.to_string())?;
+        let fm = &page.frontmatter;
+        let confidence = fm
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.75);
 
-    Ok(WikiPageDetail {
-        id: page.slug.clone(),
-        path: format!("{}.md", page.slug),
-        page_type: parse_wiki_page_type(&page.page_type),
-        title: page.title,
-        directions: extract_string_list(fm, "directions"),
-        confidence,
-        updated_at: extract_string(fm, "updated_at").unwrap_or_default(),
-        methodologies_applied: extract_string_list(fm, "methodologies_applied"),
-        sources: extract_sources(fm),
-        links: extract_links(fm),
-        markdown: page.body_md,
+        Ok(WikiPageDetail {
+            id: page.slug.clone(),
+            path: format!("{}.md", page.slug),
+            page_type: parse_wiki_page_type(&page.page_type),
+            title: page.title,
+            directions: extract_string_list(fm, "directions"),
+            confidence,
+            updated_at: extract_string(fm, "updated_at").unwrap_or_default(),
+            methodologies_applied: extract_string_list(fm, "methodologies_applied"),
+            sources: extract_sources(fm),
+            links: extract_links(fm),
+            markdown: page.body_md,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 10. wiki_search
@@ -1505,30 +1597,35 @@ pub async fn wiki_search(
     req: WikiSearchRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<WikiSearchHitDto>, String> {
-    let limit = req.limit.unwrap_or(12).clamp(1, 50) as usize;
-    let hits = state
-        .wiki_store
-        .search(&req.query, None, limit)
-        .map_err(|e| e.to_string())?;
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let limit = req.limit.unwrap_or(12).clamp(1, 50) as usize;
+        let hits = state
+            .wiki_store
+            .search(&req.query, None, limit)
+            .map_err(|e| e.to_string())?;
 
-    Ok(hits
-        .into_iter()
-        .map(|h| {
-            let page_type = state
-                .wiki_store
-                .read(&h.slug)
-                .map(|p| parse_wiki_page_type(&p.page_type))
-                .unwrap_or(WikiPageType::Digest);
-            WikiSearchHitDto {
-                id: h.slug.clone(),
-                path: format!("{}.md", h.slug),
-                page_type,
-                title: h.title,
-                snippet: h.excerpt.unwrap_or_default(),
-                score: f64::from(h.score),
-            }
-        })
-        .collect())
+        Ok(hits
+            .into_iter()
+            .map(|h| {
+                let page_type = state
+                    .wiki_store
+                    .read(&h.slug)
+                    .map(|p| parse_wiki_page_type(&p.page_type))
+                    .unwrap_or(WikiPageType::Digest);
+                WikiSearchHitDto {
+                    id: h.slug.clone(),
+                    path: format!("{}.md", h.slug),
+                    page_type,
+                    title: h.title,
+                    snippet: h.excerpt.unwrap_or_default(),
+                    score: f64::from(h.score),
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 11. wiki_graph
@@ -1537,107 +1634,112 @@ pub async fn wiki_graph(
     req: WikiGraphRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<WikiGraph, String> {
-    let root = req
-        .center_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let depth = req.depth.map(|d| (d as usize).clamp(1, 3));
-    let snap = state
-        .wiki_store
-        .graph(root, depth)
-        .map_err(|e| e.to_string())?;
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let root = req
+            .center_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let depth = req.depth.map(|d| (d as usize).clamp(1, 3));
+        let snap = state
+            .wiki_store
+            .graph(root, depth)
+            .map_err(|e| e.to_string())?;
 
-    let mut nodes: Vec<WikiGraphNode> = Vec::new();
-    let mut edges: Vec<WikiGraphEdge> = Vec::new();
+        let mut nodes: Vec<WikiGraphNode> = Vec::new();
+        let mut edges: Vec<WikiGraphEdge> = Vec::new();
 
-    if let Some(arr) = snap.graph.get("nodes").and_then(Value::as_array) {
-        for n in arr {
-            let id = n
-                .get("slug")
-                .or_else(|| n.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if id.is_empty() {
-                continue;
+        if let Some(arr) = snap.graph.get("nodes").and_then(Value::as_array) {
+            for n in arr {
+                let id = n
+                    .get("slug")
+                    .or_else(|| n.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                let title = n
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&id)
+                    .to_owned();
+                let page_type = n
+                    .get("type")
+                    .or_else(|| n.get("page_type"))
+                    .and_then(Value::as_str)
+                    .map(parse_wiki_page_type)
+                    .unwrap_or(WikiPageType::Concept);
+                let confidence = n.get("confidence").and_then(Value::as_f64).unwrap_or(0.75);
+                nodes.push(WikiGraphNode {
+                    id,
+                    title,
+                    page_type,
+                    confidence,
+                });
             }
-            let title = n
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(&id)
-                .to_owned();
-            let page_type = n
-                .get("type")
-                .or_else(|| n.get("page_type"))
-                .and_then(Value::as_str)
-                .map(parse_wiki_page_type)
-                .unwrap_or(WikiPageType::Concept);
-            let confidence = n.get("confidence").and_then(Value::as_f64).unwrap_or(0.75);
-            nodes.push(WikiGraphNode {
-                id,
-                title,
-                page_type,
-                confidence,
-            });
         }
-    }
 
-    if let Some(arr) = snap.graph.get("edges").and_then(Value::as_array) {
-        for e in arr {
-            let source = e
-                .get("source")
-                .or_else(|| e.get("from"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let target = e
-                .get("target")
-                .or_else(|| e.get("to"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            if source.is_empty() || target.is_empty() {
-                continue;
+        if let Some(arr) = snap.graph.get("edges").and_then(Value::as_array) {
+            for e in arr {
+                let source = e
+                    .get("source")
+                    .or_else(|| e.get("from"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let target = e
+                    .get("target")
+                    .or_else(|| e.get("to"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if source.is_empty() || target.is_empty() {
+                    continue;
+                }
+                let relation = e
+                    .get("relation")
+                    .or_else(|| e.get("label"))
+                    .and_then(Value::as_str)
+                    .map(parse_wiki_edge_relation)
+                    .unwrap_or(WikiEdgeRelation::Supports);
+                edges.push(WikiGraphEdge {
+                    source,
+                    target,
+                    relation,
+                });
             }
-            let relation = e
-                .get("relation")
-                .or_else(|| e.get("label"))
-                .and_then(Value::as_str)
-                .map(parse_wiki_edge_relation)
-                .unwrap_or(WikiEdgeRelation::Supports);
-            edges.push(WikiGraphEdge {
-                source,
-                target,
-                relation,
-            });
         }
-    }
 
-    // Fallback: if graph JSON used a different schema or was empty, synthesize from wiki pages.
-    if nodes.is_empty()
-        && let Ok(pages) = state.wiki_store.list(None, 1, 200)
-    {
-        for p in pages {
-            nodes.push(WikiGraphNode {
-                id: p.slug.clone(),
-                title: p.title,
-                page_type: parse_wiki_page_type(&p.page_type),
-                confidence: f64::from(p.confidence),
-            });
-            if let Ok(detail) = state.wiki_store.read(&p.slug) {
-                for link in extract_links(&detail.frontmatter) {
-                    edges.push(WikiGraphEdge {
-                        source: p.slug.clone(),
-                        target: link.target,
-                        relation: link.relation,
-                    });
+        // Fallback: if graph JSON used a different schema or was empty, synthesize from wiki pages.
+        if nodes.is_empty()
+            && let Ok(pages) = state.wiki_store.list(None, 1, 200)
+        {
+            for p in pages {
+                nodes.push(WikiGraphNode {
+                    id: p.slug.clone(),
+                    title: p.title,
+                    page_type: parse_wiki_page_type(&p.page_type),
+                    confidence: f64::from(p.confidence),
+                });
+                if let Ok(detail) = state.wiki_store.read(&p.slug) {
+                    for link in extract_links(&detail.frontmatter) {
+                        edges.push(WikiGraphEdge {
+                            source: p.slug.clone(),
+                            target: link.target,
+                            relation: link.relation,
+                        });
+                    }
                 }
             }
         }
-    }
 
-    Ok(WikiGraph { nodes, edges })
+        Ok(WikiGraph { nodes, edges })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 12. wiki_history
@@ -1646,71 +1748,76 @@ pub async fn wiki_history(
     req: WikiHistoryRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<WikiCommitEntry>, String> {
-    let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
-    if let Some(page_id) = req
-        .page_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let commits = state
-            .wiki_store
-            .history(page_id, limit)
-            .map_err(|e| e.to_string())?;
-        return Ok(commits
-            .into_iter()
-            .map(|c| {
-                let short_oid: String = c.hash.chars().take(7).collect();
-                WikiCommitEntry {
-                    oid: c.hash,
-                    short_oid,
-                    summary: c.message,
-                    timestamp: c.date,
-                    author: c.author,
-                    files_changed: vec![format!("{page_id}.md")],
-                    diff: c.diff,
-                }
-            })
-            .collect());
-    }
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
+        if let Some(page_id) = req
+            .page_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let commits = state
+                .wiki_store
+                .history(page_id, limit)
+                .map_err(|e| e.to_string())?;
+            return Ok(commits
+                .into_iter()
+                .map(|c| {
+                    let short_oid: String = c.hash.chars().take(7).collect();
+                    WikiCommitEntry {
+                        oid: c.hash,
+                        short_oid,
+                        summary: c.message,
+                        timestamp: c.date,
+                        author: c.author,
+                        files_changed: vec![format!("{page_id}.md")],
+                        diff: c.diff,
+                    }
+                })
+                .collect());
+        }
 
-    // Aggregate recent history across indexed pages when no specific page_id is selected.
-    let pages = state
-        .wiki_store
-        .list(None, 1, 50)
-        .map_err(|e| e.to_string())?;
-    let mut by_oid: HashMap<String, WikiCommitEntry> = HashMap::new();
-    for p in pages {
-        if let Ok(commits) = state.wiki_store.history(&p.slug, 5) {
-            for c in commits {
-                let file_name = format!("{}.md", p.slug);
-                by_oid
-                    .entry(c.hash.clone())
-                    .and_modify(|existing| {
-                        if !existing.files_changed.contains(&file_name) {
-                            existing.files_changed.push(file_name.clone());
-                        }
-                    })
-                    .or_insert_with(|| {
-                        let short_oid: String = c.hash.chars().take(7).collect();
-                        WikiCommitEntry {
-                            oid: c.hash,
-                            short_oid,
-                            summary: c.message,
-                            timestamp: c.date,
-                            author: c.author,
-                            files_changed: vec![file_name],
-                            diff: c.diff,
-                        }
-                    });
+        // Aggregate recent history across indexed pages when no specific page_id is selected.
+        let pages = state
+            .wiki_store
+            .list(None, 1, 50)
+            .map_err(|e| e.to_string())?;
+        let mut by_oid: HashMap<String, WikiCommitEntry> = HashMap::new();
+        for p in pages {
+            if let Ok(commits) = state.wiki_store.history(&p.slug, 5) {
+                for c in commits {
+                    let file_name = format!("{}.md", p.slug);
+                    by_oid
+                        .entry(c.hash.clone())
+                        .and_modify(|existing| {
+                            if !existing.files_changed.contains(&file_name) {
+                                existing.files_changed.push(file_name.clone());
+                            }
+                        })
+                        .or_insert_with(|| {
+                            let short_oid: String = c.hash.chars().take(7).collect();
+                            WikiCommitEntry {
+                                oid: c.hash,
+                                short_oid,
+                                summary: c.message,
+                                timestamp: c.date,
+                                author: c.author,
+                                files_changed: vec![file_name],
+                                diff: c.diff,
+                            }
+                        });
+                }
             }
         }
-    }
 
-    let mut entries: Vec<WikiCommitEntry> = by_oid.into_values().collect();
-    entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    entries.truncate(limit);
-    Ok(entries)
+        let mut entries: Vec<WikiCommitEntry> = by_oid.into_values().collect();
+        entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        entries.truncate(limit);
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 13. corpus_search
@@ -1719,44 +1826,49 @@ pub async fn corpus_search(
     req: CorpusSearchRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<CorpusHitDto>, String> {
-    let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
-    let hits = state
-        .db
-        .search_corpus(&req.query, limit)
-        .map_err(|e| e.to_string())?;
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
+        let hits = state
+            .db
+            .search_corpus(&req.query, limit)
+            .map_err(|e| e.to_string())?;
 
-    let mut out = Vec::with_capacity(hits.len());
-    for hit in hits {
-        let doc = state.db.get_corpus_doc(&hit.doc_id).ok().flatten();
-        let (format, origin, word_count) = if let Some(d) = doc {
-            (
-                d.format,
-                if d.origin == "uploaded" {
-                    CorpusOrigin::Uploaded
-                } else {
-                    CorpusOrigin::WatchedDir
-                },
-                d.word_count as u32,
-            )
-        } else {
-            ("md".to_owned(), CorpusOrigin::WatchedDir, 0)
-        };
-        out.push(CorpusHitDto {
-            id: hit.doc_id,
-            path: hit.path,
-            title: hit.title,
-            format,
-            origin,
-            snippet: hit.snippet,
-            word_count,
-            status: if hit.status == "source_missing" {
-                CorpusStatus::SourceMissing
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let doc = state.db.get_corpus_doc(&hit.doc_id).ok().flatten();
+            let (format, origin, word_count) = if let Some(d) = doc {
+                (
+                    d.format,
+                    if d.origin == "uploaded" {
+                        CorpusOrigin::Uploaded
+                    } else {
+                        CorpusOrigin::WatchedDir
+                    },
+                    d.word_count as u32,
+                )
             } else {
-                CorpusStatus::Active
-            },
-        });
-    }
-    Ok(out)
+                ("md".to_owned(), CorpusOrigin::WatchedDir, 0)
+            };
+            out.push(CorpusHitDto {
+                id: hit.doc_id,
+                path: hit.path,
+                title: hit.title,
+                format,
+                origin,
+                snippet: hit.snippet,
+                word_count,
+                status: if hit.status == "source_missing" {
+                    CorpusStatus::SourceMissing
+                } else {
+                    CorpusStatus::Active
+                },
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 14. upload_personal_doc
@@ -1800,6 +1912,17 @@ pub async fn upload_personal_doc(
             trigger_kind: "user_upload".to_owned(),
         },
     );
+
+    state
+        .inner()
+        .enqueue_interest_generation_background(InterestGenTrigger {
+            reason: format!("上传个人文档《{}》", row.title),
+            corpus_dirs: Vec::new(),
+            include_bookmarks: false,
+            bookmark_platforms: Vec::new(),
+            max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
+            resume_incomplete: false,
+        });
 
     Ok(UploadPersonalDocResult {
         doc_id: row.id,
@@ -1991,37 +2114,46 @@ pub async fn pi_list_sessions(
         .cloned()
         .collect();
 
-    let mut items = Vec::with_capacity(records.len());
+    let mut set = tokio::task::JoinSet::new();
     for r in records {
-        let loaded = state
-            .pi_host
-            .load_session_messages(&r.session_id)
-            .await
-            .ok()
-            .filter(|msgs| !msgs.is_empty())
-            .map(|msgs| {
-                msgs.into_iter()
-                    .map(|m| PiSessionMessageDto {
-                        id: m.id,
-                        role: m.role,
-                        content: m.content,
-                        created_at: m.created_at,
-                    })
-                    .collect()
-            });
-        items.push(PiSessionSummary {
-            session_id: r.session_id,
-            title: r.title,
-            mode: if r.mode == "studio_pptx" {
-                AgentModeKind::StudioPptx
-            } else {
-                AgentModeKind::WikiChat
-            },
-            updated_at: r.updated_at,
-            message_count: r.message_count,
-            active_skill: r.active_skill,
-            messages: loaded,
+        let pi_host = Arc::clone(&state.pi_host);
+        set.spawn(async move {
+            let loaded = pi_host
+                .load_session_messages(&r.session_id)
+                .await
+                .ok()
+                .filter(|msgs| !msgs.is_empty())
+                .map(|msgs| {
+                    msgs.into_iter()
+                        .map(|m| PiSessionMessageDto {
+                            id: m.id,
+                            role: m.role,
+                            content: m.content,
+                            created_at: m.created_at,
+                        })
+                        .collect()
+                });
+            PiSessionSummary {
+                session_id: r.session_id,
+                title: r.title,
+                mode: if r.mode == "studio_pptx" {
+                    AgentModeKind::StudioPptx
+                } else {
+                    AgentModeKind::WikiChat
+                },
+                updated_at: r.updated_at,
+                message_count: r.message_count,
+                active_skill: r.active_skill,
+                messages: loaded,
+            }
         });
+    }
+
+    let mut items = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            items.push(item);
+        }
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(items)
@@ -2116,20 +2248,25 @@ pub async fn pi_respond_approval(
 pub async fn studio_list_projects(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<StudioProject>, String> {
-    let rows = state
-        .db
-        .list_studio_projects()
-        .map_err(|e| e.to_string())?;
-    let pptx_meta_map = state
-        .studio_pptx_meta
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let rows = state
+            .db
+            .list_studio_projects()
+            .map_err(|e| e.to_string())?;
+        let pptx_meta_map = state
+            .studio_pptx_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
 
-    Ok(rows
-        .into_iter()
-        .map(|row| map_studio_project_row(row, &pptx_meta_map))
-        .collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| map_studio_project_row(row, &pptx_meta_map))
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 22. studio_create_doc_blueprint
@@ -2655,7 +2792,10 @@ pub async fn studio_start_pptx(
 // 26. get_profile
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_profile(state: State<'_, Arc<AppState>>) -> Result<ProfileConfigDto, String> {
-    build_profile_dto(&state)
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || build_profile_dto(&state))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // 27. save_profile
@@ -2710,85 +2850,12 @@ pub async fn resolve_profile_suggestion(
     if req.accept {
         let before = load_profile(&state.paths).map_err(|e| e.to_string())?;
         let mut profile = before.clone();
-        let payload: Value = serde_json::from_str(&target.payload_json).unwrap_or(Value::Null);
-        match target.kind.as_str() {
-            "stance_add" => {
-                let topic = payload
-                    .get("topic")
-                    .and_then(Value::as_str)
-                    .unwrap_or("新立场")
-                    .to_owned();
-                let position = payload
-                    .get("proposed_position")
-                    .or_else(|| payload.get("position"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&target.payload_json)
-                    .to_owned();
-                let confidence = payload
-                    .get("confidence")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.75)
-                    .clamp(0.0, 1.0);
-                profile.stances.push(StanceItem {
-                    id: format!("st_{}", Uuid::new_v4().simple()),
-                    topic,
-                    position,
-                    confidence,
-                    source_doc_ids: vec![target.source_ref.clone()],
-                });
-            }
-            "stance_update" => {
-                let stance_id = payload.get("stance_id").and_then(Value::as_str);
-                let topic = payload.get("topic").and_then(Value::as_str);
-                let new_pos = payload
-                    .get("proposed_position")
-                    .or_else(|| payload.get("position"))
-                    .and_then(Value::as_str);
-                let new_conf = payload.get("confidence").and_then(Value::as_f64);
-                if let Some(st) = profile.stances.iter_mut().find(|s| {
-                    stance_id.is_some_and(|id| s.id == id) || topic.is_some_and(|t| s.topic == t)
-                }) {
-                    if let Some(pos) = new_pos {
-                        st.position = pos.to_owned();
-                    }
-                    if let Some(conf) = new_conf {
-                        st.confidence = conf.clamp(0.0, 1.0);
-                    }
-                    if !target.source_ref.is_empty()
-                        && !st.source_doc_ids.iter().any(|r| r == &target.source_ref)
-                    {
-                        st.source_doc_ids.push(target.source_ref.clone());
-                    }
-                } else {
-                    profile.stances.push(StanceItem {
-                        id: format!("st_{}", Uuid::new_v4().simple()),
-                        topic: topic.unwrap_or("新立场").to_owned(),
-                        position: new_pos.unwrap_or(&target.payload_json).to_owned(),
-                        confidence: new_conf.unwrap_or(0.75).clamp(0.0, 1.0),
-                        source_doc_ids: vec![target.source_ref.clone()],
-                    });
-                }
-            }
-            "worldview_hint" => {
-                if let Some(stmt) = payload
-                    .get("statement")
-                    .or_else(|| payload.get("summary"))
-                    .and_then(Value::as_str)
-                {
-                    profile.worldview.push(WorldviewItem {
-                        id: format!("wv_{}", Uuid::new_v4().simple()),
-                        statement: stmt.to_owned(),
-                        source_doc_ids: vec![target.source_ref.clone()],
-                    });
-                }
-            }
-            "style_update" => {
-                if let Some(tone) = payload.get("tone").and_then(Value::as_str) {
-                    profile.writing_style.tone = tone.to_owned();
-                }
-            }
-            _ => {}
-        }
+        apply_profile_suggestion_to_config(
+            &mut profile,
+            &target.kind,
+            &target.payload_json,
+            &target.source_ref,
+        );
         core_save_profile(&state.paths, &profile).map_err(|e| e.to_string())?;
 
         let updater = state.wiki_updater();
@@ -2823,8 +2890,13 @@ pub async fn resolve_profile_suggestion(
 // 29. get_interests
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_interests(state: State<'_, Arc<AppState>>) -> Result<InterestsConfigDto, String> {
-    let cfg = load_interests(&state.paths).map_err(|e| e.to_string())?;
-    Ok(core_to_dto_interests(&cfg, &state.db))
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let cfg = load_interests(&state.paths).map_err(|e| e.to_string())?;
+        Ok(core_to_dto_interests(&cfg, &state.db))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 30. save_interests
@@ -2862,18 +2934,8 @@ pub async fn accept_interest_candidate(
                 .or_else(|| (!cfg.directions.is_empty()).then_some(0));
             let new_node = InterestNode {
                 id: format!("node_{}", Uuid::new_v4().simple()),
-                name: cand.name.clone(),
+                name: cand.name,
                 description: cand.description,
-                keywords_zh: if cand.keywords_zh.is_empty() {
-                    vec![cand.name.clone()]
-                } else {
-                    cand.keywords_zh
-                },
-                keywords_en: if cand.keywords_en.is_empty() {
-                    vec![cand.name]
-                } else {
-                    cand.keywords_en
-                },
                 weight: 0.72,
                 source: "discovered".to_owned(),
             };
@@ -2898,16 +2960,21 @@ pub async fn accept_interest_candidate(
 // 32. get_methodology
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_methodology(state: State<'_, Arc<AppState>>) -> Result<MethodologyDoc, String> {
-    let content_md = load_methodology(&state.paths).map_err(|e| e.to_string())?;
-    let updated_at = fs::metadata(state.paths.methodology_path())
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
-    Ok(MethodologyDoc {
-        content_md,
-        updated_at,
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let content_md = load_methodology(&state.paths).map_err(|e| e.to_string())?;
+        let updated_at = fs::metadata(state.paths.methodology_path())
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        Ok(MethodologyDoc {
+            content_md,
+            updated_at,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 33. save_methodology
@@ -2926,7 +2993,10 @@ pub async fn save_methodology(
 // 34. get_settings
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsConfig, String> {
-    build_settings_dto(&state)
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || build_settings_dto(&state))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // 35. save_settings
@@ -2940,9 +3010,14 @@ pub async fn save_settings(
     if let Some(hhmm) = extract_hhmm(&settings.schedule_time_label) {
         core_settings.daily_time = hhmm;
     }
+    let prev_llm_base_url = core_settings.llm_base_url.clone();
+    let prev_llm_model = core_settings.llm_model.clone();
     core_settings.llm_base_url = settings.llm_base_url.clone();
     core_settings.llm_model = settings.llm_model.clone();
     core_settings.jev_mode = match settings.jev_mode {
+        JevProviderMode::LocalCpu => JevMode::LocalCpu {
+            model_name: BUNDLED_MODEL_NAME.to_owned(),
+        },
         JevProviderMode::OpenrouterDecisions => JevMode::OpenRouterDecisions {
             base_url: settings.jev_base_url.clone(),
             model: settings.jev_model.clone(),
@@ -2965,17 +3040,14 @@ pub async fn save_settings(
         .filter(|p| p.enabled)
         .map(|p| p.platform.clone())
         .collect();
-    core_settings.corpus_dirs = settings.corpus_dirs.iter().map(PathBuf::from).collect();
-    core_settings.extra_skill_dirs = settings
-        .skill_dirs
-        .iter()
-        .filter(|d| !d.contains("<data_dir>"))
-        .map(PathBuf::from)
-        .collect();
+    let prev_corpus_dirs = core_settings.corpus_dirs.clone();
+    core_settings.corpus_dirs = dedup_dir_paths(&settings.corpus_dirs);
+    core_settings.extra_skill_dirs =
+        normalize_extra_skill_dirs(&state.paths.skills_dir(), &settings.skill_dirs);
 
     core_save_settings(&state.paths, &core_settings).map_err(|e| e.to_string())?;
 
-    // Persist secrets strictly via OS keyring (never in settings.toml or models.json).
+    // Persist secrets in local AES-256-GCM encrypted file (never in settings.toml or models.json).
     if let Some(token) = settings
         .llm_api_key_input
         .as_deref()
@@ -2994,13 +3066,14 @@ pub async fn save_settings(
         .filter(|s| !s.is_empty())
     {
         match settings.jev_mode {
+            JevProviderMode::LocalCpu => {}
             JevProviderMode::TypesafeDirect => state
                 .secrets
                 .set_typesafe_api_key(jev_key)
                 .map_err(|e| e.to_string())?,
             JevProviderMode::OpenrouterDecisions => state
                 .secrets
-                .set_openrouter_token(jev_key)
+                .set_jev_api_key(jev_key)
                 .map_err(|e| e.to_string())?,
         }
     }
@@ -3044,9 +3117,40 @@ pub async fn save_settings(
         schedule_time_label: settings.schedule_time_label.clone(),
     };
     state.save_ui_prefs(&prefs).map_err(|e| e.to_string())?;
+    if prev_llm_base_url.trim() != core_settings.llm_base_url.trim()
+        || prev_llm_model.trim() != core_settings.llm_model.trim()
+    {
+        LlmConcurrencyLimiter::global().reset(DEFAULT_LLM_INITIAL_CONCURRENCY);
+    }
     state.refresh_clients().await.map_err(|e| e.to_string())?;
-    state.restart_watcher(core_settings.corpus_dirs.clone());
+    state
+        .inner()
+        .restart_watcher(core_settings.corpus_dirs.clone());
     state.inner().restart_scheduler();
+
+    let added_corpus_dirs: Vec<PathBuf> = core_settings
+        .corpus_dirs
+        .iter()
+        .filter(|dir| {
+            dir.is_dir()
+                && !prev_corpus_dirs
+                    .iter()
+                    .any(|old| same_dir_path(old, dir))
+        })
+        .cloned()
+        .collect();
+    if !added_corpus_dirs.is_empty() {
+        state
+            .inner()
+            .enqueue_interest_generation_background(InterestGenTrigger {
+                reason: format!("新增 {} 个本地个人文档目录", added_corpus_dirs.len()),
+                corpus_dirs: core_settings.corpus_dirs.clone(),
+                include_bookmarks: false,
+                bookmark_platforms: Vec::new(),
+                max_bookmarks_per_platform: core_settings.max_bookmarks_per_platform,
+                resume_incomplete: false,
+            });
+    }
 
     build_settings_dto(&state)
 }
@@ -3120,13 +3224,19 @@ pub async fn import_opml(
     })
 }
 
-// 37. test_api_connectivity
-#[tauri::command(rename_all = "snake_case")]
-pub async fn test_api_connectivity(
-    state: State<'_, Arc<AppState>>,
+/// Runs LLM and JEV connectivity probes using optional unsaved draft overrides
+/// (falling back to persisted settings and secrets when a field or API key is omitted).
+pub async fn run_api_connectivity_test(
+    state: &AppState,
+    req: Option<TestApiConnectivityRequest>,
 ) -> Result<ApiConnectivityResult, String> {
+    let req_ref = req.as_ref();
     let llm = state
-        .build_current_llm_client()
+        .build_llm_client_with_overrides(
+            req_ref.and_then(|r| r.llm_base_url.as_deref()),
+            req_ref.and_then(|r| r.llm_model.as_deref()),
+            req_ref.and_then(|r| r.llm_api_key_input.as_deref()),
+        )
         .map_err(|e| e.to_string())?;
     let llm_start = Instant::now();
     let (llm_ok, llm_latency_ms, llm_message) = match llm
@@ -3141,36 +3251,77 @@ pub async fn test_api_connectivity(
         Err(err) => (false, None, format!("LLM 连接失败：{err}")),
     };
 
-    let jev = state
-        .build_current_jev_client()
-        .map_err(|e| e.to_string())?;
-    let jev_start = Instant::now();
-    let probe = JevInput {
-        item_id: "probe_1".to_owned(),
-        platform: "rss".to_owned(),
-        author: Some("probe".to_owned()),
-        title: "Local-first AI knowledge management systems".to_owned(),
-        content: "A concise technical note on local-first SQLite and Markdown knowledge bases."
-            .to_owned(),
-        user_criteria: vec!["Prefer concise engineering notes".to_owned()],
-        nodes: vec![JevNodeSpec {
-            id: "node_probe".to_owned(),
-            name: "AI Tools".to_owned(),
-            description: "Local AI tools".to_owned(),
-        }],
-    };
-    let (jev_ok, jev_latency_ms, jev_message, jev_degraded) = match jev.evaluate(&probe, None).await
-    {
-        Ok(eval) => (
-            true,
-            Some(jev_start.elapsed().as_millis() as u32),
-            format!(
-                "JEV 响应正常 (rel={:.2}, gain={:.2})",
-                eval.is_relevant, eval.info_gain
+    let saved_settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let effective_jev_mode = req_ref.and_then(|r| r.jev_mode).unwrap_or(match saved_settings.jev_mode {
+        JevMode::LocalCpu { .. } => JevProviderMode::LocalCpu,
+        JevMode::OpenRouterDecisions { .. } => JevProviderMode::OpenrouterDecisions,
+        JevMode::TypeSafeDirect { .. } => JevProviderMode::TypesafeDirect,
+    });
+
+    let (jev_ok, jev_latency_ms, jev_message, jev_degraded) = if matches!(
+        effective_jev_mode,
+        JevProviderMode::LocalCpu
+    ) {
+        let res_dir = state.resource_dir.clone();
+        let data_dir = state.paths.root.clone();
+        let start = Instant::now();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            let embedder = LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
+            let (dim, sim) = embedder.probe();
+            Ok::<(String, usize, f64), ideadig_core::CoreError>((
+                embedder.model_id().to_owned(),
+                dim,
+                sim,
+            ))
+        })
+        .await;
+        match probe_res {
+            Ok(Ok((model_id, dim, sim))) => (
+                true,
+                Some(start.elapsed().as_millis() as u32),
+                format!("本地 CPU 排序引擎就绪：{model_id}（{dim}维，跨语言语义校验 {sim:.2}）"),
+                false,
             ),
-            eval.degraded,
-        ),
-        Err(err) => (false, None, format!("JEV 不可用（将自动降级 LLM）：{err}"), true),
+            Ok(Err(err)) => (false, None, format!("本地 CPU 模型加载失败：{err}"), true),
+            Err(err) => (false, None, format!("本地 CPU 模型检测异常：{err}"), true),
+        }
+    } else {
+        let jev = state
+            .build_jev_client_with_overrides(
+                Some(matches!(effective_jev_mode, JevProviderMode::TypesafeDirect)),
+                req_ref.and_then(|r| r.jev_base_url.as_deref()),
+                req_ref.and_then(|r| r.jev_model.as_deref()),
+                req_ref.and_then(|r| r.jev_api_key_input.as_deref()),
+            )
+            .map_err(|e| e.to_string())?;
+        let jev_start = Instant::now();
+        let probe = JevInput {
+            item_id: "probe_1".to_owned(),
+            platform: "rss".to_owned(),
+            author: Some("probe".to_owned()),
+            title: "Local-first AI knowledge management systems".to_owned(),
+            content:
+                "A concise technical note on local-first SQLite and Markdown knowledge bases."
+                    .to_owned(),
+            user_criteria: vec!["Prefer concise engineering notes".to_owned()],
+            nodes: vec![JevNodeSpec {
+                id: "node_probe".to_owned(),
+                name: "AI Tools".to_owned(),
+                description: "Local AI tools".to_owned(),
+            }],
+        };
+        match jev.evaluate(&probe, None).await {
+            Ok(eval) => (
+                true,
+                Some(jev_start.elapsed().as_millis() as u32),
+                format!(
+                    "JEV 响应正常 (rel={:.2}, gain={:.2})",
+                    eval.is_relevant, eval.info_gain
+                ),
+                eval.degraded,
+            ),
+            Err(err) => (false, None, format!("JEV 不可用（将自动降级 LLM）：{err}"), true),
+        }
     };
 
     Ok(ApiConnectivityResult {
@@ -3184,6 +3335,15 @@ pub async fn test_api_connectivity(
     })
 }
 
+// 37. test_api_connectivity
+#[tauri::command(rename_all = "snake_case")]
+pub async fn test_api_connectivity(
+    req: Option<TestApiConnectivityRequest>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ApiConnectivityResult, String> {
+    run_api_connectivity_test(state.inner(), req).await
+}
+
 // 38. check_chrome_bridge
 #[tauri::command(rename_all = "snake_case")]
 pub async fn check_chrome_bridge(
@@ -3193,25 +3353,39 @@ pub async fn check_chrome_bridge(
     let endpoint = format!("http://127.0.0.1:{}", bridge.port);
     let targets = ["twitter", "zhihu", "weibo", "reddit"];
 
-    let platforms = match state.social.auth_status(&targets).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|r| PlatformAuthStatus {
-                platform: r.site,
-                logged_in: r.logged_in.unwrap_or(false),
-                account_hint: (!r.identity.trim().is_empty()).then_some(r.identity),
-                message: r.error.unwrap_or(r.status),
-            })
-            .collect(),
-        Err(err) => targets
+    // Fast-fail when the Chrome Extension is not connected instead of blocking on auth_status().
+    let platforms = if !bridge.connected {
+        targets
             .iter()
             .map(|p| PlatformAuthStatus {
                 platform: (*p).to_owned(),
                 logged_in: false,
                 account_hint: None,
-                message: err.to_string(),
+                message: "Chrome 扩展未连接，请在 Chrome 中启用 OpenCLI Browser Bridge 扩展"
+                    .to_owned(),
             })
-            .collect(),
+            .collect()
+    } else {
+        match state.social.auth_status(&targets).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| PlatformAuthStatus {
+                    platform: r.site,
+                    logged_in: r.logged_in.unwrap_or(false),
+                    account_hint: (!r.identity.trim().is_empty()).then_some(r.identity),
+                    message: r.error.unwrap_or(r.status),
+                })
+                .collect(),
+            Err(err) => targets
+                .iter()
+                .map(|p| PlatformAuthStatus {
+                    platform: (*p).to_owned(),
+                    logged_in: false,
+                    account_hint: None,
+                    message: err.to_string(),
+                })
+                .collect(),
+        }
     };
 
     Ok(ChromeBridgeDiagnostics {
@@ -3255,24 +3429,29 @@ pub async fn list_job_runs(
     limit: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<JobRunRecord>, String> {
-    let lim = limit.unwrap_or(20).clamp(1, 200) as usize;
-    let rows = state
-        .db
-        .list_job_runs(None, lim)
-        .map_err(|e| e.to_string())?;
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let lim = limit.unwrap_or(20).clamp(1, 200) as usize;
+        let rows = state
+            .db
+            .list_job_runs(None, lim)
+            .map_err(|e| e.to_string())?;
 
-    Ok(rows
-        .into_iter()
-        .map(|r| JobRunRecord {
-            id: r.id,
-            job_kind: parse_job_kind(&r.job_kind),
-            started_at: r.started_at,
-            finished_at: r.finished_at,
-            status: parse_job_status(&r.status),
-            stats_summary: r.stats_json.unwrap_or_default(),
-            error_summary: r.error_summary,
-        })
-        .collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| JobRunRecord {
+                id: r.id,
+                job_kind: parse_job_kind(&r.job_kind),
+                started_at: r.started_at,
+                finished_at: r.finished_at,
+                status: parse_job_status(&r.status),
+                stats_summary: r.stats_json.unwrap_or_default(),
+                error_summary: r.error_summary,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 41. open_external_path
@@ -3394,11 +3573,169 @@ pub async fn open_external_path(
     Ok(())
 }
 
+// 42. pick_directory
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pick_directory(
+    req: Option<PickDirectoryRequest>,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let mut builder = app.dialog().file();
+    if let Some(title) = req
+        .as_ref()
+        .and_then(|r| r.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder.set_title(title);
+    }
+    if let Some(default_path) = req
+        .as_ref()
+        .and_then(|r| r.default_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = PathBuf::from(default_path);
+        if candidate.is_dir() {
+            builder = builder.set_directory(candidate);
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        builder = builder.set_parent(&window);
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.pick_folder(move |folder| {
+        let selected = folder
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        let _ = tx.send(selected);
+    });
+
+    rx.await
+        .map_err(|_| "folder picker dialog closed unexpectedly".to_owned())
+}
+
+// 43. sync_social_bookmarks
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_social_bookmarks(
+    state: State<'_, Arc<AppState>>,
+) -> Result<SyncBookmarksResult, String> {
+    let settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let platforms = settings.enabled_bookmark_platforms.clone();
+    if platforms.is_empty() {
+        return Err("未启用任何社媒收藏平台，请先在「4 平台外部收藏同步」勾选平台".to_owned());
+    }
+    let cap = settings
+        .max_bookmarks_per_platform
+        .clamp(1, MAX_BOOKMARKS_HARD_CAP);
+
+    let svc = state.cold_start_service();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ideadig_core::SyncProgress>(64);
+    let state_fwd = Arc::clone(state.inner());
+    let forwarder = tokio::spawn(async move {
+        while let Some(prog) = rx.recv().await {
+            let rt = state_fwd.interest_gen_runtime();
+            state_fwd.emit_interest_event(InterestGenerationEvent {
+                kind: InterestGenerationEventKind::Progress,
+                stage: prog.stage,
+                detail: prog.message,
+                completed: prog.current as u32,
+                total: prog.total as u32,
+                queued_count: rt.queued_count,
+                directions_count: 0,
+                nodes_count: 0,
+                interests_ready: state_fwd.has_interests_ready(),
+                error: None,
+            });
+        }
+    });
+
+    let summary_res = svc
+        .sync_bookmarks_for_interests_with_progress(&platforms, cap, Some(tx))
+        .await;
+    let _ = forwarder.await;
+    let summary = summary_res.map_err(|e| e.to_string())?;
+
+    if !summary.bridge_connected {
+        let err = summary
+            .errors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Chrome OpenCLI 扩展桥未连接，无法抓取社媒收藏".to_owned());
+        return Err(err);
+    }
+
+    let should_enqueue =
+        summary.fetched_count > 0 || (summary.total_bookmarks > 0 && !state.has_interests_ready());
+    let (interest_gen_enqueued, queued_behind_active) = if should_enqueue {
+        let reason = if summary.fetched_count > 0 {
+            format!("抓取 {} 条社媒收藏", summary.fetched_count)
+        } else {
+            format!("使用已同步的 {} 条社媒收藏生成关注点", summary.total_bookmarks)
+        };
+        let queued = state
+            .inner()
+            .enqueue_interest_generation_background(InterestGenTrigger {
+                reason,
+                corpus_dirs: settings.corpus_dirs,
+                include_bookmarks: false,
+                bookmark_platforms: Vec::new(),
+                max_bookmarks_per_platform: cap,
+                resume_incomplete: false,
+            });
+        (true, queued)
+    } else {
+        (false, false)
+    };
+
+    let platform_breakdown = platforms
+        .iter()
+        .map(|p| {
+            let key = if p.eq_ignore_ascii_case("x") {
+                "twitter"
+            } else {
+                p.as_str()
+            };
+            let count = summary.per_platform_totals.get(key).copied().unwrap_or(0);
+            format!("{key} {count}")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+
+    let message = if interest_gen_enqueued {
+        if queued_behind_active {
+            format!(
+                "已抓取 {} 条新收藏（累计 {} 条：{}），已加入关注点更新队列",
+                summary.fetched_count, summary.total_bookmarks, platform_breakdown
+            )
+        } else {
+            format!(
+                "已抓取 {} 条新收藏（累计 {} 条：{}），已自动启动关注点生成",
+                summary.fetched_count, summary.total_bookmarks, platform_breakdown
+            )
+        }
+    } else {
+        format!(
+            "社媒收藏无新增（累计 {} 条：{}），关注点已就绪",
+            summary.total_bookmarks, platform_breakdown
+        )
+    };
+
+    Ok(SyncBookmarksResult {
+        fetched_count: summary.fetched_count as u32,
+        total_bookmarks: summary.total_bookmarks as u32,
+        bridge_connected: summary.bridge_connected,
+        interest_gen_enqueued,
+        interest_gen_queued_behind_active: queued_behind_active,
+        message,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // tauri-specta Builder & TypeScript export
 // ---------------------------------------------------------------------------
 
-/// Builds the `tauri-specta` builder with all 41 IdeaDig IPC commands registered.
+/// Builds the `tauri-specta` builder with all IdeaDig IPC commands registered.
 pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
     SpectaBuilder::<tauri::Wry>::new().commands(collect_commands![
         get_app_status,
@@ -3442,6 +3779,8 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         trigger_platform_login,
         list_job_runs,
         open_external_path,
+        pick_directory,
+        sync_social_bookmarks,
     ])
 }
 
@@ -3583,7 +3922,7 @@ fn emit_pi_chat_event(
                     session_id: session_id.to_owned(),
                     turn_id: turn_id.to_owned(),
                     kind: PiChatEventKind::Done,
-                    text: None,
+                    text: Some(full_text),
                     tool_name: None,
                     tool_args: None,
                     tool_output: None,
@@ -3658,9 +3997,7 @@ fn build_profile_dto(state: &AppState) -> Result<ProfileConfigDto, String> {
             .into_iter()
             .map(|s| ProfileStance {
                 id: s.id,
-                topic: s.topic,
                 position: s.position,
-                confidence: s.confidence,
                 evidence_refs: s.source_doc_ids,
             })
             .collect(),
@@ -3689,21 +4026,13 @@ fn build_profile_dto(state: &AppState) -> Result<ProfileConfigDto, String> {
         pending_suggestions: suggestions
             .into_iter()
             .map(|s| {
-                let summary = serde_json::from_str::<Value>(&s.payload_json)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("summary")
-                            .or_else(|| v.get("proposed_position"))
-                            .or_else(|| v.get("position"))
-                            .or_else(|| v.get("statement"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| s.payload_json.clone());
+                let kind = parse_suggestion_kind(&s.kind);
+                let (summary, reason) = format_profile_suggestion_display(kind, &s.payload_json);
                 ProfileSuggestionDto {
                     id: s.id,
-                    kind: parse_suggestion_kind(&s.kind),
+                    kind,
                     summary,
+                    reason,
                     detail_json: s.payload_json,
                     source_ref: s.source_ref,
                     status: parse_suggestion_status(&s.status),
@@ -3809,6 +4138,12 @@ fn dto_to_core_profile(dto: &ProfileConfigDto, existing: &ProfileConfig) -> Prof
         })
         .collect();
 
+    let stance_confidences: HashMap<&str, f64> = existing
+        .stances
+        .iter()
+        .map(|s| (s.id.as_str(), s.confidence))
+        .collect();
+
     ProfileConfig {
         worldview,
         stances: dto
@@ -3816,9 +4151,12 @@ fn dto_to_core_profile(dto: &ProfileConfigDto, existing: &ProfileConfig) -> Prof
             .iter()
             .map(|s| StanceItem {
                 id: s.id.clone(),
-                topic: s.topic.clone(),
                 position: s.position.clone(),
-                confidence: s.confidence.clamp(0.0, 1.0),
+                confidence: stance_confidences
+                    .get(s.id.as_str())
+                    .copied()
+                    .unwrap_or(0.80)
+                    .clamp(0.0, 1.0),
                 source_doc_ids: s.evidence_refs.clone(),
             })
             .collect(),
@@ -3861,9 +4199,6 @@ fn core_to_dto_interests(cfg: &InterestsConfig, db: &ideadig_core::Database) -> 
                     .map(|n| InterestNodeDto {
                         id: n.id.clone(),
                         name: n.name.clone(),
-                        weight: n.weight,
-                        queries_zh: n.keywords_zh.clone(),
-                        queries_en: n.keywords_en.clone(),
                         origin: match n.source.as_str() {
                             "user" => InterestNodeOrigin::User,
                             "discovered" => InterestNodeOrigin::Discovered,
@@ -3919,6 +4254,12 @@ fn dto_to_core_interests(
         .flat_map(|d| d.nodes.iter())
         .map(|n| (n.id.as_str(), n.description.as_str()))
         .collect();
+    let node_weights: HashMap<&str, f64> = existing
+        .directions
+        .iter()
+        .flat_map(|d| d.nodes.iter())
+        .map(|n| (n.id.as_str(), n.weight))
+        .collect();
 
     InterestsConfig {
         directions: dto
@@ -3940,9 +4281,11 @@ fn dto_to_core_interests(
                             .copied()
                             .unwrap_or_default()
                             .to_owned(),
-                        keywords_zh: n.queries_zh.clone(),
-                        keywords_en: n.queries_en.clone(),
-                        weight: n.weight.clamp(0.05, 1.0),
+                        weight: node_weights
+                            .get(n.id.as_str())
+                            .copied()
+                            .unwrap_or(0.75)
+                            .clamp(0.05, 1.0),
                         source: match n.origin {
                             InterestNodeOrigin::Seed => "seed".to_owned(),
                             InterestNodeOrigin::User => "user".to_owned(),
@@ -4018,12 +4361,19 @@ fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         })
         .collect();
 
+    let llm_api_key_configured = state.secrets.get_openrouter_token().is_some();
     let (jev_mode, jev_base_url, jev_model, jev_api_key_configured) = match &settings.jev_mode {
+        JevMode::LocalCpu { model_name } => (
+            JevProviderMode::LocalCpu,
+            default_openrouter_base_url(),
+            model_name.clone(),
+            state.secrets.get_jev_api_key().is_some(),
+        ),
         JevMode::OpenRouterDecisions { base_url, model } => (
             JevProviderMode::OpenrouterDecisions,
             base_url.clone(),
             model.clone(),
-            state.secrets.get_openrouter_token().is_some(),
+            state.secrets.get_jev_api_key().is_some(),
         ),
         JevMode::TypeSafeDirect { base_url } => (
             JevProviderMode::TypesafeDirect,
@@ -4033,10 +4383,7 @@ fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         ),
     };
 
-    let mut skill_dirs = vec![state.paths.skills_dir().display().to_string()];
-    for extra in &settings.extra_skill_dirs {
-        skill_dirs.push(extra.display().to_string());
-    }
+    let skill_dirs = collect_skill_dirs(&state.paths.skills_dir(), &settings.extra_skill_dirs);
 
     Ok(SettingsConfig {
         rss_feeds,
@@ -4051,7 +4398,7 @@ fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         skill_dirs,
         llm_base_url: settings.llm_base_url,
         llm_model: settings.llm_model,
-        llm_api_key_configured: state.secrets.get_openrouter_token().is_some(),
+        llm_api_key_configured,
         llm_api_key_input: None,
         jev_mode,
         jev_base_url,
@@ -4282,12 +4629,357 @@ fn parse_wiki_edge_relation(raw: &str) -> WikiEdgeRelation {
     }
 }
 
-fn parse_suggestion_kind(raw: &str) -> ProfileSuggestionKind {
-    match raw {
+pub fn parse_suggestion_kind(raw: &str) -> ProfileSuggestionKind {
+    match raw.trim() {
         "stance_add" => ProfileSuggestionKind::StanceAdd,
-        "worldview_hint" => ProfileSuggestionKind::WorldviewHint,
+        "stance_update" => ProfileSuggestionKind::StanceUpdate,
+        "criterion_add" | "criteria_add" => ProfileSuggestionKind::CriterionAdd,
+        "criterion_update" | "criteria_update" => ProfileSuggestionKind::CriterionUpdate,
+        "worldview_hint" | "worldview_add" | "worldview_update" => {
+            ProfileSuggestionKind::WorldviewHint
+        }
         "style_update" => ProfileSuggestionKind::StyleUpdate,
         _ => ProfileSuggestionKind::StanceUpdate,
+    }
+}
+
+fn clean_suggestion_text(raw: &str) -> String {
+    strip_think_tags(raw).trim().to_owned()
+}
+
+fn extract_suggestion_str(payload: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(clean_suggestion_text)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn extract_suggestion_str_list(payload: &Value, keys: &[&str]) -> Vec<String> {
+    for key in keys {
+        if let Some(arr) = payload.get(*key).and_then(Value::as_array) {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(clean_suggestion_text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn format_name_description(payload: &Value) -> Option<String> {
+    let name = extract_suggestion_str(payload, &["name", "title", "proposed_name"]);
+    let desc = extract_suggestion_str(
+        payload,
+        &["description", "proposed_description", "rule", "summary", "content"],
+    );
+    match (name, desc) {
+        (Some(n), Some(d)) if n == d => Some(n),
+        (Some(n), Some(d)) => Some(format!("{n}：{d}")),
+        (Some(n), None) => Some(n),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
+fn fallback_object_summary(payload: &Value) -> String {
+    if let Some(pair) = format_name_description(payload) {
+        return pair;
+    }
+    if let Some(text) = extract_suggestion_str(
+        payload,
+        &[
+            "summary",
+            "proposed_position",
+            "position",
+            "statement",
+            "proposed_statement",
+            "description",
+            "tone",
+            "name",
+            "title",
+            "content",
+            "reason",
+        ],
+    ) {
+        return text;
+    }
+    if let Some(map) = payload.as_object() {
+        let mut entries: Vec<(&String, String)> = map
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "id" | "stance_id"
+                        | "criterion_id"
+                        | "worldview_id"
+                        | "kind"
+                        | "status"
+                        | "source_ref"
+                        | "confidence"
+                        | "reason"
+                        | "rationale"
+                )
+            })
+            .filter_map(|(k, v)| {
+                let s = clean_suggestion_text(v.as_str()?);
+                (!s.is_empty()).then_some((k, s))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        if !entries.is_empty() {
+            return entries
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+    }
+    "画像更新建议".to_owned()
+}
+
+/// Formats a `profile_suggestions` row into clean human-readable `(summary, reason)` text,
+/// ensuring raw JSON or `<think>` reasoning markup never leaks to the UI.
+pub fn format_profile_suggestion_display(
+    kind: ProfileSuggestionKind,
+    payload_json: &str,
+) -> (String, Option<String>) {
+    let Ok(payload) = serde_json::from_str::<Value>(payload_json) else {
+        let cleaned = clean_suggestion_text(payload_json);
+        let summary = if cleaned.is_empty() {
+            "画像更新建议".to_owned()
+        } else {
+            cleaned
+        };
+        return (summary, None);
+    };
+
+    if let Some(s) = payload.as_str() {
+        let cleaned = clean_suggestion_text(s);
+        let summary = if cleaned.is_empty() {
+            "画像更新建议".to_owned()
+        } else {
+            cleaned
+        };
+        return (summary, None);
+    }
+
+    let reason = extract_suggestion_str(&payload, &["reason", "rationale"]);
+    let summary = match kind {
+        ProfileSuggestionKind::CriterionAdd | ProfileSuggestionKind::CriterionUpdate => {
+            format_name_description(&payload).unwrap_or_else(|| fallback_object_summary(&payload))
+        }
+        ProfileSuggestionKind::StanceAdd | ProfileSuggestionKind::StanceUpdate => {
+            extract_suggestion_str(
+                &payload,
+                &[
+                    "proposed_position",
+                    "position",
+                    "summary",
+                    "statement",
+                    "claim",
+                    "description",
+                    "content",
+                ],
+            )
+            .unwrap_or_else(|| fallback_object_summary(&payload))
+        }
+        ProfileSuggestionKind::WorldviewHint => extract_suggestion_str(
+            &payload,
+            &[
+                "statement",
+                "proposed_statement",
+                "summary",
+                "description",
+                "content",
+            ],
+        )
+        .unwrap_or_else(|| fallback_object_summary(&payload)),
+        ProfileSuggestionKind::StyleUpdate => {
+            let mut parts = Vec::new();
+            if let Some(tone) = extract_suggestion_str(&payload, &["tone"]) {
+                parts.push(format!("语气：{tone}"));
+            }
+            let rules =
+                extract_suggestion_str_list(&payload, &["structure_rules", "structure_preferences"]);
+            if !rules.is_empty() {
+                parts.push(format!("结构偏好：{}", rules.join("；")));
+            }
+            let ppt = extract_suggestion_str_list(&payload, &["ppt_rules", "ppt_guidelines"]);
+            if !ppt.is_empty() {
+                parts.push(format!("PPT 规范：{}", ppt.join("；")));
+            }
+            if parts.is_empty() {
+                fallback_object_summary(&payload)
+            } else {
+                parts.join("；")
+            }
+        }
+    };
+
+    let reason = reason.filter(|r| r != &summary);
+    (summary, reason)
+}
+
+/// Applies an accepted `profile_suggestions` item to `ProfileConfig` without ever
+/// persisting raw JSON strings into user-facing profile fields.
+pub fn apply_profile_suggestion_to_config(
+    profile: &mut ProfileConfig,
+    kind_raw: &str,
+    payload_json: &str,
+    source_ref: &str,
+) {
+    let kind = parse_suggestion_kind(kind_raw);
+    let payload: Value = serde_json::from_str(payload_json).unwrap_or(Value::Null);
+    let source_doc_ids = if source_ref.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![source_ref.to_owned()]
+    };
+
+    match kind {
+        ProfileSuggestionKind::StanceAdd => {
+            let Some(position) = extract_suggestion_str(
+                &payload,
+                &[
+                    "proposed_position",
+                    "position",
+                    "summary",
+                    "statement",
+                    "claim",
+                    "description",
+                    "content",
+                ],
+            ) else {
+                return;
+            };
+            let confidence = payload
+                .get("confidence")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.75)
+                .clamp(0.0, 1.0);
+            profile.stances.push(StanceItem {
+                id: format!("st_{}", Uuid::new_v4().simple()),
+                position,
+                confidence,
+                source_doc_ids,
+            });
+        }
+        ProfileSuggestionKind::StanceUpdate => {
+            let stance_id = payload.get("stance_id").and_then(Value::as_str);
+            let new_pos = extract_suggestion_str(
+                &payload,
+                &[
+                    "proposed_position",
+                    "position",
+                    "summary",
+                    "statement",
+                    "claim",
+                    "description",
+                    "content",
+                ],
+            );
+            let new_conf = payload.get("confidence").and_then(Value::as_f64);
+            if let Some(st) = profile
+                .stances
+                .iter_mut()
+                .find(|s| stance_id.is_some_and(|id| s.id == id))
+            {
+                if let Some(pos) = new_pos {
+                    st.position = pos;
+                }
+                if let Some(conf) = new_conf {
+                    st.confidence = conf.clamp(0.0, 1.0);
+                }
+                if !source_ref.is_empty() && !st.source_doc_ids.iter().any(|r| r == source_ref) {
+                    st.source_doc_ids.push(source_ref.to_owned());
+                }
+            } else if let Some(pos) = new_pos {
+                profile.stances.push(StanceItem {
+                    id: format!("st_{}", Uuid::new_v4().simple()),
+                    position: pos,
+                    confidence: new_conf.unwrap_or(0.75).clamp(0.0, 1.0),
+                    source_doc_ids,
+                });
+            }
+        }
+        ProfileSuggestionKind::CriterionAdd | ProfileSuggestionKind::CriterionUpdate => {
+            let criterion_id = payload.get("criterion_id").and_then(Value::as_str);
+            let name = extract_suggestion_str(&payload, &["name", "title", "proposed_name"]);
+            let desc = extract_suggestion_str(
+                &payload,
+                &["description", "proposed_description", "rule", "summary", "content"],
+            );
+            if name.is_none() && desc.is_none() {
+                return;
+            }
+            if let Some(existing) = profile.criteria.iter_mut().find(|c| {
+                criterion_id.is_some_and(|id| c.id == id)
+                    || name.as_deref().is_some_and(|n| !n.is_empty() && c.name == n)
+            }) {
+                if let Some(n) = name {
+                    existing.name = n;
+                }
+                if let Some(d) = desc {
+                    existing.description = d;
+                }
+                if !source_ref.is_empty()
+                    && !existing.source_doc_ids.iter().any(|r| r == source_ref)
+                {
+                    existing.source_doc_ids.push(source_ref.to_owned());
+                }
+            } else {
+                profile.criteria.push(CriterionItem {
+                    id: format!("cr_{}", Uuid::new_v4().simple()),
+                    name: name.unwrap_or_default(),
+                    description: desc.unwrap_or_default(),
+                    source_doc_ids,
+                });
+            }
+        }
+        ProfileSuggestionKind::WorldviewHint => {
+            if let Some(stmt) = extract_suggestion_str(
+                &payload,
+                &[
+                    "statement",
+                    "proposed_statement",
+                    "summary",
+                    "description",
+                    "content",
+                ],
+            ) {
+                profile.worldview.push(WorldviewItem {
+                    id: format!("wv_{}", Uuid::new_v4().simple()),
+                    statement: stmt,
+                    source_doc_ids,
+                });
+            }
+        }
+        ProfileSuggestionKind::StyleUpdate => {
+            if let Some(tone) = extract_suggestion_str(&payload, &["tone"]) {
+                profile.writing_style.tone = tone;
+            }
+            for rule in extract_suggestion_str_list(
+                &payload,
+                &["structure_rules", "structure_preferences"],
+            ) {
+                if !profile.writing_style.structure_rules.contains(&rule) {
+                    profile.writing_style.structure_rules.push(rule);
+                }
+            }
+            for rule in extract_suggestion_str_list(&payload, &["ppt_rules", "ppt_guidelines"]) {
+                if !profile.writing_style.ppt_rules.contains(&rule) {
+                    profile.writing_style.ppt_rules.push(rule);
+                }
+            }
+        }
     }
 }
 
@@ -4433,7 +5125,7 @@ fn format_profile_summary(profile: &ProfileConfig) -> String {
             .stances
             .iter()
             .take(4)
-            .map(|s| format!("{}（{:.2}）：{}", s.topic, s.confidence, s.position))
+            .map(|s| format!("{}（置信度 {:.2}）", s.position, s.confidence))
             .collect();
         parts.push(format!("核心立场：{}", st.join("；")));
     }
@@ -4603,4 +5295,98 @@ fn extract_hhmm(label: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn dedup_dir_paths(raw_dirs: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in raw_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !out.iter().any(|existing| same_dir_path(existing, &path)) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn normalize_extra_skill_dirs(builtin_skills_dir: &Path, raw_dirs: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in raw_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains("<data_dir>") {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if same_dir_path(&path, builtin_skills_dir)
+            || out.iter().any(|existing| same_dir_path(existing, &path))
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
+}
+
+fn collect_skill_dirs(builtin_skills_dir: &Path, extra_skill_dirs: &[PathBuf]) -> Vec<String> {
+    let mut paths = vec![builtin_skills_dir.to_path_buf()];
+    for extra in extra_skill_dirs {
+        if !paths.iter().any(|existing| same_dir_path(existing, extra)) {
+            paths.push(extra.clone());
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_dirs_roundtrip_excludes_builtin_and_deduplicates() {
+        let builtin = PathBuf::from("/tmp/ideadig-test/skills");
+        let custom = PathBuf::from("/tmp/ideadig-test/custom-skills");
+
+        // Polluted extra_skill_dirs with duplicate built-in entries is deduplicated on read.
+        let dto_dirs = collect_skill_dirs(
+            &builtin,
+            &[
+                builtin.clone(),
+                PathBuf::from("/tmp/ideadig-test/skills/"),
+                custom.clone(),
+                custom.clone(),
+            ],
+        );
+        assert_eq!(
+            dto_dirs,
+            vec![
+                "/tmp/ideadig-test/skills".to_owned(),
+                "/tmp/ideadig-test/custom-skills".to_owned(),
+            ]
+        );
+
+        // Saving the DTO list back never persists the built-in skills_dir into extra_skill_dirs.
+        let saved_extra = normalize_extra_skill_dirs(&builtin, &dto_dirs);
+        assert_eq!(saved_extra, vec![custom.clone()]);
+
+        // Repeated save -> read cycles remain idempotent.
+        let round2 = collect_skill_dirs(&builtin, &saved_extra);
+        assert_eq!(round2, dto_dirs);
+        assert_eq!(normalize_extra_skill_dirs(&builtin, &round2), vec![custom]);
+    }
 }

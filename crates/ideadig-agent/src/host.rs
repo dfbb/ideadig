@@ -645,13 +645,27 @@ async fn handle_send_turn(
     }
 
     let prompt_text = format_user_turn(ctx, &req);
+    let debug_turn_id = next_debug_pi_turn_id();
+    let debug_turn_started = std::time::Instant::now();
+    append_debug_pi_request(
+        debug_turn_id,
+        session_key,
+        &req.mode,
+        &req.provider.base_url,
+        &req.provider.model_id,
+        &prompt_text,
+    );
 
     let stream_session_id = session_key.to_string();
     let stream_tx = event_tx.clone();
+    let think_filter = std::sync::Mutex::new(ThinkTagStreamFilter::default());
     let turn_result = stored
         .handle
         .prompt_with_abort(prompt_text, abort_signal, move |event| {
-            forward_agent_event(&stream_session_id, &stream_tx, event);
+            let mut filter = think_filter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            forward_agent_event(&stream_session_id, &stream_tx, event, &mut filter);
         })
         .await;
 
@@ -666,19 +680,34 @@ async fn handle_send_turn(
     match turn_result {
         Ok(assistant) => {
             let full_text = extract_assistant_text(&assistant.content);
+            let stop_reason = format!("{:?}", assistant.stop_reason);
+            append_debug_pi_response(
+                debug_turn_id,
+                session_key,
+                &stop_reason,
+                debug_turn_started.elapsed().as_millis(),
+                &full_text,
+            );
             let _ = event_tx
                 .send(PiStreamEvent::TurnComplete {
                     session_id: session_key.to_string(),
                     full_text,
-                    stop_reason: format!("{:?}", assistant.stop_reason),
+                    stop_reason,
                 })
                 .await;
         }
         Err(err) => {
+            let err_text = err.to_string();
+            append_debug_pi_error(
+                debug_turn_id,
+                session_key,
+                debug_turn_started.elapsed().as_millis(),
+                &err_text,
+            );
             let _ = event_tx
                 .send(PiStreamEvent::Error {
                     session_id: Some(session_key.to_string()),
-                    message: err.to_string(),
+                    message: err_text,
                 })
                 .await;
         }
@@ -967,55 +996,221 @@ fn build_tool_approval_handler(
     })
 }
 
+#[derive(Default)]
+struct ThinkTagStreamFilter {
+    in_think: bool,
+    pending: String,
+    trim_leading_after_close: bool,
+}
+
+impl ThinkTagStreamFilter {
+    fn push(&mut self, delta: &str) -> Vec<(bool, String)> {
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+
+        self.pending.push_str(delta);
+        let mut out: Vec<(bool, String)> = Vec::new();
+
+        loop {
+            if self.in_think {
+                if let Some(pos) = self.pending.find(CLOSE) {
+                    if pos > 0 {
+                        out.push((true, self.pending[..pos].to_owned()));
+                    }
+                    self.pending.drain(..pos + CLOSE.len());
+                    self.in_think = false;
+                    self.trim_leading_after_close = true;
+                    continue;
+                }
+                let keep = trailing_partial_tag_len(&self.pending, CLOSE);
+                let emit_len = self.pending.len().saturating_sub(keep);
+                if emit_len > 0 {
+                    let chunk: String = self.pending.drain(..emit_len).collect();
+                    out.push((true, chunk));
+                }
+                break;
+            }
+
+            if self.trim_leading_after_close {
+                let trimmed = self.pending.trim_start_matches(['\r', '\n']);
+                if trimmed.len() != self.pending.len() {
+                    let drop_len = self.pending.len() - trimmed.len();
+                    self.pending.drain(..drop_len);
+                }
+                if !self.pending.is_empty() {
+                    self.trim_leading_after_close = false;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(pos) = self.pending.find(OPEN) {
+                if pos > 0 {
+                    out.push((false, self.pending[..pos].to_owned()));
+                }
+                self.pending.drain(..pos + OPEN.len());
+                self.in_think = true;
+                continue;
+            }
+
+            let keep = trailing_partial_tag_len(&self.pending, OPEN);
+            let emit_len = self.pending.len().saturating_sub(keep);
+            if emit_len > 0 {
+                let chunk: String = self.pending.drain(..emit_len).collect();
+                out.push((false, chunk));
+            }
+            break;
+        }
+
+        out
+    }
+
+    fn flush(&mut self) -> Option<(bool, String)> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some((self.in_think, std::mem::take(&mut self.pending)))
+        }
+    }
+}
+
+fn trailing_partial_tag_len(buf: &str, tag: &str) -> usize {
+    let max_len = buf.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if buf.is_char_boundary(buf.len() - len) && buf.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn strip_think_tags(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    while let Some(start) = text.find("<think>") {
+        if let Some(end_rel) = text[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            text.replace_range(start..end, "");
+        } else {
+            text.truncate(start);
+            break;
+        }
+    }
+    while let Some(end_pos) = text.find("</think>") {
+        let after = end_pos + "</think>".len();
+        text.replace_range(..after, "");
+    }
+    text.trim().to_owned()
+}
+
+fn send_stream_event(
+    session_id: &str,
+    tx: &tokio::sync::mpsc::Sender<PiStreamEvent>,
+    ev: PiStreamEvent,
+) {
+    if let Err(err) = tx.try_send(ev) {
+        tracing::warn!(session_id, error = %err, "Dropped PiStreamEvent due to full/closed channel");
+    }
+}
+
 fn forward_agent_event(
     session_id: &str,
     tx: &tokio::sync::mpsc::Sender<PiStreamEvent>,
     event: AgentEvent,
+    think_filter: &mut ThinkTagStreamFilter,
 ) {
-    let mapped = match event {
+    match event {
         AgentEvent::MessageUpdate {
             assistant_message_event: AssistantMessageEvent::TextDelta { delta, .. },
             ..
-        } => Some(PiStreamEvent::TextDelta {
-            session_id: session_id.to_string(),
-            delta,
-        }),
+        } => {
+            for (is_thinking, chunk) in think_filter.push(&delta) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let ev = if is_thinking {
+                    PiStreamEvent::ThinkingDelta {
+                        session_id: session_id.to_string(),
+                        delta: chunk,
+                    }
+                } else {
+                    PiStreamEvent::TextDelta {
+                        session_id: session_id.to_string(),
+                        delta: chunk,
+                    }
+                };
+                send_stream_event(session_id, tx, ev);
+            }
+        }
         AgentEvent::MessageUpdate {
             assistant_message_event: AssistantMessageEvent::ThinkingDelta { delta, .. },
             ..
-        } => Some(PiStreamEvent::ThinkingDelta {
-            session_id: session_id.to_string(),
-            delta,
-        }),
+        } => {
+            send_stream_event(
+                session_id,
+                tx,
+                PiStreamEvent::ThinkingDelta {
+                    session_id: session_id.to_string(),
+                    delta,
+                },
+            );
+        }
+        AgentEvent::MessageUpdate {
+            assistant_message_event: AssistantMessageEvent::TextEnd { .. }
+                | AssistantMessageEvent::Done { .. },
+            ..
+        } => {
+            if let Some((is_thinking, chunk)) = think_filter.flush()
+                && !chunk.is_empty()
+            {
+                let ev = if is_thinking {
+                    PiStreamEvent::ThinkingDelta {
+                        session_id: session_id.to_string(),
+                        delta: chunk,
+                    }
+                } else {
+                    PiStreamEvent::TextDelta {
+                        session_id: session_id.to_string(),
+                        delta: chunk,
+                    }
+                };
+                send_stream_event(session_id, tx, ev);
+            }
+        }
         AgentEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,
             args,
-        } => Some(PiStreamEvent::ToolStart {
-            session_id: session_id.to_string(),
-            tool_call_id,
-            tool_name,
-            args,
-        }),
+        } => {
+            send_stream_event(
+                session_id,
+                tx,
+                PiStreamEvent::ToolStart {
+                    session_id: session_id.to_string(),
+                    tool_call_id,
+                    tool_name,
+                    args,
+                },
+            );
+        }
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
             result,
             is_error,
-        } => Some(PiStreamEvent::ToolEnd {
-            session_id: session_id.to_string(),
-            tool_call_id,
-            tool_name,
-            is_error,
-            output_preview: preview_tool_output(&result.content, 400),
-        }),
-        _ => None,
-    };
-
-    if let Some(ev) = mapped
-        && let Err(err) = tx.try_send(ev)
-    {
-        tracing::warn!(session_id, error = %err, "Dropped PiStreamEvent due to full/closed channel");
+        } => {
+            send_stream_event(
+                session_id,
+                tx,
+                PiStreamEvent::ToolEnd {
+                    session_id: session_id.to_string(),
+                    tool_call_id,
+                    tool_name,
+                    is_error,
+                    output_preview: preview_tool_output(&result.content, 400),
+                },
+            );
+        }
+        _ => {}
     }
 }
 
@@ -1026,7 +1221,7 @@ fn extract_assistant_text(content: &[ContentBlock]) -> String {
             out.push_str(&text.text);
         }
     }
-    out
+    strip_think_tags(&out)
 }
 
 fn preview_tool_output(content: &[ContentBlock], max_chars: usize) -> String {
@@ -1082,5 +1277,195 @@ pub fn preview_system_prompt(
                 "{{pptx_skill_instructions}}",
                 &loaded.pptx_skill_instructions(),
             )),
+    }
+}
+
+#[cfg(debug_assertions)]
+mod debug_llm_log {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use chrono::Utc;
+
+    use crate::tools::AgentMode;
+
+    static LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    static NEXT_TURN_ID: AtomicU64 = AtomicU64::new(1);
+
+    pub fn set_path(path: PathBuf) {
+        let cell = LOG_PATH.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some(path);
+    }
+
+    pub fn next_turn_id() -> u64 {
+        NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn append_entry(entry: &str) {
+        let Some(cell) = LOG_PATH.get() else {
+            return;
+        };
+        let guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(path) = guard.as_ref() else {
+            return;
+        };
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(entry.as_bytes());
+            let _ = file.flush();
+        }
+    }
+
+    pub fn log_request(
+        turn_id: u64,
+        session_id: &str,
+        mode: &AgentMode,
+        base_url: &str,
+        model: &str,
+        prompt_text: &str,
+    ) {
+        let ts = Utc::now().to_rfc3339();
+        let bytes = prompt_text.len();
+        let chars = prompt_text.chars().count();
+        let mode_label = match mode {
+            AgentMode::WikiChat => "wiki_chat",
+            AgentMode::StudioPptx { .. } => "studio_pptx",
+        };
+        let entry = format!(
+            "================================================================================\n\
+             [{ts}] >>> REQUEST #pi-{turn_id} | kind=pi_agent.{mode_label} | session={session_id}\n\
+             endpoint: {base_url}\n\
+             model: {model}\n\
+             prompt_bytes: {bytes} | prompt_chars: {chars}\n\
+             --- PI AGENT USER PROMPT ---\n\
+             {prompt_text}\n\n"
+        );
+        append_entry(&entry);
+    }
+
+    pub fn log_response(
+        turn_id: u64,
+        session_id: &str,
+        stop_reason: &str,
+        elapsed_ms: u128,
+        full_text: &str,
+    ) {
+        let ts = Utc::now().to_rfc3339();
+        let bytes = full_text.len();
+        let chars = full_text.chars().count();
+        let entry = format!(
+            "[{ts}] <<< RESPONSE #pi-{turn_id} | kind=pi_agent | session={session_id} | stop_reason={stop_reason} | elapsed_ms={elapsed_ms} | response_bytes={bytes} | response_chars={chars}\n\
+             --- PI AGENT ASSISTANT TEXT ---\n\
+             {full_text}\n\n"
+        );
+        append_entry(&entry);
+    }
+
+    pub fn log_error(turn_id: u64, session_id: &str, elapsed_ms: u128, error: &str) {
+        let ts = Utc::now().to_rfc3339();
+        let entry = format!(
+            "[{ts}] !!! ERROR #pi-{turn_id} | kind=pi_agent | session={session_id} | elapsed_ms={elapsed_ms}\n\
+             error: {error}\n\n"
+        );
+        append_entry(&entry);
+    }
+}
+
+/// Registers the shared debug LLM request log path for Pi Agent turns (`cfg(debug_assertions)`).
+/// No-op in release builds.
+pub fn set_debug_llm_log_path(path: PathBuf) {
+    #[cfg(debug_assertions)]
+    debug_llm_log::set_path(path);
+    #[cfg(not(debug_assertions))]
+    let _ = path;
+}
+
+fn next_debug_pi_turn_id() -> u64 {
+    #[cfg(debug_assertions)]
+    {
+        debug_llm_log::next_turn_id()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        0
+    }
+}
+
+fn append_debug_pi_request(
+    turn_id: u64,
+    session_id: &str,
+    mode: &AgentMode,
+    base_url: &str,
+    model: &str,
+    prompt_text: &str,
+) {
+    #[cfg(debug_assertions)]
+    debug_llm_log::log_request(turn_id, session_id, mode, base_url, model, prompt_text);
+    #[cfg(not(debug_assertions))]
+    let _ = (turn_id, session_id, mode, base_url, model, prompt_text);
+}
+
+fn append_debug_pi_response(
+    turn_id: u64,
+    session_id: &str,
+    stop_reason: &str,
+    elapsed_ms: u128,
+    full_text: &str,
+) {
+    #[cfg(debug_assertions)]
+    debug_llm_log::log_response(turn_id, session_id, stop_reason, elapsed_ms, full_text);
+    #[cfg(not(debug_assertions))]
+    let _ = (turn_id, session_id, stop_reason, elapsed_ms, full_text);
+}
+
+fn append_debug_pi_error(turn_id: u64, session_id: &str, elapsed_ms: u128, error: &str) {
+    #[cfg(debug_assertions)]
+    debug_llm_log::log_error(turn_id, session_id, elapsed_ms, error);
+    #[cfg(not(debug_assertions))]
+    let _ = (turn_id, session_id, elapsed_ms, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_strip_think_tags_handles_orphan_and_matched() {
+        assert_eq!(
+            strip_think_tags(
+                "The user said \"hi\" again. Just give a brief greeting response.</think>你好！"
+            ),
+            "你好！"
+        );
+        assert_eq!(strip_think_tags("<think>step 1</think>\n答案"), "答案");
+        assert_eq!(strip_think_tags("纯文本回复"), "纯文本回复");
+    }
+
+    #[test]
+    fn think_stream_filter_splits_chunked_tags() {
+        let mut filter = ThinkTagStreamFilter::default();
+        let mut thoughts = String::new();
+        let mut visible = String::new();
+        for chunk in ["<thi", "nk>plan", "ning</th", "ink>\n\n你好", "世界"] {
+            for (is_think, piece) in filter.push(chunk) {
+                if is_think {
+                    thoughts.push_str(&piece);
+                } else {
+                    visible.push_str(&piece);
+                }
+            }
+        }
+        if let Some((is_think, piece)) = filter.flush() {
+            if is_think {
+                thoughts.push_str(&piece);
+            } else {
+                visible.push_str(&piece);
+            }
+        }
+        assert_eq!(thoughts, "planning");
+        assert_eq!(visible, "你好世界");
     }
 }

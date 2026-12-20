@@ -16,15 +16,17 @@
 
 ## 绝对红线（违背即失败）
 1. **外部收藏严禁写入个人立场与画像**：
-   - `bookmark_clusters` 仅代表用户的关注兴趣与信息偏好，**只允许用于补充、丰富或微调 `interests` 的关注方向、兴趣节点与检索词**。
+   - `bookmark_clusters` 仅代表用户的关注兴趣与信息偏好，**只允许用于补充、丰富或微调 `interests` 的关注方向与兴趣关键词**。
    - **绝对禁止**将 `bookmark_clusters` 的任何内容推导、混入或写入 `profile.worldview`、`profile.stances`、`profile.criteria` 或 `profile.writing_style`。
    - `profile` 下的每一条 `worldview`、`stances`、`criteria` 与 `writing_style.samples` 必须 100% 源自 `doc_maps` 并附带确切的个人文档 `source_doc_ids` / `doc_id`。
-2. **兴趣树两层硬约束**：
+2. **兴趣关键词集合两层硬约束**：
    - 结构严格为 `interests.directions[] -> nodes[]`（最多两层，严禁三级嵌套）。
-   - 总兴趣节点数控制在 **10–40 个**（每个方向 **3–8 个**节点）。
-   - 每个节点必须提供 `id`（蛇形命名 `node_*`）、`name`、供 JEV `choice` 判定的精准英文或中英 `description`、`keywords_zh`、`keywords_en`、初始权重 `weight`（`0.5–1.0`），且 `source` 固定为 `"seed"`。
-   - 方向 ID 使用 `dir_*`，权重范围 `0.5–1.0`。
-3. **语义去重与证据合并**：对 `doc_maps` 中语义重复的立场、世界观与判断标准执行归并，保留最清晰精准的表述，合并去重所有支撑 `source_doc_ids`。
+   - 控制在 **3–7 个关注方向**、总计 **15–45 个兴趣关键词卡片**（每个方向 **3–10 个**关键词）。
+   - 每个关键词节点提供 `id`（蛇形命名 `node_*`）、简洁凝练的关键词 `name`（4–14 字或紧凑行业术语，直接作为卡片展示与检索核心，禁止冗长句式，**不需要**中英文检索词数组）、供后台 JEV 判定边界的一句话 `description`（≤60 字）、供后台排序使用的初始权重 `weight`（`0.5–1.0`，界面不展示），且 `source` 固定为 `"seed"`。
+   - 方向 ID 使用 `dir_*`，提供 `id`、`name`、`description`、`weight`（`0.5–1.0`）、`nodes`。
+3. **自洽论点卡片与证据合并**：
+   - 对 `doc_maps` 中语义重复的个人立场、世界观与判断标准执行去重合并，合并去重所有支撑 `source_doc_ids`。
+   - `profile.stances[]` 直接以**论点卡片**展示，**不需要 `topic` 标题**；每条 `position` 必须主语清晰、语境自洽、态度鲜明（1–2 句话即可独立读懂，严禁出现“对此我认为……”等依赖外部标题的悬空指代），并附带供后台贝叶斯演化使用的 `confidence`（`[0.0, 1.0]` 数值，界面不展示）。
 4. **文风样本严格原生**：`profile.writing_style.samples` 只能从 `doc_maps[].style_observations.verbatim_excerpts` 中挑选 **3–5 段**最具代表性的原段，严禁改写、删改或杜撰。
 5. **纯 JSON 输出**：仅输出合法 JSON，不附带 Markdown 代码围栏或额外说明。
 ```
@@ -65,10 +67,8 @@
         "nodes": [
           {
             "id": "node_agent_runtime",
-            "name": "本地优先 Agent 运行时",
-            "description": "供 JEV choice criteria 使用的精准边界判定描述",
-            "keywords_zh": ["本地 Agent", "Skills"],
-            "keywords_en": ["local-first agent", "agent skills"],
+            "name": "本地优先 Agent",
+            "description": "供 JEV 判定相关性的精准一句话边界说明",
             "weight": 0.85,
             "source": "seed"
           }
@@ -87,8 +87,7 @@
     "stances": [
       {
         "id": "st_1",
-        "topic": "核心议题",
-        "position": "明确的个人立场陈述",
+        "position": "完整、独立成句、态度鲜明的个人核心论点陈述",
         "confidence": 0.85,
         "source_doc_ids": ["doc_001"]
       }
@@ -120,3 +119,4 @@
 ## Runtime Notes
 
 - 调用方落库前须校验：① `directions[].nodes[]` 总数在 10–40（若个人文档与收藏极少时按实际放宽下限但不超 40）；② `profile` 中所有 `source_doc_ids` / `doc_id` 均存在于真实 `corpus_docs` 且不含任何 `bm_c*` 收藏聚类 ID；③ 仅用于冷启动初始化写入，冷启动完成后 `profile.yaml` 由用户独占权威。
+- 当 `doc_maps` 紧凑 JSON 超过 `24,000` 字符时，运行时先调用可断点续传的 `p02_cold_start_doc_map_merge` 按 `24,000` 字符分块压缩合并为同构精炼 `P01DocMapOutput`（单组上限：≤10 主题、≤12 立场、≤8 世界观、≤8 判断标准、1–2 原生节选），再送入最终 `P02`，避免单次上下文过大导致本地模型超限或 OOM。

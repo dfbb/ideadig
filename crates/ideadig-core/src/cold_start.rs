@@ -1,7 +1,7 @@
 //! Checkpointed cold-start pipeline (Step A Map-Reduce -> Step B initial Wiki -> Step C defaults),
 //! uploaded document ingestion, and watched-directory reconciliation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,25 +13,33 @@ use ideadig_ingest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{
     InterestsConfig, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, ensure_default_configs,
-    load_interests, save_interests, save_profile,
+    load_interests, load_profile, save_interests, save_profile,
 };
+use crate::daily_sync::SyncProgress;
 use crate::db::{
-    CorpusDocRow, Database, JobRunRow, NewCorpusDoc, NewFeedItem, NewFeedbackEvent, UpsertOutcome,
+    CorpusDocRow, Database, FeedFilter, JobRunRow, NewCorpusDoc, NewFeedItem, NewFeedbackEvent,
+    UpsertOutcome,
 };
 use crate::dedupe::{canonicalize_url, dedupe_and_cluster};
 use crate::error::{CoreError, Result};
-use crate::llm::LlmClient;
+use crate::llm::{ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit};
 use crate::paths::AppPaths;
-use crate::prompts::{p01_cold_start_doc_map, p02_cold_start_profile_reduce};
+use crate::prompts::{
+    p01_cold_start_doc_map, p02_cold_start_doc_map_merge, p02_cold_start_profile_reduce,
+};
 use crate::wiki::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WikiUpdater};
 
-const DEFAULT_MAP_BATCH_SIZE: usize = 8;
+const DEFAULT_MAP_BATCH_SIZE: usize = 4;
 const DOC_MAP_MAX_CHARS: usize = 4000;
+const P02_REDUCE_CHAR_BUDGET: usize = 24_000;
+const MAX_P02_REDUCE_ROUNDS: usize = 3;
 const MAX_BOOKMARKS_PER_PLATFORM_FOR_WIKI: usize = 50;
 const BOOKMARK_WIKI_BATCH_SIZE: usize = 5;
 
@@ -82,8 +90,20 @@ impl Default for ColdStartOptions {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ColdStartCheckpoint {
     pub step_a_done: bool,
+    #[serde(default)]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub corpus_fingerprint: String,
     pub completed_doc_batches: usize,
     pub doc_maps: Vec<Value>,
+    #[serde(default)]
+    pub reduce_round: usize,
+    #[serde(default)]
+    pub reduce_inputs: Vec<Value>,
+    #[serde(default)]
+    pub reduce_outputs: Vec<Value>,
+    #[serde(default)]
+    pub reduce_completed_chunks: usize,
     pub bookmark_clusters: Vec<Value>,
     pub step_b_done: bool,
     pub wiki_seeded_count: usize,
@@ -92,6 +112,20 @@ pub struct ColdStartCheckpoint {
     #[serde(default)]
     pub step_b_bookmark_batches_done: usize,
     pub step_c_done: bool,
+}
+
+impl ColdStartCheckpoint {
+    /// Computes a deterministic SHA-256 hex digest over ordered `(id, sha256)` pairs of `docs`.
+    pub fn fingerprint_docs(docs: &[CorpusDocRow]) -> String {
+        let mut hasher = Sha256::new();
+        for doc in docs {
+            hasher.update(doc.id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(doc.sha256.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    }
 }
 
 /// Summary returned after cold start completes.
@@ -105,12 +139,35 @@ pub struct ColdStartResult {
     pub wiki_commits: usize,
 }
 
+/// Summary returned by [`ColdStartService::sync_bookmarks_for_interests`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BookmarkSyncSummary {
+    pub fetched_count: usize,
+    pub total_bookmarks: usize,
+    pub per_platform_totals: std::collections::BTreeMap<String, usize>,
+    pub bridge_connected: bool,
+    pub errors: Vec<String>,
+}
+
 /// Summary returned by [`ColdStartService::reconcile_watched_dirs`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcileCorpusReport {
     pub marked_missing: usize,
     pub newly_ingested: usize,
     pub missing_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct P01DocMapOutput {
+    topics: Vec<Value>,
+    #[serde(default)]
+    stances: Vec<Value>,
+    #[serde(default)]
+    worldview_signals: Vec<Value>,
+    #[serde(default)]
+    decision_criteria: Vec<Value>,
+    #[serde(default)]
+    style_observations: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,11 +204,176 @@ impl ColdStartService {
         }
     }
 
+    /// Incrementally syncs social bookmarks from the Chrome OpenCLI bridge into SQLite
+    /// (`is_bookmark = 1`) without running daily RSS/active-search/JEV pipelines.
+    pub async fn sync_bookmarks_for_interests(
+        &self,
+        bookmark_platforms: &[String],
+        max_bookmarks_per_platform: usize,
+    ) -> Result<BookmarkSyncSummary> {
+        self.sync_bookmarks_for_interests_with_progress(
+            bookmark_platforms,
+            max_bookmarks_per_platform,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::sync_bookmarks_for_interests`], streaming per-platform progress updates.
+    pub async fn sync_bookmarks_for_interests_with_progress(
+        &self,
+        bookmark_platforms: &[String],
+        max_bookmarks_per_platform: usize,
+        progress: Option<mpsc::Sender<SyncProgress>>,
+    ) -> Result<BookmarkSyncSummary> {
+        self.paths.ensure_dirs()?;
+        let mut summary = BookmarkSyncSummary::default();
+
+        if bookmark_platforms.is_empty() {
+            summary.per_platform_totals = self.db.count_bookmarks_by_platform()?;
+            summary.total_bookmarks = summary.per_platform_totals.values().sum();
+            return Ok(summary);
+        }
+
+        let Some(social) = &self.social else {
+            summary.errors.push("未配置社媒连接器".to_owned());
+            emit_progress(&progress, "bookmark_cluster", 0, 1, "未配置社媒连接器，跳过收藏抓取");
+            return Ok(summary);
+        };
+
+        let total_platforms = bookmark_platforms.len().max(1);
+        emit_progress(
+            &progress,
+            "bookmark_cluster",
+            0,
+            total_platforms,
+            format!(
+                "正在检测 Chrome OpenCLI 扩展桥，准备抓取 {} 个平台收藏（{}）…",
+                bookmark_platforms.len(),
+                bookmark_platforms.join(" / ")
+            ),
+        );
+
+        let bridge = social
+            .wait_for_bridge_connected(std::time::Duration::from_secs(3))
+            .await;
+        summary.bridge_connected = bridge.connected;
+        if !bridge.connected {
+            let msg = format!(
+                "Chrome OpenCLI 扩展桥未连接（127.0.0.1:{}），跳过社媒收藏抓取",
+                bridge.port
+            );
+            warn!("{msg}");
+            summary.errors.push(msg.clone());
+            emit_progress(&progress, "bookmark_cluster", total_platforms, total_platforms, msg);
+        } else {
+            let cap = max_bookmarks_per_platform.clamp(1, MAX_BOOKMARKS_HARD_CAP);
+            for (idx, platform) in bookmark_platforms.iter().enumerate() {
+                emit_progress(
+                    &progress,
+                    "bookmark_cluster",
+                    idx,
+                    total_platforms,
+                    format!(
+                        "正在抓取 {platform} 社媒收藏（{}/{}，上限 {cap} 条）…",
+                        idx + 1,
+                        total_platforms
+                    ),
+                );
+                let seen = self.db.get_seen_external_ids(platform, true)?;
+                match social.sync_bookmarks(platform, cap, &seen).await {
+                    Ok(report) => {
+                        let fetched_this = report.items.len();
+                        for item in report.items.into_iter().rev() {
+                            let canonical = canonicalize_url(&item.url);
+                            let outcome = self.db.upsert_feed_item(&NewFeedItem {
+                                external_id: item.external_id.clone(),
+                                canonical_url: canonical,
+                                title: item.title.clone(),
+                                author: item.author.clone(),
+                                platform: item.platform.clone(),
+                                published_at: item.published_at.clone(),
+                                raw_text: item.content.clone(),
+                                full_text_fetched: !item.needs_full_text,
+                                is_bookmark: true,
+                                ..Default::default()
+                            })?;
+                            if let UpsertOutcome::BookmarkMerged(item_id) = outcome
+                                && !self.db.has_feedback_event(&item_id, "external_bookmark")?
+                            {
+                                let author_key = item
+                                    .author
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|a| format!("author:{}:{}", item.platform, a));
+                                self.db.record_feedback(&NewFeedbackEvent {
+                                    id: None,
+                                    item_id,
+                                    action: "external_bookmark".to_owned(),
+                                    matched_node: None,
+                                    author_key,
+                                    created_at: None,
+                                    wiki_synced: false,
+                                })?;
+                            }
+                            summary.fetched_count += 1;
+                        }
+                        let platform_counts = self.db.count_bookmarks_by_platform()?;
+                        let platform_total = platform_counts
+                            .get(&report.platform)
+                            .copied()
+                            .unwrap_or(0);
+                        emit_progress(
+                            &progress,
+                            "bookmark_cluster",
+                            idx + 1,
+                            total_platforms,
+                            format!(
+                                "{platform} 收藏抓取完成：新增 {fetched_this} 条，库中累计 {platform_total} 条（{}/{}）",
+                                idx + 1,
+                                total_platforms
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("{platform} 收藏同步跳过：{err}");
+                        warn!("{msg}");
+                        summary.errors.push(msg.clone());
+                        emit_progress(
+                            &progress,
+                            "bookmark_cluster",
+                            idx + 1,
+                            total_platforms,
+                            msg,
+                        );
+                        if SocialConnector::is_bridge_unavailable_error(&err) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        summary.per_platform_totals = self.db.count_bookmarks_by_platform()?;
+        summary.total_bookmarks = summary.per_platform_totals.values().sum();
+        Ok(summary)
+    }
+
     /// Runs (or resumes) the 3-step checkpointed cold-start pipeline:
     /// - Step A: scan watched dirs + bookmark clusters -> P01 Map batches -> P02 Reduce -> `interests.yaml` & `profile.yaml`
     /// - Step B: initial `wiki/` population via `WikiUpdater`
     /// - Step C: ensure default `methodology.md` & config files exist without clobbering user edits
     pub async fn run_cold_start(&self, opts: ColdStartOptions) -> Result<ColdStartResult> {
+        self.run_cold_start_with_progress(opts, None).await
+    }
+
+    /// Same as [`Self::run_cold_start`], emitting structured stage progress updates on `progress`.
+    pub async fn run_cold_start_with_progress(
+        &self,
+        opts: ColdStartOptions,
+        progress: Option<mpsc::Sender<SyncProgress>>,
+    ) -> Result<ColdStartResult> {
         self.paths.ensure_dirs()?;
         let started_at = Utc::now().to_rfc3339();
 
@@ -164,76 +386,99 @@ impl ColdStartService {
         // ---- Step A: Ingest personal corpus + bookmarks & run Map-Reduce ----
         if !checkpoint.step_a_done {
             let mut existing_hashes = self.db.corpus_hash_map()?;
-            for dir in &opts.corpus_dirs {
+            let dir_total = opts.corpus_dirs.len();
+            if dir_total > 0 {
+                emit_progress(
+                    &progress,
+                    "corpus_scan",
+                    0,
+                    dir_total,
+                    format!("正在扫描 {dir_total} 个本地个人文档目录…"),
+                );
+            }
+            for (dir_idx, dir) in opts.corpus_dirs.iter().enumerate() {
                 if !dir.exists() {
                     warn!(dir = %dir.display(), "cold-start corpus dir does not exist; skipping");
+                    emit_progress(
+                        &progress,
+                        "corpus_scan",
+                        dir_idx + 1,
+                        dir_total.max(1),
+                        format!("本地文档目录不存在，已跳过：{}", dir.display()),
+                    );
                     continue;
                 }
                 let report = scan_directory(dir, &existing_hashes)
                     .map_err(|e| CoreError::Internal(format!("scan_directory failed: {e}")))?;
+                let parsed_count = report.parsed.len();
+                let error_count = report.errors.len();
                 for parsed in report.parsed {
                     existing_hashes.insert(parsed.path.clone(), parsed.sha256.clone());
                     self.upsert_parsed_doc(&parsed, "watched_dir")?;
                     docs_ingested += 1;
                 }
+                let err_suffix = if error_count > 0 {
+                    format!("，解析失败 {error_count} 个")
+                } else {
+                    String::new()
+                };
+                emit_progress(
+                    &progress,
+                    "corpus_scan",
+                    dir_idx + 1,
+                    dir_total.max(1),
+                    format!(
+                        "扫描目录完成（{}/{}）：{}（新增解析 {} 篇{}）",
+                        dir_idx + 1,
+                        dir_total,
+                        dir.display(),
+                        parsed_count,
+                        err_suffix
+                    ),
+                );
             }
 
-            if checkpoint.bookmark_clusters.is_empty()
-                && let Some(social) = &self.social
-            {
-                let cap = opts.max_bookmarks_per_platform.clamp(1, MAX_BOOKMARKS_HARD_CAP);
-                let mut raw_bookmarks: Vec<RawFeedItem> = Vec::new();
-                for platform in &opts.bookmark_platforms {
-                    let seen = self.db.get_seen_external_ids(platform, true)?;
-                    match social.sync_bookmarks(platform, cap, &seen).await {
-                        Ok(report) => {
-                            let mut platform_selected = 0usize;
-                            for item in report.items {
-                                let canonical = canonicalize_url(&item.url);
-                                let outcome = self.db.upsert_feed_item(&NewFeedItem {
-                                    external_id: item.external_id.clone(),
-                                    canonical_url: canonical,
-                                    title: item.title.clone(),
-                                    author: item.author.clone(),
-                                    platform: item.platform.clone(),
-                                    published_at: item.published_at.clone(),
-                                    raw_text: item.content.clone(),
-                                    full_text_fetched: !item.needs_full_text,
-                                    is_bookmark: true,
-                                    ..Default::default()
-                                })?;
-                                if let UpsertOutcome::BookmarkMerged(item_id) = outcome
-                                    && !self.db.has_feedback_event(&item_id, "external_bookmark")?
-                                {
-                                    let author_key = item
-                                        .author
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(|a| format!("author:{}:{}", item.platform, a));
-                                    self.db.record_feedback(&NewFeedbackEvent {
-                                        id: None,
-                                        item_id,
-                                        action: "external_bookmark".to_owned(),
-                                        matched_node: None,
-                                        author_key,
-                                        created_at: None,
-                                        wiki_synced: false,
-                                    })?;
-                                }
-                                bookmarks_ingested += 1;
-                                if platform_selected < MAX_BOOKMARKS_PER_PLATFORM_FOR_WIKI {
-                                    raw_bookmarks.push(item);
-                                    platform_selected += 1;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            warn!(platform = %platform, "cold-start bookmark fetch skipped: {err}");
-                        }
-                    }
+            if checkpoint.bookmark_clusters.is_empty() {
+                if !opts.bookmark_platforms.is_empty() {
+                    let bm_summary = self
+                        .sync_bookmarks_for_interests_with_progress(
+                            &opts.bookmark_platforms,
+                            opts.max_bookmarks_per_platform,
+                            progress.clone(),
+                        )
+                        .await?;
+                    bookmarks_ingested += bm_summary.fetched_count;
                 }
 
+                // Cluster persisted bookmarks (including both newly-fetched and previously-synced items)
+                // bounded per platform so follow-up interest generation always reflects all saved bookmarks.
+                let stored_bookmarks = self.db.query_feed(&FeedFilter {
+                    is_bookmark: Some(true),
+                    limit: Some(2500),
+                    ..Default::default()
+                })?;
+                let mut per_platform: HashMap<String, usize> = HashMap::new();
+                let mut raw_bookmarks: Vec<RawFeedItem> = Vec::new();
+                for row in stored_bookmarks {
+                    let count = per_platform.entry(row.platform.clone()).or_insert(0);
+                    if *count >= MAX_BOOKMARKS_PER_PLATFORM_FOR_WIKI {
+                        continue;
+                    }
+                    *count += 1;
+                    raw_bookmarks.push(RawFeedItem {
+                        external_id: row.external_id,
+                        url: row.canonical_url,
+                        title: row.title,
+                        author: row.author,
+                        platform: row.platform,
+                        published_at: row.published_at,
+                        content: row.raw_text,
+                        is_bookmark: true,
+                        needs_full_text: !row.full_text_fetched,
+                    });
+                }
+
+                let raw_bm_count = raw_bookmarks.len();
                 let mut clusters = dedupe_and_cluster(&raw_bookmarks);
                 clusters.sort_by_key(|a| std::cmp::Reverse(a.members.len()));
                 checkpoint.bookmark_clusters = clusters
@@ -255,62 +500,569 @@ impl ColdStartService {
                         })
                     })
                     .collect();
+                emit_progress(
+                    &progress,
+                    "bookmark_cluster",
+                    1,
+                    1,
+                    if raw_bm_count > 0 {
+                        format!(
+                            "社媒收藏聚类完成：已载入 {raw_bm_count} 条收藏，聚合为 {} 个主题聚类",
+                            checkpoint.bookmark_clusters.len()
+                        )
+                    } else {
+                        "未检测到社媒收藏，将仅依据本地个人文档生成关注点".to_owned()
+                    },
+                );
                 self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+            } else {
+                emit_progress(
+                    &progress,
+                    "bookmark_cluster",
+                    1,
+                    1,
+                    format!(
+                        "复用检查点中的 {} 个社媒收藏主题聚类",
+                        checkpoint.bookmark_clusters.len()
+                    ),
+                );
             }
 
             let active_docs = self.db.list_corpus_docs(Some("active"))?;
+            emit_progress(
+                &progress,
+                "corpus_scan",
+                1,
+                1,
+                format!(
+                    "个人语料准备就绪：本次新增 {docs_ingested} 篇，累计有效文档 {} 篇",
+                    active_docs.len()
+                ),
+            );
+            if active_docs.is_empty() && checkpoint.bookmark_clusters.is_empty() {
+                let err = CoreError::InvalidInput(
+                    "暂无本地个人文档或社媒收藏，无法生成关注点".to_owned(),
+                );
+                self.save_job_state(
+                    &job_id,
+                    &started_at,
+                    "failed",
+                    &checkpoint,
+                    None,
+                    Some(err.to_string()),
+                )?;
+                return Err(err);
+            }
             let batch_size = opts.batch_size.max(1);
             let chunks: Vec<&[CorpusDocRow]> = active_docs.chunks(batch_size).collect();
             let total_batches = chunks.len();
 
-            for (idx, chunk) in chunks.iter().enumerate() {
-                if idx < checkpoint.completed_doc_batches {
-                    continue;
-                }
-                let docs_payload: Vec<Value> = chunk
-                    .iter()
-                    .map(|d| {
-                        let content: String =
-                            d.extracted_text.chars().take(DOC_MAP_MAX_CHARS).collect();
-                        json!({
-                            "doc_id": d.id,
-                            "path": d.path,
-                            "title": d.title,
-                            "word_count": d.word_count,
-                            "content": content,
-                        })
-                    })
-                    .collect();
-
-                let prompt = p01_cold_start_doc_map(
-                    idx + 1,
-                    total_batches,
-                    &serde_json::to_string_pretty(&docs_payload)?,
+            let current_fingerprint = ColdStartCheckpoint::fingerprint_docs(&active_docs);
+            let has_invalid_maps = checkpoint
+                .doc_maps
+                .iter()
+                .any(|m| serde_json::from_value::<P01DocMapOutput>(m.clone()).is_err());
+            let batch_size_changed =
+                checkpoint.completed_doc_batches > 0 && checkpoint.batch_size != batch_size;
+            let corpus_changed = checkpoint.completed_doc_batches > 0
+                && checkpoint.corpus_fingerprint != current_fingerprint;
+            if has_invalid_maps
+                || batch_size_changed
+                || corpus_changed
+                || checkpoint.doc_maps.len() != checkpoint.completed_doc_batches
+            {
+                warn!(
+                    job_id = %job_id,
+                    completed = checkpoint.completed_doc_batches,
+                    maps = checkpoint.doc_maps.len(),
+                    prev_batch_size = checkpoint.batch_size,
+                    batch_size,
+                    has_invalid_maps,
+                    corpus_changed,
+                    "resetting incompatible or corrupted P01 doc_map checkpoint"
                 );
-                let map_out: Value = match self.llm.chat_json(&prompt.system, &prompt.user).await {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.save_job_state(
-                            &job_id,
-                            &started_at,
-                            "failed",
-                            &checkpoint,
-                            None,
-                            Some(err.to_string()),
-                        )?;
-                        return Err(err);
-                    }
-                };
+                checkpoint.completed_doc_batches = 0;
+                checkpoint.doc_maps.clear();
+                checkpoint.reduce_round = 0;
+                checkpoint.reduce_inputs.clear();
+                checkpoint.reduce_outputs.clear();
+                checkpoint.reduce_completed_chunks = 0;
+                emit_progress(
+                    &progress,
+                    "doc_map",
+                    0,
+                    total_batches,
+                    "检测到旧检查点存在异常批次、语料变化或批大小变化，将重新执行 P01 文档提炼…",
+                );
+            }
+            checkpoint.batch_size = batch_size;
+            checkpoint.corpus_fingerprint = current_fingerprint;
 
-                checkpoint.doc_maps.push(map_out);
-                checkpoint.completed_doc_batches = idx + 1;
-                self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+            if total_batches == 0 {
+                emit_progress(
+                    &progress,
+                    "doc_map",
+                    1,
+                    1,
+                    format!(
+                        "无本地文档，直接使用 {} 个社媒收藏聚类进入关注点归约",
+                        checkpoint.bookmark_clusters.len()
+                    ),
+                );
+            } else if checkpoint.completed_doc_batches > 0 {
+                emit_progress(
+                    &progress,
+                    "doc_map",
+                    checkpoint.completed_doc_batches.min(total_batches),
+                    total_batches,
+                    format!(
+                        "断点续传：已复用 {}/{} 个 P01 文档提取批次",
+                        checkpoint.completed_doc_batches.min(total_batches),
+                        total_batches
+                    ),
+                );
             }
 
-            let reduce_prompt = p02_cold_start_profile_reduce(
-                &serde_json::to_string_pretty(&checkpoint.doc_maps)?,
-                &serde_json::to_string_pretty(&checkpoint.bookmark_clusters)?,
+            let mut pending_batches: VecDeque<usize> =
+                (checkpoint.completed_doc_batches..total_batches).collect();
+            let mut buffered_maps: HashMap<usize, Value> = HashMap::new();
+            let mut join_set: tokio::task::JoinSet<(
+                usize,
+                LlmConcurrencyPermit,
+                Result<P01DocMapOutput>,
+            )> = tokio::task::JoinSet::new();
+            let mut last_logged_lowered: Option<(usize, usize)> = None;
+
+            if !pending_batches.is_empty() {
+                let done_before = checkpoint.completed_doc_batches + buffered_maps.len();
+                let global_limit = self.llm.current_concurrency();
+                let global_in_flight = self.llm.in_flight_concurrency();
+                emit_progress(
+                    &progress,
+                    "doc_map",
+                    done_before,
+                    total_batches,
+                    format!(
+                        "P01 文档语义提取（全局并发 {global_in_flight}/{global_limit}）：排队处理剩余 {} 批（已完成 {done_before}/{total_batches}）…",
+                        pending_batches.len()
+                    ),
+                );
+            }
+
+            while !pending_batches.is_empty() || !join_set.is_empty() {
+                tokio::select! {
+                    biased;
+
+                    Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
+                        match joined {
+                            Ok((idx, permit, Ok(map_out))) => {
+                                drop(permit);
+                                buffered_maps.insert(idx, serde_json::to_value(&map_out)?);
+
+                                let mut checkpoint_advanced = false;
+                                while let Some(val) =
+                                    buffered_maps.remove(&checkpoint.completed_doc_batches)
+                                {
+                                    checkpoint.doc_maps.push(val);
+                                    checkpoint.completed_doc_batches += 1;
+                                    checkpoint_advanced = true;
+                                }
+                                if checkpoint_advanced {
+                                    self.save_job_state(
+                                        &job_id,
+                                        &started_at,
+                                        "running",
+                                        &checkpoint,
+                                        None,
+                                        None,
+                                    )?;
+                                }
+
+                                let done_now =
+                                    checkpoint.completed_doc_batches + buffered_maps.len();
+                                let global_limit = self.llm.current_concurrency();
+                                let global_in_flight = self.llm.in_flight_concurrency();
+                                emit_progress(
+                                    &progress,
+                                    "doc_map",
+                                    done_now,
+                                    total_batches,
+                                    format!(
+                                        "P01 文档语义提取（全局并发 {global_in_flight}/{global_limit}）：已完成 {done_now}/{total_batches} 批"
+                                    ),
+                                );
+                            }
+                            Ok((idx, permit, Err(err))) => {
+                                let backoff =
+                                    self.llm.backoff_concurrency_from(permit.acquired_limit());
+                                drop(permit);
+                                let done_now =
+                                    checkpoint.completed_doc_batches + buffered_maps.len();
+                                match backoff {
+                                    ConcurrencyBackoff::SteppedDown { prev, next } => {
+                                        last_logged_lowered = Some((prev, next));
+                                        warn!(
+                                            batch_idx = idx + 1,
+                                            prev_concurrency = prev,
+                                            next_concurrency = next,
+                                            error = %err,
+                                            "P01 LLM batch failed; stepping down global concurrency and retrying"
+                                        );
+                                        emit_progress(
+                                            &progress,
+                                            "doc_map",
+                                            done_now,
+                                            total_batches,
+                                            format!(
+                                                "P01 第 {} 批出错，全局 LLM 并发上限由 {prev} 降至 {next}，重新入队重试：{err}",
+                                                idx + 1
+                                            ),
+                                        );
+                                        pending_batches.push_front(idx);
+                                    }
+                                    ConcurrencyBackoff::AlreadyLowered { prev, current } => {
+                                        warn!(
+                                            batch_idx = idx + 1,
+                                            observed_concurrency = prev,
+                                            current_concurrency = current,
+                                            error = %err,
+                                            "P01 LLM batch failed after global concurrency was lowered; retrying"
+                                        );
+                                        if last_logged_lowered != Some((prev, current)) {
+                                            last_logged_lowered = Some((prev, current));
+                                            emit_progress(
+                                                &progress,
+                                                "doc_map",
+                                                done_now,
+                                                total_batches,
+                                                format!(
+                                                    "P01 第 {} 批出错（全局并发已由 {prev} 降至 {current}），重新入队重试：{err}",
+                                                    idx + 1
+                                                ),
+                                            );
+                                        }
+                                        pending_batches.push_front(idx);
+                                    }
+                                    ConcurrencyBackoff::AtMinimum => {
+                                        join_set.abort_all();
+                                        self.save_job_state(
+                                            &job_id,
+                                            &started_at,
+                                            "failed",
+                                            &checkpoint,
+                                            None,
+                                            Some(err.to_string()),
+                                        )?;
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            Err(join_err) => {
+                                join_set.abort_all();
+                                let err = CoreError::Internal(format!(
+                                    "P01 doc_map worker panicked: {join_err}"
+                                ));
+                                self.save_job_state(
+                                    &job_id,
+                                    &started_at,
+                                    "failed",
+                                    &checkpoint,
+                                    None,
+                                    Some(err.to_string()),
+                                )?;
+                                return Err(err);
+                            }
+                        }
+                    }
+
+                    permit = self.llm.acquire_concurrency_permit(), if !pending_batches.is_empty() => {
+                        let Some(idx) = pending_batches.pop_front() else {
+                            drop(permit);
+                            continue;
+                        };
+                        let chunk = chunks[idx];
+                        let docs_payload: Vec<Value> = chunk
+                            .iter()
+                            .map(|d| {
+                                let content: String =
+                                    d.extracted_text.chars().take(DOC_MAP_MAX_CHARS).collect();
+                                json!({
+                                    "doc_id": d.id,
+                                    "path": d.path,
+                                    "title": d.title,
+                                    "word_count": d.word_count,
+                                    "content": content,
+                                })
+                            })
+                            .collect();
+                        let prompt = p01_cold_start_doc_map(
+                            idx + 1,
+                            total_batches,
+                            &serde_json::to_string(&docs_payload)?,
+                        );
+                        let llm = self.llm.clone();
+                        join_set.spawn(async move {
+                            let (permit, res) = LlmClient::run_with_permit(permit, async move {
+                                llm.chat_json::<P01DocMapOutput>(&prompt.system, &prompt.user)
+                                    .await
+                            })
+                            .await;
+                            (idx, permit, res)
+                        });
+                    }
+                }
+            }
+
+            let mut final_doc_maps = checkpoint.doc_maps.clone();
+            if compact_json_chars(&final_doc_maps) > P02_REDUCE_CHAR_BUDGET
+                && final_doc_maps.len() > 1
+            {
+                if checkpoint.reduce_inputs.is_empty() {
+                    checkpoint.reduce_round = 1;
+                    checkpoint.reduce_inputs = final_doc_maps;
+                    checkpoint.reduce_outputs.clear();
+                    checkpoint.reduce_completed_chunks = 0;
+                    self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+                }
+
+                while compact_json_chars(&checkpoint.reduce_inputs) > P02_REDUCE_CHAR_BUDGET
+                    && checkpoint.reduce_inputs.len() > 1
+                    && checkpoint.reduce_round <= MAX_P02_REDUCE_ROUNDS
+                {
+                    let chunks = partition_doc_maps_for_budget(
+                        &checkpoint.reduce_inputs,
+                        P02_REDUCE_CHAR_BUDGET,
+                    );
+                    if chunks.len() >= checkpoint.reduce_inputs.len() {
+                        break;
+                    }
+                    let total_chunks = chunks.len();
+                    let round = checkpoint.reduce_round;
+                    if checkpoint.reduce_completed_chunks > 0 {
+                        emit_progress(
+                            &progress,
+                            "profile_reduce",
+                            checkpoint.reduce_completed_chunks.min(total_chunks),
+                            total_chunks,
+                            format!(
+                                "断点续传：P02 第 {round} 轮分层归并已复用 {}/{total_chunks} 组",
+                                checkpoint.reduce_completed_chunks.min(total_chunks)
+                            ),
+                        );
+                    }
+                    let mut pending_chunks: VecDeque<usize> =
+                        (checkpoint.reduce_completed_chunks..total_chunks).collect();
+                    let mut buffered_merged: HashMap<usize, Value> = HashMap::new();
+                    let mut join_set: tokio::task::JoinSet<(
+                        usize,
+                        LlmConcurrencyPermit,
+                        Result<P01DocMapOutput>,
+                    )> = tokio::task::JoinSet::new();
+                    let mut last_logged_lowered: Option<(usize, usize)> = None;
+
+                    if !pending_chunks.is_empty() {
+                        let done_before =
+                            checkpoint.reduce_completed_chunks + buffered_merged.len();
+                        let global_limit = self.llm.current_concurrency();
+                        let global_in_flight = self.llm.in_flight_concurrency();
+                        emit_progress(
+                            &progress,
+                            "profile_reduce",
+                            done_before,
+                            total_chunks,
+                            format!(
+                                "P02 分层归并（第 {round} 轮，全局并发 {global_in_flight}/{global_limit}）：排队合并剩余 {} 组（已完成 {done_before}/{total_chunks}）…",
+                                pending_chunks.len()
+                            ),
+                        );
+                    }
+
+                    while !pending_chunks.is_empty() || !join_set.is_empty() {
+                        tokio::select! {
+                            biased;
+
+                            Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
+                                match joined {
+                                    Ok((chunk_idx, permit, Ok(merged))) => {
+                                        drop(permit);
+                                        buffered_merged
+                                            .insert(chunk_idx, serde_json::to_value(&merged)?);
+
+                                        let mut advanced = false;
+                                        while let Some(val) = buffered_merged
+                                            .remove(&checkpoint.reduce_completed_chunks)
+                                        {
+                                            checkpoint.reduce_outputs.push(val);
+                                            checkpoint.reduce_completed_chunks += 1;
+                                            advanced = true;
+                                        }
+                                        if advanced {
+                                            self.save_job_state(
+                                                &job_id,
+                                                &started_at,
+                                                "running",
+                                                &checkpoint,
+                                                None,
+                                                None,
+                                            )?;
+                                        }
+
+                                        let done_now = checkpoint.reduce_completed_chunks
+                                            + buffered_merged.len();
+                                        let global_limit = self.llm.current_concurrency();
+                                        let global_in_flight = self.llm.in_flight_concurrency();
+                                        emit_progress(
+                                            &progress,
+                                            "profile_reduce",
+                                            done_now,
+                                            total_chunks,
+                                            format!(
+                                                "P02 分层归并（第 {round} 轮，全局并发 {global_in_flight}/{global_limit}）：已完成 {done_now}/{total_chunks} 组"
+                                            ),
+                                        );
+                                    }
+                                    Ok((chunk_idx, permit, Err(err))) => {
+                                        let backoff = self
+                                            .llm
+                                            .backoff_concurrency_from(permit.acquired_limit());
+                                        drop(permit);
+                                        let done_now = checkpoint.reduce_completed_chunks
+                                            + buffered_merged.len();
+                                        match backoff {
+                                            ConcurrencyBackoff::SteppedDown { prev, next } => {
+                                                last_logged_lowered = Some((prev, next));
+                                                warn!(
+                                                    round,
+                                                    chunk_idx = chunk_idx + 1,
+                                                    prev_concurrency = prev,
+                                                    next_concurrency = next,
+                                                    error = %err,
+                                                    "P02 merge chunk failed; stepping down global concurrency and retrying"
+                                                );
+                                                emit_progress(
+                                                    &progress,
+                                                    "profile_reduce",
+                                                    done_now,
+                                                    total_chunks,
+                                                    format!(
+                                                        "P02 第 {} 组归并出错，全局 LLM 并发上限由 {prev} 降至 {next}，重新入队重试：{err}",
+                                                        chunk_idx + 1
+                                                    ),
+                                                );
+                                                pending_chunks.push_front(chunk_idx);
+                                            }
+                                            ConcurrencyBackoff::AlreadyLowered {
+                                                prev,
+                                                current,
+                                            } => {
+                                                warn!(
+                                                    round,
+                                                    chunk_idx = chunk_idx + 1,
+                                                    observed_concurrency = prev,
+                                                    current_concurrency = current,
+                                                    error = %err,
+                                                    "P02 merge chunk failed after global concurrency was lowered; retrying"
+                                                );
+                                                if last_logged_lowered != Some((prev, current)) {
+                                                    last_logged_lowered = Some((prev, current));
+                                                    emit_progress(
+                                                        &progress,
+                                                        "profile_reduce",
+                                                        done_now,
+                                                        total_chunks,
+                                                        format!(
+                                                            "P02 第 {} 组归并出错（全局并发已由 {prev} 降至 {current}），重新入队重试：{err}",
+                                                            chunk_idx + 1
+                                                        ),
+                                                    );
+                                                }
+                                                pending_chunks.push_front(chunk_idx);
+                                            }
+                                            ConcurrencyBackoff::AtMinimum => {
+                                                join_set.abort_all();
+                                                self.save_job_state(
+                                                    &job_id,
+                                                    &started_at,
+                                                    "failed",
+                                                    &checkpoint,
+                                                    None,
+                                                    Some(err.to_string()),
+                                                )?;
+                                                return Err(err);
+                                            }
+                                        }
+                                    }
+                                    Err(join_err) => {
+                                        join_set.abort_all();
+                                        let err = CoreError::Internal(format!(
+                                            "P02 merge worker panicked: {join_err}"
+                                        ));
+                                        self.save_job_state(
+                                            &job_id,
+                                            &started_at,
+                                            "failed",
+                                            &checkpoint,
+                                            None,
+                                            Some(err.to_string()),
+                                        )?;
+                                        return Err(err);
+                                    }
+                                }
+                            }
+
+                            permit = self.llm.acquire_concurrency_permit(), if !pending_chunks.is_empty() => {
+                                let Some(chunk_idx) = pending_chunks.pop_front() else {
+                                    drop(permit);
+                                    continue;
+                                };
+                                let merge_prompt = p02_cold_start_doc_map_merge(
+                                    round,
+                                    chunk_idx + 1,
+                                    total_chunks,
+                                    &serde_json::to_string(&chunks[chunk_idx])?,
+                                );
+                                let llm = self.llm.clone();
+                                join_set.spawn(async move {
+                                    let (permit, res) =
+                                        LlmClient::run_with_permit(permit, async move {
+                                            llm.chat_json::<P01DocMapOutput>(
+                                                &merge_prompt.system,
+                                                &merge_prompt.user,
+                                            )
+                                            .await
+                                        })
+                                        .await;
+                                    (chunk_idx, permit, res)
+                                });
+                            }
+                        }
+                    }
+                    checkpoint.reduce_inputs = std::mem::take(&mut checkpoint.reduce_outputs);
+                    checkpoint.reduce_completed_chunks = 0;
+                    checkpoint.reduce_round += 1;
+                    self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+                }
+
+                final_doc_maps = checkpoint.reduce_inputs.clone();
+            }
+
+            let reduce_maps_json =
+                serialize_doc_maps_within_budget(&final_doc_maps, P02_REDUCE_CHAR_BUDGET)?;
+            let reduce_bookmarks_json = serde_json::to_string(&checkpoint.bookmark_clusters)?;
+            emit_progress(
+                &progress,
+                "profile_reduce",
+                0,
+                1,
+                format!(
+                    "P02 认知归约：正在汇总 {} 组文档提炼结果（{} 字符）与 {} 个收藏聚类，生成分层关注点与认知画像…",
+                    final_doc_maps.len(),
+                    reduce_maps_json.chars().count(),
+                    checkpoint.bookmark_clusters.len()
+                ),
             );
+            let reduce_prompt =
+                p02_cold_start_profile_reduce(&reduce_maps_json, &reduce_bookmarks_json);
             let reduced: P02ReduceOutput = match self
                 .llm
                 .chat_json(&reduce_prompt.system, &reduce_prompt.user)
@@ -330,10 +1082,52 @@ impl ColdStartService {
                 }
             };
 
-            save_interests(&self.paths, &reduced.interests)?;
-            save_profile(&self.paths, &reduced.profile)?;
+            let existing_interests = load_interests(&self.paths).unwrap_or_default();
+            let merged_interests = merge_preserved_interests(&existing_interests, reduced.interests);
+            let dirs_cnt = merged_interests.directions.len();
+            let nodes_cnt = merged_interests.all_nodes().len();
+            save_interests(&self.paths, &merged_interests)?;
+
+            let existing_profile = load_profile(&self.paths).unwrap_or_default();
+            let existing_profile_empty = existing_profile.worldview.is_empty()
+                && existing_profile.stances.is_empty()
+                && existing_profile.criteria.is_empty()
+                && existing_profile.writing_style.summary.trim().is_empty()
+                && existing_profile.writing_style.tone.trim().is_empty()
+                && existing_profile.writing_style.structure_rules.is_empty()
+                && existing_profile.writing_style.ppt_rules.is_empty()
+                && existing_profile.writing_style.samples.is_empty();
+            let (worldview_cnt, stances_cnt, profile_preserved) = if existing_profile_empty {
+                save_profile(&self.paths, &reduced.profile)?;
+                (
+                    reduced.profile.worldview.len(),
+                    reduced.profile.stances.len(),
+                    false,
+                )
+            } else {
+                (
+                    existing_profile.worldview.len(),
+                    existing_profile.stances.len(),
+                    true,
+                )
+            };
             checkpoint.step_a_done = true;
             self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+            emit_progress(
+                &progress,
+                "profile_reduce",
+                1,
+                1,
+                if profile_preserved {
+                    format!(
+                        "P02 归约完成：生成 {dirs_cnt} 个关注方向 / {nodes_cnt} 个关注点，保留已有个人画像（{worldview_cnt} 条世界观 / {stances_cnt} 条个人观点）"
+                    )
+                } else {
+                    format!(
+                        "P02 归约完成：生成 {dirs_cnt} 个关注方向 / {nodes_cnt} 个关注点，{worldview_cnt} 条世界观 / {stances_cnt} 条个人观点"
+                    )
+                },
+            );
         }
 
         // ---- Step B: Initial Wiki population ----
@@ -341,6 +1135,32 @@ impl ColdStartService {
             if let Some(updater) = &self.wiki_updater {
                 let seed_limit = opts.initial_wiki_seed_limit.max(1);
                 let active_docs = self.db.list_corpus_docs(Some("active"))?;
+                let doc_seed_total = active_docs.len().min(seed_limit);
+                let bm_batches: Vec<&[Value]> = checkpoint
+                    .bookmark_clusters
+                    .chunks(BOOKMARK_WIKI_BATCH_SIZE)
+                    .collect();
+                let bm_batch_total = bm_batches.len();
+                let total_wiki_steps = (doc_seed_total + bm_batch_total).max(1);
+                let mut completed_wiki_steps = checkpoint
+                    .processed_doc_ids
+                    .len()
+                    .min(doc_seed_total)
+                    + checkpoint.step_b_bookmark_batches_done.min(bm_batch_total);
+
+                if doc_seed_total + bm_batch_total > 0 {
+                    emit_progress(
+                        &progress,
+                        "wiki_seed",
+                        completed_wiki_steps,
+                        total_wiki_steps,
+                        format!(
+                            "开始初始化 LLM Wiki：待演化 {} 篇个人文档 + {} 批收藏聚类",
+                            doc_seed_total, bm_batch_total
+                        ),
+                    );
+                }
+
                 for doc in &active_docs {
                     if checkpoint.processed_doc_ids.len() >= seed_limit {
                         break;
@@ -348,6 +1168,18 @@ impl ColdStartService {
                     if checkpoint.processed_doc_ids.iter().any(|id| id == &doc.id) {
                         continue;
                     }
+                    emit_progress(
+                        &progress,
+                        "wiki_seed",
+                        completed_wiki_steps,
+                        total_wiki_steps,
+                        format!(
+                            "正在将个人文档写入 Wiki（{}/{}）：{}",
+                            completed_wiki_steps + 1,
+                            total_wiki_steps,
+                            doc.title
+                        ),
+                    );
                     let job = WikiEvolveJob {
                         trigger_kind: WikiTriggerKind::PersonalDoc,
                         source: WikiSourcePayload {
@@ -375,6 +1207,7 @@ impl ColdStartService {
                     }
                     checkpoint.processed_doc_ids.push(doc.id.clone());
                     checkpoint.wiki_seeded_count += 1;
+                    completed_wiki_steps += 1;
                     self.save_job_state(
                         &job_id,
                         &started_at,
@@ -383,18 +1216,37 @@ impl ColdStartService {
                         None,
                         None,
                     )?;
+                    emit_progress(
+                        &progress,
+                        "wiki_seed",
+                        completed_wiki_steps,
+                        total_wiki_steps,
+                        format!(
+                            "完成文档 Wiki 演化（{}/{}）：{}",
+                            completed_wiki_steps, total_wiki_steps, doc.title
+                        ),
+                    );
                 }
 
                 // Seed high-signal bookmark clusters across platforms in bounded batches
                 // strictly as ColdStartBookmark (NO `[MY_STANCE]`).
-                for (batch_idx, batch) in checkpoint
-                    .bookmark_clusters
-                    .chunks(BOOKMARK_WIKI_BATCH_SIZE)
-                    .enumerate()
-                {
+                for (batch_idx, batch) in bm_batches.iter().enumerate() {
                     if batch_idx < checkpoint.step_b_bookmark_batches_done {
                         continue;
                     }
+                    emit_progress(
+                        &progress,
+                        "wiki_seed",
+                        completed_wiki_steps,
+                        total_wiki_steps,
+                        format!(
+                            "正在将社媒收藏聚类写入 Wiki（批次 {}/{}，总进度 {}/{}）…",
+                            batch_idx + 1,
+                            bm_batch_total,
+                            completed_wiki_steps + 1,
+                            total_wiki_steps
+                        ),
+                    );
                     let job = WikiEvolveJob {
                         trigger_kind: WikiTriggerKind::ColdStartBookmark,
                         source: WikiSourcePayload {
@@ -403,7 +1255,7 @@ impl ColdStartService {
                             title: format!("历史社媒收藏主题聚类（批次 {}）", batch_idx + 1),
                             locator: format!("bookmarks://cold_start/batch_{}", batch_idx + 1),
                             author: None,
-                            content: serde_json::to_string_pretty(batch)?,
+                            content: serde_json::to_string(batch)?,
                             user_note: None,
                         },
                         hint_query: None,
@@ -425,6 +1277,7 @@ impl ColdStartService {
                     }
                     checkpoint.wiki_seeded_count += 1;
                     checkpoint.step_b_bookmark_batches_done = batch_idx + 1;
+                    completed_wiki_steps += 1;
                     self.save_job_state(
                         &job_id,
                         &started_at,
@@ -433,6 +1286,19 @@ impl ColdStartService {
                         None,
                         None,
                     )?;
+                    emit_progress(
+                        &progress,
+                        "wiki_seed",
+                        completed_wiki_steps,
+                        total_wiki_steps,
+                        format!(
+                            "完成收藏聚类 Wiki 演化（批次 {}/{}，总进度 {}/{}）",
+                            batch_idx + 1,
+                            bm_batch_total,
+                            completed_wiki_steps,
+                            total_wiki_steps
+                        ),
+                    );
                 }
             }
             checkpoint.step_b_done = true;
@@ -463,6 +1329,16 @@ impl ColdStartService {
             Some(serde_json::to_string(&result)?),
             None,
         )?;
+        emit_progress(
+            &progress,
+            "finalize",
+            1,
+            1,
+            format!(
+                "关注点生成完成：{} 个方向 / {} 个关注点 / {} 次 Wiki 提交",
+                result.directions_count, result.interest_nodes_count, result.wiki_commits
+            ),
+        );
         info!(job_id = %job_id, "cold-start completed");
         Ok(result)
     }
@@ -578,6 +1454,50 @@ impl ColdStartService {
         })
     }
 
+    /// Finds the incomplete `cold_start` job run since the last completed run that carries
+    /// the highest valid checkpoint progress, preventing a subsequent instant-fail run
+    /// (0 batches) from shadowing an earlier checkpoint with completed P01 batches.
+    pub fn find_best_resumable_job_id(&self) -> Result<Option<String>> {
+        let runs = self.db.list_job_runs(Some("cold_start"), 20)?;
+        let mut best: Option<(String, usize)> = None;
+        for run in runs {
+            if run.status == "completed" {
+                break;
+            }
+            if !matches!(run.status.as_str(), "running" | "interrupted" | "failed") {
+                continue;
+            }
+            let score = run
+                .checkpoint_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ColdStartCheckpoint>(raw).ok())
+                .map(|cp| {
+                    let maps_valid = cp.batch_size == DEFAULT_MAP_BATCH_SIZE
+                        && cp.doc_maps.len() == cp.completed_doc_batches
+                        && cp
+                            .doc_maps
+                            .iter()
+                            .all(|m| serde_json::from_value::<P01DocMapOutput>(m.clone()).is_ok());
+                    if cp.step_a_done {
+                        10_000 + cp.wiki_seeded_count
+                    } else if maps_valid && cp.completed_doc_batches > 0 {
+                        100 + cp.completed_doc_batches
+                            + cp.reduce_round * 20
+                            + cp.reduce_completed_chunks
+                    } else if !cp.bookmark_clusters.is_empty() {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            if best.as_ref().is_none_or(|(_, best_score)| score > *best_score) {
+                best = Some((run.id, score));
+            }
+        }
+        Ok(best.map(|(id, _)| id))
+    }
+
     fn load_or_init_checkpoint(
         &self,
         resume_job_id: Option<&str>,
@@ -625,11 +1545,247 @@ impl ColdStartService {
     }
 }
 
+fn merge_preserved_interests(
+    existing: &InterestsConfig,
+    mut generated: InterestsConfig,
+) -> InterestsConfig {
+    let mut seen_ids: std::collections::HashSet<String> = generated
+        .all_nodes()
+        .into_iter()
+        .map(|n| n.id.clone())
+        .collect();
+    let mut seen_names: std::collections::HashSet<String> = generated
+        .all_nodes()
+        .into_iter()
+        .map(|n| n.name.trim().to_ascii_lowercase())
+        .collect();
+
+    for dir in &existing.directions {
+        let preserved_nodes: Vec<_> = dir
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.source.as_str(), "user" | "discovered" | "accepted_candidate"))
+            .filter(|n| {
+                !seen_ids.contains(&n.id)
+                    && !seen_names.contains(&n.name.trim().to_ascii_lowercase())
+            })
+            .cloned()
+            .collect();
+        if preserved_nodes.is_empty() {
+            continue;
+        }
+        for node in &preserved_nodes {
+            seen_ids.insert(node.id.clone());
+            seen_names.insert(node.name.trim().to_ascii_lowercase());
+        }
+        if let Some(target_dir) = generated.directions.iter_mut().find(|d| d.id == dir.id) {
+            target_dir.nodes.extend(preserved_nodes);
+        } else {
+            let mut copy = dir.clone();
+            copy.nodes = preserved_nodes;
+            generated.directions.push(copy);
+        }
+    }
+
+    let mut seen_candidates: std::collections::HashSet<String> = generated
+        .pending_candidates
+        .iter()
+        .map(|c| c.name.trim().to_ascii_lowercase())
+        .collect();
+    for cand in &existing.pending_candidates {
+        let key = cand.name.trim().to_ascii_lowercase();
+        if !seen_names.contains(&key) && seen_candidates.insert(key) {
+            generated.pending_candidates.push(cand.clone());
+        }
+    }
+
+    generated
+}
+
+fn emit_progress(
+    tx: &Option<mpsc::Sender<SyncProgress>>,
+    stage: &str,
+    current: usize,
+    total: usize,
+    message: impl Into<String>,
+) {
+    if let Some(sender) = tx {
+        let _ = sender.try_send(SyncProgress {
+            stage: stage.to_owned(),
+            current,
+            total,
+            message: message.into(),
+        });
+    }
+}
+
+fn compact_json_chars(items: &[Value]) -> usize {
+    serde_json::to_string(items)
+        .map(|s| s.chars().count())
+        .unwrap_or(usize::MAX)
+}
+
+fn trim_single_doc_map_to_budget(map: &Value, max_chars: usize) -> Value {
+    let Ok(mut parsed) = serde_json::from_value::<P01DocMapOutput>(map.clone()) else {
+        return map.clone();
+    };
+    let limits = [
+        (12usize, 14usize, 10usize, 10usize),
+        (8, 10, 6, 6),
+        (6, 6, 4, 4),
+        (4, 4, 3, 3),
+    ];
+    for (t_cap, s_cap, w_cap, d_cap) in limits {
+        if serde_json::to_string(&parsed)
+            .map(|s| s.chars().count())
+            .unwrap_or(usize::MAX)
+            <= max_chars
+        {
+            break;
+        }
+        parsed.topics.truncate(t_cap);
+        parsed.stances.truncate(s_cap);
+        parsed.worldview_signals.truncate(w_cap);
+        parsed.decision_criteria.truncate(d_cap);
+        if let Some(excerpts) = parsed
+            .style_observations
+            .get_mut("verbatim_excerpts")
+            .and_then(Value::as_array_mut)
+        {
+            excerpts.truncate(1);
+        }
+    }
+    serde_json::to_value(parsed).unwrap_or_else(|_| map.clone())
+}
+
+fn partition_doc_maps_for_budget(maps: &[Value], max_chars: usize) -> Vec<Vec<Value>> {
+    let mut chunks: Vec<Vec<Value>> = Vec::new();
+    let mut current: Vec<Value> = Vec::new();
+    let mut current_chars = 2usize; // "[]"
+
+    for item in maps {
+        let mut candidate = item.clone();
+        let mut item_chars = serde_json::to_string(&candidate)
+            .map(|s| s.chars().count())
+            .unwrap_or(max_chars);
+        if item_chars + 2 > max_chars {
+            candidate = trim_single_doc_map_to_budget(&candidate, max_chars.saturating_sub(2));
+            item_chars = serde_json::to_string(&candidate)
+                .map(|s| s.chars().count())
+                .unwrap_or(max_chars);
+        }
+        let added = item_chars + usize::from(!current.is_empty());
+        if !current.is_empty() && current_chars + added > max_chars {
+            chunks.push(std::mem::take(&mut current));
+            current_chars = 2;
+        }
+        current_chars += item_chars + usize::from(!current.is_empty());
+        current.push(candidate);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn serialize_doc_maps_within_budget(maps: &[Value], max_chars: usize) -> Result<String> {
+    let raw = serde_json::to_string(maps)?;
+    if raw.chars().count() <= max_chars || maps.is_empty() {
+        return Ok(raw);
+    }
+    let per_item_budget = (max_chars / maps.len()).max(1500);
+    let trimmed: Vec<Value> = maps
+        .iter()
+        .map(|m| trim_single_doc_map_to_budget(m, per_item_budget))
+        .collect();
+    Ok(serde_json::to_string(&trimmed)?)
+}
+
 fn doc_format_str(format: DocFormat) -> &'static str {
     match format {
         DocFormat::Markdown => "markdown",
         DocFormat::Text => "text",
         DocFormat::Docx => "docx",
         DocFormat::Pdf => "pdf",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Direction, InterestNode};
+
+    #[test]
+    fn merge_preserved_interests_keeps_discovered_user_and_accepted_nodes() {
+        let mk_node = |id: &str, name: &str, source: &str| InterestNode {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            weight: 0.8,
+            source: source.to_owned(),
+        };
+        let existing = InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI".to_owned(),
+                description: String::new(),
+                weight: 0.9,
+                nodes: vec![
+                    mk_node("n_user", "User Node", "user"),
+                    mk_node("n_disc", "Discovered Node", "discovered"),
+                    mk_node("n_acc", "Accepted Node", "accepted_candidate"),
+                    mk_node("n_seed", "Old Seed Node", "seed"),
+                ],
+            }],
+            pending_candidates: Vec::new(),
+        };
+        let generated = InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI".to_owned(),
+                description: String::new(),
+                weight: 0.9,
+                nodes: vec![mk_node("n_new", "New Seed Node", "seed")],
+            }],
+            pending_candidates: Vec::new(),
+        };
+
+        let merged = merge_preserved_interests(&existing, generated);
+        let ids: Vec<&str> = merged.all_nodes().into_iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"n_new"));
+        assert!(ids.contains(&"n_user"));
+        assert!(ids.contains(&"n_disc"));
+        assert!(ids.contains(&"n_acc"));
+        assert!(!ids.contains(&"n_seed"));
+    }
+
+    #[test]
+    fn corpus_fingerprint_changes_on_doc_addition_or_hash_change() {
+        let mk_doc = |id: &str, sha256: &str| CorpusDocRow {
+            id: id.to_owned(),
+            path: format!("/tmp/{id}.md"),
+            sha256: sha256.to_owned(),
+            format: "markdown".to_owned(),
+            origin: "watched_dir".to_owned(),
+            title: id.to_owned(),
+            extracted_text: String::new(),
+            word_count: 1,
+            ingested_at: "2026-12-20T00:00:00Z".to_owned(),
+            status: "active".to_owned(),
+        };
+
+        let fp1 = ColdStartCheckpoint::fingerprint_docs(&[mk_doc("d1", "h1"), mk_doc("d2", "h2")]);
+        let fp2 = ColdStartCheckpoint::fingerprint_docs(&[mk_doc("d1", "h1"), mk_doc("d2", "h2")]);
+        let fp_mod =
+            ColdStartCheckpoint::fingerprint_docs(&[mk_doc("d1", "h1"), mk_doc("d2", "h2_v2")]);
+        let fp_add = ColdStartCheckpoint::fingerprint_docs(&[
+            mk_doc("d3", "h3"),
+            mk_doc("d1", "h1"),
+            mk_doc("d2", "h2"),
+        ]);
+
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, fp_mod);
+        assert_ne!(fp1, fp_add);
     }
 }

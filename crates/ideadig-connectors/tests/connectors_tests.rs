@@ -52,7 +52,17 @@ impl BrowserCommandBridge for MockBridge {
         let current_url = self.current_url.lock().unwrap().clone();
         let data = match req.action.as_str() {
             "tabs" => json!([{ "page": "page-1", "active": true, "url": current_url }]),
-            "cookies" => json!([]),
+            "cookies" => {
+                let url_arg = req.payload.get("url").and_then(Value::as_str).unwrap_or("");
+                if url_arg.contains("x.com") || current_url.contains("x.com") {
+                    json!([
+                        { "name": "ct0", "value": "mock-ct0-token", "domain": ".x.com" },
+                        { "name": "twid", "value": "u%3D200470872", "domain": ".x.com" }
+                    ])
+                } else {
+                    json!([])
+                }
+            }
             "close-window" | "close-owned-tab" | "lease-release" => json!({ "ok": true }),
             "exec" => {
                 let code = req
@@ -89,9 +99,121 @@ fn dispatch_mock_eval(code: &str, current_url: &str) -> Value {
         return json!(current_url);
     }
 
+    // ── Twitter ──
+    if code.contains("placeholder.json") && code.contains("operationName") {
+        return Value::Null;
+    }
+    if code.contains("/UserByRestId?") {
+        return json!({
+            "data": {
+                "user": {
+                    "result": {
+                        "__typename": "User",
+                        "rest_id": "200470872",
+                        "core": { "screen_name": "ideadig_tw" }
+                    }
+                }
+            }
+        });
+    }
+    if code.contains("/UserByScreenName?") {
+        return json!({
+            "data": {
+                "user": {
+                    "result": {
+                        "__typename": "User",
+                        "rest_id": "200470872"
+                    }
+                }
+            }
+        });
+    }
+    if code.contains("/Bookmarks?") {
+        return json!({
+            "data": {
+                "bookmark_timeline_v2": {
+                    "timeline": { "instructions": [] }
+                }
+            }
+        });
+    }
+    if code.contains("/Likes?") {
+        return json!({
+            "data": {
+                "user": {
+                    "result": {
+                        "__typename": "User",
+                        "timeline": {
+                            "timeline": {
+                                "instructions": [{
+                                    "entries": [
+                                        {
+                                            "entryId": "tweet-9001",
+                                            "content": {
+                                                "entryType": "TimelineTimelineItem",
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "__typename": "Tweet",
+                                                            "rest_id": "2134081779761860756",
+                                                            "core": {
+                                                                "user_results": {
+                                                                    "result": {
+                                                                        "core": { "screen_name": "chlovelyn", "name": "曹板神" }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "legacy": {
+                                                                "full_text": "PTE-Tuning on Qwen3-8B via mmap virtual memory pages",
+                                                                "favorite_count": 613,
+                                                                "retweet_count": 92,
+                                                                "created_at": "Sat Dec 19 00:22:00 +0000 2026"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }]
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // ── Weibo ──
     if code.contains("__vue_app__") {
         return json!("123456");
+    }
+    if code.contains("/ajax/statuses/likelist") {
+        let page = extract_query_uint(code, "&page=").unwrap_or(1);
+        if page > 2 {
+            return json!({ "ok": 1, "data": { "list": [] } });
+        }
+        let start = (page - 1) * 20;
+        let items: Vec<Value> = (start..start + 20)
+            .map(|i| {
+                let n = i + 1;
+                json!({
+                    "idstr": format!("600000{n:04}"),
+                    "mblogid": format!("Lk{n:04}"),
+                    "text_raw": format!("Weibo liked post #{n} about AI systems and Rust"),
+                    "created_at": "Sun Dec 20 09:00:00 +0800 2026",
+                    "source": "<a href=\"#\">Weibo Web</a>",
+                    "attitudes_count": n * 2,
+                    "comments_count": 3,
+                    "reposts_count": 1,
+                    "user": {
+                        "idstr": "88880002",
+                        "screen_name": format!("weibo_liker_{n}")
+                    }
+                })
+            })
+            .collect();
+        return json!({ "ok": 1, "data": { "list": items } });
     }
     if code.contains("/ajax/favorites/all_fav") {
         let page = extract_query_uint(code, "&page=").unwrap_or(1);
@@ -213,6 +335,7 @@ fn dispatch_mock_eval(code: &str, current_url: &str) -> Value {
         return json!({
             "data": [
                 {
+                    "created": "2026-12-17T16:56:17+08:00",
                     "content": {
                         "type": "answer",
                         "id": 1001,
@@ -231,6 +354,7 @@ fn dispatch_mock_eval(code: &str, current_url: &str) -> Value {
                     }
                 },
                 {
+                    "created": "2026-12-12T12:23:03+08:00",
                     "content": {
                         "type": "article",
                         "id": 1002,
@@ -439,19 +563,24 @@ async fn rss_connector_handles_atom_rss_and_304() {
 }
 
 #[test]
-fn materializes_three_tier1_override_adapters() {
+fn materializes_tier1_override_adapters() {
     let tmp = TempDir::new().unwrap();
     let adapters_dir = tmp.path().join("adapters");
 
     let paths = materialize_tier1_adapters(&adapters_dir).expect("materialize Tier-1 adapters");
-    assert_eq!(paths.len(), 3);
+    assert_eq!(paths.len(), 4);
     assert!(adapters_dir.join("weibo/favorites.js").is_file());
+    assert!(adapters_dir.join("weibo/likes.js").is_file());
     assert!(adapters_dir.join("reddit/saved.js").is_file());
     assert!(adapters_dir.join("zhihu/collection.js").is_file());
 
     let webcli = build_mock_webcli(&adapters_dir);
     assert_eq!(
         webcli.command("weibo", "favorites").unwrap().origin,
+        AdapterOrigin::External
+    );
+    assert_eq!(
+        webcli.command("weibo", "likes").unwrap().origin,
         AdapterOrigin::External
     );
     assert_eq!(
@@ -515,7 +644,15 @@ async fn bookmark_cap_clamps_to_500_and_early_stops_on_5_seen() {
         report.items[0].url,
         "https://www.zhihu.com/question/2001/answer/1001"
     );
+    assert_eq!(
+        report.items[0].published_at.as_deref(),
+        Some("2026-12-17T08:56:17+00:00")
+    );
     assert_eq!(report.items[1].url, "https://zhuanlan.zhihu.com/p/1002");
+    assert_eq!(
+        report.items[1].published_at.as_deref(),
+        Some("2026-12-12T04:23:03+00:00")
+    );
 }
 
 #[tokio::test]
@@ -526,22 +663,31 @@ async fn weibo_and_reddit_override_adapters_paginate_past_50_and_100() {
     let webcli = build_mock_webcli(&adapters_dir);
     let connector = SocialConnector::with_webcli(webcli);
 
-    // 1. Weibo: 120 items across 6 pages (>50), unique canonical per-post URLs, never favUrl
+    // 1. Weibo: 40 likes (Dec 20) + 120 favorites (Dec 19) merged newest-first, capped at 120
     let weibo_report = connector
         .sync_bookmarks("weibo", 120, &HashSet::new())
         .await
-        .expect("sync 120 weibo favorites");
+        .expect("sync 120 weibo favorites + likes");
     assert_eq!(weibo_report.platform, "weibo");
     assert_eq!(weibo_report.items.len(), 120);
+    assert!(weibo_report.items[0].url.starts_with("https://weibo.com/88880002/Lk"));
+    assert_eq!(
+        weibo_report.items[0].published_at.as_deref(),
+        Some("2026-12-20T01:00:00+00:00")
+    );
     let mut weibo_urls = HashSet::new();
     let mut weibo_ids = HashSet::new();
+    let mut likes_count = 0usize;
+    let mut favs_count = 0usize;
     for item in &weibo_report.items {
         assert!(item.is_bookmark);
-        assert!(
-            item.url.starts_with("https://weibo.com/88880001/Mb"),
-            "unexpected weibo canonical url: {}",
-            item.url
-        );
+        if item.url.starts_with("https://weibo.com/88880002/Lk") {
+            likes_count += 1;
+        } else if item.url.starts_with("https://weibo.com/88880001/Mb") {
+            favs_count += 1;
+        } else {
+            panic!("unexpected weibo canonical url: {}", item.url);
+        }
         assert!(!item.url.contains("/u/page/fav/"));
         assert!(weibo_urls.insert(item.url.clone()), "duplicate weibo url");
         assert!(
@@ -549,6 +695,35 @@ async fn weibo_and_reddit_override_adapters_paginate_past_50_and_100() {
             "duplicate weibo id"
         );
     }
+    assert_eq!(likes_count, 40);
+    assert_eq!(favs_count, 80);
+
+    // 1b. Independent early-stop: even if all favorites are already seen, unseen likes still sync
+    let seen_favs: HashSet<String> = (1..=120).map(|n| format!("500000{n:04}")).collect();
+    let weibo_likes_only = connector
+        .sync_bookmarks("weibo", 120, &seen_favs)
+        .await
+        .expect("sync unseen weibo likes when favorites are already seen");
+    assert_eq!(weibo_likes_only.items.len(), 40);
+    assert!(
+        weibo_likes_only
+            .items
+            .iter()
+            .all(|i| i.external_id.starts_with("600000"))
+    );
+
+    // 1c. Twitter: empty bookmarks falls through to twitter/likes seamlessly
+    let tw_report = connector
+        .sync_bookmarks("twitter", 50, &HashSet::new())
+        .await
+        .expect("sync twitter bookmarks + likes");
+    assert_eq!(tw_report.platform, "twitter");
+    assert_eq!(tw_report.items.len(), 1);
+    assert_eq!(tw_report.items[0].external_id, "2134081779761860756");
+    assert_eq!(
+        tw_report.items[0].published_at.as_deref(),
+        Some("2026-12-19T00:22:00+00:00")
+    );
 
     // 2. Reddit: 150 items across 2 cursor pages (>100), canonical URLs
     let reddit_report = connector
@@ -599,4 +774,59 @@ async fn noop_video_connector_returns_v1_unsupported() {
         transcriber.transcribe(Path::new("/tmp/sample.wav")).await,
         Err(ConnectorError::NotSupportedInV1)
     ));
+}
+
+#[test]
+fn browser_platform_and_bridge_error_classification() {
+    assert!(!SocialConnector::platform_requires_browser("hn"));
+    assert!(!SocialConnector::platform_requires_browser("hackernews"));
+    assert!(!SocialConnector::platform_requires_browser("arxiv"));
+    assert!(SocialConnector::platform_requires_browser("twitter"));
+    assert!(SocialConnector::platform_requires_browser("zhihu"));
+    assert!(SocialConnector::platform_requires_browser("weibo"));
+    assert!(SocialConnector::platform_requires_browser("reddit"));
+    assert!(SocialConnector::platform_requires_browser("youtube"));
+
+    let ext_err = ConnectorError::WebCli(webcli::WebCliError::BrowserConnect {
+        kind: webcli::BrowserConnectKind::ExtensionNotConnected,
+        message: "Extension not connected".to_owned(),
+        hint: None,
+    });
+    assert!(SocialConnector::is_bridge_unavailable_error(&ext_err));
+
+    let other_err = ConnectorError::Unsupported("not a bridge error".to_owned());
+    assert!(!SocialConnector::is_bridge_unavailable_error(&other_err));
+}
+
+#[tokio::test]
+#[ignore = "requires live mac-host Chrome with OpenCLI Browser Bridge connected"]
+async fn live_chrome_social_bookmarks_smoke() {
+    let tmp = TempDir::new().unwrap();
+    let connector = SocialConnector::new(
+        tmp.path().join("webcli-state"),
+        tmp.path().join("adapters"),
+    )
+    .expect("create live SocialConnector");
+
+    let bridge = connector
+        .wait_for_bridge_connected(std::time::Duration::from_secs(3))
+        .await;
+    assert!(bridge.connected, "Chrome bridge not connected: {bridge:?}");
+
+    for platform in ["twitter", "zhihu", "weibo", "reddit"] {
+        let report = connector
+            .sync_bookmarks(platform, 30, &HashSet::new())
+            .await
+            .unwrap_or_else(|e| panic!("live sync_bookmarks({platform}) failed: {e}"));
+        let first_title = report
+            .items
+            .first()
+            .map(|i| format!("{} | {} | {}", i.published_at.as_deref().unwrap_or("-"), i.title, i.url))
+            .unwrap_or_else(|| "<empty>".to_owned());
+        eprintln!(
+            "[live-smoke] {platform}: count={}, skipped_unsupported={}, first={first_title}",
+            report.items.len(),
+            report.skipped_unsupported
+        );
+    }
 }

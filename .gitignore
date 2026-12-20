@@ -6,6 +6,9 @@ apps/desktop/ui/dist/
 # Local runtime & OS files
 data/
 .agy-memory/
+secrets.enc
+.secrets.enc.tmp.*
+*.enc
 *.db-wal
 *.db-shm
 .DS_Store

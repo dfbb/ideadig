@@ -45,6 +45,32 @@ pub struct RankedFeedItem {
     pub cluster_id: Option<String>,
     pub matched_node: Option<String>,
     pub score: f64,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// Computes cosine similarity in `[-1.0, 1.0]` between two equal-length float vectors.
+/// Returns `0.0` if lengths mismatch or either vector has zero norm.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom <= f64::EPSILON {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
 }
 
 /// Returns the exponential decay constant `tau` in hours (`96h` for arXiv / long-form, `36h` default).
@@ -124,6 +150,10 @@ pub fn mmr_rerank(items: Vec<RankedFeedItem>, lambda: f64) -> Vec<RankedFeedItem
             for &sel_idx in &selected_indices {
                 let sel = &items[sel_idx];
                 let mut sim = prepared[cand_idx].similarity(&prepared[sel_idx]);
+                if let (Some(va), Some(vb)) = (&cand.embedding, &sel.embedding) {
+                    let cos = cosine_similarity(va, vb).clamp(0.0, 1.0);
+                    sim = sim.max(cos);
+                }
                 if cand.cluster_id.is_some() && cand.cluster_id == sel.cluster_id {
                     sim = sim.max(0.9);
                 }

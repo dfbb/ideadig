@@ -10,7 +10,7 @@ export type WikiEdgeRelation = "builds_on" | "supports" | "contradicts" | "inspi
 export type OutputKind = "article" | "report" | "speech" | "ppt";
 export type StudioPptxPhase = "outline" | "build" | "revise";
 export type AgentModeKind = "wiki_chat" | "studio_pptx";
-export type JevProviderMode = "openrouter_decisions" | "typesafe_direct";
+export type JevProviderMode = "local_cpu" | "openrouter_decisions" | "typesafe_direct";
 export type JobKind = "cold_start" | "daily_sync" | "wiki_evolve" | "doc_ingest" | "profile_reconcile";
 export type JobStatus = "running" | "succeeded" | "failed" | "cancelled";
 
@@ -20,6 +20,10 @@ export type JobStatus = "running" | "succeeded" | "failed" | "cancelled";
 
 export interface AppStatus {
   initialized: boolean;
+  interests_ready: boolean;
+  interest_gen_running: boolean;
+  interest_gen_queued: number;
+  interest_gen_stage: string | null;
   data_dir: string;
   corpus_count: number;
   wiki_page_count: number;
@@ -64,6 +68,19 @@ export interface DailySyncResult {
   jev_degraded: boolean;
 }
 
+export interface SyncLogEntry {
+  id: string;
+  timestamp: string;
+  job_id: string;
+  category?: "daily_sync" | "interest_gen";
+  stage: string;
+  detail: string;
+  completed: number;
+  total: number;
+  level: "info" | "warn" | "error";
+  jev_degraded: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Feed & Feedback
 // ---------------------------------------------------------------------------
@@ -73,6 +90,7 @@ export type FeedTabFilter = "all" | "unread" | "high_gain" | "bookmarks" | "dire
 export interface FeedFilterRequest {
   tab: FeedTabFilter;
   direction_id?: string | null;
+  platform?: string | null;
   query?: string | null;
   limit?: number;
   offset?: number;
@@ -432,9 +450,7 @@ export interface StartPptxResult {
 
 export interface ProfileStance {
   id: string;
-  topic: string;
   position: string;
-  confidence: number;
   evidence_refs: string[];
 }
 
@@ -445,10 +461,19 @@ export interface WritingStyleProfile {
   excerpts: string[];
 }
 
+export type ProfileSuggestionKind =
+  | "stance_add"
+  | "stance_update"
+  | "criterion_add"
+  | "criterion_update"
+  | "worldview_hint"
+  | "style_update";
+
 export interface ProfileSuggestion {
   id: string;
-  kind: "stance_add" | "stance_update" | "worldview_hint" | "style_update";
+  kind: ProfileSuggestionKind;
   summary: string;
+  reason?: string | null;
   detail_json: string;
   source_ref: string;
   status: "pending" | "accepted" | "dismissed";
@@ -471,9 +496,6 @@ export interface ResolveProfileSuggestionRequest {
 export interface InterestNode {
   id: string;
   name: string;
-  weight: number;
-  queries_zh: string[];
-  queries_en: string[];
   origin: "seed" | "user" | "discovered";
 }
 
@@ -539,7 +561,7 @@ export interface SettingsConfig {
   llm_base_url: string;
   llm_model: string;
   llm_api_key_configured: boolean;
-  llm_api_key_input?: string; // write-only transient field when updating keychain
+  llm_api_key_input?: string; // write-only transient field when updating local encrypted secret store
   jev_mode: JevProviderMode;
   jev_base_url: string;
   jev_model: string;
@@ -560,6 +582,16 @@ export interface ImportOpmlRequest {
 export interface ImportOpmlResult {
   imported_count: number;
   total_feeds: number;
+}
+
+export interface TestApiConnectivityRequest {
+  llm_base_url?: string;
+  llm_model?: string;
+  llm_api_key_input?: string;
+  jev_mode?: JevProviderMode;
+  jev_base_url?: string;
+  jev_model?: string;
+  jev_api_key_input?: string;
 }
 
 export interface ApiConnectivityResult {
@@ -611,6 +643,33 @@ export interface JobRunRecord {
 export interface OpenExternalPathRequest {
   target: string; // URL (https://...) or local path
   reveal_in_folder?: boolean;
+}
+
+export interface PickDirectoryRequest {
+  title?: string;
+  default_path?: string;
+}
+
+export interface SyncBookmarksResult {
+  fetched_count: number;
+  total_bookmarks: number;
+  bridge_connected: boolean;
+  interest_gen_enqueued: boolean;
+  interest_gen_queued_behind_active: boolean;
+  message: string;
+}
+
+export interface InterestGenerationEvent {
+  kind: "started" | "progress" | "queued" | "completed" | "failed";
+  stage: string;
+  detail: string;
+  completed: number;
+  total: number;
+  queued_count: number;
+  directions_count: number;
+  nodes_count: number;
+  interests_ready: boolean;
+  error?: string;
 }
 
 // ---------------------------------------------------------------------------

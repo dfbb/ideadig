@@ -140,6 +140,17 @@ CREATE TABLE IF NOT EXISTS job_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_runs_kind_started ON job_runs(job_kind, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS text_embeddings (
+    key TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_text_embeddings_model ON text_embeddings(model_id);
 "#;
 
 /// Thread-safe SQLite database handle backed by WAL mode and FTS5.
@@ -748,6 +759,15 @@ impl Database {
         sql_params.push(Value::Integer(limit));
         sql_params.push(Value::Integer(offset));
 
+        let order_by = if filter.is_bookmark == Some(true) {
+            "ORDER BY rank_score DESC, \
+             CASE WHEN published_at GLOB '[0-9][0-9][0-9][0-9]-*' THEN 0 ELSE 1 END ASC, \
+             CASE WHEN published_at GLOB '[0-9][0-9][0-9][0-9]-*' THEN published_at ELSE fetched_at END DESC, \
+             fetched_at DESC"
+        } else {
+            "ORDER BY rank_score DESC, fetched_at DESC"
+        };
+
         let sql = format!(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
@@ -755,7 +775,7 @@ impl Database {
                     jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state
              FROM feed_items
              {where_sql}
-             ORDER BY rank_score DESC, fetched_at DESC
+             {order_by}
              LIMIT ? OFFSET ?"
         );
 
@@ -881,6 +901,22 @@ impl Database {
             }
         }
         Ok(seen)
+    }
+
+    pub fn count_bookmarks_by_platform(&self) -> Result<std::collections::BTreeMap<String, usize>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT platform, COUNT(*) FROM feed_items WHERE is_bookmark = 1 GROUP BY platform",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut counts = std::collections::BTreeMap::new();
+        for row in rows {
+            let (platform, count) = row?;
+            counts.insert(platform, count);
+        }
+        Ok(counts)
     }
 
     // -----------------------------------------------------------------------
@@ -1213,6 +1249,155 @@ impl Database {
             .optional()?;
         Ok(id)
     }
+
+    // -----------------------------------------------------------------------
+    // text_embeddings & ranking history queries
+    // -----------------------------------------------------------------------
+
+    /// Loads cached embeddings matching `model_id` for the requested `keys`.
+    /// Returns `key -> (content_hash, f32 vector)`.
+    pub fn get_embeddings_batch(
+        &self,
+        model_id: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, (String, Vec<f32>)>> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut out = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT key, content_hash, dim, vector
+                 FROM text_embeddings
+                 WHERE model_id = ? AND key IN ({placeholders})"
+            );
+            let mut sql_params: Vec<Value> = Vec::with_capacity(chunk.len() + 1);
+            sql_params.push(Value::Text(model_id.to_owned()));
+            for key in chunk {
+                sql_params.push(Value::Text(key.clone()));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |row| {
+                let key: String = row.get(0)?;
+                let hash: String = row.get(1)?;
+                let dim: i64 = row.get(2)?;
+                let blob: Vec<u8> = row.get(3)?;
+                Ok((key, hash, dim, blob))
+            })?;
+            for row in rows {
+                let (key, hash, dim, blob) = row?;
+                if dim > 0 && blob.len() == (dim as usize) * 4 {
+                    let vec = decode_f32_blob(&blob);
+                    out.insert(key, (hash, vec));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Upserts `(key, content_hash, vector)` embeddings transactionally for `model_id`.
+    pub fn upsert_embeddings_batch(
+        &self,
+        model_id: &str,
+        entries: &[(String, String, Vec<f32>)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO text_embeddings (key, model_id, content_hash, dim, vector, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                    model_id = excluded.model_id,
+                    content_hash = excluded.content_hash,
+                    dim = excluded.dim,
+                    vector = excluded.vector,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (key, hash, vector) in entries {
+                let blob = encode_f32_blob(vector);
+                stmt.execute(params![
+                    key,
+                    model_id,
+                    hash,
+                    vector.len() as i64,
+                    blob,
+                    now
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists feed items labeled with positive (`agreed` / `is_bookmark = 1`) or negative (`useless`)
+    /// user feedback, ordered newest-first for Rocchio prototype construction.
+    pub fn list_feedback_labeled_feed_items(&self, limit: usize) -> Result<Vec<FeedItemRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
+                    published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
+                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
+                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state
+             FROM feed_items
+             WHERE read_state IN ('agreed', 'useless') OR is_bookmark = 1
+             ORDER BY fetched_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], map_feed_item_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Lists recent persisted feed items fetched at or after `since_iso` for novelty comparison.
+    pub fn list_recent_feed_items_since(
+        &self,
+        since_iso: &str,
+        limit: usize,
+    ) -> Result<Vec<FeedItemRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
+                    published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
+                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
+                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state
+             FROM feed_items
+             WHERE fetched_at >= ?1
+             ORDER BY fetched_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_iso, limit as i64], map_feed_item_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+}
+
+fn encode_f32_blob(vector: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vector.len() * 4);
+    for &v in vector {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32_blob(blob: &[u8]) -> Vec<f32> {
+    blob.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

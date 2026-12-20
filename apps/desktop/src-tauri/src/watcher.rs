@@ -32,10 +32,15 @@ impl Drop for CorpusWatcherHandle {
 
 /// Starts watching `watched_dirs` recursively and triggers `ColdStartService::reconcile_watched_dirs`
 /// after a 2-second quiet window following any filesystem change.
+///
+/// When `on_docs_ingested` is provided and newly added or modified documents are reconciled,
+/// the callback is invoked with the count of ingested documents so the app can enqueue an
+/// interest-generation update.
 pub fn start_corpus_watcher(
     paths: AppPaths,
     db: Arc<Database>,
     watched_dirs: Vec<PathBuf>,
+    on_docs_ingested: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 ) -> CorpusWatcherHandle {
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let existing_dirs: Vec<PathBuf> = watched_dirs
@@ -134,6 +139,11 @@ pub fn start_corpus_watcher(
                                     marked_missing = report.marked_missing,
                                     "corpus watcher reconciled watched directories"
                                 );
+                            }
+                            if report.newly_ingested > 0
+                                && let Some(ref cb) = on_docs_ingested
+                            {
+                                cb(report.newly_ingested);
                             }
                         }
                         Ok(Err(err)) => {

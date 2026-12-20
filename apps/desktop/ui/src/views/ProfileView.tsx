@@ -10,46 +10,184 @@ import {
   saveMethodology,
   saveProfile,
 } from "../lib/ipc";
-import type { InterestsConfig, ProfileConfig } from "../lib/types";
+import type { InterestsConfig, ProfileConfig, ProfileSuggestion } from "../lib/types";
 import { MarkdownView } from "../components/MarkdownView";
 
 interface ProfileViewProps {
   onNotify: (msg: string) => void;
+  refreshToken?: number;
 }
 
 type ProfileTab = "interests" | "profile" | "methodology";
 
-export function ProfileView({ onNotify }: ProfileViewProps) {
+interface EditingKeywordState {
+  dirId: string;
+  nodeId: string;
+  draft: string;
+  isNew: boolean;
+}
+
+interface EditingStanceState {
+  stanceId: string;
+  draft: string;
+  isNew: boolean;
+}
+
+const SUGGESTION_KIND_LABELS: Record<ProfileSuggestion["kind"], string> = {
+  stance_add: "新增个人立场",
+  stance_update: "更新个人立场",
+  criterion_add: "新增判断标准",
+  criterion_update: "更新判断标准",
+  worldview_hint: "世界观建议",
+  style_update: "写作风格更新",
+};
+
+function renderSuggestionKindLabel(kind: ProfileSuggestion["kind"]): string {
+  return SUGGESTION_KIND_LABELS[kind] ?? kind;
+}
+
+export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
   const [tab, setTab] = useState<ProfileTab>("interests");
   const [interests, setInterests] = useState<InterestsConfig | null>(null);
+  const [loadingInterests, setLoadingInterests] = useState(true);
   const [profile, setProfile] = useState<ProfileConfig | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(true);
   const [methodologyMd, setMethodologyMd] = useState("");
   const [methodologyUpdatedAt, setMethodologyUpdatedAt] = useState("");
+  const [loadingMethodology, setLoadingMethodology] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    Promise.all([getInterests(), getProfile(), getMethodology()])
-      .then(([intCfg, profCfg, methDoc]) => {
-        setInterests(intCfg);
-        setProfile(profCfg);
-        setMethodologyMd(methDoc.content_md);
-        setMethodologyUpdatedAt(methDoc.updated_at);
-      })
-      .catch((err) => onNotify(`加载认知与兴趣配置失败：${String(err)}`));
-  }, [onNotify]);
+  const [editingKeyword, setEditingKeyword] = useState<EditingKeywordState | null>(null);
+  const [editingStance, setEditingStance] = useState<EditingStanceState | null>(null);
 
-  const handleSaveInterests = async () => {
-    if (!interests) return;
+  // Load each slice independently and asynchronously so the page shell renders immediately.
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingInterests(true);
+    setLoadingProfile(true);
+    setLoadingMethodology(true);
+
+    getInterests()
+      .then((intCfg) => {
+        if (!cancelled) setInterests(intCfg);
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载兴趣树失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInterests(false);
+      });
+
+    getProfile()
+      .then((profCfg) => {
+        if (!cancelled) setProfile(profCfg);
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载认知画像失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingProfile(false);
+      });
+
+    getMethodology()
+      .then((methDoc) => {
+        if (!cancelled) {
+          setMethodologyMd(methDoc.content_md);
+          setMethodologyUpdatedAt(methDoc.updated_at);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载方法论失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMethodology(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [onNotify, refreshToken]);
+
+  const applyPendingKeywordDraft = (base: InterestsConfig): InterestsConfig => {
+    if (!editingKeyword) return base;
+    const trimmed = editingKeyword.draft.trim();
+    if (!trimmed) return base;
+    return {
+      ...base,
+      directions: base.directions.map((dir) => {
+        if (dir.id !== editingKeyword.dirId) return dir;
+        if (editingKeyword.isNew) {
+          return {
+            ...dir,
+            nodes: [
+              ...dir.nodes,
+              {
+                id: editingKeyword.nodeId,
+                name: trimmed,
+                origin: "user",
+              },
+            ],
+          };
+        }
+        return {
+          ...dir,
+          nodes: dir.nodes.map((node) =>
+            node.id === editingKeyword.nodeId ? { ...node, name: trimmed } : node
+          ),
+        };
+      }),
+    };
+  };
+
+  const persistInterests = async (next: InterestsConfig, successMsg: string) => {
+    setInterests(next);
     setSaving(true);
     try {
-      const updated = await saveInterests(interests);
+      const updated = await saveInterests(next);
       setInterests(updated);
-      onNotify("已保存兴趣树（interests.yaml）");
+      onNotify(successMsg);
     } catch (err) {
       onNotify(`保存兴趣树失败：${String(err)}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveInterests = async () => {
+    if (!interests) return;
+    const next = applyPendingKeywordDraft(interests);
+    setEditingKeyword(null);
+    await persistInterests(next, "已保存兴趣关键词（interests.yaml）");
+  };
+
+  const handleCommitKeyword = async () => {
+    if (!interests || !editingKeyword || saving) return;
+    const trimmed = editingKeyword.draft.trim();
+    if (!trimmed) {
+      onNotify("关键词不能为空");
+      return;
+    }
+    const next = applyPendingKeywordDraft(interests);
+    setEditingKeyword(null);
+    await persistInterests(next, editingKeyword.isNew ? "已新增关键词" : "已保存关键词");
+  };
+
+  const handleDeleteKeyword = async () => {
+    if (!interests || !editingKeyword || saving) return;
+    if (editingKeyword.isNew) {
+      setEditingKeyword(null);
+      return;
+    }
+    const next: InterestsConfig = {
+      ...interests,
+      directions: interests.directions.map((dir) =>
+        dir.id === editingKeyword.dirId
+          ? { ...dir, nodes: dir.nodes.filter((node) => node.id !== editingKeyword.nodeId) }
+          : dir
+      ),
+    };
+    setEditingKeyword(null);
+    await persistInterests(next, "已删除关键词");
   };
 
   const handleCandidate = async (candidateId: string, accept: boolean, directionId?: string) => {
@@ -66,18 +204,81 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
     }
   };
 
-  const handleSaveProfile = async () => {
-    if (!profile) return;
+  const applyPendingStanceDraft = (base: ProfileConfig): ProfileConfig => {
+    if (!editingStance) return base;
+    const trimmed = editingStance.draft.trim();
+    if (!trimmed) return base;
+    if (editingStance.isNew) {
+      return {
+        ...base,
+        stances: [
+          ...base.stances,
+          {
+            id: editingStance.stanceId,
+            position: trimmed,
+            evidence_refs: [],
+          },
+        ],
+      };
+    }
+    return {
+      ...base,
+      stances: base.stances.map((st) =>
+        st.id === editingStance.stanceId ? { ...st, position: trimmed } : st
+      ),
+    };
+  };
+
+  const persistProfile = async (next: ProfileConfig, successMsg: string) => {
+    setProfile(next);
     setSaving(true);
     try {
-      const updated = await saveProfile(profile);
+      const updated = await saveProfile(next);
       setProfile(updated);
-      onNotify("已保存个人画像，已触发受影响 Wiki 主张增量对齐");
+      onNotify(successMsg);
     } catch (err) {
       onNotify(`保存画像失败：${String(err)}`);
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveProfile = async () => {
+    if (!profile) return;
+    const next = applyPendingStanceDraft(profile);
+    setEditingStance(null);
+    await persistProfile(next, "已保存个人画像，已触发受影响 Wiki 主张增量对齐");
+  };
+
+  const handleCommitStance = async () => {
+    if (!profile || !editingStance || saving) return;
+    const trimmed = editingStance.draft.trim();
+    if (!trimmed) {
+      onNotify("论点内容不能为空");
+      return;
+    }
+    const next = applyPendingStanceDraft(profile);
+    setEditingStance(null);
+    await persistProfile(
+      next,
+      editingStance.isNew
+        ? "已新增论点并同步修正相关 Wiki 主张"
+        : "已保存论点并同步修正相关 Wiki 主张"
+    );
+  };
+
+  const handleDeleteStance = async () => {
+    if (!profile || !editingStance || saving) return;
+    if (editingStance.isNew) {
+      setEditingStance(null);
+      return;
+    }
+    const next: ProfileConfig = {
+      ...profile,
+      stances: profile.stances.filter((st) => st.id !== editingStance.stanceId),
+    };
+    setEditingStance(null);
+    await persistProfile(next, "已删除论点并同步修正相关 Wiki 主张");
   };
 
   const handleSuggestion = async (suggestionId: string, accept: boolean) => {
@@ -105,6 +306,11 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
 
   const pendingCandCount = interests?.pending_candidates.length ?? 0;
   const pendingSugCount = profile?.pending_suggestions.filter((s) => s.status === "pending").length ?? 0;
+
+  const activeTabLoading =
+    (tab === "interests" && !interests) ||
+    (tab === "profile" && !profile) ||
+    (tab === "methodology" && loadingMethodology);
 
   return (
     <div className="flex h-full min-h-0 flex-col" style={{ backgroundColor: "var(--bg-surface)" }}>
@@ -155,7 +361,7 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
 
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || activeTabLoading}
           onClick={() => {
             if (tab === "interests") void handleSaveInterests();
             else if (tab === "profile") void handleSaveProfile();
@@ -169,9 +375,14 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
       </div>
 
       {/* Tab 1: Interests */}
+      {tab === "interests" && !interests && (
+        <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
+          {loadingInterests ? "正在加载兴趣树（interests.yaml）…" : "暂未读取到兴趣树配置"}
+        </div>
+      )}
       {tab === "interests" && interests && (
         <div className="scroll-region flex-1 px-6 py-5">
-          <div className="mx-auto max-w-[860px] space-y-5">
+          <div className="mx-auto w-full max-w-[1440px] space-y-5">
             {/* Pending discovered interest candidates banner */}
             {interests.pending_candidates.length > 0 && (
               <section
@@ -230,9 +441,9 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
               </section>
             )}
 
-            {/* Directions & Nodes tree editor */}
+            {/* Directions & Keyword Card Grid */}
             <div className="flex items-center justify-between">
-              <h2 className="text-[14px] font-semibold">关注方向与检索权重</h2>
+              <h2 className="text-[14px] font-semibold">关注方向与兴趣关键词</h2>
               <button
                 type="button"
                 onClick={() =>
@@ -256,171 +467,270 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
               </button>
             </div>
 
-            <div className="space-y-4">
-              {interests.directions.map((dir, dIdx) => (
-                <section
-                  key={dir.id}
-                  className="rounded-[6px] border p-4"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                  }}
-                >
-                  <div className="mb-3 flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={dir.name}
-                      onChange={(e) => {
-                        const next = [...interests.directions];
-                        next[dIdx] = { ...dir, name: e.target.value };
-                        setInterests({ ...interests, directions: next });
-                      }}
-                      className="input-desktop w-[200px] font-semibold"
-                    />
-                    <input
-                      type="text"
-                      value={dir.description}
-                      onChange={(e) => {
-                        const next = [...interests.directions];
-                        next[dIdx] = { ...dir, description: e.target.value };
-                        setInterests({ ...interests, directions: next });
-                      }}
-                      placeholder="方向描述…"
-                      className="input-desktop flex-1"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = [...interests.directions];
-                        next[dIdx] = {
-                          ...dir,
-                          nodes: [
-                            ...dir.nodes,
-                            {
-                              id: `node-${Date.now()}`,
-                              name: "新兴趣点",
-                              weight: 0.7,
-                              queries_zh: [],
-                              queries_en: [],
-                              origin: "user",
-                            },
-                          ],
-                        };
-                        setInterests({ ...interests, directions: next });
-                      }}
-                      className="btn-base btn-secondary btn-sm"
-                    >
-                      <Plus size={12} />
-                      <span>加节点</span>
-                    </button>
-                  </div>
+            {interests.directions.length === 0 && (
+              <div
+                className="rounded-[6px] border border-dashed p-6 text-center text-[12.5px]"
+                style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
+              >
+                暂无关注方向与关键词。请先在「采集与设置」中生成关注点，或点击右上角「新增方向」手动添加。
+              </div>
+            )}
 
-                  <div className="space-y-2">
-                    {dir.nodes.map((node, nIdx) => (
-                      <div
-                        key={node.id}
-                        className="grid grid-cols-1 gap-2 rounded-[5px] border p-2.5 md:grid-cols-12 md:items-center"
-                        style={{
-                          borderColor: "var(--border)",
-                          backgroundColor: "var(--bg-surface)",
+            <div className="space-y-4">
+              {interests.directions.map((dir, dIdx) => {
+                const isAddingInDir =
+                  editingKeyword?.dirId === dir.id && editingKeyword.isNew;
+
+                return (
+                  <section
+                    key={dir.id}
+                    className="rounded-[6px] border p-4"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-canvas)",
+                    }}
+                  >
+                    <div className="mb-3 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={dir.name}
+                        onChange={(e) => {
+                          const next = [...interests.directions];
+                          next[dIdx] = { ...dir, name: e.target.value };
+                          setInterests({ ...interests, directions: next });
                         }}
+                        className="input-desktop w-[220px] font-semibold"
+                      />
+                      <input
+                        type="text"
+                        value={dir.description}
+                        onChange={(e) => {
+                          const next = [...interests.directions];
+                          next[dIdx] = { ...dir, description: e.target.value };
+                          setInterests({ ...interests, directions: next });
+                        }}
+                        placeholder="方向描述…"
+                        className="input-desktop flex-1 min-w-[200px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingKeyword?.dirId === dir.id) {
+                            setEditingKeyword(null);
+                          }
+                          setInterests({
+                            ...interests,
+                            directions: interests.directions.filter((_, i) => i !== dIdx),
+                          });
+                        }}
+                        className="btn-base btn-ghost btn-sm px-1.5"
+                        title="删除方向"
+                        aria-label="删除方向"
                       >
-                        <input
-                          type="text"
-                          value={node.name}
-                          onChange={(e) => {
-                            const dirs = [...interests.directions];
-                            const nodes = [...dir.nodes];
-                            nodes[nIdx] = { ...node, name: e.target.value };
-                            dirs[dIdx] = { ...dir, nodes };
-                            setInterests({ ...interests, directions: dirs });
-                          }}
-                          className="input-desktop md:col-span-3"
-                        />
-                        <input
-                          type="text"
-                          value={node.queries_zh.join(", ")}
-                          onChange={(e) => {
-                            const dirs = [...interests.directions];
-                            const nodes = [...dir.nodes];
-                            nodes[nIdx] = {
-                              ...node,
-                              queries_zh: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
-                            };
-                            dirs[dIdx] = { ...dir, nodes };
-                            setInterests({ ...interests, directions: dirs });
-                          }}
-                          placeholder="中文检索词（逗号分隔）"
-                          className="input-desktop md:col-span-3 text-[12px]"
-                        />
-                        <input
-                          type="text"
-                          value={node.queries_en.join(", ")}
-                          onChange={(e) => {
-                            const dirs = [...interests.directions];
-                            const nodes = [...dir.nodes];
-                            nodes[nIdx] = {
-                              ...node,
-                              queries_en: e.target.value.split(",").map((s) => s.trim()).filter(Boolean),
-                            };
-                            dirs[dIdx] = { ...dir, nodes };
-                            setInterests({ ...interests, directions: dirs });
-                          }}
-                          placeholder="English queries"
-                          spellCheck={false}
-                          className="input-desktop md:col-span-3 text-[12px]"
-                        />
-                        <div className="flex items-center gap-2 md:col-span-2">
-                          <input
-                            type="range"
-                            min={0.1}
-                            max={1}
-                            step={0.02}
-                            value={node.weight}
-                            onChange={(e) => {
-                              const dirs = [...interests.directions];
-                              const nodes = [...dir.nodes];
-                              nodes[nIdx] = { ...node, weight: Number(e.target.value) };
-                              dirs[dIdx] = { ...dir, nodes };
-                              setInterests({ ...interests, directions: dirs });
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+
+                    <div
+                      className="grid gap-2"
+                      style={{
+                        gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
+                      }}
+                    >
+                      {dir.nodes.map((node) => {
+                        const isEditing =
+                          editingKeyword?.dirId === dir.id &&
+                          editingKeyword.nodeId === node.id &&
+                          !editingKeyword.isNew;
+
+                        if (isEditing) {
+                          return (
+                            <div
+                              key={node.id}
+                              className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                              style={{
+                                borderColor: "var(--accent)",
+                                backgroundColor: "var(--bg-surface)",
+                              }}
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingKeyword.draft}
+                                onChange={(e) =>
+                                  setEditingKeyword({
+                                    ...editingKeyword,
+                                    draft: e.target.value,
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleCommitKeyword();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingKeyword(null);
+                                  }
+                                }}
+                                placeholder="输入关键词…"
+                                className="input-desktop h-[24px] min-w-0 flex-1 px-1.5 text-[12.5px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleCommitKeyword();
+                                }}
+                                className="btn-base btn-primary btn-sm shrink-0 px-1.5"
+                                title="保存关键词"
+                                aria-label="保存关键词"
+                              >
+                                <Save size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteKeyword();
+                                }}
+                                className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
+                                style={{ color: "var(--danger)" }}
+                                title="删除关键词"
+                                aria-label="删除关键词"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          );
+                        }
+
+                        return (
+                          <button
+                            key={node.id}
+                            type="button"
+                            onClick={() =>
+                              setEditingKeyword({
+                                dirId: dir.id,
+                                nodeId: node.id,
+                                draft: node.name,
+                                isNew: false,
+                              })
+                            }
+                            className="flex min-h-[38px] w-full items-center rounded-[6px] border px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                            style={{
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--bg-surface)",
+                              color: "var(--ink)",
                             }}
-                            className="w-full"
+                            title="点击编辑关键词"
+                          >
+                            <span className="line-clamp-2 break-words text-[12.5px] font-medium leading-snug">
+                              {node.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+
+                      {isAddingInDir ? (
+                        <div
+                          className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                          style={{
+                            borderColor: "var(--accent)",
+                            backgroundColor: "var(--bg-surface)",
+                          }}
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingKeyword.draft}
+                            onChange={(e) =>
+                              setEditingKeyword({
+                                ...editingKeyword,
+                                draft: e.target.value,
+                              })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleCommitKeyword();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setEditingKeyword(null);
+                              }
+                            }}
+                            placeholder="新关键词…"
+                            className="input-desktop h-[24px] min-w-0 flex-1 px-1.5 text-[12.5px]"
                           />
-                          <span className="w-9 text-right font-mono text-[11.5px] tabular-nums">
-                            {node.weight.toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="flex justify-end md:col-span-1">
                           <button
                             type="button"
-                            onClick={() => {
-                              const dirs = [...interests.directions];
-                              dirs[dIdx] = {
-                                ...dir,
-                                nodes: dir.nodes.filter((_, i) => i !== nIdx),
-                              };
-                              setInterests({ ...interests, directions: dirs });
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCommitKeyword();
                             }}
-                            className="btn-base btn-ghost btn-sm px-1.5"
-                            aria-label="删除兴趣点"
+                            className="btn-base btn-primary btn-sm shrink-0 px-1.5"
+                            title="保存关键词"
+                            aria-label="保存关键词"
+                          >
+                            <Save size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteKeyword();
+                            }}
+                            className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
+                            style={{ color: "var(--danger)" }}
+                            title="取消删除"
+                            aria-label="取消删除"
                           >
                             <Trash2 size={12} />
                           </button>
                         </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              ))}
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingKeyword({
+                              dirId: dir.id,
+                              nodeId: `node-${Date.now()}`,
+                              draft: "",
+                              isNew: true,
+                            })
+                          }
+                          className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-[6px] border border-dashed px-3 py-2 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            color: "var(--ink-muted)",
+                            backgroundColor: "transparent",
+                          }}
+                        >
+                          <Plus size={13} />
+                          <span>增加关键词</span>
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                );
+              })}
             </div>
           </div>
         </div>
       )}
 
       {/* Tab 2: Cognitive Profile & Stances */}
+      {tab === "profile" && !profile && (
+        <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
+          {loadingProfile ? "正在加载认知画像与个人立场…" : "暂未读取到个人画像配置"}
+        </div>
+      )}
       {tab === "profile" && profile && (
         <div className="scroll-region flex-1 px-6 py-5">
-          <div className="mx-auto max-w-[860px] space-y-5">
+          <div className="mx-auto w-full max-w-[1440px] space-y-5">
             {/* Pending profile_suggestions banner */}
             {profile.pending_suggestions.filter((s) => s.status === "pending").length > 0 && (
               <section
@@ -439,19 +749,24 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
                     .map((sug) => (
                       <div
                         key={sug.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border px-3 py-2"
+                        className="flex flex-wrap items-start justify-between gap-2 rounded-[5px] border px-3 py-2"
                         style={{
                           borderColor: "var(--border)",
                           backgroundColor: "var(--bg-surface)",
                         }}
                       >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium">{sug.summary}</div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="text-[13px] font-medium leading-[1.45]">{sug.summary}</div>
+                          {sug.reason && (
+                            <div className="text-[12px] leading-[1.45]" style={{ color: "var(--ink-secondary)" }}>
+                              建议理由：{sug.reason}
+                            </div>
+                          )}
                           <div className="font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                            来源：{sug.source_ref} · 类型：{sug.kind}
+                            类型：{renderSuggestionKindLabel(sug.kind)} · 来源：{sug.source_ref}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex shrink-0 items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => void handleSuggestion(sug.id, true)}
@@ -518,97 +833,188 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
               </div>
             </section>
 
-            {/* Stances */}
+            {/* Stances: 2-column claim cards with inline click-to-edit & trailing add button */}
             <section>
-              <div className="mb-2 flex items-center justify-between">
+              <div className="mb-2.5 flex items-center justify-between">
                 <h2 className="text-[13.5px] font-semibold">已确认个人立场（保存后同步修正相关 Wiki 主张）</h2>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setProfile({
-                      ...profile,
-                      stances: [
-                        ...profile.stances,
-                        {
-                          id: `st-${Date.now()}`,
-                          topic: "",
-                          position: "",
-                          confidence: 0.8,
-                          evidence_refs: [],
-                        },
-                      ],
-                    })
-                  }
-                  className="btn-base btn-secondary btn-sm"
-                >
-                  <Plus size={12} />
-                  <span>新增立场</span>
-                </button>
               </div>
-              <div className="space-y-2">
-                {profile.stances.map((st, idx) => (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {profile.stances.map((st) => {
+                  const isEditing =
+                    editingStance?.stanceId === st.id && !editingStance.isNew;
+
+                  if (isEditing) {
+                    return (
+                      <div
+                        key={st.id}
+                        className="flex min-h-[96px] flex-col gap-2 rounded-[6px] border p-3"
+                        style={{
+                          borderColor: "var(--accent)",
+                          backgroundColor: "var(--bg-surface)",
+                        }}
+                      >
+                        <textarea
+                          rows={3}
+                          autoFocus
+                          value={editingStance.draft}
+                          onChange={(e) =>
+                            setEditingStance({
+                              ...editingStance,
+                              draft: e.target.value,
+                            })
+                          }
+                          onKeyDown={(e) => {
+                            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                              e.preventDefault();
+                              void handleCommitStance();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingStance(null);
+                            }
+                          }}
+                          placeholder="输入明确、完整成句的个人论点…"
+                          className="textarea-desktop w-full flex-1 text-[13px] leading-relaxed"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCommitStance();
+                            }}
+                            className="btn-base btn-primary btn-sm px-2"
+                            title="保存论点"
+                            aria-label="保存论点"
+                          >
+                            <Save size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteStance();
+                            }}
+                            className="btn-base btn-ghost btn-sm px-2"
+                            style={{ color: "var(--danger)" }}
+                            title="删除论点"
+                            aria-label="删除论点"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() =>
+                        setEditingStance({
+                          stanceId: st.id,
+                          draft: st.position,
+                          isNew: false,
+                        })
+                      }
+                      className="flex min-h-[96px] w-full items-start rounded-[6px] border p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--bg-canvas)",
+                        color: "var(--ink)",
+                      }}
+                      title="点击编辑论点"
+                    >
+                      <p className="m-0 whitespace-pre-wrap break-words text-[13px] leading-relaxed">
+                        {st.position || "（空白论点，点击编辑）"}
+                      </p>
+                    </button>
+                  );
+                })}
+
+                {editingStance?.isNew ? (
                   <div
-                    key={st.id}
-                    className="rounded-[5px] border p-3"
+                    className="flex min-h-[96px] flex-col gap-2 rounded-[6px] border p-3"
                     style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--accent)",
+                      backgroundColor: "var(--bg-surface)",
                     }}
                   >
-                    <div className="mb-2 flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={st.topic}
-                        onChange={(e) => {
-                          const next = [...profile.stances];
-                          next[idx] = { ...st, topic: e.target.value };
-                          setProfile({ ...profile, stances: next });
-                        }}
-                        placeholder="立场议题"
-                        className="input-desktop w-[220px] font-medium"
-                      />
-                      <span className="text-[12px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                        置信度 {Math.round(st.confidence * 100)}%
-                      </span>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={1}
-                        step={0.05}
-                        value={st.confidence}
-                        onChange={(e) => {
-                          const next = [...profile.stances];
-                          next[idx] = { ...st, confidence: Number(e.target.value) };
-                          setProfile({ ...profile, stances: next });
-                        }}
-                        className="w-[100px]"
-                      />
+                    <textarea
+                      rows={3}
+                      autoFocus
+                      value={editingStance.draft}
+                      onChange={(e) =>
+                        setEditingStance({
+                          ...editingStance,
+                          draft: e.target.value,
+                        })
+                      }
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCommitStance();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setEditingStance(null);
+                        }
+                      }}
+                      placeholder="输入明确、完整成句的个人论点…"
+                      className="textarea-desktop w-full flex-1 text-[13px] leading-relaxed"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
                       <button
                         type="button"
-                        onClick={() =>
-                          setProfile({
-                            ...profile,
-                            stances: profile.stances.filter((_, i) => i !== idx),
-                          })
-                        }
-                        className="btn-base btn-ghost btn-sm ml-auto px-1.5"
+                        disabled={saving}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCommitStance();
+                        }}
+                        className="btn-base btn-primary btn-sm px-2"
+                        title="保存论点"
+                        aria-label="保存论点"
                       >
-                        <Trash2 size={12} />
+                        <Save size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteStance();
+                        }}
+                        className="btn-base btn-ghost btn-sm px-2"
+                        style={{ color: "var(--danger)" }}
+                        title="取消删除"
+                        aria-label="取消删除"
+                      >
+                        <Trash2 size={13} />
                       </button>
                     </div>
-                    <textarea
-                      rows={2}
-                      value={st.position}
-                      onChange={(e) => {
-                        const next = [...profile.stances];
-                        next[idx] = { ...st, position: e.target.value };
-                        setProfile({ ...profile, stances: next });
-                      }}
-                      placeholder="明确表达你的个人立场…"
-                      className="textarea-desktop w-full"
-                    />
                   </div>
-                ))}
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingStance({
+                        stanceId: `st-${Date.now()}`,
+                        draft: "",
+                        isNew: true,
+                      })
+                    }
+                    className="flex min-h-[96px] items-center justify-center gap-1.5 rounded-[6px] border border-dashed p-3.5 text-[12.5px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    style={{
+                      borderColor: "var(--border-strong)",
+                      color: "var(--ink-muted)",
+                      backgroundColor: "transparent",
+                    }}
+                  >
+                    <Plus size={14} />
+                    <span>增加论点</span>
+                  </button>
+                )}
               </div>
             </section>
 
@@ -661,7 +1067,12 @@ export function ProfileView({ onNotify }: ProfileViewProps) {
       )}
 
       {/* Tab 3: Split-pane methodology.md editor */}
-      {tab === "methodology" && (
+      {tab === "methodology" && loadingMethodology && !methodologyMd && (
+        <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
+          正在加载思维方法论（methodology.md）…
+        </div>
+      )}
+      {tab === "methodology" && (!loadingMethodology || methodologyMd) && (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div className="flex w-1/2 flex-col border-r" style={{ borderColor: "var(--border)" }}>
             <div

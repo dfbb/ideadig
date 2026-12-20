@@ -1,10 +1,14 @@
 //! Configuration models, atomic persistence, default methodology, and secret storage.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::hkdf::{HKDF_SHA256, Salt};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,10 +21,16 @@ pub const DEFAULT_LLM_MODEL: &str = "qwen/qwen4-35b-a3b";
 pub const DEFAULT_JEV_MODEL: &str = "cloudflare/clef-flash";
 pub const DEFAULT_TYPESAFE_BASE_URL: &str = "https://api.typesafe.ai";
 pub const MAX_BOOKMARKS_HARD_CAP: usize = 500;
+pub const NO_INTERESTS_ERROR: &str =
+    "尚未生成关注点，请先选择本地个人文档目录、上传写作内容或抓取社媒收藏，待关注点生成后再开始抓取";
 
-const KEYRING_SERVICE: &str = "ai.ideadig.desktop";
-const KEYRING_OPENROUTER_TOKEN: &str = "openrouter_token";
-const KEYRING_TYPESAFE_API_KEY: &str = "typesafe_api_key";
+const SECRETS_MAGIC: &[u8; 8] = b"IDGSEC01";
+const SECRETS_SALT_LEN: usize = 16;
+const SECRETS_KDF_INFO: &[u8] = b"ideadig-local-secrets-v1";
+const SECRETS_DOMAIN: &[u8] = b"ai.ideadig.desktop.secrets";
+const SECRET_OPENROUTER_TOKEN: &str = "openrouter_token";
+const SECRET_JEV_API_KEY: &str = "jev_api_key";
+const SECRET_TYPESAFE_API_KEY: &str = "typesafe_api_key";
 
 /// Default 8 thinking methodologies from Spec §2, editable by the user at `config/methodology.md`.
 pub const DEFAULT_METHODOLOGY_MD: &str = r#"# 个人思维方法论（Methodology）
@@ -203,7 +213,6 @@ pub struct WorldviewItem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StanceItem {
     pub id: String,
-    pub topic: String,
     pub position: String,
     #[serde(default = "default_confidence")]
     pub confidence: f64,
@@ -271,10 +280,6 @@ pub struct InterestNode {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub keywords_zh: Vec<String>,
-    #[serde(default)]
-    pub keywords_en: Vec<String>,
     #[serde(default = "default_weight")]
     pub weight: f64,
     #[serde(default = "default_node_source")]
@@ -289,10 +294,6 @@ pub struct PendingInterestCandidate {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub keywords_zh: Vec<String>,
-    #[serde(default)]
-    pub keywords_en: Vec<String>,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
@@ -310,6 +311,11 @@ fn default_node_source() -> String {
 }
 
 impl InterestsConfig {
+    /// Returns `true` when at least one interest node exists across all directions.
+    pub fn has_interest_nodes(&self) -> bool {
+        self.directions.iter().any(|dir| !dir.nodes.is_empty())
+    }
+
     pub fn all_nodes(&self) -> Vec<&InterestNode> {
         self.directions
             .iter()
@@ -449,41 +455,159 @@ pub fn ensure_default_configs(paths: &AppPaths) -> Result<()> {
     Ok(())
 }
 
+fn local_key_material() -> Vec<u8> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let mut material = Vec::with_capacity(SECRETS_DOMAIN.len() + 1 + home.len());
+    material.extend_from_slice(SECRETS_DOMAIN);
+    material.push(0);
+    material.extend_from_slice(home.as_bytes());
+    material
+}
+
+fn derive_cipher_key(salt_bytes: &[u8]) -> Result<LessSafeKey> {
+    let salt = Salt::new(HKDF_SHA256, salt_bytes);
+    let ikm = local_key_material();
+    let prk = salt.extract(&ikm);
+    let okm = prk
+        .expand(&[SECRETS_KDF_INFO], &AES_256_GCM)
+        .map_err(|_| CoreError::SecretStore("failed to expand encryption key".to_owned()))?;
+    let mut key_bytes = [0u8; 32];
+    okm.fill(&mut key_bytes)
+        .map_err(|_| CoreError::SecretStore("failed to derive AES-256 key".to_owned()))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| CoreError::SecretStore("failed to construct AES-256-GCM key".to_owned()))?;
+    key_bytes.fill(0);
+    Ok(LessSafeKey::new(unbound))
+}
+
+fn encrypt_secrets_map(map: &BTreeMap<String, String>) -> Result<Vec<u8>> {
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; SECRETS_SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut salt)
+        .map_err(|_| CoreError::SecretStore("failed to generate random salt".to_owned()))?;
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| CoreError::SecretStore("failed to generate random nonce".to_owned()))?;
+
+    let aad_len = SECRETS_MAGIC.len() + SECRETS_SALT_LEN;
+    let mut out = Vec::with_capacity(aad_len + NONCE_LEN + 128);
+    out.extend_from_slice(SECRETS_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+
+    let cipher = derive_cipher_key(&salt)?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut plaintext = serde_json::to_vec(map)?;
+    cipher
+        .seal_in_place_append_tag(nonce, Aad::from(&out[..aad_len]), &mut plaintext)
+        .map_err(|_| CoreError::SecretStore("AES-256-GCM encryption failed".to_owned()))?;
+    out.extend_from_slice(&plaintext);
+    Ok(out)
+}
+
+fn decrypt_secrets_map(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    let aad_len = SECRETS_MAGIC.len() + SECRETS_SALT_LEN;
+    let header_len = aad_len + NONCE_LEN;
+    if bytes.len() < header_len + AES_256_GCM.tag_len() {
+        return Err(CoreError::SecretStore(
+            "encrypted secrets file is truncated".to_owned(),
+        ));
+    }
+    if &bytes[..SECRETS_MAGIC.len()] != SECRETS_MAGIC {
+        return Err(CoreError::SecretStore(
+            "unrecognized encrypted secrets file header".to_owned(),
+        ));
+    }
+    let salt = &bytes[SECRETS_MAGIC.len()..aad_len];
+    let nonce_bytes = &bytes[aad_len..header_len];
+    let cipher = derive_cipher_key(salt)?;
+    let nonce = Nonce::try_assume_unique_for_key(nonce_bytes)
+        .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM nonce".to_owned()))?;
+    let mut buf = bytes[header_len..].to_vec();
+    let plaintext = cipher
+        .open_in_place(nonce, Aad::from(&bytes[..aad_len]), &mut buf)
+        .map_err(|_| CoreError::SecretStore("AES-256-GCM decryption/auth failed".to_owned()))?;
+    serde_json::from_slice(plaintext)
+        .map_err(|e| CoreError::SecretStore(format!("corrupt decrypted secrets payload: {e}")))
+}
+
+fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secrets"),
+        Uuid::new_v4()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 enum SecretBackend {
-    SystemKeyring,
-    Memory(Arc<Mutex<HashMap<String, String>>>),
+    EncryptedFile {
+        path: PathBuf,
+        cache: Arc<Mutex<Option<BTreeMap<String, String>>>>,
+    },
+    Memory(Arc<Mutex<BTreeMap<String, String>>>),
     EnvOnly,
 }
 
-/// Secret store backed by OS keyring (`keyring` crate) with environment-variable fallback.
-/// Tests can construct `SecretStore::in_memory()` or `SecretStore::env_only()` to avoid
-/// triggering macOS Keychain prompts.
+/// Secret store backed by a local AES-256-GCM encrypted file (`config/secrets.enc`)
+/// with environment-variable fallback.
+/// Tests can construct `SecretStore::in_memory()` or `SecretStore::env_only()`.
 #[derive(Debug, Clone)]
 pub struct SecretStore {
-    service: String,
     backend: SecretBackend,
 }
 
 impl Default for SecretStore {
     fn default() -> Self {
-        Self::system()
+        Self::encrypted_file(AppPaths::new(AppPaths::default_user_dir()).secrets_path())
     }
 }
 
 impl SecretStore {
-    /// Uses OS keyring with environment-variable fallback (`OPENROUTER_TOKEN`, `TYPESAFE_API_KEY`).
-    pub fn system() -> Self {
+    /// Uses a local AES-256-GCM encrypted file at `path` with environment-variable fallback
+    /// (`OPENROUTER_TOKEN`, `JEV_API_KEY`, `TYPESAFE_API_KEY`).
+    pub fn encrypted_file(path: impl Into<PathBuf>) -> Self {
         Self {
-            service: KEYRING_SERVICE.to_owned(),
-            backend: SecretBackend::SystemKeyring,
+            backend: SecretBackend::EncryptedFile {
+                path: path.into(),
+                cache: Arc::new(Mutex::new(None)),
+            },
         }
     }
 
-    /// Reads secrets exclusively from process environment variables (no OS keychain I/O).
+    /// Reads secrets exclusively from process environment variables (no disk I/O).
     pub fn env_only() -> Self {
         Self {
-            service: KEYRING_SERVICE.to_owned(),
             backend: SecretBackend::EnvOnly,
         }
     }
@@ -491,16 +615,45 @@ impl SecretStore {
     /// Uses an in-memory map with environment-variable fallback (ideal for tests).
     pub fn in_memory() -> Self {
         Self {
-            service: KEYRING_SERVICE.to_owned(),
-            backend: SecretBackend::Memory(Arc::new(Mutex::new(HashMap::new()))),
+            backend: SecretBackend::Memory(Arc::new(Mutex::new(BTreeMap::new()))),
         }
+    }
+
+    /// Reads and decrypts a local secrets file directly, returning an error if unreadable or tampered.
+    pub fn load_encrypted_file(path: &Path) -> Result<BTreeMap<String, String>> {
+        let bytes = fs::read(path)?;
+        decrypt_secrets_map(&bytes)
+    }
+
+    fn ensure_file_cache<'a>(
+        path: &Path,
+        guard: &'a mut Option<BTreeMap<String, String>>,
+    ) -> Result<&'a mut BTreeMap<String, String>> {
+        if guard.is_none() {
+            let loaded = match fs::read(path) {
+                Ok(bytes) => decrypt_secrets_map(&bytes)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(err) => return Err(err.into()),
+            };
+            *guard = Some(loaded);
+        }
+        Ok(guard.as_mut().expect("secret cache initialized"))
     }
 
     fn get_secret(&self, key: &str, env_var: &str) -> Option<String> {
         let stored = match &self.backend {
-            SecretBackend::SystemKeyring => keyring::Entry::new(&self.service, key)
-                .ok()
-                .and_then(|entry| entry.get_password().ok()),
+            SecretBackend::EncryptedFile { path, cache } => cache.lock().ok().and_then(|mut guard| {
+                match Self::ensure_file_cache(path, &mut guard) {
+                    Ok(map) => map.get(key).cloned(),
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to load local secrets file {}: {err}",
+                            path.display()
+                        );
+                        None
+                    }
+                }
+            }),
             SecretBackend::Memory(map) => map.lock().ok().and_then(|guard| guard.get(key).cloned()),
             SecretBackend::EnvOnly => None,
         };
@@ -517,22 +670,25 @@ impl SecretStore {
 
     fn set_secret(&self, key: &str, value: &str) -> Result<()> {
         match &self.backend {
-            SecretBackend::SystemKeyring => {
-                let entry = keyring::Entry::new(&self.service, key)
-                    .map_err(|e| CoreError::Keyring(e.to_string()))?;
-                entry
-                    .set_password(value)
-                    .map_err(|e| CoreError::Keyring(e.to_string()))?;
+            SecretBackend::EncryptedFile { path, cache } => {
+                let mut guard = cache
+                    .lock()
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
+                let mut next = Self::ensure_file_cache(path, &mut guard)?.clone();
+                next.insert(key.to_owned(), value.to_owned());
+                let encrypted = encrypt_secrets_map(&next)?;
+                write_secret_file_atomic(path, &encrypted)?;
+                *guard = Some(next);
                 Ok(())
             }
             SecretBackend::Memory(map) => {
                 let mut guard = map
                     .lock()
-                    .map_err(|_| CoreError::Keyring("secret store lock poisoned".to_owned()))?;
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
                 guard.insert(key.to_owned(), value.to_owned());
                 Ok(())
             }
-            SecretBackend::EnvOnly => Err(CoreError::Keyring(
+            SecretBackend::EnvOnly => Err(CoreError::SecretStore(
                 "cannot persist secret in env-only mode".to_owned(),
             )),
         }
@@ -540,18 +696,21 @@ impl SecretStore {
 
     fn delete_secret(&self, key: &str) -> Result<()> {
         match &self.backend {
-            SecretBackend::SystemKeyring => {
-                let entry = keyring::Entry::new(&self.service, key)
-                    .map_err(|e| CoreError::Keyring(e.to_string()))?;
-                match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(e) => Err(CoreError::Keyring(e.to_string())),
-                }
+            SecretBackend::EncryptedFile { path, cache } => {
+                let mut guard = cache
+                    .lock()
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
+                let mut next = Self::ensure_file_cache(path, &mut guard)?.clone();
+                next.remove(key);
+                let encrypted = encrypt_secrets_map(&next)?;
+                write_secret_file_atomic(path, &encrypted)?;
+                *guard = Some(next);
+                Ok(())
             }
             SecretBackend::Memory(map) => {
                 let mut guard = map
                     .lock()
-                    .map_err(|_| CoreError::Keyring("secret store lock poisoned".to_owned()))?;
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
                 guard.remove(key);
                 Ok(())
             }
@@ -560,27 +719,39 @@ impl SecretStore {
     }
 
     pub fn get_openrouter_token(&self) -> Option<String> {
-        self.get_secret(KEYRING_OPENROUTER_TOKEN, "OPENROUTER_TOKEN")
+        self.get_secret(SECRET_OPENROUTER_TOKEN, "OPENROUTER_TOKEN")
     }
 
     pub fn set_openrouter_token(&self, token: &str) -> Result<()> {
-        self.set_secret(KEYRING_OPENROUTER_TOKEN, token)
+        self.set_secret(SECRET_OPENROUTER_TOKEN, token)
     }
 
     pub fn delete_openrouter_token(&self) -> Result<()> {
-        self.delete_secret(KEYRING_OPENROUTER_TOKEN)
+        self.delete_secret(SECRET_OPENROUTER_TOKEN)
+    }
+
+    pub fn get_jev_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_JEV_API_KEY, "JEV_API_KEY")
+    }
+
+    pub fn set_jev_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_JEV_API_KEY, api_key)
+    }
+
+    pub fn delete_jev_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_JEV_API_KEY)
     }
 
     pub fn get_typesafe_api_key(&self) -> Option<String> {
-        self.get_secret(KEYRING_TYPESAFE_API_KEY, "TYPESAFE_API_KEY")
+        self.get_secret(SECRET_TYPESAFE_API_KEY, "TYPESAFE_API_KEY")
     }
 
     pub fn set_typesafe_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(KEYRING_TYPESAFE_API_KEY, api_key)
+        self.set_secret(SECRET_TYPESAFE_API_KEY, api_key)
     }
 
     pub fn delete_typesafe_api_key(&self) -> Result<()> {
-        self.delete_secret(KEYRING_TYPESAFE_API_KEY)
+        self.delete_secret(SECRET_TYPESAFE_API_KEY)
     }
 
     /// Resolves OpenRouter base URL from configured setting or `OPENROUTER_BASE_URL` env fallback.

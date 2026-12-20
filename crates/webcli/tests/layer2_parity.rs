@@ -2630,3 +2630,142 @@ async fn bug2_unknown_outcome_retains_slot_until_ttl() {
 
     cli.shutdown().await.unwrap();
 }
+
+// ── Regression: Page.goto uncommitted navigation retry (about:blank / chrome-error://) ──
+
+struct ScriptedNavTransport {
+    nav_responses: Arc<Mutex<std::collections::VecDeque<Value>>>,
+    nav_count: Arc<std::sync::atomic::AtomicUsize>,
+    exec_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedNavTransport {
+    fn new(nav_responses: Vec<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            nav_responses: Arc::new(Mutex::new(nav_responses.into())),
+            nav_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            exec_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+}
+
+impl BrowserCommandBridge for ScriptedNavTransport {
+    fn send_command(
+        &self,
+        req: BridgeCommandRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeCommandResponse, WebCliError>> + Send>> {
+        use std::sync::atomic::Ordering;
+        let data = match req.action.as_str() {
+            "navigate" => {
+                self.nav_count.fetch_add(1, Ordering::SeqCst);
+                self.nav_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| json!({ "url": "about:blank", "timedOut": true }))
+            }
+            "exec" => {
+                let code = req.payload.get("code").and_then(Value::as_str).unwrap_or("");
+                if code.contains("__probe_marker__") {
+                    self.exec_count.fetch_add(1, Ordering::SeqCst);
+                    json!("ok-on-origin")
+                } else {
+                    json!({ "ok": true })
+                }
+            }
+            _ => json!({ "ok": true }),
+        };
+        Box::pin(async move {
+            Ok(BridgeCommandResponse {
+                data,
+                page: Some("page-nav-1".to_string()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn pre_nav_retries_uncommitted_about_blank_and_fails_cleanly_if_still_blank() {
+    use std::sync::atomic::Ordering;
+    let tmp = TempDir::new().unwrap();
+    let ext_dir = tmp.path().join("ext");
+    fs::create_dir_all(ext_dir.join("navretry")).unwrap();
+    fs::write(
+        ext_dir.join("navretry/check.js"),
+        r#"
+        import { cli, Strategy } from '@jackwener/opencli/registry';
+        cli({
+          site: 'navretry',
+          name: 'check',
+          access: 'read',
+          domain: 'x.com',
+          strategy: Strategy.COOKIE,
+          browser: true,
+          args: [],
+          func: async (page) => {
+            const out = await page.evaluate('() => "__probe_marker__"');
+            return { out };
+          },
+        });
+        "#,
+    )
+    .unwrap();
+
+    // Case 1: first navigate times out still on about:blank -> retries once -> commits https://x.com/home
+    let t1 = ScriptedNavTransport::new(vec![
+        json!({ "url": "about:blank", "timedOut": true }),
+        json!({ "url": "https://x.com/home", "timedOut": false }),
+    ]);
+    let t1_navs = t1.nav_count.clone();
+    let t1_execs = t1.exec_count.clone();
+    let cli1 = WebCli::builder()
+        .state_dir(tmp.path().join("s1"))
+        .external_adapters_dir(&ext_dir)
+        .js_pool_size(1)
+        .build_with_transport(t1)
+        .unwrap();
+    let res1 = cli1.call("navretry", "check", Value::Null).await.unwrap();
+    assert_eq!(res1.data, json!({ "out": "ok-on-origin" }));
+    assert_eq!(t1_navs.load(Ordering::SeqCst), 2, "must retry navigate once after about:blank");
+    assert_eq!(t1_execs.load(Ordering::SeqCst), 1);
+    cli1.shutdown().await.unwrap();
+
+    // Case 2: timedOut=true but ALREADY committed to https://x.com/home -> must NOT retry
+    let t2 = ScriptedNavTransport::new(vec![
+        json!({ "url": "https://x.com/home", "timedOut": true }),
+    ]);
+    let t2_navs = t2.nav_count.clone();
+    let cli2 = WebCli::builder()
+        .state_dir(tmp.path().join("s2"))
+        .external_adapters_dir(&ext_dir)
+        .js_pool_size(1)
+        .build_with_transport(t2)
+        .unwrap();
+    let res2 = cli2.call("navretry", "check", Value::Null).await.unwrap();
+    assert_eq!(res2.data, json!({ "out": "ok-on-origin" }));
+    assert_eq!(t2_navs.load(Ordering::SeqCst), 1, "committed origin must not trigger retry");
+    cli2.shutdown().await.unwrap();
+
+    // Case 3: both attempts remain on about:blank -> fails cleanly before adapter func runs
+    let t3 = ScriptedNavTransport::new(vec![
+        json!({ "url": "about:blank", "timedOut": true }),
+        json!({ "url": "about:blank", "timedOut": true }),
+    ]);
+    let t3_navs = t3.nav_count.clone();
+    let t3_execs = t3.exec_count.clone();
+    let cli3 = WebCli::builder()
+        .state_dir(tmp.path().join("s3"))
+        .external_adapters_dir(&ext_dir)
+        .js_pool_size(1)
+        .build_with_transport(t3)
+        .unwrap();
+    let err3 = cli3.call("navretry", "check", Value::Null).await.unwrap_err();
+    let msg3 = err3.to_string();
+    assert!(
+        msg3.contains("did not commit") && msg3.contains("about:blank"),
+        "expected clear uncommitted navigation error, got: {msg3}"
+    );
+    assert_eq!(t3_navs.load(Ordering::SeqCst), 2);
+    assert_eq!(t3_execs.load(Ordering::SeqCst), 0, "adapter func must never run on about:blank");
+    cli3.shutdown().await.unwrap();
+}
