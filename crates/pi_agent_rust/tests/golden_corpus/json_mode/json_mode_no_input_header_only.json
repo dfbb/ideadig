@@ -1,0 +1,36 @@
+{
+  "schema": "pi.golden_corpus.v1",
+  "scenario": "json_mode_no_input_header_only",
+  "surface": "json_mode",
+  "description": "JSON mode with no message input: should emit one startup usage error record and exit 2",
+  "cli_args": [
+    "--mode",
+    "json",
+    "--provider",
+    "anthropic",
+    "--model",
+    "claude-sonnet-4-5",
+    "--api-key",
+    "test-vcr-key",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--thinking",
+    "off"
+  ],
+  "stdin": null,
+  "env_overrides": {},
+  "cassette": null,
+  "expected": {
+    "exit_code": 2,
+    "stdout_contains": [],
+    "stdout_not_contains": [],
+    "stderr_not_contains": ["panic"],
+    "no_session_files": true,
+    "json_line_count": 1,
+    "json_session_header": false,
+    "json_event_sequence": ["error"]
+  }
+}

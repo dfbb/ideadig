@@ -1,0 +1,54 @@
+[package]
+name = "webcli"
+version = "0.1.0"
+edition = "2021"
+description = "In-process Rust social media & web adapter runtime compatible with OpenCLI"
+
+[features]
+default = []
+sync-tool = ["dep:clap"]
+
+[[bin]]
+name = "webcli-sync"
+path = "src/bin/webcli-sync.rs"
+required-features = ["sync-tool"]
+
+[dependencies]
+rquickjs = { version = "0.12.2", features = ["futures", "loader", "classes", "array-buffer"] }
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart"] }
+htmd = "0.8"
+jiff = "1.1"
+iana-time-zone = "0.1"
+encoding_rs = "0.8"
+zstd = "0.14"
+flate2 = "1.1"
+tar = "0.4"
+fs2 = "0.4"
+semver = "1.0"
+dirs = "7.0"
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
+base64 = "0.23"
+hex = "0.4"
+url = "2.5"
+uuid = { version = "1.29", features = ["v4"] }
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+futures-util = "0.3"
+getrandom = "0.4"
+clap = { version = "4", features = ["derive"], optional = true }
+
+[build-dependencies]
+zstd = "0.14"
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

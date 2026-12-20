@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ideadig-ingest",
+    "crates/ideadig-export",
+    "crates/ideadig-connectors",
+    "crates/ideadig-core",
+    "crates/ideadig-agent",
+    "crates/webcli",
+    "apps/desktop/src-tauri",
+]
+exclude = ["3rd", "crates/pi_agent_rust", "crates/vidcli"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "1.1"
+thiserror = "2"
+tracing = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"
+tempfile = "3"
+sha2 = "0.11"
+hex = "0.4"
+url = "2.5"
+regex = "1"
+
+[patch.crates-io]
+rquickjs-sys = { path = "crates/pi_agent_rust/vendor/rquickjs-sys" }

@@ -1,0 +1,15 @@
+[package]
+name = "last30days-core"
+description = "CPU-intensive text, ranking, clustering, and library markdown core for last30days-skill."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/mvanhorn/last30days-skill"
+
+[dependencies]
+rayon = "1.10"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2.0"

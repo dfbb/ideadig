@@ -1,0 +1,52 @@
+{
+  "schema": "pi.golden_corpus.v1",
+  "scenario": "error_invalid_model",
+  "surface": "error_cases",
+  "description": "Error: invalid/unknown model ID should produce a clear error",
+  "cli_args": [
+    "-p",
+    "--provider",
+    "anthropic",
+    "--model",
+    "nonexistent-model-xyz",
+    "--api-key",
+    "test-key",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--thinking",
+    "off",
+    "Hello"
+  ],
+  "stdin": null,
+  "env_overrides": {},
+  "cassette": {
+    "version": "1.0",
+    "test_name": "golden_error_invalid_model",
+    "recorded_at": "2026-02-14T00:00:00.000Z",
+    "interactions": [
+      {
+        "request": {
+          "method": "POST",
+          "url": "https://api.anthropic.com/v1/messages"
+        },
+        "response": {
+          "status": 400,
+          "headers": [["Content-Type", "application/json"]],
+          "body_chunks": [
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"model: nonexistent-model-xyz is not supported\"}}"
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "exit_code_nonzero": true,
+    "stdout_contains": [],
+    "stdout_not_contains": [],
+    "stderr_not_contains": ["panic"],
+    "no_session_files": true
+  }
+}

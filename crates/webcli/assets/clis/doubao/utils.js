@@ -1,0 +1,691 @@
+import { evaluateOnce } from '@jackwener/opencli/browser/utils';
+import { CommandExecutionError } from '@jackwener/opencli/errors';
+
+export const DOUBAO_DOMAIN = 'www.doubao.com';
+export const DOUBAO_CHAT_URL = 'https://www.doubao.com/chat';
+export const DOUBAO_NEW_CHAT_URL = 'https://www.doubao.com/chat/new-thread/create-by-msg';
+function getStateScript() {
+    return `
+    (() => {
+      const routerData = window._ROUTER_DATA?.loaderData?.chat_layout;
+      const placeholderNode = document.querySelector(
+        'textarea[data-testid="chat_input_input"], textarea[placeholder], [contenteditable="true"][placeholder], [aria-label*="发消息"], [aria-label*="Message"]'
+      );
+      return {
+        url: window.location.href,
+        title: document.title || '',
+        isLogin: typeof routerData?.userSetting?.data?.is_login === 'boolean'
+          ? routerData.userSetting.data.is_login
+          : null,
+        accountDescription: routerData?.accountInfo?.data?.description || '',
+        placeholder: placeholderNode?.getAttribute('placeholder')
+          || placeholderNode?.getAttribute('aria-label')
+          || '',
+      };
+    })()
+  `;
+}
+function getTurnsScript() {
+    return `
+    (() => {
+      const clean = (value) => (value || '')
+        .replace(/\\u00a0/g, ' ')
+        .replace(/\\n{3,}/g, '\\n\\n')
+        .trim();
+
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const getRole = (root) => {
+        if (
+          root.matches('[data-testid="send_message"], [class*="send-message"]')
+          || root.querySelector('[data-testid="send_message"], [class*="send-message"]')
+          || root.matches('[class*="bg-g-send-msg-bubble"]')
+          ||
+          root.querySelector('[class*="bg-g-send-msg-bubble"]')
+          || root.querySelector('[data-foundation-type="send-message-action-bar"]')
+        ) {
+          return 'User';
+        }
+        if (
+          root.matches('[data-testid="receive_message"], [data-testid*="receive_message"], [class*="receive-message"]')
+          || root.querySelector('[data-testid="receive_message"], [data-testid*="receive_message"], [class*="receive-message"]')
+          || root.matches('[class*="bg-g-receive-msg-bubble"]')
+          ||
+          root.querySelector('[class*="bg-g-receive-msg-bubble"]')
+          || root.querySelector('[data-foundation-type="receive-message-action-bar"]')
+        ) {
+          return 'Assistant';
+        }
+        // 2026-05 Doubao DOM refactor: no more receive-message / bg-g-receive-msg-bubble
+        // markers on assistant turns. Wrappers are now [class*="inner-item-"] /
+        // [class*="top-item-"] and the only reliable assistant signal is the
+        // .flow-markdown-body / .md-box-root content container WITHOUT any
+        // send-bubble marker.
+        if (
+          (root.matches('[class*="inner-item-"], [class*="top-item-"]')
+            || root.closest('[class*="inner-item-"], [class*="top-item-"]'))
+          && (root.matches('.flow-markdown-body, .md-box-root, [class*="md-box-root"]')
+            || root.querySelector('.flow-markdown-body, .md-box-root, [class*="md-box-root"]'))
+          && !root.matches('[class*="bg-g-send-msg-bubble"]')
+          && !root.querySelector('[class*="bg-g-send-msg-bubble"]')
+        ) {
+          return 'Assistant';
+        }
+        return '';
+      };
+
+      const messageTextSelectors = [
+        '[data-testid="message_text_content"]',
+        '[data-testid="message_content"]',
+        '[data-testid*="message_text"]',
+        '[data-testid*="message_content"]',
+        '[class*="message-text"]',
+        '[class*="message-content"]',
+        '[class*="bg-g-send-msg-bubble"]',
+        '[class*="bg-g-receive-msg-bubble"]',
+        '.flow-markdown-body',
+        '.md-box-root',
+        '[class*="md-box-root"]',
+        '[class*="bubble"]',
+      ];
+      const messageImageSelector = messageTextSelectors.map((s) => s + ' img').join(', ');
+
+      const extractTextChunks = (root) => {
+        const chunks = [];
+        const seen = new Set();
+        for (const selector of messageTextSelectors) {
+          const nodes = Array.from(root.querySelectorAll(selector))
+            .filter((el) => isVisible(el))
+            .map((el) => clean(el.innerText || el.textContent || ''))
+            .filter(Boolean);
+
+          for (const nodeText of nodes) {
+            if (seen.has(nodeText)) continue;
+            seen.add(nodeText);
+            chunks.push(nodeText);
+          }
+
+          if (chunks.length > 0) break;
+        }
+        return chunks;
+      };
+
+      const extractImageLines = (root) => Array.from(root.querySelectorAll(messageImageSelector))
+          .filter((el) => el instanceof HTMLImageElement && isVisible(el))
+          .map((el) => {
+            const width = el.naturalWidth || el.width || 0;
+            const height = el.naturalHeight || el.height || 0;
+            if (width > 0 && height > 0 && width <= 48 && height <= 48) return '';
+            const url = clean(el.currentSrc || el.src || '');
+            return /^https?:\\/\\//i.test(url) ? 'Image: ' + url : '';
+          })
+          .filter((line, index, items) => Boolean(line) && items.indexOf(line) === index);
+
+      const extractText = (root) => {
+        const chunks = extractTextChunks(root);
+        const text = chunks.length > 0 ? clean(chunks.join('\\n')) : clean(root.innerText || root.textContent || '');
+        const imageLines = extractImageLines(root);
+        if (imageLines.length === 0) return text;
+        return text ? text + '\\n' + imageLines.join('\\n') : imageLines.join('\\n');
+      };
+
+      const itemSelectors = [
+        // 2026-05 Doubao DOM refactor wrappers (prepended; outer ones win via
+        // ancestor-keep dedup below).
+        '[class*="inner-item-"]',
+        '[class*="top-item-"]',
+        '[class*="item-kDun2N"]',
+        '[data-testid="union_message"]',
+        '[data-testid="message-block-container"]',
+        '[data-message-id]',
+        '[class*="bg-g-send-msg-bubble"]',
+        '[class*="bg-g-receive-msg-bubble"]',
+      ];
+
+      const messageLists = Array.from(document.querySelectorAll('[class*="message-list-"], .container-PvPoAn, .scroll-view-OEiNXD, [data-testid="message-list"]'))
+        .filter((el) => isVisible(el));
+      if (messageLists.length === 0) return [];
+
+      const allRoots = [];
+      const seen = new Set();
+      for (const messageList of messageLists) {
+        for (const sel of itemSelectors) {
+          messageList.querySelectorAll(sel).forEach((el) => {
+            if (!seen.has(el)) {
+              seen.add(el);
+              allRoots.push(el);
+            }
+          });
+        }
+      }
+      const roots = allRoots
+        .filter((el) => isVisible(el) && !el.closest('script, style, noscript'))
+        .filter((el, index, items) => !items.some((other, otherIndex) => otherIndex !== index && other.contains(el)));
+
+      const turns = roots
+        .map((el) => {
+          const role = getRole(el);
+          const text = extractText(el);
+          return { el, role, text };
+        })
+        .filter((item) => (item.role === 'User' || item.role === 'Assistant') && item.text);
+
+      turns.sort((a, b) => {
+        if (a.el === b.el) return 0;
+        const pos = a.el.compareDocumentPosition(b.el);
+        return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+      });
+
+      const deduped = [];
+      const dedupedSeen = new Set();
+      for (const turn of turns) {
+        const key = turn.role + '::' + turn.text;
+        if (dedupedSeen.has(key)) continue;
+        dedupedSeen.add(key);
+        deduped.push({ Role: turn.role, Text: turn.text });
+      }
+
+      if (deduped.length > 0) return deduped;
+      return [];
+    })()
+  `;
+}
+export function detectDoubaoVerificationScript() {
+    return `
+    (() => {
+      // Preloaded verification frames can have layout boxes even when hidden.
+      // Compact code inputs and dialogs do not share the iframe size threshold.
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (el instanceof HTMLIFrameElement && (rect.width < 20 || rect.height < 20)) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (rect.right <= 0 || rect.bottom <= 0) return false;
+        if (vw && rect.left >= vw) return false;
+        if (vh && rect.top >= vh) return false;
+        for (let cur = el; cur instanceof HTMLElement; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (parseFloat(style.opacity || '1') === 0) return false;
+        }
+        return true;
+      };
+
+      const challengeSelectors = [
+        'iframe[src*="captcha"]',
+        'iframe[src*="verify"]',
+        'input[placeholder*="验证码"]',
+        'input[aria-label*="验证码"]',
+      ];
+      const selectorMatch = challengeSelectors.find((selector) => {
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
+      });
+      if (selectorMatch) {
+        return { detected: true, reason: selectorMatch };
+      }
+
+      const phrasePattern = /人[机機][验驗][证證]|完成安全[验驗][证證]|异常访问|異常訪問|滑[动動][验驗][证證]|拖[动動]滑[块塊]|human verification/i;
+      const candidateRoots = Array.from(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], .semi-modal, .modal')
+      );
+      const match = candidateRoots.find((node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        if (!isVisible(node)) return false;
+        const text = (node.innerText || node.textContent || '').trim();
+        if (!text || text.length > 400) return false;
+        return phrasePattern.test(text);
+      });
+
+      return {
+        detected: !!match,
+        reason: match ? ((match.innerText || match.textContent || '').trim().slice(0, 80) || 'challenge-ui') : '',
+      };
+    })()
+  `;
+}
+function clickNewChatScript() {
+    return `
+    (() => {
+      const isVisible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const labels = ['新对话', 'New Chat', '创建新对话'];
+      const buttons = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+
+      for (const button of buttons) {
+        if (!isVisible(button)) continue;
+        const text = (button.innerText || button.textContent || '').trim();
+        const aria = (button.getAttribute('aria-label') || '').trim();
+        const title = (button.getAttribute('title') || '').trim();
+        const haystacks = [text, aria, title];
+        if (haystacks.some((value) => labels.some((label) => value.includes(label)))) {
+          button.click();
+          return text || aria || title || 'new-chat';
+        }
+      }
+
+      return '';
+    })()
+  `;
+}
+export function isDoubaoChatUrl(value) {
+    try {
+        const url = new URL(value);
+        return url.origin === 'https://www.doubao.com' && (url.pathname === '/chat' || url.pathname.startsWith('/chat/'));
+    } catch {
+        return false;
+    }
+}
+function normalizeDoubaoTabs(rawTabs) {
+    return rawTabs
+        .map((tab, index) => {
+        const record = (tab || {});
+        return {
+            page: typeof record.page === 'string' ? record.page : undefined,
+            index: typeof record.index === 'number' ? record.index : index,
+            url: typeof record.url === 'string' ? record.url : '',
+            title: typeof record.title === 'string' ? record.title : '',
+            active: record.active === true,
+        };
+    })
+        .filter((tab) => isDoubaoChatUrl(tab.url));
+}
+async function selectPreferredDoubaoTab(page) {
+    const rawTabs = await page.tabs().catch(() => []);
+    if (!Array.isArray(rawTabs) || rawTabs.length === 0)
+        return false;
+    const tabs = normalizeDoubaoTabs(rawTabs);
+    if (tabs.length === 0)
+        return false;
+    const preferred = [...tabs].sort((left, right) => {
+        const score = (tab) => {
+            let value = tab.index;
+            if (/https:\/\/www\.doubao\.com\/chat\/[A-Za-z0-9_-]+/.test(tab.url))
+                value += 1000;
+            else if (tab.url.startsWith(DOUBAO_CHAT_URL))
+                value += 100;
+            if (tab.active)
+                value += 25;
+            return value;
+        };
+        return score(right) - score(left);
+    })[0];
+    if (!preferred)
+        return false;
+    await page.selectTab(preferred.page ?? preferred.index);
+    await page.wait(0.8);
+    return true;
+}
+export async function ensureDoubaoChatPage(page) {
+    let currentUrl = await page.evaluate('window.location.href').catch(() => '');
+    if (isDoubaoChatUrl(currentUrl)) {
+        await page.wait(1);
+        return;
+    }
+    const reusedTab = await selectPreferredDoubaoTab(page);
+    if (reusedTab) {
+        currentUrl = await page.evaluate('window.location.href').catch(() => '');
+        if (isDoubaoChatUrl(currentUrl)) {
+            await page.wait(1);
+            return;
+        }
+    }
+    await page.goto(DOUBAO_CHAT_URL, { waitUntil: 'load', settleMs: 2500 });
+    await page.wait(1.5);
+    if (!isDoubaoChatUrl(await page.evaluate('window.location.href'))) {
+        throw new CommandExecutionError('Doubao did not open the chat page', 'Check the current tab and sign in to Doubao.');
+    }
+}
+export async function getDoubaoPageState(page) {
+    await ensureDoubaoChatPage(page);
+    return await page.evaluate(getStateScript());
+}
+export async function getDoubaoVisibleTurns(page) {
+    await ensureDoubaoChatPage(page);
+    return await page.evaluate(getTurnsScript());
+}
+function getConversationListScript() {
+    return `
+    (() => {
+      const sidebar = document.querySelector('[data-testid="flow_chat_sidebar"]');
+      if (!sidebar) return [];
+
+      const items = Array.from(
+        sidebar.querySelectorAll('a[data-testid="chat_list_thread_item"]')
+      );
+
+      return items
+        .map(a => {
+          const href = a.getAttribute('href') || '';
+          const match = href.match(/\\/chat\\/(\\d{10,})/);
+          if (!match) return null;
+          const id = match[1];
+          const textContent = (a.textContent || a.innerText || '').trim();
+          const title = textContent
+            .replace(/\\s+/g, ' ')
+            .substring(0, 200);
+          return { id, title, href };
+        })
+        .filter(Boolean);
+    })()
+  `;
+}
+export async function getDoubaoConversationList(page) {
+    await ensureDoubaoChatPage(page);
+    const raw = await page.evaluate(getConversationListScript());
+    if (!Array.isArray(raw))
+        return [];
+    return raw.map((item) => ({
+        Id: item.id,
+        Title: item.title,
+        Url: `${DOUBAO_CHAT_URL}/${item.id}`,
+    }));
+}
+export function parseDoubaoConversationId(input) {
+    const match = input.match(/(\d{10,})/);
+    return match ? match[1] : input;
+}
+function getConversationDetailScript() {
+    return `
+    (() => {
+      const clean = (v) => (v || '').replace(/\\u00a0/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim();
+
+      const messageList = document.querySelector('[data-testid="message-list"]');
+      if (!messageList) return { messages: [], meeting: null };
+
+      const meetingCard = messageList.querySelector('[data-testid="meeting-minutes-card"]');
+      let meeting = null;
+      if (meetingCard) {
+        const raw = clean(meetingCard.textContent || '');
+        const match = raw.match(/^(.+?)(?:会议时间：|\\s*$)(.*)/);
+        meeting = {
+          title: match ? match[1].trim() : raw,
+          time: match && match[2] ? match[2].trim() : '',
+        };
+      }
+
+      const unions = Array.from(messageList.querySelectorAll('[data-testid="union_message"]'));
+      const messages = unions.map(u => {
+        const isSend = !!u.querySelector('[data-testid="send_message"]');
+        const isReceive = !!u.querySelector('[data-testid="receive_message"]');
+        const textEl = u.querySelector('[data-testid="message_text_content"]');
+        const text = textEl ? clean(textEl.innerText || textEl.textContent || '') : '';
+        return {
+          role: isSend ? 'User' : isReceive ? 'Assistant' : 'System',
+          text,
+          hasMeetingCard: !!u.querySelector('[data-testid="meeting-minutes-card"]'),
+        };
+      }).filter(m => m.text);
+
+      return { messages, meeting };
+    })()
+  `;
+}
+export async function navigateToConversation(page, conversationId) {
+    const url = `${DOUBAO_CHAT_URL}/${conversationId}`;
+    const currentUrl = await page.evaluate('window.location.href').catch(() => '');
+    if (typeof currentUrl === 'string' && currentUrl.includes(`/chat/${conversationId}`)) {
+        await page.wait(1);
+        return;
+    }
+    await page.goto(url, { waitUntil: 'load', settleMs: 3000 });
+    await page.wait(2);
+}
+export async function getConversationDetail(page, conversationId) {
+    await navigateToConversation(page, conversationId);
+    const raw = await page.evaluate(getConversationDetailScript());
+    const messages = (raw.messages || []).map((m) => ({
+        Role: m.role,
+        Text: m.text,
+        HasMeetingCard: m.hasMeetingCard,
+    }));
+    return { messages, meeting: raw.meeting };
+}
+// ---------------------------------------------------------------------------
+// Meeting minutes panel helpers
+// ---------------------------------------------------------------------------
+function clickMeetingCardScript() {
+    return `
+    (() => {
+      const card = document.querySelector('[data-testid="meeting-minutes-card"]');
+      if (!card) return false;
+      card.click();
+      return true;
+    })()
+  `;
+}
+function readMeetingSummaryScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return { error: 'no panel' };
+
+      const summary = panel.querySelector('[data-testid="meeting-summary-todos"]');
+      const summaryText = summary
+        ? (summary.innerText || summary.textContent || '').trim()
+        : '';
+
+      return { summary: summaryText };
+    })()
+  `;
+}
+function clickTextNotesTabScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return false;
+      const tabs = panel.querySelectorAll('[role="tab"], .semi-tabs-tab');
+      for (const tab of tabs) {
+        if ((tab.textContent || '').trim().includes('文字')) {
+          tab.click();
+          return true;
+        }
+      }
+      return false;
+    })()
+  `;
+}
+function readTextNotesScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return '';
+      const textNotes = panel.querySelector('[data-testid="meeting-text-notes"]');
+      if (!textNotes) return '';
+      return (textNotes.innerText || textNotes.textContent || '').trim();
+    })()
+  `;
+}
+function normalizeTranscriptLines(text) {
+    return text
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean);
+}
+function containsLineSequence(haystack, needle) {
+    if (needle.length === 0)
+        return true;
+    if (needle.length > haystack.length)
+        return false;
+    for (let start = 0; start <= haystack.length - needle.length; start += 1) {
+        let matched = true;
+        for (let offset = 0; offset < needle.length; offset += 1) {
+            if (haystack[start + offset] !== needle[offset]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched)
+            return true;
+    }
+    return false;
+}
+export function mergeTranscriptSnapshots(existing, incoming) {
+    const currentLines = normalizeTranscriptLines(existing);
+    const nextLines = normalizeTranscriptLines(incoming);
+    if (nextLines.length === 0)
+        return currentLines.join('\n');
+    if (currentLines.length === 0)
+        return nextLines.join('\n');
+    if (containsLineSequence(currentLines, nextLines))
+        return currentLines.join('\n');
+    const maxOverlap = Math.min(currentLines.length, nextLines.length);
+    for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+        let matched = true;
+        for (let index = 0; index < overlap; index += 1) {
+            if (currentLines[currentLines.length - overlap + index] !== nextLines[index]) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return [...currentLines, ...nextLines.slice(overlap)].join('\n');
+        }
+    }
+    return [...currentLines, ...nextLines].join('\n');
+}
+function clickChapterTabScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return false;
+      const tabs = panel.querySelectorAll('[role="tab"], .semi-tabs-tab');
+      for (const tab of tabs) {
+        if ((tab.textContent || '').trim().includes('章节')) {
+          tab.click();
+          return true;
+        }
+      }
+      return false;
+    })()
+  `;
+}
+function readChapterScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return '';
+      const chapter = panel.querySelector('[data-testid="meeting-ai-chapter"]');
+      if (!chapter) return '';
+      return (chapter.innerText || chapter.textContent || '').trim();
+    })()
+  `;
+}
+function triggerTranscriptDownloadScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return { error: 'no panel' };
+
+      const downloadIcon = panel.querySelector('[class*="DownloadMeetingAudio"] span[role="img"]');
+      if (!downloadIcon) return { error: 'no download icon' };
+
+      downloadIcon.click();
+      return { clicked: 'icon' };
+    })()
+  `;
+}
+function clickTranscriptDownloadBtnScript() {
+    return `
+    (() => {
+      const btn = document.querySelector('[data-testid="minutes-download-text-btn"]');
+      if (!btn) return { error: 'no download text btn' };
+      btn.click();
+      return { clicked: 'transcript' };
+    })()
+  `;
+}
+export async function openMeetingPanel(page, conversationId) {
+    await navigateToConversation(page, conversationId);
+    const clicked = await page.evaluate(clickMeetingCardScript());
+    if (!clicked)
+        return false;
+    await page.wait(2);
+    return true;
+}
+export async function getMeetingSummary(page) {
+    const result = await page.evaluate(readMeetingSummaryScript());
+    return result.summary || '';
+}
+export async function getMeetingChapters(page) {
+    await page.evaluate(clickChapterTabScript());
+    await page.wait(1.5);
+    return await page.evaluate(readChapterScript());
+}
+function scrollTextNotesPanelScript() {
+    return `
+    (() => {
+      const panel = document.querySelector('[data-testid="canvas_panel_container"]');
+      if (!panel) return 0;
+      const textNotes = panel.querySelector('[data-testid="meeting-text-notes"]');
+      if (!textNotes) return 0;
+
+      const scrollable = textNotes.closest('[class*="overflow"]')
+        || textNotes.parentElement
+        || textNotes;
+      const maxScroll = scrollable.scrollHeight - scrollable.clientHeight;
+      if (maxScroll > 0) {
+        scrollable.scrollTop = scrollable.scrollHeight;
+      }
+      return maxScroll;
+    })()
+  `;
+}
+export async function getMeetingTranscript(page) {
+    await page.evaluate(clickTextNotesTabScript());
+    await page.wait(2);
+    let merged = '';
+    let stableRounds = 0;
+    for (let i = 0; i < 10; i++) {
+        await page.evaluate(scrollTextNotesPanelScript());
+        await page.wait(1);
+        const snapshot = await page.evaluate(readTextNotesScript());
+        const nextMerged = mergeTranscriptSnapshots(merged, snapshot);
+        if (nextMerged === merged && snapshot.length > 0) {
+            stableRounds += 1;
+            if (stableRounds >= 2)
+                break;
+        }
+        else {
+            stableRounds = 0;
+            merged = nextMerged;
+        }
+    }
+    return merged;
+}
+export async function triggerTranscriptDownload(page) {
+    const iconResult = await page.evaluate(triggerTranscriptDownloadScript());
+    if (iconResult.error)
+        return false;
+    await page.wait(1);
+    const btnResult = await page.evaluate(clickTranscriptDownloadBtnScript());
+    return !btnResult.error;
+}
+export const __test__ = {
+    detectDoubaoVerificationScript,
+    getTurnsScript,
+};
+export async function startNewDoubaoChat(page) {
+    await ensureDoubaoChatPage(page);
+    const clickedLabel = await evaluateOnce(page, clickNewChatScript());
+    if (clickedLabel) {
+        await page.wait(1.5);
+        return clickedLabel;
+    }
+    await page.goto(DOUBAO_NEW_CHAT_URL, { waitUntil: 'load', settleMs: 2000 });
+    await page.wait(1.5);
+    return 'navigate';
+}

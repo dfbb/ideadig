@@ -1,0 +1,334 @@
+{
+  "schema": "pi.ci.evidence_bundle.v1",
+  "generated_at": "2026-11-21T05:50:57.069503Z",
+  "git_ref": "27504a651",
+  "ci_run_id": "local-bundle-fix-20261121T055057Z",
+  "sections": [
+    {
+      "id": "conformance_summary",
+      "label": "Extension conformance summary",
+      "category": "conformance",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/conformance_summary.json",
+      "schema": "pi.ext.conformance_summary.v2",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 1211
+    },
+    {
+      "id": "conformance_baseline",
+      "label": "Conformance baseline",
+      "category": "conformance",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/conformance_baseline.json",
+      "schema": "pi.ext.conformance_baseline.v2",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 55231
+    },
+    {
+      "id": "conformance_regression_verdict",
+      "label": "Conformance regression verdict",
+      "category": "conformance",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/regression_verdict.json",
+      "schema": "pi.ext.regression_verdict.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 1658
+    },
+    {
+      "id": "must_pass_gate",
+      "label": "Must-pass gate verdict",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/gate/must_pass_gate_verdict.json",
+      "schema": "pi.ext.must_pass_gate.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 4614
+    },
+    {
+      "id": "provider_compat_matrix",
+      "label": "Provider compatibility matrix",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ext_conformance/reports/provider_compat_matrix.json",
+      "schema": "pi.ext.provider_compat.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "scenario_conformance",
+      "label": "Scenario conformance",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ext_conformance/reports/scenario/scenario_report.json",
+      "schema": "pi.ext.scenario_conformance.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "extension_journey",
+      "label": "Extension journey report",
+      "category": "conformance",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/journeys/journey_report.json",
+      "schema": "pi.ext.journey_report.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 8492
+    },
+    {
+      "id": "conformance_pass_rate_artifact",
+      "label": "Conformance pass rate artifact",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ext_conformance/reports/conformance_pass_rate_artifact.json",
+      "schema": "pi.ext.pass_rate.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "full_suite_verdict",
+      "label": "Full suite verdict",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/full_suite_gate/full_suite_verdict.json",
+      "schema": "pi.ci.full_suite_gate.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 8110
+    },
+    {
+      "id": "certification_verdict",
+      "label": "Certification verdict",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/full_suite_gate/certification_verdict.json",
+      "schema": "pi.ci.certification_verdict.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 9019
+    },
+    {
+      "id": "certification_dossier",
+      "label": "Certification dossier",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/full_suite_gate/certification_dossier.json",
+      "schema": "pi.ci.certification_dossier.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 8190
+    },
+    {
+      "id": "perf_budget_summary",
+      "label": "Performance budget summary",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/budget_summary.json",
+      "schema": "pi.perf.budget_summary.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 14775
+    },
+    {
+      "id": "perf_phase1_matrix",
+      "label": "Phase-1 matrix validation",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/phase1_matrix_validation.json",
+      "schema": "pi.perf.phase1_matrix_validation.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 17719
+    },
+    {
+      "id": "perf_idle_rss",
+      "label": "Idle RSS release evidence",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/release_evidence/idle_memory_rss.json",
+      "schema": "pi.perf.idle_memory_rss.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 1139
+    },
+    {
+      "id": "perf_binary_size",
+      "label": "Binary size release evidence",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/release_evidence/binary_size.json",
+      "schema": "pi.perf.binary_size.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 689
+    },
+    {
+      "id": "ci_strict_gates",
+      "label": "Strict gates validation",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_strict_gates_results.json",
+      "schema": "pi.ci.strict_gates.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_cross_platform",
+      "label": "Cross-platform matrix",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/cross_platform_reports/linux/platform_report.json",
+      "schema": "pi.ci.cross_platform.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 4176
+    },
+    {
+      "id": "ci_artifact_retention",
+      "label": "CI artifact retention",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_artifact_retention_report.json",
+      "schema": "pi.ci.artifact_retention.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_evidence_bundle",
+      "label": "CI evidence bundle (self)",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "tests/evidence_bundle/index.json",
+      "schema": "pi.ci.evidence_bundle.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 10559
+    },
+    {
+      "id": "ci_conformance_retry",
+      "label": "CI conformance retry report",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ci_conformance_retry_report.json",
+      "schema": "pi.ci.conformance_retry.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_run_summary",
+      "label": "CI run summary",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_run_summary.json",
+      "schema": "pi.ci.run_summary.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_full_suite_gate",
+      "label": "CI full suite gate",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_full_suite_gate_report.json",
+      "schema": "pi.ci.full_suite_gate_report.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_evidence_bundle_artifact",
+      "label": "CI evidence bundle artifact",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_evidence_bundle_artifact.json",
+      "schema": "pi.ci.evidence_bundle_artifact.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_full_suite_gate_artifact",
+      "label": "CI full suite gate artifact",
+      "category": "diagnostics",
+      "status": "missing",
+      "artifact_path": "tests/ci_full_suite_gate_artifact.json",
+      "schema": "pi.ci.full_suite_gate_artifact.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "ci_conformance_retry_artifact",
+      "label": "CI conformance retry artifact",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ci_conformance_retry_artifact.json",
+      "schema": "pi.ci.conformance_retry_artifact.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "non_mock_compliance",
+      "label": "Non-mock compliance gate",
+      "category": "diagnostics",
+      "status": "present",
+      "artifact_path": "docs/non-mock-rubric.json",
+      "schema": "pi.ci.non_mock.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 16034
+    },
+    {
+      "id": "stress_triage",
+      "label": "Stress triage report",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/stress_triage.json",
+      "schema": "pi.perf.stress_triage.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 3630
+    },
+    {
+      "id": "conformance_failure_dossiers",
+      "label": "Conformance failure dossiers",
+      "category": "conformance",
+      "status": "missing",
+      "artifact_path": "tests/ext_conformance/reports/failure_dossiers.json",
+      "schema": "pi.ext.failure_dossiers.v1",
+      "file_count": 0,
+      "total_bytes": 0
+    },
+    {
+      "id": "snapcompact_evidence",
+      "label": "Snapcompact evidence",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/perf/reports/snapcompact_retention_eval.json",
+      "schema": "pi.perf.snapcompact.v1",
+      "diagnostics": null,
+      "file_count": 1,
+      "total_bytes": 429
+    },
+    {
+      "id": "perf3x_lineage_contract",
+      "label": "PERF-3X lineage coherence contract",
+      "category": "performance",
+      "status": "present",
+      "artifact_path": "tests/ext_conformance/reports/gate/must_pass_gate_verdict.json | tests/ext_conformance/reports/conformance_summary.json | tests/perf/reports/stress_triage.json",
+      "schema": "pi.perf3x.lineage_contract.v1",
+      "file_count": 3,
+      "total_bytes": 0
+    }
+  ],
+  "summary": {
+    "total_sections": 30,
+    "present_sections": 18,
+    "missing_sections": 12,
+    "invalid_sections": 0,
+    "total_artifacts": 20,
+    "total_bytes": 165675,
+    "verdict": "partial"
+  }
+}

@@ -1,0 +1,540 @@
+{
+  "budget_summary_contract": {
+    "budget_definition_required_fields": [
+      "name",
+      "category",
+      "metric",
+      "unit",
+      "threshold",
+      "comparison",
+      "ci_enforced",
+      "methodology"
+    ],
+    "claim_readiness": {
+      "authorization_requires": [
+        "strict_mode",
+        "bound_source_commit",
+        "matching_nonempty_run_and_correlation_ids",
+        "all_declared_budgets_have_data",
+        "all_declared_budgets_pass",
+        "zero_data_contract_failures"
+      ],
+      "blocked_lineage_evaluation": "canonical_all_no_data_sentinel_without_artifact_discovery",
+      "blocking_reason_codes": [
+        "budget_data_missing",
+        "budget_failed",
+        "ci_budget_data_missing",
+        "ci_budget_failed",
+        "correlation_id_missing",
+        "data_contract_failure",
+        "run_id_missing",
+        "source_commit_unbound",
+        "strict_mode_disabled"
+      ],
+      "blocking_reason_order": "lexicographic_ascending",
+      "scope": "all_declared_budgets"
+    },
+    "comparison_semantics": {
+      "maximum": "actual <= threshold",
+      "minimum": "actual >= threshold"
+    },
+    "comparison_values": ["maximum", "minimum"],
+    "inventory_digest": {
+      "algorithm": "sha256",
+      "budget_order": "producer_declaration_order",
+      "canonical_v0_2_0_sha256": "4e24380af0ca4fe8fd94850d63e607868d15d704a42d434bdb1c762e7e327663",
+      "container": "compact_json_array",
+      "field_order": [
+        "name",
+        "category",
+        "metric",
+        "unit",
+        "threshold",
+        "comparison",
+        "ci_enforced",
+        "methodology"
+      ],
+      "threshold_representation": "exactly_six_decimal_places"
+    },
+    "schema": "pi.perf.budget_summary.v2"
+  },
+  "env_fingerprint_fields": [
+    {
+      "description": "Operating system name and version",
+      "field": "os"
+    },
+    {
+      "description": "CPU architecture (x86_64, aarch64)",
+      "field": "arch"
+    },
+    {
+      "description": "CPU model string from /proc/cpuinfo or sysinfo",
+      "field": "cpu_model"
+    },
+    {
+      "description": "Logical CPU core count",
+      "field": "cpu_cores"
+    },
+    {
+      "description": "Total system memory in megabytes",
+      "field": "mem_total_mb"
+    },
+    {
+      "description": "Cargo build profile: debug or release",
+      "field": "build_profile"
+    },
+    {
+      "description": "Short git commit hash of the build",
+      "field": "git_commit"
+    },
+    {
+      "description": "Active Cargo feature flags",
+      "field": "features"
+    },
+    {
+      "description": "SHA-256 of env fields for dedup",
+      "field": "config_hash"
+    }
+  ],
+  "protocol_contract": {
+    "evidence_labels": {
+      "confidence": ["high", "medium", "low"],
+      "evidence_class": ["measured", "inferred"]
+    },
+    "matched_state_scenarios": [
+      {
+        "replay_input": {
+          "extension_fixture_set": ["hello", "pirate", "diff"],
+          "runs": 5
+        },
+        "scenario": "cold_start"
+      },
+      {
+        "replay_input": {
+          "extension_fixture_set": ["hello", "pirate", "diff"],
+          "runs": 5
+        },
+        "scenario": "warm_start"
+      },
+      {
+        "replay_input": {
+          "extension_fixture_set": ["hello", "pirate", "diff"],
+          "iterations": 500
+        },
+        "scenario": "tool_call"
+      },
+      {
+        "replay_input": {
+          "event_name": "before_agent_start",
+          "iterations": 500
+        },
+        "scenario": "event_dispatch"
+      }
+    ],
+    "partition_interpretation": {
+      "forbid_single_partition_conclusion": true,
+      "global_claim_requires_partitions": ["matched-state", "realistic"],
+      "interpretation_notes": {
+        "matched-state": "Use matched-state for controlled equivalence and attribution; do not generalize alone.",
+        "realistic": "Use realistic workloads as primary user-impact evidence and release-facing performance narrative."
+      },
+      "primary_partition": "realistic",
+      "secondary_partition": "matched-state"
+    },
+    "partition_tags": ["matched-state", "realistic"],
+    "partition_weighting": {
+      "matched-state": 0.3,
+      "realistic": 0.7,
+      "weights_sum_to": 1.0
+    },
+    "pijs_regression_gate_admission": {
+      "inherits": "regression_gate_admission",
+      "required_build_profile": "perf",
+      "required_build_profile_verified": true,
+      "required_iterations": 2000,
+      "required_measurement_boundary": "production_extension_manager",
+      "required_measurement_contract_version": "production_extension_manager.v1",
+      "required_record_fields": [
+        "timestamp",
+        "run_id",
+        "correlation_id",
+        "source_commit",
+        "source_dirty",
+        "binary_path",
+        "executable_build_profile",
+        "executable_profile_verified",
+        "binary_sha256",
+        "build_profile_verified",
+        "build_fingerprint_contract",
+        "build_fingerprint_verified",
+        "debug_assertions",
+        "compiled_profile_family",
+        "compiled_opt_level",
+        "compiled_debug",
+        "compiled_features",
+        "config_hash",
+        "allocator_requested",
+        "allocator_request_source",
+        "allocator_effective",
+        "allocator_fallback_reason",
+        "elapsed_us",
+        "elapsed_us_f64",
+        "per_call_us_f64"
+      ],
+      "required_runtime_engine": "quickjs",
+      "required_scenario": "tool_call_roundtrip",
+      "required_schema": "pi.perf.workload.v1",
+      "required_tool": "pijs_workload",
+      "required_tool_calls_per_iteration": [1, 10],
+      "scope": "pi.perf.workload.v1/pijs_workload"
+    },
+    "realistic_replay_inputs": [
+      {
+        "partition": "realistic",
+        "replay_input": {
+          "mode": "replay",
+          "seed": 7,
+          "transcript_fixture": "tests/artifacts/perf/session_100000.jsonl"
+        },
+        "scenario_id": "realistic/session_100000",
+        "session_messages": 100000
+      },
+      {
+        "partition": "realistic",
+        "replay_input": {
+          "mode": "replay",
+          "seed": 7,
+          "transcript_fixture": "tests/artifacts/perf/session_200000.jsonl"
+        },
+        "scenario_id": "realistic/session_200000",
+        "session_messages": 200000
+      },
+      {
+        "partition": "realistic",
+        "replay_input": {
+          "mode": "replay",
+          "seed": 7,
+          "transcript_fixture": "tests/artifacts/perf/session_500000.jsonl"
+        },
+        "scenario_id": "realistic/session_500000",
+        "session_messages": 500000
+      },
+      {
+        "partition": "realistic",
+        "replay_input": {
+          "mode": "replay",
+          "seed": 7,
+          "transcript_fixture": "tests/artifacts/perf/session_1000000.jsonl"
+        },
+        "scenario_id": "realistic/session_1000000",
+        "session_messages": 1000000
+      },
+      {
+        "partition": "realistic",
+        "replay_input": {
+          "mode": "replay",
+          "seed": 7,
+          "transcript_fixture": "tests/artifacts/perf/session_5000000.jsonl"
+        },
+        "scenario_id": "realistic/session_5000000",
+        "session_messages": 5000000
+      }
+    ],
+    "realistic_session_sizes": [100000, 200000, 500000, 1000000, 5000000],
+    "regression_gate_admission": {
+      "allowed_disk_cache_policies": [
+        "disabled",
+        "not_applicable",
+        "not_applicable_synthetic",
+        "unique_per_scenario_shared_across_warmup_and_runs"
+      ],
+      "allowed_host_page_cache_policies": [
+        "not_applicable_measured_region",
+        "not_applicable_synthetic",
+        "uncontrolled"
+      ],
+      "allowed_measurement_boundaries": [
+        "in_process_preview",
+        "production_extension_manager",
+        "production_extension_runtime",
+        "synthetic_seed_generation",
+        "synthetic_seed_projection"
+      ],
+      "allowed_measurement_methods": ["wall_clock_observation", "synthetic_seed_projection"],
+      "eligible_confidence": "high",
+      "eligible_evidence_class": "measured",
+      "eligible_measurement_boundaries": [
+        "production_extension_manager",
+        "production_extension_runtime"
+      ],
+      "eligible_measurement_method": "wall_clock_observation",
+      "load_scenario_required_fields": ["disk_cache_policy", "host_page_cache_policy"],
+      "positive_sample_count_fields": ["runs", "iterations", "total_calls"],
+      "require_positive_sample_count": true,
+      "required_eligible_host_page_cache_policy": "not_applicable_measured_region",
+      "required_eligible_provenance_fields": [
+        "source_commit",
+        "source_dirty",
+        "build_profile",
+        "executable_build_profile",
+        "executable_profile_verified",
+        "build_fingerprint_verified",
+        "build_profile_verified",
+        "build_fingerprint_contract",
+        "compiled_profile_family",
+        "compiled_opt_level",
+        "compiled_debug",
+        "compiled_features",
+        "binary_path",
+        "binary_sha256",
+        "debug_assertions",
+        "config_hash"
+      ],
+      "required_record_fields": [
+        "evidence_class",
+        "confidence",
+        "eligible_for_regression_gate",
+        "measurement_method",
+        "measurement_boundary",
+        "measurement_contract_version",
+        "disk_cache_policy"
+      ],
+      "scope": "generic_benchmark_record",
+      "uncontrolled_host_page_cache_eligible": false
+    },
+    "required_metadata_fields": [
+      "runtime",
+      "build_profile",
+      "host",
+      "scenario_id",
+      "correlation_id"
+    ],
+    "scenario_sli_matrix": [
+      {
+        "partition": "matched-state",
+        "phase_validation_beads": ["bd-3ar8v.1.5", "bd-3ar8v.2.11"],
+        "scenario_id": "cold_start",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "First interaction after startup feels responsive."
+      },
+      {
+        "partition": "matched-state",
+        "phase_validation_beads": ["bd-3ar8v.1.5", "bd-3ar8v.2.11"],
+        "scenario_id": "warm_start",
+        "sli_ids": ["interactive_turn_p95_ms", "tail_stability_p99_over_p50_ratio"],
+        "ux_outcome": "Steady-state turn latency remains consistently snappy."
+      },
+      {
+        "partition": "matched-state",
+        "phase_validation_beads": ["bd-3ar8v.2.11", "bd-3ar8v.6.7"],
+        "scenario_id": "tool_call",
+        "sli_ids": [
+          "tool_roundtrip_p95_ms",
+          "interactive_turn_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Tool-assisted coding loop stays fluid."
+      },
+      {
+        "partition": "matched-state",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "event_dispatch",
+        "sli_ids": ["extension_dispatch_p95_ms", "tail_stability_p99_over_p50_ratio"],
+        "ux_outcome": "Extension events execute without perceptible stalls."
+      },
+      {
+        "partition": "realistic",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "realistic/session_100000",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Large-session operations remain usable for humans under realistic transcript load."
+      },
+      {
+        "partition": "realistic",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "realistic/session_200000",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Large-session operations remain usable for humans under realistic transcript load."
+      },
+      {
+        "partition": "realistic",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "realistic/session_500000",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Large-session operations remain usable for humans under realistic transcript load."
+      },
+      {
+        "partition": "realistic",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "realistic/session_1000000",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Large-session operations remain usable for humans under realistic transcript load."
+      },
+      {
+        "partition": "realistic",
+        "phase_validation_beads": ["bd-3ar8v.3.11", "bd-3ar8v.6.7"],
+        "scenario_id": "realistic/session_5000000",
+        "sli_ids": [
+          "interactive_turn_p95_ms",
+          "resume_session_p95_ms",
+          "tail_stability_p99_over_p50_ratio"
+        ],
+        "ux_outcome": "Large-session operations remain usable for humans under realistic transcript load."
+      }
+    ],
+    "schema": "pi.bench.protocol.v1",
+    "swarm_scale_requirements": {
+      "documented_run_commands": {
+        "local": "PERF_CARGO_RUNNER=local ./scripts/perf/orchestrate.sh --profile full",
+        "rch_required": "./scripts/perf/orchestrate.sh --require-rch --profile full"
+      },
+      "fail_closed_on_missing_measurements": true,
+      "required_component_breakdown_keys": ["tool", "provider", "extension", "session"],
+      "required_latency_quantiles": ["p50", "p95", "p99", "p999"],
+      "required_queue_depth_quantiles": ["p50", "p95", "p99", "p999", "max"],
+      "required_resource_usage_keys": ["rss_mb", "cpu_pct"],
+      "required_stage_breakdown_keys": ["open", "append", "save", "index"],
+      "target_cpu_cores": 64
+    },
+    "user_perceived_sli_catalog": [
+      {
+        "label": "Interactive turn latency (P95)",
+        "objective": {
+          "comparator": "<=",
+          "threshold": 1200
+        },
+        "sli_id": "interactive_turn_p95_ms",
+        "unit": "ms",
+        "ux_interpretation": {
+          "critical": "Workflow feels blocked; conversation rhythm breaks.",
+          "degraded": "Noticeable lag in turn-to-turn iteration speed.",
+          "good": "Feels responsive for normal coding dialogue."
+        }
+      },
+      {
+        "label": "Session resume latency (P95)",
+        "objective": {
+          "comparator": "<=",
+          "threshold": 1800
+        },
+        "sli_id": "resume_session_p95_ms",
+        "unit": "ms",
+        "ux_interpretation": {
+          "critical": "Resume delays materially slow task pickup.",
+          "degraded": "Resume feels sluggish but still tolerable.",
+          "good": "Project/session restore feels immediate after launch."
+        }
+      },
+      {
+        "label": "Extension hostcall dispatch latency (P95)",
+        "objective": {
+          "comparator": "<=",
+          "threshold": 350
+        },
+        "sli_id": "extension_dispatch_p95_ms",
+        "unit": "ms",
+        "ux_interpretation": {
+          "critical": "Extension UX appears stalled or unreliable.",
+          "degraded": "Extension interactions feel sticky/intermittent.",
+          "good": "Extension-backed actions feel near-instant."
+        }
+      },
+      {
+        "label": "Tool-call roundtrip latency (P95)",
+        "objective": {
+          "comparator": "<=",
+          "threshold": 900
+        },
+        "sli_id": "tool_roundtrip_p95_ms",
+        "unit": "ms",
+        "ux_interpretation": {
+          "critical": "Tool usage becomes a bottleneck.",
+          "degraded": "Tool feedback loop slows coding momentum.",
+          "good": "Tool invocation and result handoff feel tight."
+        }
+      },
+      {
+        "label": "Tail stability (P99/P50 ratio)",
+        "objective": {
+          "comparator": "<=",
+          "threshold": 4.0
+        },
+        "sli_id": "tail_stability_p99_over_p50_ratio",
+        "unit": "ratio",
+        "ux_interpretation": {
+          "critical": "Frequent latency spikes disrupt workflow trust.",
+          "degraded": "Intermittent long-tail pauses are noticeable.",
+          "good": "Latency is predictable with low surprise spikes."
+        }
+      }
+    ],
+    "version": "1.0.0"
+  },
+  "schema": "pi.bench.schema_registry.v1",
+  "schemas": [
+    {
+      "description": "Canonical benchmark protocol contract (partitions, datasets, metadata, replay inputs)",
+      "name": "pi.bench.protocol.v1"
+    },
+    {
+      "description": "Rust QuickJS extension benchmark event (load, tool call, event hook)",
+      "name": "pi.ext.rust_bench.v1"
+    },
+    {
+      "description": "Legacy pi-mono (Node.js) extension benchmark event",
+      "name": "pi.ext.legacy_bench.v1"
+    },
+    {
+      "description": "PiJS workload harness output (tool call throughput)",
+      "name": "pi.perf.workload.v1"
+    },
+    {
+      "description": "Performance budget check result",
+      "name": "pi.perf.budget.v1"
+    },
+    {
+      "description": "Strict provenance-bound budget summary with per-budget results and claim readiness",
+      "name": "pi.perf.budget_summary.v2"
+    },
+    {
+      "description": "Per-extension conformance report event",
+      "name": "pi.ext.conformance_report.v2"
+    },
+    {
+      "description": "Aggregate conformance summary with per-tier breakdowns",
+      "name": "pi.ext.conformance_summary.v2"
+    },
+    {
+      "description": "Layered extension benchmark artifact linking cold-load, per-call, and full E2E evidence with claim-integrity guards",
+      "name": "pi.perf.extension_benchmark_stratification.v1"
+    },
+    {
+      "description": "Phase-1 realistic/matched-state matrix validation with stage attribution and release-gate readiness",
+      "name": "pi.perf.phase1_matrix_validation.v1"
+    },
+    {
+      "description": "Host-scale resource-governor admission decision telemetry for swarm pressure control",
+      "name": "pi.resource_governor.admission.v1"
+    }
+  ]
+}

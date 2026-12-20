@@ -1,0 +1,256 @@
+{
+  "schema": "pi.qa.certification_dossier.v1",
+  "generated_at": "2026-08-04T23:06:43.632Z",
+  "bead": "bd-1f42.8.10",
+  "verdict": "pass_with_residuals",
+  "closure_questions": {
+    "q1_non_mock_coverage": {
+      "question": "Do we have full unit/integration coverage without mocks/fakes?",
+      "answer": "The policy gates pass with quantified residuals. 302 test files classified (124 unit, 139 VCR, 39 E2E). Non-mock compliance gate passes (23 checks). Test double inventory: 267 entries across 21 modules. 7 allowlisted exceptions documented with owner and replacement plan. 3 tracked for active migration (Recording*/MockHostActions via bd-m9rk), 4 permanent with rationale.",
+      "status": "pass_with_residuals",
+      "evidence": [
+        "docs/non-mock-rubric.json",
+        "docs/test_double_inventory.json",
+        "docs/testing-policy.md (Allowlisted Exceptions)",
+        "tests/non_mock_compliance_gate.rs (23 tests)"
+      ],
+      "quantified_residuals": [
+        "3 recording doubles tracked for migration (bd-m9rk)",
+        "132 high-risk entries in inventory (mostly extension_dispatcher inline stubs)",
+        "model_selector_cycling uses DummyProvider (known, tracked)"
+      ]
+    },
+    "q2_e2e_logging": {
+      "question": "Do we have complete E2E integration scripts with detailed logging?",
+      "answer": "The covered workflows have structured E2E evidence. 19/21 workflows covered (90%), 2 waived (live-only, requires credentials). 39 E2E test files classified. Structured logging: failure_digest.v1, failure_timeline.v1, evidence_contract.json, replay_bundle.v1. CI gate lanes: preflight fast-fail + full certification. Waiver lifecycle enforced. Replay bundles with environment context.",
+      "status": "pass_with_residuals",
+      "evidence": [
+        "docs/e2e_scenario_matrix.json",
+        "scripts/e2e/run_all.sh",
+        "tests/ci_full_suite_gate.rs (106 tests)",
+        "tests/e2e_replay_bundles.rs (10 tests pass)",
+        "docs/qa-runbook.md",
+        "docs/ci-operator-runbook.md"
+      ],
+      "quantified_residuals": [
+        "2 waived workflows (live provider parity, require credentials)",
+        "3 CI gate failures and 0 skipped gates in the current full-suite verdict",
+        "Evidence bundle current verdict: insufficient"
+      ]
+    }
+  },
+  "suite_classification": {
+    "unit_files": 124,
+    "vcr_files": 139,
+    "e2e_files": 39,
+    "total_classified": 302,
+    "total_test_files": 302,
+    "quarantined": 0,
+    "active_waivers": 0
+  },
+  "test_double_inventory": {
+    "entry_count": 267,
+    "module_count": 21,
+    "high_risk": 132,
+    "medium_risk": 99,
+    "low_risk": 36
+  },
+  "e2e_scenario_matrix": {
+    "total_workflows": 21,
+    "covered": 19,
+    "waived": 2,
+    "planned": 0,
+    "coverage_pct": 90.47619047619048
+  },
+  "ci_gate_status": {
+    "total_gates": 20,
+    "passed": 17,
+    "failed": 3,
+    "skipped": 0,
+    "blocking_pass": 12,
+    "blocking_total": 14
+  },
+  "opportunity_matrix_contract": {
+    "schema_expected": "pi.perf.opportunity_matrix.v1",
+    "artifact_path": "tests/perf/reports/opportunity_matrix.json",
+    "artifact_present": true,
+    "contract_valid": true,
+    "readiness_status": "blocked",
+    "readiness_decision": "NO_DECISION",
+    "ready_for_phase5": false,
+    "ranked_opportunities": 0,
+    "blocking_reasons": 1,
+    "validation_errors": []
+  },
+  "allowlisted_exceptions": [
+    {
+      "identifier": "MockHttpServer",
+      "location": "tests/common/harness.rs",
+      "suite": "vcr",
+      "owner": "infra",
+      "replacement_plan": "Permanent: VCR cannot represent invalid UTF-8 bytes",
+      "status": "accepted"
+    },
+    {
+      "identifier": "MockHttpRequest",
+      "location": "tests/common/harness.rs",
+      "suite": "vcr",
+      "owner": "infra",
+      "replacement_plan": "Permanent: companion to MockHttpServer",
+      "status": "accepted"
+    },
+    {
+      "identifier": "MockHttpResponse",
+      "location": "tests/common/harness.rs",
+      "suite": "vcr",
+      "owner": "infra",
+      "replacement_plan": "Permanent: companion to MockHttpServer",
+      "status": "accepted"
+    },
+    {
+      "identifier": "PackageCommandStubs",
+      "location": "tests/e2e_cli.rs",
+      "suite": "e2e",
+      "owner": "infra",
+      "replacement_plan": "Permanent: real npm/git non-deterministic",
+      "status": "accepted"
+    },
+    {
+      "identifier": "RecordingSession",
+      "location": "tests/extensions_message_session.rs",
+      "suite": "vcr",
+      "owner": "bd-m9rk",
+      "replacement_plan": "Replace with SessionHandle (most usages migrated)",
+      "status": "tracked"
+    },
+    {
+      "identifier": "RecordingHostActions",
+      "location": "tests/e2e_message_session_control.rs",
+      "suite": "vcr",
+      "owner": "bd-m9rk",
+      "replacement_plan": "Evaluate agent-loop integration replacement",
+      "status": "tracked"
+    },
+    {
+      "identifier": "MockHostActions",
+      "location": "src/extensions.rs",
+      "suite": "vcr",
+      "owner": "bd-m9rk",
+      "replacement_plan": "Replace with real session-based dispatch",
+      "status": "tracked"
+    }
+  ],
+  "residual_gaps": [
+    {
+      "id": "ext_conformance_artifacts",
+      "description": "Extension conformance is incomplete: 60/226 tested, 166 not exercised",
+      "severity": "low",
+      "follow_up_bead": "bd-1f42.4.4"
+    },
+    {
+      "id": "evidence_bundle_artifact",
+      "description": "Evidence bundle is not complete (current verdict: insufficient)",
+      "severity": "low",
+      "follow_up_bead": "bd-1f42.6.8"
+    },
+    {
+      "id": "recording_doubles_cleanup",
+      "description": "RecordingSession/RecordingHostActions/MockHostActions tracked for migration to real sessions",
+      "severity": "low",
+      "follow_up_bead": "bd-m9rk"
+    },
+    {
+      "id": "live_provider_parity",
+      "description": "Live provider parity workflows waived (require live credentials)",
+      "severity": "low",
+      "follow_up_bead": "bd-1f42.8.5.3"
+    }
+  ],
+  "evidence_artifacts": [
+    {
+      "name": "Suite classification",
+      "path": "tests/suite_classification.toml",
+      "exists": true
+    },
+    {
+      "name": "Test double inventory",
+      "path": "docs/test_double_inventory.json",
+      "exists": true
+    },
+    {
+      "name": "Non-mock rubric",
+      "path": "docs/non-mock-rubric.json",
+      "exists": true
+    },
+    {
+      "name": "E2E scenario matrix",
+      "path": "docs/e2e_scenario_matrix.json",
+      "exists": true
+    },
+    {
+      "name": "CI gate verdict",
+      "path": "tests/full_suite_gate/full_suite_verdict.json",
+      "exists": true
+    },
+    {
+      "name": "Preflight verdict",
+      "path": "tests/full_suite_gate/preflight_verdict.json",
+      "exists": true
+    },
+    {
+      "name": "Certification verdict",
+      "path": "tests/full_suite_gate/certification_verdict.json",
+      "exists": true
+    },
+    {
+      "name": "Practical-finish checkpoint",
+      "path": "tests/full_suite_gate/practical_finish_checkpoint.json",
+      "exists": true
+    },
+    {
+      "name": "Extension remediation backlog",
+      "path": "tests/full_suite_gate/extension_remediation_backlog.json",
+      "exists": true
+    },
+    {
+      "name": "Parameter sweeps report",
+      "path": "tests/perf/reports/parameter_sweeps.json",
+      "exists": true
+    },
+    {
+      "name": "Parameter sweeps events",
+      "path": "tests/perf/reports/parameter_sweeps_events.jsonl",
+      "exists": false
+    },
+    {
+      "name": "Opportunity matrix",
+      "path": "tests/perf/reports/opportunity_matrix.json",
+      "exists": true
+    },
+    {
+      "name": "Waiver audit",
+      "path": "tests/full_suite_gate/waiver_audit.json",
+      "exists": true
+    },
+    {
+      "name": "Replay bundle",
+      "path": "tests/full_suite_gate/replay_bundle.json",
+      "exists": true
+    },
+    {
+      "name": "Testing policy",
+      "path": "docs/testing-policy.md",
+      "exists": true
+    },
+    {
+      "name": "QA runbook",
+      "path": "docs/qa-runbook.md",
+      "exists": true
+    },
+    {
+      "name": "CI operator runbook",
+      "path": "docs/ci-operator-runbook.md",
+      "exists": true
+    }
+  ]
+}

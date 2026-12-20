@@ -1,0 +1,760 @@
+//! `webcli` — In-process Rust social media & web adapter runtime compatible with OpenCLI.
+
+pub const ARCHIVE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/webcli_assets.bin"));
+
+pub mod auth;
+pub mod browser;
+pub mod catalog;
+pub mod config;
+pub mod error;
+pub mod facade;
+pub mod js;
+pub mod sync;
+pub mod tools;
+
+pub use auth::{
+    AuthLoginOptions, AuthLoginResult, AuthRefreshOptions, AuthRefreshRow, AuthStatusMode,
+    AuthStatusOptions, AuthStatusRow,
+};
+pub use catalog::{
+    ArgSpec, CatalogSnapshot, CommandAccess, CommandSpec, EmbeddedBundle, Layer, ManifestEntry,
+    NavigateBefore, SiteCapabilities, SiteSummary, UpstreamMeta,
+};
+pub use config::{
+    AccessPolicy, AdapterOrigin, BridgeCommandRequest, BridgeCommandResponse, BridgeMode,
+    BridgeStatus, BrowserCommandBridge, BrowserProfileInfo, CallRequest, CallResult, CatalogStats,
+    ExecMode, ExecRequest, FsPolicy, ProfileSelection, SiteSessionMode, SiteSlotPolicy,
+    UpstreamSource, WebCliBuilder, WebCliConfig, WindowMode,
+};
+pub use error::{AuthRecovery, BrowserConnectKind, WebCliError};
+pub use facade::{
+    Comment, CommentsQuery, CommentsResult, CommentsTarget, ContentDetail, ContentKind, Metrics,
+    ReadTarget, SearchItem, SearchItemKind, SearchQuery, SearchResult,
+};
+pub use sync::{SyncMeta, SyncReport};
+pub use tools::{tool_schemas, ToolDefinition};
+
+use crate::auth::AuthRunner;
+use crate::browser::{
+    generate_run_id, slot_session_name, AdaptiveTransport, SiteSlotScheduler, DEFAULT_CONTEXT_ID,
+    SLOT_WAIT_DEFAULT_MS,
+};
+use crate::catalog::args::coerce_and_validate_args;
+use crate::catalog::manifest::parse_manifest;
+use crate::facade::FacadeCaller;
+use crate::js::runner::looks_like_cli_module;
+use crate::js::{JsRuntimePool, SlotCleanup};
+use crate::sync::SyncValidator;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+struct WebCliInner {
+    config: Arc<WebCliConfig>,
+    snapshot: RwLock<Arc<CatalogSnapshot>>,
+    pool: Arc<JsRuntimePool>,
+    bridge: Arc<dyn BrowserCommandBridge>,
+    adaptive_transport: Option<AdaptiveTransport>,
+    site_slots: Arc<SiteSlotScheduler>,
+    local_pending_runs: Arc<Mutex<HashSet<String>>>,
+    profile_override: RwLock<Option<ProfileSelection>>,
+}
+
+impl Drop for WebCliInner {
+    fn drop(&mut self) {
+        self.pool.shutdown();
+        if let Some(ref transport) = self.adaptive_transport {
+            transport.shutdown_nonblocking();
+        }
+    }
+}
+
+/// Unified asynchronous Rust social media & web adapter runtime.
+///
+/// Backed by `Arc<WebCliInner>` (`Clone + Send + Sync`) and safe to share across Tokio tasks.
+#[derive(Clone)]
+pub struct WebCli {
+    inner: Arc<WebCliInner>,
+}
+
+impl WebCliBuilder {
+    /// Builds a `WebCli` instance backed by `AdaptiveTransport` (prewarming `Auto`/`EmbeddedOnly`).
+    pub fn build(self) -> Result<WebCli, WebCliError> {
+        let config = Arc::new(self.into_config());
+        let transport = AdaptiveTransport::new(Arc::clone(&config));
+        transport.prewarm();
+        let bridge: Arc<dyn BrowserCommandBridge> = Arc::new(transport.clone());
+        let slots = Arc::clone(transport.site_slots());
+        WebCli::build_internal(config, Some(transport), bridge, slots)
+    }
+
+    /// Builds a `WebCli` instance with an injected `BrowserCommandBridge` for deterministic offline tests.
+    #[doc(hidden)]
+    pub fn build_with_transport(
+        self,
+        transport: Arc<dyn BrowserCommandBridge>,
+    ) -> Result<WebCli, WebCliError> {
+        let config = Arc::new(self.into_config());
+        let slots = SiteSlotScheduler::with_default_ttl();
+        WebCli::build_internal(config, None, transport, slots)
+    }
+}
+
+impl WebCli {
+    pub fn builder() -> WebCliBuilder {
+        WebCliBuilder::new()
+    }
+
+    fn build_internal(
+        config: Arc<WebCliConfig>,
+        adaptive_transport: Option<AdaptiveTransport>,
+        bridge: Arc<dyn BrowserCommandBridge>,
+        site_slots: Arc<SiteSlotScheduler>,
+    ) -> Result<Self, WebCliError> {
+        let embedded = EmbeddedBundle::load();
+        let synced_dir = sync::load_active_synced_dir(
+            &config.upstream_cache_dir,
+            &embedded.meta().version,
+            embedded.bundle_sha256(),
+        );
+
+        let base_snapshot = Arc::new(CatalogSnapshot::build(
+            &config,
+            embedded,
+            synced_dir.clone(),
+            Vec::new(),
+        )?);
+        let pool = Arc::new(JsRuntimePool::new(
+            Arc::clone(&config),
+            Arc::clone(&base_snapshot),
+            Arc::clone(&bridge),
+        )?);
+
+        let final_snapshot = if let Some(ref ext_dir) = config.external_adapters_dir {
+            let ext_entries =
+                discover_external_entries_blocking(ext_dir, &pool, Arc::clone(&base_snapshot))?;
+            let snap = Arc::new(CatalogSnapshot::build(
+                &config,
+                embedded,
+                synced_dir,
+                ext_entries,
+            )?);
+            pool.reload(Arc::clone(&snap));
+            snap
+        } else {
+            base_snapshot
+        };
+
+        let initial_profile = config.profile.clone();
+        Ok(Self {
+            inner: Arc::new(WebCliInner {
+                config,
+                snapshot: RwLock::new(final_snapshot),
+                pool,
+                bridge,
+                adaptive_transport,
+                site_slots,
+                local_pending_runs: Arc::new(Mutex::new(HashSet::new())),
+                profile_override: RwLock::new(initial_profile),
+            }),
+        })
+    }
+
+    fn current_snapshot(&self) -> Arc<CatalogSnapshot> {
+        Arc::clone(&self.inner.snapshot.read().unwrap())
+    }
+
+    // ── Layer 1: Unified Read-Only Social Facade ─────────────────────────────
+
+    pub async fn search(&self, query: SearchQuery) -> Result<SearchResult, WebCliError> {
+        facade::search(self, query).await
+    }
+
+    pub async fn read(&self, target: ReadTarget) -> Result<ContentDetail, WebCliError> {
+        facade::read(self, target).await
+    }
+
+    pub async fn comments(&self, query: CommentsQuery) -> Result<CommentsResult, WebCliError> {
+        facade::comments(self, query).await
+    }
+
+    // ── Layer 2: Discovery, Generic Adapter Execution, Auth & Lifecycle ──────
+
+    pub fn sites(&self) -> Vec<SiteSummary> {
+        self.current_snapshot().sites_summary()
+    }
+
+    pub fn site(&self, site: &str) -> Option<SiteCapabilities> {
+        self.current_snapshot().site_capabilities(site)
+    }
+
+    pub fn command(&self, site: &str, name: &str) -> Option<CommandSpec> {
+        self.current_snapshot().resolve_command(site, name).cloned()
+    }
+
+    pub fn search_commands(&self, query: &str) -> Vec<CommandSpec> {
+        self.current_snapshot().search_commands(query)
+    }
+
+    pub async fn call(
+        &self,
+        site: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<CallResult, WebCliError> {
+        self.call_with_options(CallRequest::new(site, command, args))
+            .await
+    }
+
+    pub async fn call_with_options(&self, req: CallRequest) -> Result<CallResult, WebCliError> {
+        let snapshot = self.current_snapshot();
+        let spec = snapshot
+            .resolve_command(&req.site, &req.command)
+            .ok_or_else(|| {
+                WebCliError::Argument(format!(
+                    "unknown command '{}/{}'",
+                    req.site, req.command
+                ))
+            })?
+            .clone();
+
+        if self.inner.config.access_policy == AccessPolicy::ReadOnly
+            && spec.access == CommandAccess::Write
+        {
+            return Err(WebCliError::WriteDisabled {
+                site: spec.site,
+                command: spec.name,
+            });
+        }
+
+        let args_map = coerce_and_validate_args(&spec, req.args)?;
+
+        // Timeout precedence: req.timeout > (kwargs["timeout"] + 30s if declared) > config.command_timeout
+        let timeout = resolve_effective_timeout(
+            &spec,
+            &args_map,
+            req.timeout,
+            self.inner.config.command_timeout,
+        );
+
+        let effective_profile = req.profile.or_else(|| self.profile());
+        let window_mode = req.window_mode.unwrap_or(self.inner.config.window_mode);
+        let needs_browser = spec_needs_browser(&spec);
+
+        // Budget connect_timeout strictly BEFORE starting JS worker command_timeout
+        if needs_browser {
+            if let Some(ref transport) = self.inner.adaptive_transport {
+                transport
+                    .ensure_ready(effective_profile.as_ref(), self.inner.config.connect_timeout)
+                    .await?;
+            }
+        }
+
+        // Acquire SiteSlot BEFORE borrowing a JS worker when browser is needed (unless Ephemeral or DirectCdp)
+        let is_ephemeral = req.site_session == Some(SiteSessionMode::Ephemeral);
+        let is_direct_cdp = matches!(self.inner.config.bridge_mode, BridgeMode::DirectCdp(_));
+        let slot_policy = if needs_browser && !is_ephemeral && !is_direct_cdp {
+            self.inner
+                .config
+                .site_slots
+                .get(&spec.site)
+                .or_else(|| {
+                    self.inner
+                        .config
+                        .site_slots
+                        .get(&spec.site.to_ascii_lowercase())
+                })
+                .cloned()
+        } else {
+            None
+        };
+
+        let (run_id, session_override, is_pooled_slot, slot_cleanup) =
+            if let Some(policy) = slot_policy {
+                let wait_budget = Duration::from_millis(SLOT_WAIT_DEFAULT_MS).max(timeout);
+                if self.inner.adaptive_transport.is_some() {
+                    // Real bridge (EmbeddedBridge or External Daemon): acquire via `slot-acquire`
+                    // so the daemon resolves the actual connected Chrome Extension contextId.
+                    let run_id = generate_run_id();
+                    let mut payload = json!({
+                        "site": spec.site,
+                        "runId": run_id,
+                        "poolSize": policy.pool_size,
+                        "minIntervalMs": policy.min_interval_ms,
+                        "maxIntervalMs": policy.max_interval_ms,
+                        "waitMs": wait_budget.as_millis() as u64,
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        match effective_profile.as_ref() {
+                            Some(ProfileSelection::Required(c)) => {
+                                obj.insert("contextId".to_string(), Value::String(c.clone()));
+                            }
+                            Some(ProfileSelection::Preferred(c)) => {
+                                obj.insert(
+                                    "preferredContextId".to_string(),
+                                    Value::String(c.clone()),
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                    let resp = self
+                        .inner
+                        .bridge
+                        .send_command(BridgeCommandRequest {
+                            action: "slot-acquire".to_string(),
+                            payload,
+                            timeout_ms: Some(wait_budget.as_millis() as u64),
+                        })
+                        .await?;
+                    let session = resp
+                        .data
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| slot_session_name(&spec.site, 0));
+                    let cleanup = SlotCleanup::Bridge {
+                        run_id: run_id.clone(),
+                        session: session.clone(),
+                    };
+                    (Some(run_id), Some(session), true, Some(cleanup))
+                } else {
+                    // Offline injected build_with_transport mode: local SiteSlotScheduler with real pending-work tracking.
+                    let context_id = match effective_profile.as_ref() {
+                        Some(ProfileSelection::Required(c) | ProfileSelection::Preferred(c)) => {
+                            c.as_str()
+                        }
+                        None => DEFAULT_CONTEXT_ID,
+                    };
+                    let pending = Arc::clone(&self.inner.local_pending_runs);
+                    let grant = self
+                        .inner
+                        .site_slots
+                        .acquire_with_pending(
+                            context_id,
+                            &spec.site,
+                            &policy,
+                            wait_budget,
+                            &move |rid| pending.lock().unwrap().contains(rid),
+                        )
+                        .await?;
+                    let run_id = grant.guard.run_id().to_string();
+                    let session = grant.session;
+                    let cleanup = SlotCleanup::Local {
+                        guard: grant.guard,
+                        pending_runs: Arc::clone(&self.inner.local_pending_runs),
+                        session: session.clone(),
+                        is_write: spec.access == CommandAccess::Write,
+                    };
+                    (Some(run_id), Some(session), true, Some(cleanup))
+                }
+            } else {
+                (None, None, false, None)
+            };
+
+        let exec_req = ExecRequest {
+            site: spec.site,
+            command: spec.name,
+            args: args_map,
+            mode: ExecMode::Normal,
+            timeout,
+            window_mode,
+            site_session: req.site_session,
+            profile: effective_profile,
+            keep_tab: req.keep_tab,
+            run_id,
+            session_override,
+            is_pooled_slot,
+            capture_article_in_memory: req.capture_article_in_memory,
+            snapshot: Some(snapshot),
+        };
+
+        self.inner
+            .pool
+            .execute_command_with_cleanup(exec_req, slot_cleanup)
+            .await
+    }
+
+    pub async fn auth_status(
+        &self,
+        opts: AuthStatusOptions,
+    ) -> Result<Vec<AuthStatusRow>, WebCliError> {
+        let snapshot = self.current_snapshot();
+        auth::check_auth_status(self, &snapshot, opts).await
+    }
+
+    pub async fn auth_refresh(
+        &self,
+        opts: AuthRefreshOptions,
+    ) -> Result<Vec<AuthRefreshRow>, WebCliError> {
+        let snapshot = self.current_snapshot();
+        auth::refresh_auth(self, &snapshot, &self.inner.config.state_dir, opts).await
+    }
+
+    pub async fn auth_login(
+        &self,
+        site: &str,
+        opts: AuthLoginOptions,
+    ) -> Result<AuthLoginResult, WebCliError> {
+        let snapshot = self.current_snapshot();
+        auth::run_auth_login(self, &snapshot, site, opts).await
+    }
+
+    pub async fn profiles(&self) -> Result<Vec<BrowserProfileInfo>, WebCliError> {
+        match &self.inner.adaptive_transport {
+            Some(transport) => transport.profiles().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn profile(&self) -> Option<ProfileSelection> {
+        self.inner.profile_override.read().unwrap().clone()
+    }
+
+    pub fn set_profile(&self, profile: Option<ProfileSelection>) {
+        *self.inner.profile_override.write().unwrap() = profile.clone();
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            transport.set_profile(profile);
+        }
+    }
+
+    pub async fn bridge_status(&self) -> Result<BridgeStatus, WebCliError> {
+        match &self.inner.adaptive_transport {
+            Some(transport) => transport.bridge_status().await,
+            None => Ok(BridgeStatus {
+                mode: "custom".to_string(),
+                connected: true,
+                daemon_version: None,
+                port: self.inner.config.bridge_port,
+                profiles: Vec::new(),
+                active_leases: 0,
+            }),
+        }
+    }
+
+    pub async fn sync_upstream(&self) -> Result<SyncReport, WebCliError> {
+        let embedded = EmbeddedBundle::load();
+        let current = self.current_snapshot();
+        let validator: Arc<dyn SyncValidator> = Arc::new(PoolSyncValidator {
+            pool: Arc::clone(&self.inner.pool),
+        });
+        let report = sync::sync_upstream(
+            &self.inner.config.upstream_cache_dir,
+            &self.inner.config.upstream_source,
+            &embedded.meta().version,
+            embedded.bundle_sha256(),
+            current,
+            validator,
+        )
+        .await?;
+        self.reload_adapters().await?;
+        Ok(report)
+    }
+
+    pub async fn reload_adapters(&self) -> Result<CatalogStats, WebCliError> {
+        let embedded = EmbeddedBundle::load();
+        let synced_dir = sync::load_active_synced_dir(
+            &self.inner.config.upstream_cache_dir,
+            &embedded.meta().version,
+            embedded.bundle_sha256(),
+        );
+
+        let base_snapshot = Arc::new(CatalogSnapshot::build(
+            &self.inner.config,
+            embedded,
+            synced_dir.clone(),
+            Vec::new(),
+        )?);
+
+        let final_snapshot = if let Some(ref ext_dir) = self.inner.config.external_adapters_dir {
+            let ext_entries = discover_external_entries_async(
+                ext_dir,
+                &self.inner.pool,
+                Arc::clone(&base_snapshot),
+            )
+            .await?;
+            Arc::new(CatalogSnapshot::build(
+                &self.inner.config,
+                embedded,
+                synced_dir,
+                ext_entries,
+            )?)
+        } else {
+            base_snapshot
+        };
+
+        let stats = final_snapshot.stats();
+        *self.inner.snapshot.write().unwrap() = Arc::clone(&final_snapshot);
+        self.inner.pool.reload(final_snapshot);
+        Ok(stats)
+    }
+
+    pub async fn shutdown(&self) -> Result<(), WebCliError> {
+        self.inner.pool.shutdown();
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            transport.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    // ── Layer 3: Compact LLM Meta-Tools ──────────────────────────────────────
+
+    pub fn tool_schemas(&self) -> Vec<ToolDefinition> {
+        tools::tool_schemas()
+    }
+
+    pub async fn dispatch_tool(&self, name: &str, arguments: Value) -> Result<Value, WebCliError> {
+        tools::dispatch_tool(self, name, arguments).await
+    }
+}
+
+impl FacadeCaller for WebCli {
+    fn call_adapter(
+        &self,
+        req: CallRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CallResult, WebCliError>> + Send + '_>> {
+        Box::pin(async move { self.call_with_options(req).await })
+    }
+
+    fn catalog(&self) -> Arc<CatalogSnapshot> {
+        self.current_snapshot()
+    }
+
+    fn auth_status_summary(
+        &self,
+        sites: Option<Vec<String>>,
+        quick: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, WebCliError>> + Send + '_>> {
+        Box::pin(async move {
+            let rows = self
+                .auth_status(AuthStatusOptions {
+                    sites,
+                    mode: if quick {
+                        AuthStatusMode::Quick
+                    } else {
+                        AuthStatusMode::Full
+                    },
+                    ..Default::default()
+                })
+                .await?;
+            serde_json::to_value(rows).map_err(|e| WebCliError::Other(e.to_string()))
+        })
+    }
+}
+
+impl AuthRunner for WebCli {
+    fn run_exec(
+        &self,
+        mut req: ExecRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CallResult, WebCliError>> + Send + '_>> {
+        if req.profile.is_none() {
+            req.profile = self.profile();
+        }
+        Box::pin(async move { self.inner.pool.execute_command(req).await })
+    }
+
+    fn run_transient(
+        &self,
+        mut req: ExecRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CallResult, WebCliError>> + Send + '_>> {
+        if req.profile.is_none() {
+            req.profile = self.profile();
+        }
+        Box::pin(async move { self.inner.pool.execute_transient(req).await })
+    }
+}
+
+struct PoolSyncValidator {
+    pool: Arc<JsRuntimePool>,
+}
+
+impl SyncValidator for PoolSyncValidator {
+    fn validate_site_modules(
+        &self,
+        clis_dir: &Path,
+        site: &str,
+        rel_paths: &[String],
+    ) -> Result<Vec<ManifestEntry>, String> {
+        let discoverable: Vec<String> = rel_paths
+            .iter()
+            .filter(|rel| {
+                let parts: Vec<&str> = rel.split('/').collect();
+                parts.len() == 2 && is_discoverable_cli_js_file(parts[1])
+            })
+            .cloned()
+            .collect();
+        if discoverable.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.pool
+            .validate_staged_site_isolated(clis_dir, site, &discoverable)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn spec_needs_browser(spec: &CommandSpec) -> bool {
+    if !spec.browser {
+        return false;
+    }
+    if matches!(spec.navigate_before, Some(NavigateBefore::Url(_))) {
+        return true;
+    }
+    if let Some(ref steps) = spec.pipeline {
+        if !steps.is_empty() {
+            const BROWSER_ONLY_STEPS: &[&str] = &[
+                "navigate", "click", "type", "fill", "wait", "press", "snapshot", "evaluate",
+                "intercept", "tap",
+            ];
+            return steps.iter().any(|step| {
+                step.as_object()
+                    .map(|obj| obj.keys().any(|k| BROWSER_ONLY_STEPS.contains(&k.as_str())))
+                    .unwrap_or(false)
+            });
+        }
+    }
+    true
+}
+
+fn resolve_effective_timeout(
+    spec: &CommandSpec,
+    args_map: &serde_json::Map<String, Value>,
+    req_timeout: Option<Duration>,
+    default_timeout: Duration,
+) -> Duration {
+    if let Some(t) = req_timeout {
+        return t;
+    }
+    if spec.args.iter().any(|a| a.name == "timeout") {
+        if let Some(secs) = args_map.get("timeout").and_then(|v| {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.ceil() as u64)
+            })
+        }) {
+            return Duration::from_secs(secs.saturating_add(30));
+        }
+    }
+    default_timeout
+}
+
+fn is_discoverable_cli_js_file(file_name: &str) -> bool {
+    file_name.ends_with(".js")
+        && !file_name.ends_with(".d.js")
+        && !file_name.ends_with(".test.js")
+        && file_name != "index.js"
+}
+
+fn collect_external_candidates(ext_dir: &Path) -> Result<Vec<(String, String)>, WebCliError> {
+    if !ext_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let scan_root: PathBuf = if ext_dir.join("clis").is_dir() {
+        ext_dir.join("clis")
+    } else {
+        ext_dir.to_path_buf()
+    };
+
+    let mut targets = Vec::new();
+    let mut site_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&scan_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(site) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if site.starts_with('.') {
+            continue;
+        }
+        site_dirs.push((site, path));
+    }
+    site_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (site, site_path) in site_dirs {
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&site_path)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if is_discoverable_cli_js_file(&file_name) {
+                files.push((file_name, path));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (file_name, file_path) in files {
+            let src = fs::read_to_string(&file_path)?;
+            if !looks_like_cli_module(&src) {
+                continue;
+            }
+            targets.push((site.clone(), format!("{site}/{file_name}")));
+        }
+    }
+
+    Ok(targets)
+}
+
+fn discover_external_entries_blocking(
+    ext_dir: &Path,
+    pool: &JsRuntimePool,
+    base_snapshot: Arc<CatalogSnapshot>,
+) -> Result<Vec<ManifestEntry>, WebCliError> {
+    let manifest_path = ext_dir.join("cli-manifest.json");
+    if manifest_path.is_file() {
+        let bytes = fs::read(&manifest_path)?;
+        return parse_manifest(&bytes);
+    }
+
+    let candidates = collect_external_candidates(ext_dir)?;
+    let mut entries = Vec::new();
+    for (site, rel) in candidates {
+        let discovered = pool.discover_module_commands_in_snapshot_blocking(
+            Arc::clone(&base_snapshot),
+            Layer::External,
+            &rel,
+            &site,
+        )?;
+        entries.extend(discovered.into_iter().filter(|e| e.site == site));
+    }
+    Ok(entries)
+}
+
+async fn discover_external_entries_async(
+    ext_dir: &Path,
+    pool: &JsRuntimePool,
+    base_snapshot: Arc<CatalogSnapshot>,
+) -> Result<Vec<ManifestEntry>, WebCliError> {
+    let manifest_path = ext_dir.join("cli-manifest.json");
+    if manifest_path.is_file() {
+        let bytes = fs::read(&manifest_path)?;
+        return parse_manifest(&bytes);
+    }
+
+    let candidates = collect_external_candidates(ext_dir)?;
+    let mut entries = Vec::new();
+    for (site, rel) in candidates {
+        let discovered = pool
+            .discover_module_commands_in_snapshot(
+                Arc::clone(&base_snapshot),
+                Layer::External,
+                &rel,
+                &site,
+            )
+            .await?;
+        entries.extend(discovered.into_iter().filter(|e| e.site == site));
+    }
+    Ok(entries)
+}

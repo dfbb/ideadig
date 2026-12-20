@@ -1,0 +1,18 @@
+---
+source: tests/tui_snapshot.rs
+expression: view
+---
+]0;Pi · Dummy Model · ready  Pi (Dummy Model)
+  ctrl+l: model  ctrl+p: next  ctrl+shift+p: prev  ctrl+o: tools  shift+tab: ...
+  resources: 0 skills, 0 prompts, 0 themes, 0 extensions
+
+  Welcome to Pi!
+  Type a message to begin, or /help for commands.
+
+  Enter: send  Shift+Enter: newline  Alt+Enter: multi-line  [thinking: off]
+  │ > hello world
+  │ >
+  │ >
+
+  󰚩 Dummy Model / ACT / ctx: 0%
+  Tokens: 0 in / 0 out  |  Persist: balanced  |  /help  |  Ctrl+C: quit

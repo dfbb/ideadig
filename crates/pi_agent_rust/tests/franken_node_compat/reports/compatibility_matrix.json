@@ -1,0 +1,158 @@
+{
+  "schema": "pi.frankennode.compatibility_matrix.v1",
+  "bead_id": "bd-3ar8v.7.3",
+  "generated_at": "2026-08-04T23:06:24Z",
+  "node_version": "v20.19.4",
+  "bun_version": "1.3.14",
+  "franken_node_runtime": {
+    "env_var": "FRANKEN_NODE_RUNTIME",
+    "status": "not_configured",
+    "path": null,
+    "version": null,
+    "error": "FRANKEN_NODE_RUNTIME is not set"
+  },
+  "scenarios": [
+    {
+      "scenario_id": "SCN-module-resolution-esm-cjs",
+      "domain": "module-resolution",
+      "criticality": "high",
+      "node_pass_rate": 1.0,
+      "bun_pass_rate": 1.0,
+      "franken_node_pass_rate": null,
+      "franken_node_status": "not_configured",
+      "node_bun_parity": "EXACT_PARITY",
+      "fixture_count": 2,
+      "fixtures": [
+        {
+          "fixture_id": "esm-import-basic",
+          "node_all_pass": true,
+          "bun_all_pass": true,
+          "franken_node": {
+            "status": "not_configured",
+            "all_pass": null,
+            "exit_code": null,
+            "pass_count": 0,
+            "check_count": 0,
+            "error": "FRANKEN_NODE_RUNTIME is not set",
+            "node_divergences": []
+          },
+          "divergences": []
+        },
+        {
+          "fixture_id": "cjs-require-basic",
+          "node_all_pass": true,
+          "bun_all_pass": true,
+          "franken_node": {
+            "status": "not_configured",
+            "all_pass": null,
+            "exit_code": null,
+            "pass_count": 0,
+            "check_count": 0,
+            "error": "FRANKEN_NODE_RUNTIME is not set",
+            "node_divergences": []
+          },
+          "divergences": []
+        }
+      ]
+    },
+    {
+      "scenario_id": "SCN-node-builtin-apis",
+      "domain": "builtin-apis",
+      "criticality": "high",
+      "node_pass_rate": 1.0,
+      "bun_pass_rate": 1.0,
+      "franken_node_pass_rate": null,
+      "franken_node_status": "not_configured",
+      "node_bun_parity": "EXACT_PARITY",
+      "fixture_count": 1,
+      "fixtures": [
+        {
+          "fixture_id": "builtin-apis-core",
+          "node_all_pass": true,
+          "bun_all_pass": true,
+          "franken_node": {
+            "status": "not_configured",
+            "all_pass": null,
+            "exit_code": null,
+            "pass_count": 0,
+            "check_count": 0,
+            "error": "FRANKEN_NODE_RUNTIME is not set",
+            "node_divergences": []
+          },
+          "divergences": []
+        }
+      ]
+    },
+    {
+      "scenario_id": "SCN-event-loop-io-ordering",
+      "domain": "event-loop-io",
+      "criticality": "high",
+      "node_pass_rate": 1.0,
+      "bun_pass_rate": 1.0,
+      "franken_node_pass_rate": null,
+      "franken_node_status": "not_configured",
+      "node_bun_parity": "EXACT_PARITY",
+      "fixture_count": 1,
+      "fixtures": [
+        {
+          "fixture_id": "event-loop-ordering",
+          "node_all_pass": true,
+          "bun_all_pass": true,
+          "franken_node": {
+            "status": "not_configured",
+            "all_pass": null,
+            "exit_code": null,
+            "pass_count": 0,
+            "check_count": 0,
+            "error": "FRANKEN_NODE_RUNTIME is not set",
+            "node_divergences": []
+          },
+          "divergences": []
+        }
+      ]
+    },
+    {
+      "scenario_id": "SCN-error-and-diagnostics-parity",
+      "domain": "errors-diagnostics",
+      "criticality": "medium",
+      "node_pass_rate": 1.0,
+      "bun_pass_rate": 0.8888888888888888,
+      "franken_node_pass_rate": null,
+      "franken_node_status": "not_configured",
+      "node_bun_parity": "ACCEPTABLE_SUPERSET",
+      "fixture_count": 1,
+      "fixtures": [
+        {
+          "fixture_id": "error-diagnostics-basic",
+          "node_all_pass": true,
+          "bun_all_pass": false,
+          "franken_node": {
+            "status": "not_configured",
+            "all_pass": null,
+            "exit_code": null,
+            "pass_count": 0,
+            "check_count": 0,
+            "error": "FRANKEN_NODE_RUNTIME is not set",
+            "node_divergences": []
+          },
+          "divergences": ["stack_has_function_names: node=true, bun=false"]
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total_scenarios": 4,
+    "total_fixtures": 5,
+    "total_checks": 36,
+    "node_pass_rate": 1.0,
+    "bun_pass_rate": 0.9722222222222222,
+    "franken_node_status": "not_configured",
+    "franken_node_pass_rate": null,
+    "franken_node_executed_fixture_count": 0,
+    "franken_node_status_counts": {
+      "not_configured": 5
+    },
+    "node_bun_divergence_count": 1,
+    "overall_parity": "ACCEPTABLE_SUPERSET"
+  }
+}

@@ -1,0 +1,139 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::AgentError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub page_type: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiReadParams {
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiGraphParams {
+    pub slug: String,
+    #[serde(default)]
+    pub depth: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiHistoryParams {
+    pub slug: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiListParams {
+    #[serde(default)]
+    pub page_type: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorpusSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedQueryParams {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileReadParams {
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub platforms: Option<Vec<String>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialReadParams {
+    pub url: String,
+    #[serde(default)]
+    pub include_comments: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiProposeEvolutionParams {
+    pub target_slug: String,
+    #[serde(default)]
+    pub page_type: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub layer: String,
+    pub summary: String,
+    pub content_markdown: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCreateBlueprintParams {
+    pub topic: String,
+    pub output_kind: String,
+    #[serde(default)]
+    pub target_audience: Option<String>,
+    #[serde(default)]
+    pub key_points: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+}
+
+/// Domain backend bridging Pi Agent domain tools to IdeaDig's local stores and connectors.
+#[async_trait]
+pub trait IdeaDigToolBackend: Send + Sync {
+    async fn wiki_search(&self, req: WikiSearchParams) -> Result<Value, AgentError>;
+    async fn wiki_read(&self, req: WikiReadParams) -> Result<Value, AgentError>;
+    async fn wiki_graph(&self, req: WikiGraphParams) -> Result<Value, AgentError>;
+    async fn wiki_history(&self, req: WikiHistoryParams) -> Result<Value, AgentError>;
+    async fn wiki_list(&self, req: WikiListParams) -> Result<Value, AgentError>;
+    async fn corpus_search(&self, req: CorpusSearchParams) -> Result<Value, AgentError>;
+    async fn feed_query(&self, req: FeedQueryParams) -> Result<Value, AgentError>;
+    async fn profile_read(&self, req: ProfileReadParams) -> Result<Value, AgentError>;
+    async fn social_search(&self, req: SocialSearchParams) -> Result<Value, AgentError>;
+    async fn social_read(&self, req: SocialReadParams) -> Result<Value, AgentError>;
+    async fn wiki_propose_evolution(
+        &self,
+        req: WikiProposeEvolutionParams,
+    ) -> Result<Value, AgentError>;
+    async fn studio_create_blueprint(
+        &self,
+        req: StudioCreateBlueprintParams,
+    ) -> Result<Value, AgentError>;
+}

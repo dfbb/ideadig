@@ -1,0 +1,130 @@
+{
+  "config": {
+    "duration_secs": 30,
+    "events_per_sec": 50,
+    "extensions": [
+      "antigravity-image-gen/antigravity-image-gen.ts",
+      "bash-spawn-hook/bash-spawn-hook.ts",
+      "bookmark/bookmark.ts",
+      "claude-rules/claude-rules.ts",
+      "confirm-destructive/confirm-destructive.ts",
+      "custom-compaction/custom-compaction.ts",
+      "custom-footer/custom-footer.ts",
+      "custom-header/custom-header.ts",
+      "custom-provider-anthropic/index.ts",
+      "custom-provider-qwen-cli/index.ts",
+      "dynamic-resources/index.ts",
+      "event-bus/event-bus.ts",
+      "file-trigger/file-trigger.ts",
+      "handoff/handoff.ts",
+      "hello/hello.ts"
+    ],
+    "rss_interval_secs": 5
+  },
+  "correlation_id": "bd-2zcs5.71-darkgoose-20260510T0058Z",
+  "generated_at": "2026-05-10T01:22:30Z",
+  "pass": true,
+  "results": {
+    "error_count": 0,
+    "event_count": 1500,
+    "extensions_loaded": 15,
+    "latency": {
+      "ok": true,
+      "p99_first_us": 399,
+      "p99_last_us": 368,
+      "summary": {
+        "count": 1500,
+        "max": 1142,
+        "mean": 161,
+        "min": 67,
+        "p50": 128,
+        "p95": 308,
+        "p99": 396
+      }
+    },
+    "reactor": {
+      "bravo": {
+        "mode": "Balanced",
+        "rollbacks": 0,
+        "transitions": 0,
+        "writer_recovery_remaining": 0
+      },
+      "enabled": true,
+      "max_queue_depths": [0, 0, 0, 0],
+      "migration_event_total": 0,
+      "migration_events": {},
+      "queue_depths_final": [0, 0, 0, 0],
+      "queue_samples": [
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 0,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        },
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 5,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        },
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 10,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        },
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 15,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        },
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 20,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        },
+        {
+          "max_queue_depths": [0, 0, 0, 0],
+          "queue_depths": [0, 0, 0, 0],
+          "rejected_enqueues": 0,
+          "t_s": 25,
+          "total_dispatched": 0,
+          "total_enqueued_by_shard": [0, 0, 0, 0]
+        }
+      ],
+      "rejected_enqueues": 0,
+      "s3fifo": {
+        "fairness_budget_rejections": 0,
+        "fallback_event_total": 0,
+        "fallback_reason": null,
+        "lane_overflow_rejections": 0,
+        "mode": "Active"
+      },
+      "shard_count": 4,
+      "stall_reasons": {},
+      "total_dispatched": 0,
+      "total_enqueued_by_shard": [0, 0, 0, 0]
+    },
+    "rss": {
+      "growth_pct": 0.0025331030512377663,
+      "initial_kb": 35573760,
+      "max_kb": 35663872,
+      "ok": true
+    },
+    "sample_errors": []
+  },
+  "run_id": "bd-2zcs5.71-darkgoose-20260510T0058Z",
+  "schema": "pi.ext.stress_triage.v1"
+}

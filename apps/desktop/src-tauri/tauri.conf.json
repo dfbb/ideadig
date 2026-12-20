@@ -1,0 +1,37 @@
+{
+  "productName": "IdeaDig",
+  "version": "0.1.0",
+  "identifier": "com.ideadig.desktop",
+  "build": {
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "IdeaDig",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 1080,
+        "minHeight": 700,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 14,
+          "y": 19
+        },
+        "backgroundColor": "#F7F6F2"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

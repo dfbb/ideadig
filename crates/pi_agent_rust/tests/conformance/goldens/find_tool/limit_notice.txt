@@ -1,0 +1,4 @@
+c.txt
+b.txt
+
+[2 results limit reached. Use limit=4 for more, or refine pattern]

@@ -1,0 +1,32 @@
+# Build & dependency artifacts
+target/
+node_modules/
+apps/desktop/ui/dist/
+
+# Local runtime & OS files
+data/
+.agy-memory/
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+
+# Excluded third-party reference repos, local agent/planning files & test fixtures (personal docs / cookies)
+3rd/
+tests/data/
+docs/superpowers/
+.agents/skills/
+crates/vidcli/
+crates/pi_agent_rust/tests/ext_conformance/
+crates/pi_agent_rust/docs/planning/
+crates/pi_agent_rust/.beads/
+crates/pi_agent_rust/legacy_pi_mono_code/*
+!crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/
+crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/*
+!crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/
+crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/*
+!crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/
+crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/*
+!crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/
+crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/*
+!crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts

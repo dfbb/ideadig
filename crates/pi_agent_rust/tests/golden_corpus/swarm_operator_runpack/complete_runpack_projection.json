@@ -1,0 +1,3078 @@
+{
+  "activity_digest": {
+    "evidence_pointers": [
+      "agent:MagentaOak"
+    ],
+    "reasons": [
+      "7 coordination events and 1 throughput event"
+    ],
+    "recommendations": [
+      {
+        "mode": "testing-golden-artifacts"
+      }
+    ],
+    "saturated": true,
+    "signals": [
+      "high_chatter_low_throughput"
+    ],
+    "source_path": "[WORKSPACE]/activity.json",
+    "status": "ok"
+  },
+  "agent_mail": {
+    "build_slots": {
+      "data": {
+        "active": 1,
+        "schema": "pi.doctor.agent_mail_build_slots.v1"
+      },
+      "detail": "[REDACTED] should be redacted",
+      "remediation": "Renew active reservations before long-running verification",
+      "severity": "warn",
+      "title": "Agent Mail reservations expire soon"
+    },
+    "doctor_findings": [
+      {
+        "data": {
+          "active": 1,
+          "schema": "pi.doctor.agent_mail_build_slots.v1"
+        },
+        "detail": "[REDACTED] should be redacted",
+        "remediation": "Renew active reservations before long-running verification",
+        "severity": "warn",
+        "title": "Agent Mail reservations expire soon"
+      }
+    ],
+    "smoke_reservation_count": 1
+  },
+  "agent_mail_read_state": {
+    "build_slots_observed": true,
+    "capture_mode": "current",
+    "commands": [
+      {
+        "exit_code": 2,
+        "id": "agent_mail_status",
+        "issue": "sqlite schema missing required health_check tables: projects, agents, messages, message_recipients",
+        "status": "failed"
+      },
+      {
+        "exit_code": 0,
+        "id": "agent_mail_reservations",
+        "issue": null,
+        "status": "ok"
+      }
+    ],
+    "doctor_finding_count": 1,
+    "fallback_action": "use_beads_soft_lock",
+    "fallback_ownership_evidence": {
+      "active_count": 2,
+      "active_ownership": [
+        {
+          "assignee": "GreenStone",
+          "id": "bd-stale",
+          "labels": [],
+          "priority": 99,
+          "status": "in_progress",
+          "title": "Stale fixture",
+          "updated_at": "[TIMESTAMP]"
+        }
+      ],
+      "in_progress_count": 1,
+      "soft_lock_field": "assignee",
+      "source": "beads",
+      "source_command": "br list --status=in_progress --json",
+      "timestamp_field": "updated_at"
+    },
+    "no_mail_closeout_steps": [
+      "Attempt Agent Mail registration/inbox/reservation and capture the exact health error.",
+      "Use the Beads assignee/status as the soft lock; do not require Agent Mail reservations before coding while Mail is unavailable.",
+      "Close finished work with `br close <issue-id> --reason \"...\"` and `br sync --flush-only`.",
+      "Final handoff must say Agent Mail was unavailable and Beads ownership was used as the coordination record."
+    ],
+    "registration_required_before_coding": false,
+    "semantic_readiness_detail": "sqlite schema missing required health_check tables: projects, agents, messages, message_recipients",
+    "semantic_readiness_status": "fail",
+    "soft_lock": "beads",
+    "status": "degraded",
+    "transport_status": "reachable"
+  },
+  "beads": {
+    "active_count": 2,
+    "active_ownership": [
+      {
+        "assignee": "GreenStone",
+        "id": "bd-stale",
+        "labels": [],
+        "priority": 99,
+        "status": "in_progress",
+        "title": "Stale fixture",
+        "updated_at": "[TIMESTAMP]"
+      }
+    ],
+    "deferred_planning": [],
+    "deferred_planning_count": 0,
+    "open_candidate_count": 1,
+    "open_candidates": [
+      {
+        "assignee": null,
+        "id": "bd-open",
+        "labels": [],
+        "priority": 99,
+        "status": "open",
+        "title": "Open fixture",
+        "updated_at": "[TIMESTAMP]"
+      }
+    ],
+    "stale": [
+      {
+        "age_hours": 33.0,
+        "assignee": "GreenStone",
+        "id": "bd-stale",
+        "status": "in_progress",
+        "title": "Stale fixture",
+        "updated_at": "[TIMESTAMP]"
+      }
+    ],
+    "stale_after_hours": 24,
+    "status": "ok",
+    "status_counts": {
+      "in_progress": 1,
+      "open": 1
+    },
+    "total_issues": 2
+  },
+  "bottleneck_attribution": {
+    "blocked_inputs": [],
+    "bottlenecks": [
+      {
+        "decision": "backoff",
+        "label": "cargo/RCH admission",
+        "recommended_action": "backoff",
+        "signal": "admission_decision",
+        "slot_pressure": "saturated",
+        "source": "cargo_admission",
+        "surface": "rch_sync_retrieval"
+      },
+      {
+        "active_builds": 8,
+        "label": "RCH queue forecast",
+        "queue_depth": 4,
+        "queued_builds": 4,
+        "recommended_action": "backoff",
+        "signal": "queue_forecast",
+        "source": "cargo_admission",
+        "surface": "queue_pressure"
+      },
+      {
+        "evidence_pointers": [
+          "agent:MagentaOak"
+        ],
+        "label": "swarm activity saturation",
+        "reasons": [
+          "7 coordination events and 1 throughput event"
+        ],
+        "signal": "activity_digest_saturation",
+        "source": "activity_digest",
+        "surface": "queue_pressure"
+      },
+      {
+        "label": "doctor swarm findings",
+        "overall": "warn",
+        "severity_counts": {
+          "warn": 3
+        },
+        "signal": "doctor_swarm_overall",
+        "source": "doctor_swarm",
+        "surface": "cgroup_numa_context"
+      }
+    ],
+    "generated_at": "[TIMESTAMP]",
+    "historical_snapshots": [],
+    "input_classification": [
+      {
+        "classification": "fresh",
+        "freshness_hours": null,
+        "id": "doctor_swarm",
+        "issue": null,
+        "role": "required_surface",
+        "schema": null,
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": null,
+        "id": "smoke_harness",
+        "issue": null,
+        "role": "required_surface",
+        "schema": "pi.swarm.smoke_harness.v1",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": null,
+        "id": "activity_digest",
+        "issue": null,
+        "role": "required_surface",
+        "schema": "pi.swarm.activity_digest.v1",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": null,
+        "id": "cargo_admission",
+        "issue": null,
+        "role": "required_surface",
+        "schema": "pi.cargo_headroom.admission.v1",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "tail_latency",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.operator_tail_latency.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "flight_recorder",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.swarm.flight_recorder.report.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "host_preflight",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.doctor.swarm_resource_preflight.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "hostcall_swarm_profile",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.ext.hostcall_admission_swarm_profile.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "session_recovery_swarm_profile",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.session_store_v2.recovery_swarm_profile.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "rpc_swarm_e2e",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.rpc.concurrent_swarm_e2e.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "rch_artifact_sync",
+        "issue": null,
+        "role": "optional_diagnostic",
+        "schema": "pi.rch.artifact_sync_preflight.v1",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      }
+    ],
+    "missing_optional_diagnostics": [],
+    "operator_notes": [
+      "Use this dashboard for swarm bottleneck attribution only.",
+      "Do not turn diagnostic evidence into release-facing performance or drop-in claims without claim-integrity gates."
+    ],
+    "purpose": "operator_diagnostic_not_release_performance_claim",
+    "schema": "pi.swarm.bottleneck_attribution_dashboard.v1",
+    "stale_after_hours": 24,
+    "status": "ready",
+    "surface_coverage": {
+      "cgroup_numa_context": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "host_preflight",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "doctor_swarm",
+            "issue": null
+          }
+        ],
+        "id": "cgroup_numa_context",
+        "source_ids": [
+          "host_preflight",
+          "doctor_swarm"
+        ],
+        "status": "covered"
+      },
+      "extension_hostcalls": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "hostcall_swarm_profile",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "tail_latency",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "flight_recorder",
+            "issue": null
+          }
+        ],
+        "id": "extension_hostcalls",
+        "source_ids": [
+          "hostcall_swarm_profile",
+          "tail_latency",
+          "flight_recorder"
+        ],
+        "status": "covered"
+      },
+      "local_tools": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "smoke_harness",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "flight_recorder",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "rpc_swarm_e2e",
+            "issue": null
+          }
+        ],
+        "id": "local_tools",
+        "source_ids": [
+          "smoke_harness",
+          "flight_recorder",
+          "rpc_swarm_e2e"
+        ],
+        "status": "covered"
+      },
+      "persistence": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "session_recovery_swarm_profile",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "smoke_harness",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "flight_recorder",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "rpc_swarm_e2e",
+            "issue": null
+          }
+        ],
+        "id": "persistence",
+        "source_ids": [
+          "session_recovery_swarm_profile",
+          "smoke_harness",
+          "flight_recorder",
+          "rpc_swarm_e2e"
+        ],
+        "status": "covered"
+      },
+      "provider_streaming": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "tail_latency",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "flight_recorder",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "rpc_swarm_e2e",
+            "issue": null
+          }
+        ],
+        "id": "provider_streaming",
+        "source_ids": [
+          "tail_latency",
+          "flight_recorder",
+          "rpc_swarm_e2e"
+        ],
+        "status": "covered"
+      },
+      "queue_pressure": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "cargo_admission",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "activity_digest",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "hostcall_swarm_profile",
+            "issue": null
+          }
+        ],
+        "id": "queue_pressure",
+        "source_ids": [
+          "cargo_admission",
+          "activity_digest",
+          "hostcall_swarm_profile"
+        ],
+        "status": "covered"
+      },
+      "rch_sync_retrieval": {
+        "classifications": [
+          {
+            "classification": "fresh",
+            "id": "rch_artifact_sync",
+            "issue": null
+          },
+          {
+            "classification": "fresh",
+            "id": "cargo_admission",
+            "issue": null
+          }
+        ],
+        "id": "rch_sync_retrieval",
+        "source_ids": [
+          "rch_artifact_sync",
+          "cargo_admission"
+        ],
+        "status": "covered"
+      }
+    }
+  },
+  "capture": {
+    "capture_dir": "[WORKSPACE]/capture",
+    "commands": [
+      {
+        "command": "am robot status --format json",
+        "exit_code": 2,
+        "id": "agent_mail_status",
+        "issue": "sqlite schema missing required health_check tables: projects, agents, messages, message_recipients",
+        "status": "failed"
+      },
+      {
+        "command": "am robot reservations --format json",
+        "exit_code": 0,
+        "id": "agent_mail_reservations",
+        "issue": null,
+        "status": "ok"
+      },
+      {
+        "command": "rch queue --json",
+        "exit_code": 0,
+        "id": "rch_queue",
+        "issue": null,
+        "status": "ok"
+      }
+    ],
+    "generated_at": "[TIMESTAMP]",
+    "generated_source_paths": {
+      "agent_mail_reservations": "[WORKSPACE]/agent-mail-reservations.json",
+      "agent_mail_status": "[WORKSPACE]/agent-mail-status.json",
+      "beads": "[WORKSPACE]/beads.json",
+      "cargo_admission": "[WORKSPACE]/cargo.json",
+      "git_status": "[WORKSPACE]/git-status.json"
+    },
+    "mode": "current",
+    "project_root": "[WORKSPACE]",
+    "schema": "pi.swarm.operator_runpack_capture.v1",
+    "status": "degraded",
+    "temp_artifacts": [
+      {
+        "bead_id": "bd-fixture",
+        "id": "active_target",
+        "kind": "cargo_target_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[PI_AGENT_CARGO_TMP]/test/target",
+        "reason": "active cargo_headroom target dir",
+        "state": "active"
+      },
+      {
+        "bead_id": "bd-fixture",
+        "id": "clean_worktree_validation",
+        "kind": "clean_worktree_validation_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[WORKSPACE]/clean-worktree-validation",
+        "reason": "clean-worktree validation fixture retained for audit",
+        "state": "retained"
+      },
+      {
+        "bead_id": "bd-fixture",
+        "id": "ubs_shadow_workspace",
+        "kind": "ubs_shadow_workspace",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[DATA_TMP]/tmp.ubs/git_scan",
+        "reason": "UBS staged shadow workspace fixture",
+        "state": "retained"
+      },
+      {
+        "id": "stale_unknown_target",
+        "kind": "cargo_target_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "path": "[PI_AGENT_CARGO_TMP]/unknown/stale-target",
+        "reason": "stale unknown-owner fixture",
+        "state": "stale_candidate"
+      }
+    ]
+  },
+  "doctor_swarm": {
+    "agent_mail_build_slots": {
+      "data": {
+        "active": 1,
+        "schema": "pi.doctor.agent_mail_build_slots.v1"
+      },
+      "detail": "[REDACTED] should be redacted",
+      "remediation": "Renew active reservations before long-running verification",
+      "severity": "warn",
+      "title": "Agent Mail reservations expire soon"
+    },
+    "agent_mail_findings": [
+      {
+        "data": {
+          "active": 1,
+          "schema": "pi.doctor.agent_mail_build_slots.v1"
+        },
+        "detail": "[REDACTED] should be redacted",
+        "remediation": "Renew active reservations before long-running verification",
+        "severity": "warn",
+        "title": "Agent Mail reservations expire soon"
+      }
+    ],
+    "context_intelligence": {
+      "bundle": {
+        "estimated_bytes": 8192,
+        "estimated_tokens": 2048,
+        "excluded_count": 3,
+        "missing_test_link_count": 2,
+        "selected_count": 12,
+        "stale_evidence_suppression_count": 1,
+        "suggested_validation_command_count": 4
+      },
+      "cache": {
+        "cacheable": true,
+        "fingerprint_count": 19,
+        "pressure": true,
+        "pressure_count": 1,
+        "status_counts": {
+          "expired": 1,
+          "valid": 18
+        }
+      },
+      "coverage_status": "partial_stale_suppressed",
+      "degraded_reasons": [
+        "context_bundle_partial_coverage",
+        "stale_or_unsafe_evidence_suppressed",
+        "selected_code_without_test_link",
+        "context_cache_pressure"
+      ],
+      "detail": "graph nodes=42 edges=64 missing_inputs=0 malformed_inputs=0 unreadable_inputs=0; bundle coverage=partial_stale_suppressed selected=12 excluded=3 stale_suppressions=1 missing_test_links=2 validation_commands=4; cache pressure=1 fingerprints=19",
+      "graph": {
+        "edge_count": 64,
+        "evidence_freshness_status_counts": {
+          "current": 5,
+          "stale": 1
+        },
+        "malformed_input_count": 0,
+        "missing_input_count": 0,
+        "node_count": 42,
+        "stale_or_untrusted_evidence_count": 1,
+        "trace_status_counts": {
+          "indexed": 19
+        },
+        "unreadable_input_count": 0,
+        "validation_link_count": 7
+      },
+      "recommended_actions": [
+        "Refresh stale evidence or keep suppressed evidence out of runpack claims"
+      ],
+      "redaction_summary": {
+        "overall_status": "redacted",
+        "selected_redacted_nodes": 1,
+        "selected_sensitive_omissions": 0,
+        "suppressed_unsafe_nodes": 0
+      },
+      "schema": "pi.doctor.context_intelligence_posture.v1",
+      "severity": "warn",
+      "status": "degraded",
+      "title": "Context intelligence posture degraded"
+    },
+    "finding_count": 3,
+    "findings": [
+      {
+        "data": {
+          "active": 1,
+          "schema": "pi.doctor.agent_mail_build_slots.v1"
+        },
+        "detail": "[REDACTED] should be redacted",
+        "remediation": "Renew active reservations before long-running verification",
+        "severity": "warn",
+        "title": "Agent Mail reservations expire soon"
+      },
+      {
+        "data": {
+          "bundle": {
+            "coverage_status": "partial_stale_suppressed",
+            "estimated_bytes": 8192,
+            "estimated_tokens": 2048,
+            "excluded_count": 3,
+            "missing_test_link_count": 2,
+            "selected_count": 12,
+            "stale_evidence_suppression_count": 1,
+            "suggested_validation_command_count": 4
+          },
+          "cache": {
+            "cacheable": true,
+            "fingerprint_count": 19,
+            "pressure": true,
+            "pressure_count": 1,
+            "status_counts": {
+              "expired": 1,
+              "valid": 18
+            }
+          },
+          "degraded_reasons": [
+            "context_bundle_partial_coverage",
+            "stale_or_unsafe_evidence_suppressed",
+            "selected_code_without_test_link",
+            "context_cache_pressure"
+          ],
+          "graph": {
+            "edge_count": 64,
+            "evidence_freshness_status_counts": {
+              "current": 5,
+              "stale": 1
+            },
+            "malformed_input_count": 0,
+            "missing_input_count": 0,
+            "node_count": 42,
+            "stale_or_untrusted_evidence_count": 1,
+            "trace_status_counts": {
+              "indexed": 19
+            },
+            "unreadable_input_count": 0,
+            "validation_link_count": 7
+          },
+          "recommended_actions": [
+            "Refresh stale evidence or keep suppressed evidence out of runpack claims"
+          ],
+          "redaction_summary": {
+            "overall_status": "redacted",
+            "selected_redacted_nodes": 1,
+            "selected_sensitive_omissions": 0,
+            "suppressed_unsafe_nodes": 0
+          },
+          "schema": "pi.doctor.context_intelligence_posture.v1",
+          "status": "degraded"
+        },
+        "detail": "graph nodes=42 edges=64 missing_inputs=0 malformed_inputs=0 unreadable_inputs=0; bundle coverage=partial_stale_suppressed selected=12 excluded=3 stale_suppressions=1 missing_test_links=2 validation_commands=4; cache pressure=1 fingerprints=19",
+        "remediation": "Refresh stale evidence or keep suppressed evidence out of runpack claims",
+        "severity": "warn",
+        "title": "Context intelligence posture degraded"
+      },
+      {
+        "data": {
+          "degraded_reasons": [],
+          "guards": {
+            "advisory_only": true,
+            "does_not_replace_beads_agent_mail_rch_validation_broker_doctor_runpacks_context_or_ci": true,
+            "no_live_mutation": true,
+            "not_ci_success": true,
+            "not_release_claim_evidence": true
+          },
+          "metrics": {
+            "closed_beads": 1,
+            "commits": 1,
+            "rch_posture": "saturated",
+            "ready_beads": 2
+          },
+          "mode": "advisory_projection",
+          "mutation_performed": false,
+          "progress": {
+            "confidence": 0.64,
+            "contract_version": "1.0.0",
+            "generated_at": "[TIMESTAMP]",
+            "next_actions": [
+              "Back off heavy cargo validation until RCH pressure clears"
+            ],
+            "reason_ids": [
+              "PROGRESS-SLO-RCH-SATURATED"
+            ],
+            "schema": "pi.swarm.progress_slo.v1",
+            "status": "build_saturated",
+            "suppressed_claims": [],
+            "time_window": {
+              "comparison_baseline": "HEAD~1",
+              "duration_seconds": 3600,
+              "end_utc": "[TIMESTAMP]",
+              "start_utc": "[TIMESTAMP]"
+            }
+          },
+          "redaction_summary": {
+            "omitted_count": 0,
+            "redacted_count": 1,
+            "suppressed_claims": [],
+            "unsafe_to_emit_count": 0
+          },
+          "saturation_summary": {
+            "build_saturation": "red",
+            "recommended_operator_posture": "backoff_heavy_cargo"
+          },
+          "schema": "pi.doctor.swarm_progress_slo_posture.v1",
+          "source_status": {
+            "doctor_authority": "environment_diagnostics_only",
+            "issue": null,
+            "path": "progress-slo.json",
+            "progress_slo_report": "available",
+            "source_of_truth": "pi.swarm.progress_slo.v1"
+          },
+          "source_summary": {
+            "degraded": 1,
+            "malformed": 0,
+            "total": 10
+          }
+        },
+        "detail": "status=build_saturated, confidence=0.640, reasons=PROGRESS-SLO-RCH-SATURATED",
+        "remediation": "Back off heavy cargo validation until RCH pressure clears",
+        "severity": "warn",
+        "title": "Progress SLO posture build saturated"
+      }
+    ],
+    "overall": "warn",
+    "progress_slo": {
+      "confidence": 0.64,
+      "contract_version": "1.0.0",
+      "degraded_reasons": [],
+      "detail": "status=build_saturated, confidence=0.640, reasons=PROGRESS-SLO-RCH-SATURATED",
+      "doctor_schema": "pi.doctor.swarm_progress_slo_posture.v1",
+      "generated_at": "[TIMESTAMP]",
+      "guards": {
+        "advisory_only": true,
+        "does_not_replace_beads_agent_mail_rch_validation_broker_doctor_runpacks_context_or_ci": true,
+        "no_live_mutation": true,
+        "not_ci_success": true,
+        "not_release_claim_evidence": true
+      },
+      "metrics": {
+        "closed_beads": 1,
+        "commits": 1,
+        "rch_posture": "saturated",
+        "ready_beads": 2
+      },
+      "next_actions": [
+        "Back off heavy cargo validation until RCH pressure clears"
+      ],
+      "progress_status": "build_saturated",
+      "reason_ids": [
+        "PROGRESS-SLO-RCH-SATURATED"
+      ],
+      "redaction_summary": {
+        "omitted_count": 0,
+        "redacted_count": 1,
+        "suppressed_claims": [],
+        "unsafe_to_emit_count": 0
+      },
+      "saturation_summary": {
+        "build_saturation": "red",
+        "recommended_operator_posture": "backoff_heavy_cargo"
+      },
+      "schema": "pi.swarm.progress_slo.v1",
+      "severity": "warn",
+      "source_status": "available",
+      "source_summary": {
+        "degraded": 1,
+        "malformed": 0,
+        "total": 10
+      },
+      "status": "warn",
+      "suppressed_claims": [],
+      "title": "Progress SLO posture build saturated"
+    },
+    "severity_counts": {
+      "warn": 3
+    },
+    "status": "ok",
+    "summary": {
+      "fail": 0,
+      "info": 0,
+      "pass": 1,
+      "warn": 1
+    }
+  },
+  "evidence_readiness": {
+    "artifact_status_counts": {
+      "ready": 1
+    },
+    "blocking_artifacts": [],
+    "max_age_days": 14,
+    "overall_status": "ready",
+    "stale_claims": {
+      "stale_count": 0
+    },
+    "status": "ok"
+  },
+  "generated_at": "[TIMESTAMP]",
+  "git_state": {
+    "branch": "main",
+    "change_count": 2,
+    "dirty": true,
+    "generated_at": "[TIMESTAMP]",
+    "head": "abc123fixture",
+    "porcelain_lines": [
+      " M src/doctor.rs",
+      "?? scripts/new-tool.py"
+    ],
+    "recent_commits": [
+      "abc123fixture bd-fixture closeout"
+    ],
+    "recent_remote_commits": [
+      "def456fixture origin/main prior closeout"
+    ],
+    "sample": [
+      {
+        "path": "src/doctor.rs",
+        "status": " M"
+      },
+      {
+        "path": "scripts/new-tool.py",
+        "status": "??"
+      }
+    ],
+    "schema": "pi.swarm.git_context.v1",
+    "status": "ok",
+    "upstream": {
+      "ahead": 1,
+      "behind": 0,
+      "name": "origin/main",
+      "status": "ok"
+    }
+  },
+  "operator_next_actions": [
+    "Review stale in-progress Beads before assigning more work",
+    "Treat cargo/RCH admission as blocked or degraded before heavy builds",
+    "Inspect predictive telemetry ledger next bottleneck: work_queue_pressure (blocked)",
+    "Follow validation scheduler plan before running cargo gates: 0 blocked groups, 4 deferred groups",
+    "Inspect remote validation proof ledger before closing RCH-required beads",
+    "Back off heavy cargo validation until the RCH queue forecast recovers",
+    "Review scratch cleanup pressure before cleanup approval: 28719 candidates, 28719 unknown-owner, ARG_MAX risk True",
+    "Use activity-digest saturation evidence to narrow or redirect the swarm",
+    "Account for dirty files before using the runpack as handoff evidence",
+    "Review temp artifact inventory; do not delete unknown-owner or candidate paths without explicit written approval",
+    "Treat Agent Mail read state as unavailable and fall back to Beads ownership evidence",
+    "Use Beads active ownership from `br list --status=in_progress --json` as the soft-lock source (bd-stale assigned to GreenStone, updated [TIMESTAMP])",
+    "Attempt Agent Mail registration/inbox/reservation and capture the exact health error.",
+    "Use the Beads assignee/status as the soft lock; do not require Agent Mail reservations before coding while Mail is unavailable.",
+    "Close finished work with `br close <issue-id> --reason \"...\"` and `br sync --flush-only`.",
+    "Final handoff must say Agent Mail was unavailable and Beads ownership was used as the coordination record.",
+    "Inspect failed validation output before resuming or closing the active bead",
+    "Review turn pressure ledger before adding prompt/tool/session load to the next turn",
+    "Review degraded swarm-scale safety scorecard dimensions before release runpack signoff",
+    "Review progress SLO `build_saturated` before launching more swarm work"
+  ],
+  "predictive_telemetry_ledger": {
+    "generated_at": "[TIMESTAMP]",
+    "guards": {
+      "advisory_only": true,
+      "does_not_replace_source_evidence": true,
+      "no_agent_mail_or_rch_mutation": true,
+      "no_live_scheduler_mutation": true,
+      "not_release_or_capacity_claim_evidence": true,
+      "read_only": true
+    },
+    "next_bottleneck_hypotheses": [
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "beads.active_count",
+          "beads.open_candidate_count",
+          "beads.stale",
+          "beads.deferred_planning"
+        ],
+        "forecast_horizon": "next_bead_selection",
+        "hypothesis_id": "next_bottleneck_work_queue_pressure",
+        "pressure_dimension": "work_queue",
+        "rank": 1,
+        "rationale": "Work-queue pressure is predicted from Beads active, open, stale, and deferred-planning evidence.",
+        "recommended_action": "Prefer ready open Beads; if none exist, refine deferred roadmap epics into concrete children before claiming work.",
+        "source_observation_id": "work_queue_pressure",
+        "status": "blocked"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "turn_pressure_ledger.status",
+          "turn_pressure_ledger.pressure_events",
+          "turn_pressure_ledger.summary.pressure_event_count"
+        ],
+        "forecast_horizon": "current_turn",
+        "hypothesis_id": "next_bottleneck_turn_context_pressure",
+        "pressure_dimension": "turn_context",
+        "rank": 2,
+        "rationale": "Turn context pressure is predicted from the current runpack turn-pressure ledger.",
+        "recommended_action": "Use turn-pressure events to decide whether to compact, externalize tool artifacts, or pause provider/TUI-sensitive work.",
+        "source_observation_id": "turn_context_pressure",
+        "status": "blocked"
+      },
+      {
+        "confidence": "medium",
+        "evidence_paths": [
+          "agent_mail_read_state.status",
+          "agent_mail_read_state.semantic_readiness_status",
+          "agent_mail_read_state.fallback_action",
+          "beads.active_ownership"
+        ],
+        "forecast_horizon": "next_agent_claim",
+        "hypothesis_id": "next_bottleneck_coordination_pressure",
+        "pressure_dimension": "coordination",
+        "rank": 3,
+        "rationale": "Coordination pressure is predicted from Agent Mail readiness and Beads soft-lock posture.",
+        "recommended_action": "Use Beads status/comments as the coordination record until Agent Mail registration, acknowledgements, and reservations are writable again.",
+        "source_observation_id": "coordination_pressure",
+        "status": "blocked"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "rch_admission.decision",
+          "rch_admission.queue_forecast.recommended_action",
+          "remote_validation_proof_ledger.summary"
+        ],
+        "forecast_horizon": "next_validation_command",
+        "hypothesis_id": "next_bottleneck_validation_pressure",
+        "pressure_dimension": "validation",
+        "rank": 4,
+        "rationale": "Validation pressure is predicted from RCH admission plus remote proof outcomes.",
+        "recommended_action": "Run heavy cargo through RCH only when admission and proof evidence are clean; otherwise prefer script checks, source inspection, or split validation.",
+        "source_observation_id": "validation_pressure",
+        "status": "pressured"
+      }
+    ],
+    "observation_count": 6,
+    "observations": [
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "rch_admission.decision",
+          "rch_admission.queue_forecast.recommended_action",
+          "remote_validation_proof_ledger.summary"
+        ],
+        "forecast_horizon": "next_validation_command",
+        "id": "validation_pressure",
+        "metrics": {
+          "blocked_entries": 1,
+          "decision": "backoff",
+          "degraded_entries": 0,
+          "failed_entries": 0,
+          "queue_status": "ok",
+          "recommended_action": "backoff"
+        },
+        "next_action": "Run heavy cargo through RCH only when admission and proof evidence are clean; otherwise prefer script checks, source inspection, or split validation.",
+        "pressure_dimension": "validation",
+        "rationale": "Validation pressure is predicted from RCH admission plus remote proof outcomes.",
+        "signal": "rch_or_validation_backoff",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "cargo_admission",
+            "path": "[WORKSPACE]/cargo.json",
+            "schema": "pi.cargo_headroom.admission.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "rch_artifact_sync",
+            "path": "[WORKSPACE]/rch-artifact-sync.json",
+            "schema": "pi.rch.artifact_sync_preflight.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "pressured"
+      },
+      {
+        "confidence": "medium",
+        "evidence_paths": [
+          "agent_mail_read_state.status",
+          "agent_mail_read_state.semantic_readiness_status",
+          "agent_mail_read_state.fallback_action",
+          "beads.active_ownership"
+        ],
+        "forecast_horizon": "next_agent_claim",
+        "id": "coordination_pressure",
+        "metrics": {
+          "agent_mail_status": "degraded",
+          "fallback_action": "use_beads_soft_lock",
+          "recovery_mode": null,
+          "semantic_readiness_status": "fail",
+          "soft_lock": "beads"
+        },
+        "next_action": "Use Beads status/comments as the coordination record until Agent Mail registration, acknowledgements, and reservations are writable again.",
+        "pressure_dimension": "coordination",
+        "rationale": "Coordination pressure is predicted from Agent Mail readiness and Beads soft-lock posture.",
+        "signal": "agent_mail_write_path_blocked",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "doctor_swarm",
+            "path": "[WORKSPACE]/doctor.json",
+            "schema": null,
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "smoke_harness",
+            "path": "[WORKSPACE]/smoke.json",
+            "schema": "pi.swarm.smoke_harness.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "beads",
+            "path": "[WORKSPACE]/beads.json",
+            "schema": null,
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "blocked"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "beads.active_count",
+          "beads.open_candidate_count",
+          "beads.stale",
+          "beads.deferred_planning"
+        ],
+        "forecast_horizon": "next_bead_selection",
+        "id": "work_queue_pressure",
+        "metrics": {
+          "active_count": 2,
+          "deferred_planning_count": 0,
+          "open_candidate_count": 1,
+          "stale_count": 1
+        },
+        "next_action": "Prefer ready open Beads; if none exist, refine deferred roadmap epics into concrete children before claiming work.",
+        "pressure_dimension": "work_queue",
+        "rationale": "Work-queue pressure is predicted from Beads active, open, stale, and deferred-planning evidence.",
+        "signal": "stale_in_progress_work_blocks_assignment",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "beads",
+            "path": "[WORKSPACE]/beads.json",
+            "schema": null,
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "blocked"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "turn_pressure_ledger.status",
+          "turn_pressure_ledger.pressure_events",
+          "turn_pressure_ledger.summary.pressure_event_count"
+        ],
+        "forecast_horizon": "current_turn",
+        "id": "turn_context_pressure",
+        "metrics": {
+          "dimension_status_counts": {
+            "blocked": 1,
+            "pressured": 5
+          },
+          "highest_status": "blocked",
+          "pressure_event_count": 6
+        },
+        "next_action": "Use turn-pressure events to decide whether to compact, externalize tool artifacts, or pause provider/TUI-sensitive work.",
+        "pressure_dimension": "turn_context",
+        "rationale": "Turn context pressure is predicted from the current runpack turn-pressure ledger.",
+        "signal": "turn_pressure_blocked",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "smoke_harness",
+            "path": "[WORKSPACE]/smoke.json",
+            "schema": "pi.swarm.smoke_harness.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "tail_latency",
+            "path": "[WORKSPACE]/tail-latency.json",
+            "schema": "pi.operator_tail_latency.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "flight_recorder",
+            "path": "[WORKSPACE]/flight-recorder-report.json",
+            "schema": "pi.swarm.flight_recorder.report.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "session_recovery_swarm_profile",
+            "path": "[WORKSPACE]/session-recovery-profile.json",
+            "schema": "pi.session_store_v2.recovery_swarm_profile.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "blocked"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "bottleneck_attribution.status",
+          "bottleneck_attribution.blocked_inputs",
+          "bottleneck_attribution.historical_snapshots",
+          "bottleneck_attribution.bottlenecks"
+        ],
+        "forecast_horizon": "next_operator_handoff",
+        "id": "bottleneck_source_pressure",
+        "metrics": {
+          "blocked_input_count": 0,
+          "bottleneck_count": 4,
+          "dashboard_status": "ready",
+          "historical_snapshot_count": 0
+        },
+        "next_action": "Refresh blocked or stale diagnostic sources before trusting the next bottleneck attribution handoff.",
+        "pressure_dimension": "bottleneck_attribution",
+        "rationale": "Bottleneck-source pressure is predicted from source freshness and observed bottleneck count.",
+        "signal": "bottlenecks_observed",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "doctor_swarm",
+            "path": "[WORKSPACE]/doctor.json",
+            "schema": null,
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "smoke_harness",
+            "path": "[WORKSPACE]/smoke.json",
+            "schema": "pi.swarm.smoke_harness.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "activity_digest",
+            "path": "[WORKSPACE]/activity.json",
+            "schema": "pi.swarm.activity_digest.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "cargo_admission",
+            "path": "[WORKSPACE]/cargo.json",
+            "schema": "pi.cargo_headroom.admission.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "tail_latency",
+            "path": "[WORKSPACE]/tail-latency.json",
+            "schema": "pi.operator_tail_latency.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "flight_recorder",
+            "path": "[WORKSPACE]/flight-recorder-report.json",
+            "schema": "pi.swarm.flight_recorder.report.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "host_preflight",
+            "path": "[WORKSPACE]/host-preflight.json",
+            "schema": "pi.doctor.swarm_resource_preflight.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "hostcall_swarm_profile",
+            "path": "[WORKSPACE]/hostcall-profile.json",
+            "schema": "pi.ext.hostcall_admission_swarm_profile.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "session_recovery_swarm_profile",
+            "path": "[WORKSPACE]/session-recovery-profile.json",
+            "schema": "pi.session_store_v2.recovery_swarm_profile.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "rpc_swarm_e2e",
+            "path": "[WORKSPACE]/rpc-swarm-e2e.json",
+            "schema": "pi.rpc.concurrent_swarm_e2e.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "current",
+            "id": "rch_artifact_sync",
+            "path": "[WORKSPACE]/rch-artifact-sync.json",
+            "schema": "pi.rch.artifact_sync_preflight.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "pressured"
+      },
+      {
+        "confidence": "high",
+        "evidence_paths": [
+          "evidence_readiness.overall_status",
+          "evidence_readiness.blocking_artifacts",
+          "evidence_readiness.stale_claims",
+          "stale_evidence_renewal_queue.summary"
+        ],
+        "forecast_horizon": "next_claim_or_release_handoff",
+        "id": "evidence_freshness_pressure",
+        "metrics": {
+          "blocking_artifact_count": 0,
+          "overall_status": "ready",
+          "renewal_blocked_count": 0,
+          "renewal_item_count": 0,
+          "stale_claim_count": 0
+        },
+        "next_action": "Renew stale evidence before making claim-facing statements; keep this ledger advisory unless claim gates authorize the claim.",
+        "pressure_dimension": "evidence_freshness",
+        "rationale": "Evidence pressure is predicted from claim-readiness and stale-renewal queue summaries.",
+        "signal": "evidence_fresh",
+        "source_refs": [
+          {
+            "freshness": "current",
+            "id": "claim_readiness",
+            "path": "[WORKSPACE]/claim.json",
+            "schema": "pi.swarm.claim_readiness_report.v1",
+            "sha256": "[SHA256]",
+            "status": "ok",
+            "timestamp": "[TIMESTAMP]"
+          },
+          {
+            "freshness": "missing",
+            "id": "stale_evidence_renewal_queue",
+            "path": null,
+            "schema": null,
+            "sha256": null,
+            "status": "not_provided",
+            "timestamp": "[TIMESTAMP]"
+          }
+        ],
+        "status": "ok"
+      }
+    ],
+    "purpose": "advisory_pressure_prediction_not_release_performance_claim",
+    "schema": "pi.swarm.predictive_telemetry_ledger.v1",
+    "source_freshness": [
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": null,
+        "id": "doctor_swarm",
+        "issue": null,
+        "path": "[WORKSPACE]/doctor.json",
+        "schema": null,
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "unclassified",
+        "freshness_hours": null,
+        "id": "claim_readiness",
+        "issue": null,
+        "path": "[WORKSPACE]/claim.json",
+        "schema": "pi.swarm.claim_readiness_report.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": null,
+        "id": "smoke_harness",
+        "issue": null,
+        "path": "[WORKSPACE]/smoke.json",
+        "schema": "pi.swarm.smoke_harness.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": null,
+        "id": "activity_digest",
+        "issue": null,
+        "path": "[WORKSPACE]/activity.json",
+        "schema": "pi.swarm.activity_digest.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": null,
+        "id": "cargo_admission",
+        "issue": null,
+        "path": "[WORKSPACE]/cargo.json",
+        "schema": "pi.cargo_headroom.admission.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "unclassified",
+        "freshness_hours": null,
+        "id": "beads",
+        "issue": null,
+        "path": "[WORKSPACE]/beads.json",
+        "schema": null,
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "unclassified",
+        "freshness_hours": null,
+        "id": "git_status",
+        "issue": null,
+        "path": "[WORKSPACE]/git-status.json",
+        "schema": "pi.swarm.git_context.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "tail_latency",
+        "issue": null,
+        "path": "[WORKSPACE]/tail-latency.json",
+        "schema": "pi.operator_tail_latency.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "flight_recorder",
+        "issue": null,
+        "path": "[WORKSPACE]/flight-recorder-report.json",
+        "schema": "pi.swarm.flight_recorder.report.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "host_preflight",
+        "issue": null,
+        "path": "[WORKSPACE]/host-preflight.json",
+        "schema": "pi.doctor.swarm_resource_preflight.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "hostcall_swarm_profile",
+        "issue": null,
+        "path": "[WORKSPACE]/hostcall-profile.json",
+        "schema": "pi.ext.hostcall_admission_swarm_profile.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "session_recovery_swarm_profile",
+        "issue": null,
+        "path": "[WORKSPACE]/session-recovery-profile.json",
+        "schema": "pi.session_store_v2.recovery_swarm_profile.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "rpc_swarm_e2e",
+        "issue": null,
+        "path": "[WORKSPACE]/rpc-swarm-e2e.json",
+        "schema": "pi.rpc.concurrent_swarm_e2e.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "fresh",
+        "freshness_hours": 0.0,
+        "id": "rch_artifact_sync",
+        "issue": null,
+        "path": "[WORKSPACE]/rch-artifact-sync.json",
+        "schema": "pi.rch.artifact_sync_preflight.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": "[TIMESTAMP]"
+      },
+      {
+        "freshness_classification": "unclassified",
+        "freshness_hours": null,
+        "id": "progress_slo",
+        "issue": null,
+        "path": "[WORKSPACE]/progress-slo.json",
+        "schema": "pi.swarm.progress_slo.v1",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "status": "ok",
+        "timestamp": null
+      }
+    ],
+    "source_runpack_schema": "pi.swarm.operator_runpack.v1",
+    "status": "blocked",
+    "summary": {
+      "blocked_or_stale_count": 3,
+      "highest_status": "blocked",
+      "hypothesis_count": 4,
+      "observation_status_counts": {
+        "blocked": 3,
+        "ok": 1,
+        "pressured": 2
+      },
+      "source_freshness_counts": {
+        "fresh": 11,
+        "unclassified": 4
+      }
+    }
+  },
+  "progress_slo": {
+    "confidence": 0.64,
+    "contract_version": "1.0.0",
+    "generated_at": "[TIMESTAMP]",
+    "guards": {
+      "advisory_only": true,
+      "does_not_replace_beads_agent_mail_rch_validation_broker_doctor_runpacks_context_or_ci": true,
+      "not_ci_success": true,
+      "not_release_claim_evidence": true
+    },
+    "metrics": {
+      "agent_mail_health": "green",
+      "closed_beads": 1,
+      "closed_with_commit_reference_count": 1,
+      "commits": 1,
+      "contradictory_source_records": 0,
+      "dependency_blocked_beads": 1,
+      "in_progress_beads": 2,
+      "malformed_source_records": 0,
+      "open_beads": 4,
+      "pushed_commits": 1,
+      "rch_posture": "saturated",
+      "rch_queue_depth": 12,
+      "rch_queue_saturation_threshold": 8,
+      "ready_beads": 2,
+      "stale_in_progress_candidates": 0,
+      "validation_broker_posture": "green",
+      "validation_failures": 0,
+      "validation_passes": 1
+    },
+    "next_actions": [
+      "Back off heavy cargo validation until RCH pressure clears"
+    ],
+    "progress_status": "build_saturated",
+    "reason_ids": [
+      "PROGRESS-SLO-RCH-SATURATED"
+    ],
+    "redaction_summary": {
+      "omitted_count": 0,
+      "redacted_count": 1,
+      "suppressed_claims": [],
+      "unsafe_to_emit_count": 0
+    },
+    "saturation_summary": {
+      "build_saturation": "red",
+      "coordination_saturation": "green",
+      "queue_convergence": "yellow",
+      "recommended_operator_posture": "backoff_heavy_cargo",
+      "validation_saturation": "green"
+    },
+    "schema": "pi.swarm.progress_slo.v1",
+    "source_path": "[WORKSPACE]/progress-slo.json",
+    "source_summary": {
+      "total": 1
+    },
+    "status": "ok",
+    "suppressed_claims": [],
+    "time_window": {
+      "comparison_baseline": "HEAD~1",
+      "duration_seconds": 3600,
+      "end_utc": "[TIMESTAMP]",
+      "start_utc": "[TIMESTAMP]"
+    }
+  },
+  "purpose": "operator_handoff_not_release_performance_claim",
+  "rch_admission": {
+    "allow_local_fallback": false,
+    "cargo_target_dir": "[PI_AGENT_CARGO_TMP]/test/target",
+    "command_class": "heavy",
+    "decision": "backoff",
+    "queue_forecast": {
+      "active_builds": 8,
+      "estimated_wait_seconds": 240,
+      "queue_depth": 4,
+      "queued_builds": 4,
+      "reason": "queue_saturated",
+      "recommended_action": "backoff",
+      "slot_pressure": "saturated",
+      "slots_available": 0,
+      "slots_total": 8,
+      "status": "ok",
+      "workers_healthy": 1,
+      "workers_total": 8
+    },
+    "reason": "rch_queue_saturated",
+    "requested_runner": "auto",
+    "resolved_runner": "none",
+    "scratch_cleanup_pressure": {
+      "arg_max_safe_scan": true,
+      "by_cleanup_safety": {
+        "unknown_owner_fail_closed": 28719
+      },
+      "by_owner_marker_status": {
+        "missing": 28719
+      },
+      "cleanup_command_authorized": false,
+      "delete_apply_mode_available": false,
+      "destructive_actions_executed": false,
+      "detail": null,
+      "guards": {
+        "advisory_only": true,
+        "explicit_operator_permission_required": true,
+        "no_destructive_commands_emitted": true,
+        "no_filesystem_deletion": true
+      },
+      "listed_entries": 100,
+      "matched_entries": 28719,
+      "omitted_entries": 28619,
+      "operator_note": "scratch cleanup planner output is advisory only; explicit written approval is required before deletion",
+      "owner_marker_schema": "pi.scratch_target_owner.v1",
+      "planner_schema": "pi.scratch_cleanup_plan.v1",
+      "reason": "cleanup_candidates_need_approval",
+      "recommended_action": "manual_review",
+      "risk_flags": {
+        "active_owner_markers": 0,
+        "arg_max_prone": true,
+        "unknown_owner_entries": 28719
+      },
+      "schema": "pi.cargo_headroom.scratch_cleanup_pressure.v1",
+      "shallow_bytes": 1048576,
+      "source_kind": "fixture",
+      "status": "ok",
+      "warnings": [
+        "fixture intentionally mirrors an ARG_MAX-prone /tmp scan"
+      ]
+    },
+    "status": "ok",
+    "storage_remediation": null,
+    "tmpdir": "[PI_AGENT_CARGO_TMP]/test/tmp"
+  },
+  "redaction_summary": {
+    "fields": [
+      "doctor_swarm.findings[0].detail",
+      "validation_outputs[0].snippet"
+    ],
+    "redacted_count": 2
+  },
+  "remote_validation_proof_ledger": {
+    "claim_boundaries": {
+      "operator_evidence_only": true,
+      "release_performance_claims_allowed": false,
+      "strict_dropin_claims_allowed": false
+    },
+    "entries": [
+      {
+        "artifact_retrieval": {
+          "missing_paths": [],
+          "retrieval_elapsed_ms": null,
+          "retrieval_exit_code": null,
+          "retrieved_paths": [],
+          "status": "not_applicable",
+          "warning_details": []
+        },
+        "bead_id": "bd-e5le6.2",
+        "command": {
+          "argv": [
+            "cargo",
+            "check",
+            "--all-targets"
+          ],
+          "command_fingerprint": "sha256:[SHA256]",
+          "cwd": "[PROJECT_ROOT]",
+          "env_allowlist": [
+            "CARGO_TARGET_DIR",
+            "TMPDIR"
+          ],
+          "feature_flags": [],
+          "rendered": "rch exec -- cargo check --all-targets"
+        },
+        "command_class": "cargo_check",
+        "entry_id": "[ENTRY_ID]",
+        "evidence_classification": {
+          "clean_remote_proof": false,
+          "coverage": {
+            "authoritative_for_bead": false,
+            "changed_paths": [
+              "src/doctor.rs",
+              "scripts/new-tool.py"
+            ],
+            "claimed_authoritative": false,
+            "claimed_paths": [
+              "src/doctor.rs",
+              "scripts/new-tool.py"
+            ],
+            "coverage_rationale": "validation did not complete cleanly, so coverage is not authoritative",
+            "coverage_status": "blocked",
+            "covered_paths": [
+              "src/doctor.rs"
+            ],
+            "uncovered_paths": [
+              "scripts/new-tool.py"
+            ]
+          },
+          "degraded_reasons": [
+            "local_fallback_refused",
+            "queue_backoff",
+            "remote_execution_not_observed"
+          ],
+          "next_actions": [
+            "Rerun the validation gate through RCH before closeout."
+          ],
+          "operator_evidence_only": true,
+          "status": "blocked",
+          "suppressed_claims": [
+            "release_performance",
+            "strict_dropin",
+            "benchmark_throughput",
+            "memory_or_startup_claim"
+          ]
+        },
+        "exit": {
+          "exit_code": null,
+          "stderr_excerpt": "",
+          "stdout_excerpt": "",
+          "success": false,
+          "termination_reason": "queue_backoff"
+        },
+        "paths": {
+          "artifact_paths": [],
+          "cargo_target_dir": "[PI_AGENT_CARGO_TMP]/test/target",
+          "remote_target_dir": null,
+          "remote_tmpdir": null,
+          "tmpdir": "[PI_AGENT_CARGO_TMP]/test/tmp"
+        },
+        "runner": {
+          "command_rewrite": {},
+          "fallback_reason": "rch_queue_saturated",
+          "local_fallback": "refused",
+          "queue_state": "queue_saturated",
+          "rch_job_id": null,
+          "remote_execution": false,
+          "requested_runner": "rch",
+          "resolved_runner": "not_run",
+          "runner_requirement": "rch_required",
+          "status_excerpt": "rch_queue_saturated",
+          "worker_host": null,
+          "worker_id": null,
+          "worker_state": "queue_backoff"
+        },
+        "schema": "pi.remote_validation.proof_entry.v1",
+        "timing": {
+          "duration_ms": "[DURATION]",
+          "ended_at_utc": "[TIMESTAMP]",
+          "heartbeat_at_utc": "[TIMESTAMP]",
+          "stale_progress_detected": false,
+          "started_at_utc": "[TIMESTAMP]"
+        },
+        "warnings": [
+          {
+            "message": "RCH queue forecast required backoff; validation command did not run.",
+            "redacted": true,
+            "severity": "error",
+            "source": "cargo_admission",
+            "warning_id": "queue_backoff"
+          },
+          {
+            "message": "Local fallback was refused for an RCH-required validation gate.",
+            "redacted": true,
+            "severity": "error",
+            "source": "cargo_admission",
+            "warning_id": "local_fallback_refused"
+          }
+        ]
+      }
+    ],
+    "generated_at_utc": "[TIMESTAMP]",
+    "git": {
+      "branch": "main",
+      "dirty_paths": [
+        "src/doctor.rs",
+        "scripts/new-tool.py"
+      ],
+      "head": "abc123fixture"
+    },
+    "ledger_id": "[LEDGER_ID]",
+    "producer": {
+      "name": "scripts/build_swarm_operator_runpack.py",
+      "version": "1.0.0"
+    },
+    "redaction_summary": {
+      "policy": "derived from redacted runpack sources; no raw logs stored",
+      "redacted_count": 2
+    },
+    "schema": "pi.remote_validation.proof_ledger.v1",
+    "summary": {
+      "authoritative_for_bead_entries": 0,
+      "blocked_entries": 1,
+      "clean_remote_proof_entries": 0,
+      "degraded_entries": 0,
+      "failed_entries": 0,
+      "partial_or_uncovered_entries": 0,
+      "passing_entries": 0
+    },
+    "worktree": {
+      "cwd": "[PROJECT_ROOT]",
+      "dirty_policy": "reported_in_runpack"
+    }
+  },
+  "resume_commands": [
+    {
+      "command": "git status --short --branch",
+      "purpose": "Inspect branch and dirty files"
+    },
+    {
+      "command": "br list --status=in_progress --json",
+      "purpose": "Inspect active Beads ownership"
+    },
+    {
+      "command": "br ready --json",
+      "purpose": "Find next ready work"
+    },
+    {
+      "command": "capture_dir=[WORKSPACE]/capture-next-$(date -u +%Y%m%dT%H%M%SZ); python3 scripts/build_swarm_operator_runpack.py --capture-current --capture-dir \"$capture_dir\" --out-json \"$capture_dir/operator-runpack.json\" --out-md \"$capture_dir/operator-runpack.md\"",
+      "purpose": "Regenerate this handoff bundle"
+    },
+    {
+      "command": "./scripts/reconcile_beads_ledger.sh",
+      "purpose": "Check Beads/drop-in ledger invariant"
+    },
+    {
+      "command": "CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp rch exec -- cargo check --all-targets",
+      "purpose": "Run compiler check through RCH"
+    },
+    {
+      "command": "CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp rch exec -- cargo clippy --all-targets -- -D warnings",
+      "purpose": "Run clippy through RCH"
+    }
+  ],
+  "schema": "pi.swarm.operator_runpack.v1",
+  "smoke_harness": {
+    "artifact_manifest": [
+      {
+        "id": "events_jsonl",
+        "path": "[WORKSPACE]/events.jsonl",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]"
+      }
+    ],
+    "artifact_paths": {
+      "summary_json": "[WORKSPACE]/smoke.json"
+    },
+    "correlation_id": "selftest",
+    "failed_scenarios": [],
+    "harness_status": "pass",
+    "reservation_count": 1,
+    "scenario_statuses": {
+      "dirty_worktree_preserved": "pass",
+      "reservation_conflict": "pass"
+    },
+    "status": "ok"
+  },
+  "source_statuses": [
+    {
+      "id": "doctor_swarm",
+      "issue": null,
+      "path": "[WORKSPACE]/doctor.json",
+      "schema": null,
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "claim_readiness",
+      "issue": null,
+      "path": "[WORKSPACE]/claim.json",
+      "schema": "pi.swarm.claim_readiness_report.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "smoke_harness",
+      "issue": null,
+      "path": "[WORKSPACE]/smoke.json",
+      "schema": "pi.swarm.smoke_harness.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "activity_digest",
+      "issue": null,
+      "path": "[WORKSPACE]/activity.json",
+      "schema": "pi.swarm.activity_digest.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "cargo_admission",
+      "issue": null,
+      "path": "[WORKSPACE]/cargo.json",
+      "schema": "pi.cargo_headroom.admission.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "beads",
+      "issue": null,
+      "path": "[WORKSPACE]/beads.json",
+      "schema": null,
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "git_status",
+      "issue": null,
+      "path": "[WORKSPACE]/git-status.json",
+      "schema": "pi.swarm.git_context.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "tail_latency",
+      "issue": null,
+      "path": "[WORKSPACE]/tail-latency.json",
+      "schema": "pi.operator_tail_latency.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "flight_recorder",
+      "issue": null,
+      "path": "[WORKSPACE]/flight-recorder-report.json",
+      "schema": "pi.swarm.flight_recorder.report.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "host_preflight",
+      "issue": null,
+      "path": "[WORKSPACE]/host-preflight.json",
+      "schema": "pi.doctor.swarm_resource_preflight.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "hostcall_swarm_profile",
+      "issue": null,
+      "path": "[WORKSPACE]/hostcall-profile.json",
+      "schema": "pi.ext.hostcall_admission_swarm_profile.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "session_recovery_swarm_profile",
+      "issue": null,
+      "path": "[WORKSPACE]/session-recovery-profile.json",
+      "schema": "pi.session_store_v2.recovery_swarm_profile.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "rpc_swarm_e2e",
+      "issue": null,
+      "path": "[WORKSPACE]/rpc-swarm-e2e.json",
+      "schema": "pi.rpc.concurrent_swarm_e2e.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "rch_artifact_sync",
+      "issue": null,
+      "path": "[WORKSPACE]/rch-artifact-sync.json",
+      "schema": "pi.rch.artifact_sync_preflight.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    },
+    {
+      "id": "progress_slo",
+      "issue": null,
+      "path": "[WORKSPACE]/progress-slo.json",
+      "schema": "pi.swarm.progress_slo.v1",
+      "sha256": "[SHA256]",
+      "size_bytes": "[SIZE_BYTES]",
+      "status": "ok"
+    }
+  ],
+  "status": "degraded",
+  "swarm_scale_safety_scorecard": {
+    "dimensions": [
+      {
+        "blockers": [],
+        "detail": "Agent Mail and doctor evidence show whether coordination lanes are observable and unstuck.",
+        "evidence_paths": [
+          "doctor_swarm.overall",
+          "doctor_swarm.agent_mail_build_slots",
+          "agent_mail.build_slots",
+          "agent_mail.smoke_reservation_count"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": true
+        },
+        "id": "coordination_health",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "doctor_swarm",
+          "smoke_harness"
+        ],
+        "score": 1,
+        "status": "yellow",
+        "title": "Coordination health",
+        "warnings": [
+          "doctor swarm findings include warnings"
+        ]
+      },
+      {
+        "blockers": [
+          "cargo/RCH admission decision is backoff",
+          "RCH queue forecast recommends backoff",
+          "RCH queue forecast reports saturated slots"
+        ],
+        "detail": "Cargo admission and RCH queue evidence decide whether heavy validation can start safely.",
+        "evidence_paths": [
+          "rch_admission.decision",
+          "rch_admission.queue_forecast.status",
+          "rch_admission.queue_forecast.recommended_action"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": false
+        },
+        "id": "cargo_rch_posture",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "cargo_admission"
+        ],
+        "score": 0,
+        "status": "red",
+        "title": "Cargo/RCH posture",
+        "warnings": []
+      },
+      {
+        "blockers": [],
+        "detail": "Claim-readiness artifacts must be ready, non-blocking, and fresh enough for release handoff.",
+        "evidence_paths": [
+          "evidence_readiness.overall_status",
+          "evidence_readiness.blocking_artifacts",
+          "evidence_readiness.stale_claims"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": true
+        },
+        "id": "perf_evidence_freshness",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "claim_readiness"
+        ],
+        "score": 2,
+        "status": "green",
+        "title": "Performance evidence freshness",
+        "warnings": []
+      },
+      {
+        "blockers": [],
+        "detail": "Git status and the smoke harness prove unrelated dirty files are accounted for and preserved.",
+        "evidence_paths": [
+          "git_state.dirty",
+          "git_state.sample",
+          "smoke_harness.scenario_statuses"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": true
+        },
+        "id": "dirty_worktree_tolerance",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "git_status",
+          "smoke_harness"
+        ],
+        "score": 1,
+        "status": "yellow",
+        "title": "Dirty-worktree tolerance",
+        "warnings": [
+          "current captured git state is dirty"
+        ]
+      },
+      {
+        "blockers": [
+          "1 active Beads entries are stale"
+        ],
+        "detail": "Beads evidence must not show stale active ownership before launching more swarm work.",
+        "evidence_paths": [
+          "beads.stale",
+          "beads.stale_after_hours",
+          "beads.active_count"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": false
+        },
+        "id": "stalled_bead_hygiene",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "beads"
+        ],
+        "score": 0,
+        "status": "red",
+        "title": "Stalled-Bead hygiene",
+        "warnings": []
+      },
+      {
+        "blockers": [
+          "activity digest reports swarm saturation",
+          "RCH queue forecast is in backoff",
+          "RCH slot pressure is saturated"
+        ],
+        "detail": "Activity saturation and RCH queue posture decide whether the swarm should admit more work.",
+        "evidence_paths": [
+          "activity_digest.saturated",
+          "activity_digest.evidence_pointers",
+          "rch_admission.queue_forecast.recommended_action",
+          "rch_admission.queue_forecast.slot_pressure"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": false
+        },
+        "id": "resource_governor_readiness",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "activity_digest",
+          "cargo_admission"
+        ],
+        "score": 0,
+        "status": "red",
+        "title": "Resource-governor readiness",
+        "warnings": []
+      },
+      {
+        "blockers": [],
+        "detail": "Diagnostic bottleneck attribution must classify source freshness without promoting evidence to release claims.",
+        "evidence_paths": [
+          "bottleneck_attribution.status",
+          "bottleneck_attribution.surface_coverage",
+          "bottleneck_attribution.input_classification",
+          "bottleneck_attribution.operator_notes"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": true
+        },
+        "id": "bottleneck_attribution_coverage",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "doctor_swarm",
+          "smoke_harness",
+          "activity_digest",
+          "cargo_admission"
+        ],
+        "score": 2,
+        "status": "green",
+        "title": "Bottleneck attribution coverage",
+        "warnings": []
+      },
+      {
+        "blockers": [],
+        "detail": "The smoke harness must pass and retain artifact-manifest evidence for the operator workflow.",
+        "evidence_paths": [
+          "smoke_harness.harness_status",
+          "smoke_harness.scenario_statuses",
+          "smoke_harness.artifact_manifest"
+        ],
+        "green_requires": {
+          "all_required_evidence_present": true,
+          "all_required_sources_ok": true,
+          "no_blockers": true
+        },
+        "id": "test_coverage",
+        "max_score": 2,
+        "missing_evidence": [],
+        "required_source_ids": [
+          "smoke_harness"
+        ],
+        "score": 2,
+        "status": "green",
+        "title": "Test coverage",
+        "warnings": []
+      }
+    ],
+    "green_requires_all_required_evidence": true,
+    "max_score": 16,
+    "overall_status": "degraded",
+    "schema": "pi.swarm.safety_scorecard.v1",
+    "status_counts": {
+      "green": 3,
+      "red": 3,
+      "yellow": 2
+    },
+    "total_score": 8
+  },
+  "tail_latency": {
+    "generated_at": "[TIMESTAMP]",
+    "metrics": [
+      {
+        "count": 3,
+        "id": "provider_streaming",
+        "label": "Provider streaming",
+        "max_us": 300,
+        "p95_us": 300,
+        "p999_us": 300,
+        "p99_us": 300,
+        "sample_count": 3
+      },
+      {
+        "count": 6,
+        "id": "tui_frame_render",
+        "label": "TUI frame render",
+        "max_us": 24000,
+        "p95_us": 21000,
+        "p999_us": 24000,
+        "p99_us": 22000,
+        "sample_count": 6
+      }
+    ],
+    "purpose": "operator_observability_not_release_performance_claim",
+    "redaction_summary": {
+      "fields": [],
+      "policy": "timing_only_no_prompt_or_tool_payload_fields",
+      "redacted_count": 0
+    },
+    "sample_window": 512,
+    "schema": "pi.operator_tail_latency.v1",
+    "status": "ok",
+    "telemetry_enabled": true
+  },
+  "temp_artifact_inventory": {
+    "entries": [
+      {
+        "bead_id": "bd-fixture",
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "rch_admission.cargo_target_dir",
+          "capture.temp_artifacts[0].path"
+        ],
+        "id": "temp-f9e45eecd2ce",
+        "kind": "cargo_target_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[PI_AGENT_CARGO_TMP]/test/target",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "cargo_headroom selected target directory",
+        "review_commands": [
+          "test -e [PI_AGENT_CARGO_TMP]/test/target && stat [PI_AGENT_CARGO_TMP]/test/target",
+          "du -sh [PI_AGENT_CARGO_TMP]/test/target"
+        ],
+        "source": "cargo_admission",
+        "state": "active"
+      },
+      {
+        "bead_id": null,
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "rch_admission.tmpdir"
+        ],
+        "id": "temp-fee35bf4431c",
+        "kind": "cargo_tmpdir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": null,
+        "path": "[PI_AGENT_CARGO_TMP]/test/tmp",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "cargo_headroom selected TMPDIR",
+        "review_commands": [
+          "test -e [PI_AGENT_CARGO_TMP]/test/tmp && stat [PI_AGENT_CARGO_TMP]/test/tmp",
+          "du -sh [PI_AGENT_CARGO_TMP]/test/tmp"
+        ],
+        "source": "cargo_admission",
+        "state": "active"
+      },
+      {
+        "bead_id": null,
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "smoke_harness.artifact_manifest[0].path"
+        ],
+        "id": "temp-8233707e3f0f",
+        "kind": "e2e_artifact",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": null,
+        "path": "[WORKSPACE]/events.jsonl",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "events_jsonl",
+        "review_commands": [
+          "test -e [WORKSPACE]/events.jsonl && stat [WORKSPACE]/events.jsonl",
+          "du -sh [WORKSPACE]/events.jsonl"
+        ],
+        "source": "smoke_harness",
+        "state": "retained"
+      },
+      {
+        "bead_id": null,
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "validation_outputs.outputs[0].path"
+        ],
+        "id": "temp-61cc7fa94ac7",
+        "kind": "validation_output",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": null,
+        "path": "[WORKSPACE]/validation.log",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "validation output artifact",
+        "review_commands": [
+          "test -e [WORKSPACE]/validation.log && stat [WORKSPACE]/validation.log",
+          "du -sh [WORKSPACE]/validation.log"
+        ],
+        "source": "validation_outputs",
+        "state": "retained"
+      },
+      {
+        "bead_id": "bd-fixture",
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "capture.temp_artifacts[1].path"
+        ],
+        "id": "temp-dd220a4846d3",
+        "kind": "clean_worktree_validation_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[WORKSPACE]/clean-worktree-validation",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "clean-worktree validation fixture retained for audit",
+        "review_commands": [
+          "test -e [WORKSPACE]/clean-worktree-validation && stat [WORKSPACE]/clean-worktree-validation",
+          "du -sh [WORKSPACE]/clean-worktree-validation"
+        ],
+        "source": "capture_manifest.temp_artifacts",
+        "state": "retained"
+      },
+      {
+        "bead_id": "bd-fixture",
+        "cleanup_command": null,
+        "deletion_policy": "retain_active",
+        "evidence_paths": [
+          "capture.temp_artifacts[2].path"
+        ],
+        "id": "temp-82ced7cd5a16",
+        "kind": "ubs_shadow_workspace",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": "Codex",
+        "path": "[DATA_TMP]/tmp.ubs/git_scan",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "UBS staged shadow workspace fixture",
+        "review_commands": [
+          "test -e [DATA_TMP]/tmp.ubs/git_scan && stat [DATA_TMP]/tmp.ubs/git_scan",
+          "du -sh [DATA_TMP]/tmp.ubs/git_scan"
+        ],
+        "source": "capture_manifest.temp_artifacts",
+        "state": "retained"
+      },
+      {
+        "bead_id": null,
+        "cleanup_command": null,
+        "deletion_policy": "deletion_protected_unknown_owner",
+        "evidence_paths": [
+          "capture.temp_artifacts[3].path"
+        ],
+        "id": "temp-74acd2e81ea6",
+        "kind": "cargo_target_dir",
+        "last_observed_at": "[TIMESTAMP]",
+        "owner": null,
+        "path": "[PI_AGENT_CARGO_TMP]/unknown/stale-target",
+        "permission_boundary": "No deletion command emitted. Explicit written operator approval is required before deleting any file or directory.",
+        "reason": "stale unknown-owner fixture",
+        "review_commands": [
+          "test -e [PI_AGENT_CARGO_TMP]/unknown/stale-target && stat [PI_AGENT_CARGO_TMP]/unknown/stale-target",
+          "du -sh [PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "source": "capture_manifest.temp_artifacts",
+        "state": "stale_candidate"
+      }
+    ],
+    "generated_at": "[TIMESTAMP]",
+    "guards": {
+      "explicit_operator_permission_required": true,
+      "no_destructive_commands_emitted": true,
+      "no_filesystem_deletion": true,
+      "read_only": true,
+      "unknown_owner_deletion_protected": true
+    },
+    "known_temp_roots": [
+      "[PI_AGENT_CARGO_TMP]",
+      "[DATA_TMP]",
+      "[TMP]",
+      ".rch-target*",
+      ".rch-tmp*"
+    ],
+    "purpose": "read_only_temp_artifact_inventory_not_cleanup_executor",
+    "schema": "pi.swarm.temp_artifact_inventory.v1",
+    "status": "review_required",
+    "summary": {
+      "active_or_retained_count": 6,
+      "cleanup_candidate_count": 1,
+      "deletion_protected_count": 1,
+      "emitted_deletion_command_count": 0,
+      "entry_count": 7
+    }
+  },
+  "turn_pressure_ledger": {
+    "dimensions": [
+      {
+        "evidence_paths": [
+          "smoke_harness.harness_status",
+          "validation_outputs.status",
+          "git_state.dirty",
+          "beads.active_count"
+        ],
+        "id": "normal_turn_baseline",
+        "metrics": {
+          "active_beads": 2,
+          "git_dirty": true,
+          "smoke_status": "pass",
+          "validation_status": "failed"
+        },
+        "recommendation": "Treat the turn as normal only when smoke, validation, git, and active-Beads signals are clean.",
+        "signal": "validation_failed_during_turn",
+        "status": "blocked"
+      },
+      {
+        "evidence_paths": [
+          "smoke_harness.artifact_manifest",
+          "validation_outputs.outputs"
+        ],
+        "id": "tool_artifact_spillover",
+        "metrics": {
+          "artifact_count": 2,
+          "largest_bytes": 2500000,
+          "total_bytes": 2500071
+        },
+        "recommendation": "Keep large tool output in evidence artifacts and avoid embedding bulky payloads into prompts.",
+        "signal": "tool_artifact_spillover",
+        "status": "pressured"
+      },
+      {
+        "evidence_paths": [
+          "doctor_swarm.context_intelligence.bundle.estimated_tokens",
+          "doctor_swarm.context_intelligence.cache.pressure",
+          "doctor_swarm.context_intelligence.bundle.missing_test_link_count"
+        ],
+        "id": "compaction_admission",
+        "metrics": {
+          "cache_pressure": true,
+          "cache_pressure_count": 1,
+          "estimated_tokens": 2048,
+          "missing_test_link_count": 2
+        },
+        "recommendation": "Gate compaction or prompt expansion on current context-intelligence evidence before adding more source material.",
+        "signal": "compaction_admission_pressure",
+        "status": "pressured"
+      },
+      {
+        "evidence_paths": [
+          "flight_recorder.provider_routing",
+          "flight_recorder.component_counts.provider"
+        ],
+        "id": "provider_routing",
+        "metrics": {
+          "fallback_count": 1,
+          "fallback_routes": [
+            {
+              "from": "openai_responses",
+              "reason": "stream_resume_degraded",
+              "to": "openai_chat"
+            }
+          ],
+          "provider_event_count": 3,
+          "route_count": 1
+        },
+        "recommendation": "Record provider reroutes as pressure evidence before treating latency or success-rate samples as stable.",
+        "signal": "provider_reroute_or_fallback",
+        "status": "pressured"
+      },
+      {
+        "evidence_paths": [
+          "tail_latency.metrics"
+        ],
+        "id": "tui_frame_budget",
+        "metrics": {
+          "frame_budget_us": 16667,
+          "frame_metric_count": 1,
+          "frame_metrics": [
+            {
+              "id": "tui_frame_render",
+              "label": "TUI frame render",
+              "max_us": 24000.0,
+              "p99_us": 22000.0
+            }
+          ],
+          "worst_p99_us": 22000.0
+        },
+        "recommendation": "Keep TUI pressure separate from provider/tool pressure so frame-budget regressions do not hide in aggregate latency.",
+        "signal": "tui_frame_budget_pressure",
+        "status": "pressured"
+      },
+      {
+        "evidence_paths": [
+          "session_recovery_swarm_profile.counts",
+          "session_recovery_swarm_profile.timings_us",
+          "session_recovery_swarm_profile.write_amplification"
+        ],
+        "id": "session_write_amplification",
+        "metrics": {
+          "base_entries": 200,
+          "bytes_written": 1200000,
+          "entries_per_turn": 80.0,
+          "entries_written": 320,
+          "logical_turns": 4,
+          "slowest_us": 1500.0,
+          "tail_entries_appended": 32
+        },
+        "recommendation": "Track session write amplification per turn before widening replay, branching, or compaction workflows.",
+        "signal": "session_write_backpressure",
+        "status": "pressured"
+      }
+    ],
+    "generated_at": "[TIMESTAMP]",
+    "guards": {
+      "advisory_only": true,
+      "does_not_replace_source_runtime_metrics": true,
+      "no_embedded_bodies": true,
+      "not_release_claim_evidence": true,
+      "stable_for_action_planner_consumption": true
+    },
+    "pressure_events": [
+      {
+        "dimension_id": "normal_turn_baseline",
+        "evidence_paths": [
+          "smoke_harness.harness_status",
+          "validation_outputs.status",
+          "git_state.dirty",
+          "beads.active_count"
+        ],
+        "recommendation": "Treat the turn as normal only when smoke, validation, git, and active-Beads signals are clean.",
+        "signal": "validation_failed_during_turn",
+        "status": "blocked"
+      },
+      {
+        "dimension_id": "tool_artifact_spillover",
+        "evidence_paths": [
+          "smoke_harness.artifact_manifest",
+          "validation_outputs.outputs"
+        ],
+        "recommendation": "Keep large tool output in evidence artifacts and avoid embedding bulky payloads into prompts.",
+        "signal": "tool_artifact_spillover",
+        "status": "pressured"
+      },
+      {
+        "dimension_id": "compaction_admission",
+        "evidence_paths": [
+          "doctor_swarm.context_intelligence.bundle.estimated_tokens",
+          "doctor_swarm.context_intelligence.cache.pressure",
+          "doctor_swarm.context_intelligence.bundle.missing_test_link_count"
+        ],
+        "recommendation": "Gate compaction or prompt expansion on current context-intelligence evidence before adding more source material.",
+        "signal": "compaction_admission_pressure",
+        "status": "pressured"
+      },
+      {
+        "dimension_id": "provider_routing",
+        "evidence_paths": [
+          "flight_recorder.provider_routing",
+          "flight_recorder.component_counts.provider"
+        ],
+        "recommendation": "Record provider reroutes as pressure evidence before treating latency or success-rate samples as stable.",
+        "signal": "provider_reroute_or_fallback",
+        "status": "pressured"
+      }
+    ],
+    "purpose": "operator_diagnostic_not_release_performance_claim",
+    "schema": "pi.swarm.turn_pressure_ledger.v1",
+    "status": "blocked",
+    "summary": {
+      "dimension_count": 6,
+      "dimension_status_counts": {
+        "blocked": 1,
+        "pressured": 5
+      },
+      "highest_status": "blocked",
+      "pressure_event_count": 6
+    },
+    "turn_window": {
+      "max_items": 4,
+      "mode": "operator_runpack_snapshot",
+      "source_status_count": 15
+    }
+  },
+  "validation_outputs": {
+    "outputs": [
+      {
+        "inferred_status": "failed",
+        "path": "[WORKSPACE]/validation.log",
+        "sha256": "[SHA256]",
+        "size_bytes": "[SIZE_BYTES]",
+        "snippet": "cargo clippy failed\nerror: [REDACTED] should be redacted\n"
+      }
+    ],
+    "redaction_summary": {
+      "fields": [
+        "validation_outputs[0].snippet"
+      ],
+      "redacted_count": 1
+    },
+    "status": "failed"
+  },
+  "validation_scheduler_plan": {
+    "change_profile": {
+      "changed_path_count": 2,
+      "changed_paths": [
+        "src/doctor.rs",
+        "scripts/new-tool.py"
+      ],
+      "docs_only": false,
+      "mixed_python_rust": true,
+      "profile_id": "mixed_python_rust",
+      "python_changed": true,
+      "rust_changed": true
+    },
+    "command_groups": [
+      {
+        "action": "would_run",
+        "backoff_reasons": [],
+        "cache_reuse": "not_applicable",
+        "command_class": "fast_script",
+        "dependency_rank": 1,
+        "estimated_cost": "low",
+        "evidence_paths": [
+          "git_state.porcelain_lines",
+          "validation_scheduler_plan.contract"
+        ],
+        "exact_commands": [
+          "python3 -m py_compile scripts/build_swarm_operator_runpack.py",
+          "python3 -m json.tool docs/contracts/validation-scheduler-plan-contract.json >/dev/null",
+          "git diff --check",
+          "./scripts/reconcile_beads_ledger.sh"
+        ],
+        "id": "fast_script_checks",
+        "local_fallback_rejection_reason": null,
+        "no_local_fallback": false,
+        "required_env": {},
+        "requires_rch": false,
+        "risk": "low",
+        "title": "Fast script and metadata checks"
+      },
+      {
+        "action": "would_run",
+        "backoff_reasons": [],
+        "cache_reuse": "not_applicable",
+        "command_class": "script_self_test",
+        "dependency_rank": 2,
+        "estimated_cost": "medium",
+        "evidence_paths": [
+          "predictive_telemetry_ledger.status",
+          "validation_scheduler_plan.summary"
+        ],
+        "exact_commands": [
+          "python3 scripts/build_swarm_operator_runpack.py --self-test"
+        ],
+        "id": "evidence_regeneration",
+        "local_fallback_rejection_reason": null,
+        "no_local_fallback": false,
+        "required_env": {},
+        "requires_rch": false,
+        "risk": "low",
+        "title": "Runpack evidence regeneration self-test"
+      },
+      {
+        "action": "defer",
+        "backoff_reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "cache_reuse": "target_dir_reuse_if_clean",
+        "command_class": "cargo_test_focused",
+        "dependency_rank": 3,
+        "estimated_cost": "medium",
+        "evidence_paths": [
+          "git_state.porcelain_lines",
+          "rch_admission.queue_forecast"
+        ],
+        "exact_commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test conformance"
+        ],
+        "id": "focused_tests",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "no_local_fallback": true,
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true,
+        "risk": "medium",
+        "title": "Focused Rust tests for touched surfaces"
+      },
+      {
+        "action": "defer",
+        "backoff_reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "cache_reuse": "target_dir_reuse_if_clean",
+        "command_class": "cargo_test_e2e_conformance",
+        "dependency_rank": 4,
+        "estimated_cost": "high",
+        "evidence_paths": [
+          "smoke_harness.scenario_statuses",
+          "rch_admission.queue_forecast"
+        ],
+        "exact_commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test e2e"
+        ],
+        "id": "e2e_conformance",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "no_local_fallback": true,
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true,
+        "risk": "medium",
+        "title": "E2E and conformance validation"
+      },
+      {
+        "action": "defer",
+        "backoff_reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "cache_reuse": "target_dir_reuse_if_clean",
+        "command_class": "cargo_check_all_targets",
+        "dependency_rank": 5,
+        "estimated_cost": "high",
+        "evidence_paths": [
+          "rch_admission.decision",
+          "remote_validation_proof_ledger.summary"
+        ],
+        "exact_commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo check --all-targets"
+        ],
+        "id": "all_targets_check",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "no_local_fallback": true,
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true,
+        "risk": "high",
+        "title": "All-targets compiler check"
+      },
+      {
+        "action": "defer",
+        "backoff_reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "cache_reuse": "target_dir_reuse_if_clean",
+        "command_class": "cargo_clippy_all_targets",
+        "dependency_rank": 6,
+        "estimated_cost": "high",
+        "evidence_paths": [
+          "rch_admission.decision",
+          "remote_validation_proof_ledger.summary"
+        ],
+        "exact_commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo clippy --all-targets -- -D warnings"
+        ],
+        "id": "clippy",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "no_local_fallback": true,
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true,
+        "risk": "high",
+        "title": "All-targets clippy"
+      }
+    ],
+    "generated_at": "[TIMESTAMP]",
+    "guards": {
+      "advisory_only": true,
+      "does_not_replace_rch_or_validation_broker": true,
+      "heavy_cargo_requires_rch": true,
+      "local_fallback_rejected": true,
+      "no_agent_mail_mutation": true,
+      "no_beads_mutation": true,
+      "no_command_execution": true,
+      "no_rch_worker_mutation": true,
+      "no_temp_artifact_deletion": true,
+      "not_release_or_capacity_claim_evidence": true,
+      "read_only": true
+    },
+    "local_fallback_rejections": [
+      {
+        "command": "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test conformance",
+        "group_id": "focused_tests",
+        "reason": "RCH-required validation must not fail open into a local cargo build."
+      },
+      {
+        "command": "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test e2e",
+        "group_id": "e2e_conformance",
+        "reason": "RCH-required validation must not fail open into a local cargo build."
+      },
+      {
+        "command": "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo check --all-targets",
+        "group_id": "all_targets_check",
+        "reason": "RCH-required validation must not fail open into a local cargo build."
+      },
+      {
+        "command": "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo clippy --all-targets -- -D warnings",
+        "group_id": "clippy",
+        "reason": "RCH-required validation must not fail open into a local cargo build."
+      }
+    ],
+    "predictive_summary": {
+      "coordination_pressure": "blocked",
+      "next_bottleneck_observation": "work_queue_pressure",
+      "schema": "pi.swarm.predictive_telemetry_ledger.v1",
+      "status": "blocked",
+      "validation_pressure": "pressured",
+      "work_queue_pressure": "blocked"
+    },
+    "purpose": "read_only_validation_scheduler_not_execution_or_rch_authority",
+    "rch_posture": {
+      "active_builds": 8,
+      "backoff_reasons": [
+        "decision=backoff",
+        "queue_recommended_action=backoff",
+        "slot_pressure=saturated"
+      ],
+      "decision": "backoff",
+      "heavy_validation_allowed": false,
+      "queue_depth": 4,
+      "queued_builds": 4,
+      "recommended_action": "backoff",
+      "slot_pressure": "saturated",
+      "source_status": "ok",
+      "workers_healthy": 1,
+      "workers_total": 8
+    },
+    "safe_to_defer": [
+      {
+        "action": "defer",
+        "commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test conformance"
+        ],
+        "group_id": "focused_tests",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true
+      },
+      {
+        "action": "defer",
+        "commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo test e2e"
+        ],
+        "group_id": "e2e_conformance",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true
+      },
+      {
+        "action": "defer",
+        "commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo check --all-targets"
+        ],
+        "group_id": "all_targets_check",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true
+      },
+      {
+        "action": "defer",
+        "commands": [
+          "rch exec -- env CARGO_TARGET_DIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/target TMPDIR=[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp cargo clippy --all-targets -- -D warnings"
+        ],
+        "group_id": "clippy",
+        "local_fallback_rejection_reason": "RCH-required validation must not fail open into a local cargo build.",
+        "reasons": [
+          "decision=backoff",
+          "queue_recommended_action=backoff",
+          "slot_pressure=saturated",
+          "stale_target_cache=[PI_AGENT_CARGO_TMP]/unknown/stale-target"
+        ],
+        "required_env": {
+          "CARGO_TARGET_DIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/target",
+          "TMPDIR": "[PI_AGENT_CARGO_TMP]/${USER:-agent}/tmp"
+        },
+        "requires_rch": true
+      }
+    ],
+    "schema": "pi.swarm.validation_scheduler_plan.v1",
+    "source_runpack_schema": "pi.swarm.operator_runpack.v1",
+    "status": "degraded",
+    "summary": {
+      "blocked_group_count": 0,
+      "deferred_group_count": 4,
+      "heavy_validation_allowed": false,
+      "local_fallback_rejection_count": 4,
+      "would_run_count": 5
+    },
+    "would_run_order": [
+      {
+        "action": "would_run",
+        "command": "python3 -m py_compile scripts/build_swarm_operator_runpack.py",
+        "group_id": "fast_script_checks",
+        "local_fallback_rejection_reason": null,
+        "rank": 1,
+        "rationale": "Fast script and metadata checks is admitted for mixed_python_rust changes.",
+        "required_env": {},
+        "requires_rch": false
+      },
+      {
+        "action": "would_run",
+        "command": "python3 -m json.tool docs/contracts/validation-scheduler-plan-contract.json >/dev/null",
+        "group_id": "fast_script_checks",
+        "local_fallback_rejection_reason": null,
+        "rank": 2,
+        "rationale": "Fast script and metadata checks is admitted for mixed_python_rust changes.",
+        "required_env": {},
+        "requires_rch": false
+      },
+      {
+        "action": "would_run",
+        "command": "git diff --check",
+        "group_id": "fast_script_checks",
+        "local_fallback_rejection_reason": null,
+        "rank": 3,
+        "rationale": "Fast script and metadata checks is admitted for mixed_python_rust changes.",
+        "required_env": {},
+        "requires_rch": false
+      },
+      {
+        "action": "would_run",
+        "command": "./scripts/reconcile_beads_ledger.sh",
+        "group_id": "fast_script_checks",
+        "local_fallback_rejection_reason": null,
+        "rank": 4,
+        "rationale": "Fast script and metadata checks is admitted for mixed_python_rust changes.",
+        "required_env": {},
+        "requires_rch": false
+      },
+      {
+        "action": "would_run",
+        "command": "python3 scripts/build_swarm_operator_runpack.py --self-test",
+        "group_id": "evidence_regeneration",
+        "local_fallback_rejection_reason": null,
+        "rank": 5,
+        "rationale": "Runpack evidence regeneration self-test is admitted for mixed_python_rust changes.",
+        "required_env": {},
+        "requires_rch": false
+      }
+    ]
+  }
+}

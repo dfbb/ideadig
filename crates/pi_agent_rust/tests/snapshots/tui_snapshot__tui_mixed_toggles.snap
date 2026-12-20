@@ -1,0 +1,28 @@
+---
+source: tests/tui_snapshot.rs
+expression: view
+---
+]0;Pi · Dummy Model · ready  Pi (Dummy Model)
+  ctrl+l: model  ctrl+p: next  ctrl+shift+p: prev  ctrl+o: tools  shift+tab: ...
+  resources: 0 skills, 0 prompts, 0 themes, 0 extensions
+
+line 20
+line 21
+line 22
+line 23
+line 24
+line 25
+
+  Assistant:
+
+    Analysis complete.
+  [100%] ↑/↓ PgUp/PgDn Shift+Up/Down to scroll
+
+  Tool output expanded
+
+  Enter: send  Shift+Enter: newline  Alt+Enter: multi-line  [thinking: off]
+  │ > Type a message... (/help, /exit)
+  │ >
+  │ >
+
+  󰚩 Dummy Model / ACT / ctx: 0%

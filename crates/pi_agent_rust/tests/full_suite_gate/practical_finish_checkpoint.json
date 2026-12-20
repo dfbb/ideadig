@@ -1,0 +1,25 @@
+{
+  "schema": "pi.perf3x.practical_finish_checkpoint.v1",
+  "generated_at": "2026-11-25T07:24:22.650Z",
+  "status": "fail",
+  "detail": "Practical-finish checkpoint blocked: 1 technical PERF-3X issue(s) still open (bd-3ar8v.2.8)",
+  "technical_completion_reached": false,
+  "residual_open_scope": "technical_remaining",
+  "open_perf3x_count": 1,
+  "technical_open_count": 1,
+  "docs_or_report_open_count": 0,
+  "technical_open_issues": [
+    {
+      "id": "bd-3ar8v.2.8",
+      "title": "[Phase 1] Validate phase-1 gains on 100k..5M realistic matrix",
+      "status": "open",
+      "issue_type": "task",
+      "labels": [
+        "benchmark",
+        "perf-3x",
+        "phase-1"
+      ]
+    }
+  ],
+  "docs_or_report_open_issues": []
+}

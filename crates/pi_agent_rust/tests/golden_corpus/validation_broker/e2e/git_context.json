@@ -1,0 +1,15 @@
+{
+  "schema": "pi.git_context.v1",
+  "generated_at": "2026-05-14T08:30:00Z",
+  "branch": "main",
+  "head": "abc123fixture",
+  "upstream": {
+    "name": "origin/main",
+    "ahead": 1,
+    "behind": 0,
+    "status": "ok"
+  },
+  "porcelain_lines": [" M tests/validation_broker_cli.rs"],
+  "recent_commits": ["abc123fixture bd-gusp4.8 validation broker e2e fixture"],
+  "recent_remote_commits": ["def456fixture origin/main prior validation broker closeout"]
+}

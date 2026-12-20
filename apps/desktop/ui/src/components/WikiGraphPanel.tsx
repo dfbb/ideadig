@@ -1,0 +1,199 @@
+import { useMemo, useState } from "react";
+import type { WikiEdgeRelation, WikiGraph, WikiPageType } from "../lib/types";
+
+interface WikiGraphPanelProps {
+  graph: WikiGraph | null;
+  activePageId: string | null;
+  onSelectPage: (pageId: string) => void;
+}
+
+const NODE_COLORS: Record<WikiPageType, string> = {
+  direction: "var(--accent)",
+  concept: "var(--layer-fact)",
+  claim: "var(--layer-stance)",
+  digest: "var(--ink-secondary)",
+  contradiction: "var(--danger)",
+  opportunity: "var(--layer-infer)",
+};
+
+const RELATION_LABELS: Record<WikiEdgeRelation, string> = {
+  builds_on: "构建于",
+  supports: "支持",
+  contradicts: "矛盾",
+  inspires: "启发",
+};
+
+export function WikiGraphPanel({
+  graph,
+  activePageId,
+  onSelectPage,
+}: WikiGraphPanelProps) {
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+
+  const layout = useMemo(() => {
+    if (!graph || graph.nodes.length === 0) return { nodes: [], edges: [] };
+    const width = 320;
+    const height = 280;
+    const cx = width / 2;
+    const cy = height / 2;
+
+    const ordered = [...graph.nodes].sort((a, b) => {
+      if (a.id === activePageId) return -1;
+      if (b.id === activePageId) return 1;
+      return a.id.localeCompare(b.id);
+    });
+
+    const positioned = ordered.map((node, index) => {
+      if (index === 0) {
+        return { ...node, x: cx, y: cy };
+      }
+      const ringCount = Math.max(1, ordered.length - 1);
+      const angle = ((index - 1) / ringCount) * Math.PI * 2 - Math.PI / 2;
+      const rx = 108;
+      const ry = 94;
+      return {
+        ...node,
+        x: cx + Math.cos(angle) * rx,
+        y: cy + Math.sin(angle) * ry,
+      };
+    });
+
+    const byId = new Map(positioned.map((n) => [n.id, n]));
+    const edges = graph.edges
+      .map((edge) => {
+        const src = byId.get(edge.source);
+        const dst = byId.get(edge.target);
+        if (!src || !dst) return null;
+        return { ...edge, x1: src.x, y1: src.y, x2: dst.x, y2: dst.y };
+      })
+      .filter((e): e is NonNullable<typeof e> => e !== null);
+
+    return { nodes: positioned, edges };
+  }, [graph, activePageId]);
+
+  if (!graph || graph.nodes.length === 0) {
+    return (
+      <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+        当前页面暂无关联概念图谱边。
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2 p-3">
+      <div
+        className="overflow-hidden rounded-[6px] border"
+        style={{
+          backgroundColor: "var(--bg-canvas)",
+          borderColor: "var(--border)",
+        }}
+      >
+        <svg viewBox="0 0 320 280" className="block h-[260px] w-full">
+          {layout.edges.map((edge, idx) => {
+            const highlighted =
+              hoveredId === edge.source ||
+              hoveredId === edge.target ||
+              activePageId === edge.source ||
+              activePageId === edge.target;
+            const isContra = edge.relation === "contradicts";
+            const mx = (edge.x1 + edge.x2) / 2;
+            const my = (edge.y1 + edge.y2) / 2;
+            return (
+              <g key={`${edge.source}-${edge.target}-${idx}`}>
+                <line
+                  x1={edge.x1}
+                  y1={edge.y1}
+                  x2={edge.x2}
+                  y2={edge.y2}
+                  stroke={isContra ? "var(--danger)" : "var(--border-strong)"}
+                  strokeWidth={highlighted ? 1.8 : 1.1}
+                  strokeDasharray={isContra ? "4 3" : undefined}
+                  opacity={highlighted ? 0.95 : 0.55}
+                />
+                <text
+                  x={mx}
+                  y={my - 3}
+                  textAnchor="middle"
+                  fontSize="9"
+                  fill="var(--ink-muted)"
+                >
+                  {RELATION_LABELS[edge.relation]}
+                </text>
+              </g>
+            );
+          })}
+
+          {layout.nodes.map((node) => {
+            const isActive = node.id === activePageId;
+            const isHover = node.id === hoveredId;
+            const stroke = NODE_COLORS[node.page_type] ?? "var(--accent)";
+            const shortTitle =
+              node.title.length > 12 ? `${node.title.slice(0, 12)}…` : node.title;
+            return (
+              <g
+                key={node.id}
+                onClick={() => onSelectPage(node.id)}
+                onMouseEnter={() => setHoveredId(node.id)}
+                onMouseLeave={() => setHoveredId(null)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectPage(node.id);
+                  }
+                }}
+              >
+                <circle
+                  cx={node.x}
+                  cy={node.y}
+                  r={isActive ? 11 : isHover ? 9.5 : 8}
+                  fill={isActive ? stroke : "var(--bg-surface)"}
+                  stroke={stroke}
+                  strokeWidth={isActive ? 2.5 : 1.8}
+                />
+                <text
+                  x={node.x}
+                  y={node.y + 21}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fontWeight={isActive ? 600 : 400}
+                  fill="var(--ink)"
+                >
+                  {shortTitle}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      {/* Node list for reliable keyboard access */}
+      <div className="space-y-1">
+        <div className="text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
+          点击节点跳转（{graph.nodes.length} 节点 · {graph.edges.length} 关联）
+        </div>
+        {graph.nodes.map((node) => (
+          <button
+            key={node.id}
+            type="button"
+            aria-selected={node.id === activePageId}
+            onClick={() => onSelectPage(node.id)}
+            className="list-row flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[12px]"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span
+                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: NODE_COLORS[node.page_type] }}
+              />
+              <span className="truncate">{node.title}</span>
+            </span>
+            <span className="tabular-nums text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              {Math.round(node.confidence * 100)}%
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
