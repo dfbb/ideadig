@@ -6,6 +6,8 @@ pub mod state;
 pub mod tray;
 pub mod watcher;
 
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use ideadig_core::{AppPaths, SecretStore, load_settings};
@@ -13,6 +15,104 @@ use tauri::Manager;
 use tracing::warn;
 
 use crate::state::AppState;
+
+/// Decodes percent-encoded UTF-8 URI path segments (e.g. `%20`).
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Extracts and validates a strict MD5-named media filename (`<32 lowercase hex>.<ext>`)
+/// from an `ideadig-media` URI path.
+pub fn resolve_media_protocol_filename(raw_uri_path: &str) -> Option<String> {
+    let decoded = percent_decode_utf8(raw_uri_path)?;
+    let trimmed = decoded.trim_start_matches('/');
+    let filename = trimmed.strip_prefix("media/").unwrap_or(trimmed);
+    if filename.contains('/') || filename.contains('\\') || filename.contains('\0') {
+        return None;
+    }
+    let (stem, ext) = filename.split_once('.')?;
+    if stem.len() != 32
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    if !matches!(
+        ext,
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "svg" | "bmp"
+    ) {
+        return None;
+    }
+    Some(filename.to_owned())
+}
+
+/// Maps a local media filename's extension to its HTTP `Content-Type`.
+pub fn media_content_type(filename: &str) -> &'static str {
+    match Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Resolves and reads a validated MD5 image strictly inside `media_dir`, rejecting symlinks
+/// and any path escaping `media_dir`.
+pub fn read_media_protocol_file(
+    media_dir: &Path,
+    raw_uri_path: &str,
+) -> Result<(Vec<u8>, &'static str), u16> {
+    let Some(filename) = resolve_media_protocol_filename(raw_uri_path) else {
+        return Err(400);
+    };
+    let file_path = media_dir.join(&filename);
+    let meta = fs::symlink_metadata(&file_path).map_err(|_| 404u16)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(403);
+    }
+    let canon_dir = fs::canonicalize(media_dir).map_err(|_| 404u16)?;
+    let canon_file = fs::canonicalize(&file_path).map_err(|_| 404u16)?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(403);
+    }
+    let bytes = fs::read(&canon_file).map_err(|_| 404u16)?;
+    Ok((bytes, media_content_type(&filename)))
+}
+
+fn build_media_error_response(status: u16, body: &'static [u8]) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(body.to_vec())
+        .expect("valid static media error response")
+}
 
 /// Launches the IdeaDig Tauri v2 desktop runtime using pre-initialized `paths`.
 ///
@@ -48,6 +148,23 @@ pub fn run(paths: AppPaths) {
                 let _ = w.set_focus();
             }
         }))
+        .register_uri_scheme_protocol("ideadig-media", |ctx, request| {
+            let Some(state) = ctx.app_handle().try_state::<Arc<AppState>>() else {
+                return build_media_error_response(503, b"Application state unavailable");
+            };
+            let media_dir = state.paths().media_dir();
+            match read_media_protocol_file(&media_dir, request.uri().path()) {
+                Ok((bytes, content_type)) => tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", content_type)
+                    .header("Cache-Control", "public, max-age=31536000, immutable")
+                    .body(bytes)
+                    .expect("valid media response"),
+                Err(400) => build_media_error_response(400, b"Invalid media filename"),
+                Err(403) => build_media_error_response(403, b"Forbidden"),
+                Err(_) => build_media_error_response(404, b"Not Found"),
+            }
+        })
         .invoke_handler(specta_builder.invoke_handler())
         .on_window_event(tray::handle_window_event)
         .setup(move |app| {
@@ -62,7 +179,7 @@ pub fn run(paths: AppPaths) {
             );
             state.attach_app_handle(app.handle().clone());
 
-            let watched_dirs = load_settings(&state.paths)
+            let watched_dirs = load_settings(&state.paths())
                 .map(|s| s.corpus_dirs)
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);

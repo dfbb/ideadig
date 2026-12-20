@@ -190,6 +190,23 @@ impl Database {
             .map_err(|_| CoreError::Internal("SQLite mutex poisoned".to_owned()))
     }
 
+    /// Flushes all pending SQLite WAL frames into the main database file and verifies that
+    /// the checkpoint completed without busy readers or uncheckpointed frames.
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let (busy, log, checkpointed): (i64, i64, i64) = conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if busy != 0 || (log >= 0 && checkpointed != log) {
+            return Err(CoreError::Internal(format!(
+                "SQLite WAL checkpoint incomplete (busy={busy}, log={log}, checkpointed={checkpointed})"
+            )));
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // corpus_docs & FTS5 search
     // -----------------------------------------------------------------------
@@ -1168,6 +1185,43 @@ impl Database {
         Ok(row)
     }
 
+    /// Remaps `studio_projects.last_export_path` entries residing under `old_exports_dir`
+    /// onto `new_exports_dir`, returning the number of updated rows.
+    pub fn remap_studio_export_paths(
+        &self,
+        old_exports_dir: &Path,
+        new_exports_dir: &Path,
+    ) -> Result<usize> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, last_export_path FROM studio_projects WHERE last_export_path IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut list = Vec::new();
+            for item in mapped {
+                list.push(item?);
+            }
+            list
+        };
+        let mut updated = 0usize;
+        for (id, old_path_str) in rows {
+            if let Some(new_path) =
+                remap_path_prefix(Path::new(&old_path_str), old_exports_dir, new_exports_dir)
+            {
+                let new_str = new_path.display().to_string();
+                tx.execute(
+                    "UPDATE studio_projects SET last_export_path = ?1 WHERE id = ?2",
+                    params![new_str, id],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     // -----------------------------------------------------------------------
     // job_runs
     // -----------------------------------------------------------------------
@@ -1784,4 +1838,31 @@ fn make_excerpt(text: &str, needle: &str, max_chars: usize) -> String {
         return excerpt;
     }
     text.chars().take(max_chars).collect()
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+fn remap_path_prefix(path: &Path, old_dir: &Path, new_dir: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(old_dir) {
+        return Some(new_dir.join(rel));
+    }
+    let old_canon = strip_verbatim_prefix(std::fs::canonicalize(old_dir).ok()?);
+    let path_clean = strip_verbatim_prefix(path.to_path_buf());
+    if let Ok(rel) = path_clean.strip_prefix(&old_canon) {
+        return Some(new_dir.join(rel));
+    }
+    if let Ok(path_canon) = std::fs::canonicalize(path) {
+        let path_canon = strip_verbatim_prefix(path_canon);
+        if let Ok(rel) = path_canon.strip_prefix(&old_canon) {
+            return Some(new_dir.join(rel));
+        }
+    }
+    None
 }

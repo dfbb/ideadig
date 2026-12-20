@@ -1,14 +1,20 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
+  ArrowRight,
   Bookmark,
   CheckCircle2,
   Chrome,
   FolderOpen,
   FolderPlus,
+  FolderSync,
+  HardDrive,
   KeyRound,
+  Pencil,
   Play,
   RefreshCw,
+  RotateCcw,
   Rss,
   Save,
   Sparkles,
@@ -20,14 +26,17 @@ import type { ThemePreference } from "../lib/desktopShell";
 import {
   checkChromeBridge,
   getSettings,
+  getStorageDirectories,
   importOpml,
   listJobRuns,
   pickDirectory,
+  restartApp,
   runColdStart,
   saveSettings,
   syncSocialBookmarks,
   testApiConnectivity,
   triggerPlatformLogin,
+  updateStorageDirectory,
 } from "../lib/ipc";
 import type {
   ApiConnectivityResult,
@@ -36,16 +45,30 @@ import type {
   InterestGenerationEvent,
   JobRunRecord,
   SettingsConfig,
+  StorageDirectoriesStatus,
+  StorageDirectoryEntry,
+  StorageDirectoryKind,
   SyncLogEntry,
   SyncProgressEvent,
 } from "../lib/types";
 
 type SettingsSection = "sources" | "progress" | "chrome" | "corpus" | "models" | "schedule";
 
+interface PendingStorageSwitch {
+  entry: StorageDirectoryEntry;
+  targetPath: string | null;
+  restartIfNeeded: boolean;
+}
+
 interface SettingsViewProps {
   onThemeChange: (theme: ThemePreference) => void;
   onBridgeStatusChange?: (connected: boolean) => void;
   onSettingsSaved?: () => void;
+  onStorageDirectorySwitched?: (
+    status: AppStatus,
+    settings: SettingsConfig,
+    message?: string
+  ) => void;
   onNotify: (msg: string) => void;
   status?: AppStatus | null;
   syncing?: boolean;
@@ -65,7 +88,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "sources", label: "RSS / OPML 与平台采集" },
   { id: "progress", label: "采集进度" },
   { id: "chrome", label: "Chrome 19825 诊断" },
-  { id: "corpus", label: "语料目录、Skills 与冷启动" },
+  { id: "corpus", label: "目录设置" },
   { id: "models", label: "LLM 与 JEV / BM25" },
   { id: "schedule", label: "托盘调度与任务日志" },
 ];
@@ -116,6 +139,7 @@ export function SettingsView({
   onThemeChange,
   onBridgeStatusChange,
   onSettingsSaved,
+  onStorageDirectorySwitched,
   onNotify,
   status = null,
   syncing = false,
@@ -136,6 +160,17 @@ export function SettingsView({
   const [jobRuns, setJobRuns] = useState<JobRunRecord[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [jobsLoaded, setJobsLoaded] = useState(false);
+
+  const [storageDirs, setStorageDirs] = useState<StorageDirectoriesStatus | null>(null);
+  const [loadingStorageDirs, setLoadingStorageDirs] = useState(false);
+  const [storageDirsLoaded, setStorageDirsLoaded] = useState(false);
+  const [pickingStorageKind, setPickingStorageKind] = useState<StorageDirectoryKind | null>(null);
+  const [editingStorageKind, setEditingStorageKind] = useState<StorageDirectoryKind | null>(null);
+  const [editingStoragePath, setEditingStoragePath] = useState("");
+  const [pendingDirSwitch, setPendingDirSwitch] = useState<PendingStorageSwitch | null>(null);
+  const [switchingDir, setSwitchingDir] = useState(false);
+  const [pendingRestartNotice, setPendingRestartNotice] = useState<string | null>(null);
+  const [restartingApp, setRestartingApp] = useState(false);
 
   const [newCorpusDir, setNewCorpusDir] = useState("");
   const [newSkillDir, setNewSkillDir] = useState("");
@@ -219,6 +254,42 @@ export function SettingsView({
       cancelled = true;
     };
   }, [section, jobsLoaded, onNotify]);
+
+  // Lazily load top-level storage directories when opening "目录设置".
+  useEffect(() => {
+    if (section !== "corpus" || storageDirsLoaded) return;
+    let cancelled = false;
+    setLoadingStorageDirs(true);
+    getStorageDirectories()
+      .then((dirs) => {
+        if (!cancelled) {
+          setStorageDirs(dirs);
+          setStorageDirsLoaded(true);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`读取顶级存储目录失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingStorageDirs(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section, storageDirsLoaded, onNotify]);
+
+  // Escape closes the directory switch confirmation modal.
+  useEffect(() => {
+    if (!pendingDirSwitch) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !switchingDir) {
+        e.preventDefault();
+        setPendingDirSwitch(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pendingDirSwitch, switchingDir]);
 
   const handleSave = async () => {
     if (!settings) return;
@@ -351,6 +422,120 @@ export function SettingsView({
     const trimmed = value.trim();
     if (trimmed.length <= 1) return trimmed;
     return trimmed.replace(/[\\/]+$/, "");
+  };
+
+  const handleRefreshStorageDirs = async () => {
+    setLoadingStorageDirs(true);
+    try {
+      const dirs = await getStorageDirectories();
+      setStorageDirs(dirs);
+      setStorageDirsLoaded(true);
+    } catch (err) {
+      onNotify(`刷新存储目录列表失败：${String(err)}`);
+    } finally {
+      setLoadingStorageDirs(false);
+    }
+  };
+
+  const openStorageSwitchModal = (entry: StorageDirectoryEntry, rawTargetPath: string | null) => {
+    if (rawTargetPath !== null) {
+      const normalizedTarget = normalizeDir(rawTargetPath);
+      if (!normalizedTarget) return;
+      if (normalizedTarget === normalizeDir(entry.current_path)) {
+        onNotify(`「${entry.label}」所选路径与当前目录相同，无需切换`);
+        return;
+      }
+      setEditingStorageKind(null);
+      setPendingDirSwitch({
+        entry,
+        targetPath: normalizedTarget,
+        restartIfNeeded: entry.requires_restart,
+      });
+      return;
+    }
+
+    if (normalizeDir(entry.current_path) === normalizeDir(entry.default_path)) {
+      onNotify(`「${entry.label}」当前已是默认目录`);
+      return;
+    }
+    setEditingStorageKind(null);
+    setPendingDirSwitch({
+      entry,
+      targetPath: null,
+      restartIfNeeded: entry.requires_restart,
+    });
+  };
+
+  const handlePickStorageDir = async (entry: StorageDirectoryEntry) => {
+    if (pickingStorageKind) return;
+    setPickingStorageKind(entry.kind);
+    try {
+      const picked = await pickDirectory({
+        title: `选择${entry.label}`,
+        default_path: entry.current_path,
+      });
+      if (picked) {
+        openStorageSwitchModal(entry, picked);
+      }
+    } catch (err) {
+      onNotify(`打开本地目录选择器失败：${String(err)}`);
+    } finally {
+      setPickingStorageKind(null);
+    }
+  };
+
+  const handleConfirmStorageSwitch = async (moveExistingContents: boolean) => {
+    if (!pendingDirSwitch || switchingDir) return;
+    const { entry, targetPath, restartIfNeeded } = pendingDirSwitch;
+    setSwitchingDir(true);
+    try {
+      const res = await updateStorageDirectory({
+        kind: entry.kind,
+        new_path: targetPath,
+        move_existing_contents: moveExistingContents,
+        restart_if_needed: entry.requires_restart ? restartIfNeeded : false,
+      });
+      setPendingDirSwitch(null);
+      setStorageDirs(res.directories);
+      setStorageDirsLoaded(true);
+      setSettings(res.settings);
+
+      listJobRuns(25)
+        .then((runs) => {
+          setJobRuns(runs);
+          setJobsLoaded(true);
+        })
+        .catch(() => {
+          // non-fatal
+        });
+
+      if (res.requires_restart && !res.restarting) {
+        setPendingRestartNotice(res.message);
+      } else {
+        setPendingRestartNotice(null);
+      }
+
+      if (onStorageDirectorySwitched) {
+        onStorageDirectorySwitched(res.app_status, res.settings, res.message);
+      } else {
+        onNotify(res.message);
+      }
+    } catch (err) {
+      onNotify(`切换「${entry.label}」失败：${String(err)}`);
+    } finally {
+      setSwitchingDir(false);
+    }
+  };
+
+  const handleRestartApp = async () => {
+    if (restartingApp) return;
+    setRestartingApp(true);
+    try {
+      await restartApp();
+    } catch (err) {
+      setRestartingApp(false);
+      onNotify(`重启应用失败：${String(err)}`);
+    }
   };
 
   const persistDirectoryUpdate = async (
@@ -720,20 +905,18 @@ export function SettingsView({
                     </button>
                     <button
                       type="button"
-                      disabled={coldStarting || Boolean(status?.interest_gen_running)}
+                      disabled={coldStarting || Boolean(status?.interest_gen_running) || !settings}
                       onClick={() => void handleColdStart()}
-                      className="btn-base btn-secondary btn-sm"
+                      className="btn-base btn-primary btn-sm"
                     >
-                      <Sparkles
+                      <Play
                         size={12}
                         className={coldStarting || status?.interest_gen_running ? "animate-pulse" : ""}
                       />
                       <span>
                         {coldStarting || status?.interest_gen_running
-                          ? "生成中…"
-                          : status?.interests_ready
-                            ? "重新生成关注点"
-                            : "立即生成关注点"}
+                          ? "冷启动/生成中…"
+                          : "执行分阶段认知冷启动"}
                       </span>
                     </button>
                   </div>
@@ -1330,10 +1513,10 @@ export function SettingsView({
             </section>
           )}
 
-          {/* 3. Local Corpus Dirs, Skills Dirs & Cold Start */}
+          {/* 3. Directory Settings: Top-Level Storage Directories, Corpus Dirs & Skills Dirs */}
           {section === "corpus" && !settings && (
             <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-              {loadingSettings ? "正在读取语料与 Skills 配置…" : "暂未读取到配置"}
+              {loadingSettings ? "正在读取目录设置…" : "暂未读取到配置"}
             </div>
           )}
           {section === "corpus" && settings && (
@@ -1365,44 +1548,257 @@ export function SettingsView({
                           }`
                         : status.interests_ready
                           ? "关注点已生成就绪，可点击右上角「立即同步」抓取内容或等待定时任务触发；更新文档或抓取新收藏会自动排队更新。"
-                          : "尚未生成关注点，当前不会执行内容抓取与智能推荐。选择本地文档目录、上传写作内容或抓取社媒收藏后将自动启动生成。"}
+                          : "尚未生成关注点，当前不会执行内容抓取与智能推荐。选择本地文档目录、上传写作内容或在「采集进度」中抓取社媒收藏后将自动启动生成。"}
                     </span>
                   </div>
                 </div>
               )}
 
+              {pendingRestartNotice && (
+                <div
+                  role="status"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-3.5 py-2.5 text-[12.5px]"
+                  style={{
+                    borderColor: "var(--warning)",
+                    backgroundColor: "var(--warning-soft)",
+                    color: "var(--warning)",
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span className="selectable">
+                      {pendingRestartNotice} — 为使进程级环境变量与运行时彻底生效，请重启应用。
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={restartingApp}
+                    onClick={() => void handleRestartApp()}
+                    className="btn-base btn-primary btn-sm shrink-0"
+                  >
+                    <RefreshCw size={12} className={restartingApp ? "animate-spin" : ""} />
+                    <span>{restartingApp ? "重启中…" : "重启应用"}</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Top-level storage directories */}
               <section className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-[14px] font-semibold">本地个人文档目录（.md / .txt / .docx / .pdf）</h2>
+                    <h2 className="flex items-center gap-1.5 text-[14px] font-semibold">
+                      <HardDrive size={14} style={{ color: "var(--accent)" }} />
+                      <span>顶级数据存储目录（数据主目录 / 数据库 / Wiki / 缓存 / 社媒图片 / 上传 / 导出 / 会话）</span>
+                    </h2>
                     <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                      自动忽略 .DS_Store 等隐藏文件，添加目录或更新写作文件将自动触发/排队更新关注点。
+                      可单独自定义各核心数据目录；切换时会询问是否将原目录内容迁移至新目录，并立即刷新应用状态。
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={syncingBookmarks}
-                      onClick={() => void handleSyncBookmarks()}
-                      className="btn-base btn-secondary"
-                    >
-                      <Bookmark size={12} />
-                      <span>{syncingBookmarks ? "抓取收藏中…" : "抓取社媒收藏"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={coldStarting}
-                      onClick={() => void handleColdStart()}
-                      className="btn-base btn-primary"
-                    >
-                      <Play size={12} />
-                      <span>
-                        {coldStarting || status?.interest_gen_running
-                          ? "冷启动/生成中…"
-                          : "执行分阶段认知冷启动"}
-                      </span>
-                    </button>
+                  <button
+                    type="button"
+                    disabled={loadingStorageDirs}
+                    onClick={() => void handleRefreshStorageDirs()}
+                    className="btn-base btn-secondary btn-sm"
+                  >
+                    <RefreshCw size={12} className={loadingStorageDirs ? "animate-spin" : ""} />
+                    <span>{loadingStorageDirs ? "刷新中…" : "刷新目录"}</span>
+                  </button>
+                </div>
+
+                {storageDirs?.bootstrap_config_path && (
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 rounded-[5px] border px-3 py-1.5 text-[11.5px]"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-canvas)",
+                      color: "var(--ink-muted)",
+                    }}
+                  >
+                    <span>引导配置文件：</span>
+                    <code className="selectable font-mono" style={{ color: "var(--ink-secondary)" }}>
+                      {storageDirs.bootstrap_config_path}
+                    </code>
                   </div>
+                )}
+
+                {loadingStorageDirs && !storageDirs ? (
+                  <div
+                    className="rounded-[6px] border px-3.5 py-3 text-[12.5px]"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-canvas)",
+                      color: "var(--ink-muted)",
+                    }}
+                  >
+                    正在读取顶级存储目录状态…
+                  </div>
+                ) : (
+                  <div
+                    className="divide-y rounded-[6px] border"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-canvas)",
+                    }}
+                  >
+                    {(storageDirs?.entries ?? []).map((entry) => {
+                      const isEditing = editingStorageKind === entry.kind;
+                      const isPicking = pickingStorageKind === entry.kind;
+                      return (
+                        <div
+                          key={entry.kind}
+                          className="space-y-2 px-3.5 py-2.5"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
+                                  {entry.label}
+                                </span>
+                                <span
+                                  className="rounded-[4px] border px-1.5 py-0 text-[10.5px] font-medium"
+                                  style={
+                                    entry.is_custom
+                                      ? {
+                                          borderColor: "var(--accent)",
+                                          backgroundColor: "var(--accent-soft)",
+                                          color: "var(--accent)",
+                                        }
+                                      : {
+                                          borderColor: "var(--border)",
+                                          backgroundColor: "var(--bg-surface)",
+                                          color: "var(--ink-muted)",
+                                        }
+                                  }
+                                >
+                                  {entry.is_custom ? "自定义" : "默认"}
+                                </span>
+                                {entry.requires_restart && (
+                                  <span
+                                    className="rounded-[4px] border px-1.5 py-0 text-[10.5px] font-medium"
+                                    style={{
+                                      borderColor: "var(--warning)",
+                                      backgroundColor: "var(--warning-soft)",
+                                      color: "var(--warning)",
+                                    }}
+                                  >
+                                    需重启生效
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
+                                {entry.description}
+                              </p>
+                              <div
+                                className="selectable truncate pt-0.5 font-mono text-[12px]"
+                                style={{ color: "var(--ink)" }}
+                                title={entry.current_path}
+                              >
+                                {entry.current_path}
+                              </div>
+                              {entry.is_custom && (
+                                <div
+                                  className="selectable truncate font-mono text-[11px]"
+                                  style={{ color: "var(--ink-muted)" }}
+                                  title={entry.default_path}
+                                >
+                                  默认路径：{entry.default_path}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isPicking || switchingDir}
+                                onClick={() => void handlePickStorageDir(entry)}
+                                className="btn-base btn-secondary btn-sm"
+                              >
+                                <FolderOpen size={12} />
+                                <span>{isPicking ? "选择中…" : "更改目录…"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={switchingDir}
+                                onClick={() => {
+                                  if (isEditing) {
+                                    setEditingStorageKind(null);
+                                  } else {
+                                    setEditingStorageKind(entry.kind);
+                                    setEditingStoragePath(entry.current_path);
+                                  }
+                                }}
+                                className="btn-base btn-ghost btn-sm"
+                                title="手动输入目录路径"
+                              >
+                                <Pencil size={12} />
+                                <span>输入路径</span>
+                              </button>
+                              {entry.is_custom && (
+                                <button
+                                  type="button"
+                                  disabled={switchingDir}
+                                  onClick={() => openStorageSwitchModal(entry, null)}
+                                  className="btn-base btn-ghost btn-sm"
+                                  style={{ color: "var(--accent)" }}
+                                >
+                                  <RotateCcw size={12} />
+                                  <span>恢复默认</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {isEditing && (
+                            <div className="flex items-center gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={editingStoragePath}
+                                onChange={(e) => setEditingStoragePath(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && editingStoragePath.trim()) {
+                                    e.preventDefault();
+                                    openStorageSwitchModal(entry, editingStoragePath);
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingStorageKind(null);
+                                  }
+                                }}
+                                placeholder="输入目标目录绝对路径…"
+                                spellCheck={false}
+                                autoComplete="off"
+                                className="input-desktop flex-1 font-mono text-[12px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={!editingStoragePath.trim() || switchingDir}
+                                onClick={() => openStorageSwitchModal(entry, editingStoragePath)}
+                                className="btn-base btn-primary btn-sm shrink-0"
+                              >
+                                下一步
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingStorageKind(null)}
+                                className="btn-base btn-ghost btn-sm shrink-0"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              <section className="space-y-3 border-t pt-5" style={{ borderColor: "var(--border)" }}>
+                <div>
+                  <h2 className="text-[14px] font-semibold">本地个人文档目录（.md / .txt / .docx / .pdf）</h2>
+                  <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                    自动忽略 .DS_Store 等隐藏文件，添加目录或更新写作文件将自动触发/排队更新关注点。如需手动抓取收藏或执行冷启动，请前往「采集进度」。
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -1927,6 +2323,125 @@ export function SettingsView({
           )}
         </div>
       </div>
+
+      {/* In-app Storage Directory Move Confirmation Modal (matching ApprovalModal.tsx style, Escape closes) */}
+      {pendingDirSwitch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="storage-switch-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(15, 17, 21, 0.45)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !switchingDir) {
+              setPendingDirSwitch(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-[520px] rounded-[8px] border p-4 shadow-lg"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+            }}
+          >
+            <div className="mb-2 flex items-center gap-2">
+              <FolderSync size={16} style={{ color: "var(--accent)" }} />
+              <h2 id="storage-switch-modal-title" className="font-semibold" style={{ fontSize: "14px" }}>
+                切换存储目录 — {pendingDirSwitch.entry.label}
+              </h2>
+            </div>
+
+            <p className="mb-3 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
+              {pendingDirSwitch.targetPath === null
+                ? `即将将「${pendingDirSwitch.entry.label}」恢复为默认存储路径。请选择是否将原目录已有内容一并迁移到新目录。`
+                : `即将切换「${pendingDirSwitch.entry.label}」的存储位置。请选择是否将原目录已有内容一并迁移到新目录。`}
+            </p>
+
+            <div
+              className="mb-3 space-y-2 rounded-[6px] border p-3 text-[12px]"
+              style={{
+                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border)",
+              }}
+            >
+              <div>
+                <div className="mb-0.5 text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
+                  原路径
+                </div>
+                <div className="selectable break-all font-mono" style={{ color: "var(--ink-secondary)" }}>
+                  {pendingDirSwitch.entry.current_path}
+                </div>
+              </div>
+              <div className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                <ArrowRight size={12} />
+                <span>目标路径{pendingDirSwitch.targetPath === null ? "（默认）" : ""}</span>
+              </div>
+              <div className="selectable break-all font-mono font-medium" style={{ color: "var(--ink)" }}>
+                {pendingDirSwitch.targetPath ?? pendingDirSwitch.entry.default_path}
+              </div>
+            </div>
+
+            {pendingDirSwitch.entry.requires_restart && (
+              <div
+                className="mb-3 space-y-2 rounded-[6px] border px-3 py-2.5 text-[12px]"
+                style={{
+                  borderColor: "var(--warning)",
+                  backgroundColor: "var(--warning-soft)",
+                  color: "var(--warning)",
+                }}
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                  <span>
+                    「{pendingDirSwitch.entry.label}」涉及应用进程级运行环境，建议切换后立即重启应用以确保所有后台服务与子进程指向新路径。
+                  </span>
+                </div>
+                <label className="flex items-center gap-2 font-medium" style={{ color: "var(--ink)" }}>
+                  <input
+                    type="checkbox"
+                    checked={pendingDirSwitch.restartIfNeeded}
+                    disabled={switchingDir}
+                    onChange={(e) =>
+                      setPendingDirSwitch((prev) =>
+                        prev ? { ...prev, restartIfNeeded: e.target.checked } : prev
+                      )
+                    }
+                  />
+                  <span>切换后立即重启应用以刷新进程级运行环境</span>
+                </label>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={switchingDir}
+                onClick={() => setPendingDirSwitch(null)}
+                className="btn-base btn-ghost"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={switchingDir}
+                onClick={() => void handleConfirmStorageSwitch(false)}
+                className="btn-base btn-secondary"
+              >
+                {switchingDir ? "切换中…" : "仅切换目录（不移动内容）"}
+              </button>
+              <button
+                type="button"
+                disabled={switchingDir}
+                onClick={() => void handleConfirmStorageSwitch(true)}
+                className="btn-base btn-primary"
+              >
+                {switchingDir ? "迁移并切换中…" : "移动原目录内容并切换"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

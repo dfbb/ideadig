@@ -7,7 +7,7 @@ fn main() {
         ideadig_agent::set_debug_llm_log_path(log_path);
     }
 
-    let paths = AppPaths::new(AppPaths::default_user_dir());
+    let paths = AppPaths::load_for_startup();
     let _ = paths.ensure_dirs();
 
     // Configure Pi Agent process env strictly single-threaded BEFORE spawning Tokio/Tauri.

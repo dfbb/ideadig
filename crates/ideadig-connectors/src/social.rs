@@ -1,18 +1,23 @@
 use crate::RawFeedItem;
 use crate::adapters::materialize_tier1_adapters;
 use crate::error::ConnectorError;
+use crate::media::{
+    MediaLocalizer, format_twitter_tweet_markdown, infer_platform_from_url, zhihu_html_to_markdown,
+};
 use crate::rss::{FULL_TEXT_MIN_CHARS, parse_feed_bytes, strip_html};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 use webcli::{
     AccessPolicy, AuthLoginOptions, AuthLoginResult, AuthStatusMode, AuthStatusOptions,
     AuthStatusRow, BridgeStatus, BrowserConnectKind, Comment, CommentsQuery, CommentsTarget,
-    FsPolicy, ReadTarget, SearchItem, SearchQuery, WebCli, WebCliError, WindowMode,
+    ContentDetail, ContentKind, FsPolicy, ReadTarget, SearchItem, SearchQuery, WebCli,
+    WebCliError, WindowMode,
 };
 
 pub const MAX_BOOKMARKS_PER_PLATFORM: usize = 500;
@@ -33,6 +38,8 @@ pub struct BookmarkSyncReport {
 pub struct SocialConnector {
     webcli: WebCli,
     http: reqwest::Client,
+    media_dir: Arc<RwLock<Option<PathBuf>>>,
+    media: MediaLocalizer,
 }
 
 pub fn clamp_bookmark_limit(max_items: usize) -> usize {
@@ -173,12 +180,49 @@ impl SocialConnector {
             .build()?;
 
         let http = build_http_client()?;
-        Ok(Self { webcli, http })
+        let media = MediaLocalizer::new()?;
+        Ok(Self {
+            webcli,
+            http,
+            media_dir: Arc::new(RwLock::new(None)),
+            media,
+        })
+    }
+
+    pub fn new_with_media_dir(
+        state_dir: PathBuf,
+        adapters_dir: PathBuf,
+        media_dir: PathBuf,
+    ) -> Result<Self, ConnectorError> {
+        let connector = Self::new(state_dir, adapters_dir)?;
+        connector.set_media_dir(media_dir);
+        Ok(connector)
+    }
+
+    pub fn with_media_dir(self, media_dir: PathBuf) -> Self {
+        self.set_media_dir(media_dir);
+        self
+    }
+
+    pub fn set_media_dir(&self, media_dir: PathBuf) {
+        if let Ok(mut guard) = self.media_dir.write() {
+            *guard = Some(media_dir);
+        }
+    }
+
+    pub fn media_dir(&self) -> Option<PathBuf> {
+        self.media_dir.read().ok().and_then(|guard| guard.clone())
     }
 
     pub fn with_webcli(webcli: WebCli) -> Self {
         let http = build_http_client().unwrap_or_else(|_| reqwest::Client::new());
-        Self { webcli, http }
+        let media = MediaLocalizer::fallback_default();
+        Self {
+            webcli,
+            http,
+            media_dir: Arc::new(RwLock::new(None)),
+            media,
+        }
     }
 
     pub fn webcli(&self) -> &WebCli {
@@ -333,36 +377,41 @@ impl SocialConnector {
             });
         }
 
-        let (items, skipped_unsupported, early_truncated, raw_count) = match normalized.as_str() {
-            "twitter" => {
-                let streams = self.fetch_twitter_bookmarks_and_likes(cap).await?;
-                let raw_count: usize = streams.iter().map(Vec::len).sum();
-                let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
-                (items, 0, trunc, raw_count)
-            }
-            "weibo" => {
-                let streams = self.fetch_weibo_favorites_and_likes(cap).await?;
-                let raw_count: usize = streams.iter().map(Vec::len).sum();
-                let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
-                (items, 0, trunc, raw_count)
-            }
-            "reddit" => {
-                let raw = self.fetch_reddit_saved(cap).await?;
-                let raw_count = raw.len();
-                let (items, trunc) = apply_bookmark_early_stop(raw, seen_ids, cap);
-                (items, 0, trunc, raw_count)
-            }
-            "zhihu" => {
-                let (items, skipped, trunc, raw_count) =
-                    self.fetch_zhihu_bookmarks(cap, seen_ids).await?;
-                (items, skipped, trunc, raw_count)
-            }
-            other => {
-                return Err(ConnectorError::Unsupported(format!(
-                    "bookmark sync is not supported for platform '{other}'"
-                )));
-            }
-        };
+        let (mut items, skipped_unsupported, early_truncated, raw_count) =
+            match normalized.as_str() {
+                "twitter" => {
+                    let streams = self.fetch_twitter_bookmarks_and_likes(cap).await?;
+                    let raw_count: usize = streams.iter().map(Vec::len).sum();
+                    let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
+                    (items, 0, trunc, raw_count)
+                }
+                "weibo" => {
+                    let streams = self.fetch_weibo_favorites_and_likes(cap).await?;
+                    let raw_count: usize = streams.iter().map(Vec::len).sum();
+                    let (items, trunc) = merge_bookmark_streams(streams, seen_ids, cap);
+                    (items, 0, trunc, raw_count)
+                }
+                "reddit" => {
+                    let raw = self.fetch_reddit_saved(cap).await?;
+                    let raw_count = raw.len();
+                    let (items, trunc) = apply_bookmark_early_stop(raw, seen_ids, cap);
+                    (items, 0, trunc, raw_count)
+                }
+                "zhihu" => {
+                    let (items, skipped, trunc, raw_count) =
+                        self.fetch_zhihu_bookmarks(cap, seen_ids).await?;
+                    (items, skipped, trunc, raw_count)
+                }
+                other => {
+                    return Err(ConnectorError::Unsupported(format!(
+                        "bookmark sync is not supported for platform '{other}'"
+                    )));
+                }
+            };
+
+        if is_media_localized_platform(&normalized) {
+            self.localize_items_media(&mut items, &normalized).await;
+        }
 
         let truncated_at_cap =
             early_truncated || (requested_over_cap && (raw_count >= cap || items.len() >= cap));
@@ -380,7 +429,15 @@ impl SocialConnector {
         url: &str,
         platform: &str,
     ) -> Result<String, ConnectorError> {
-        let normalized = normalize_platform(platform);
+        let normalized = {
+            let p = normalize_platform(platform);
+            if p.is_empty() {
+                infer_platform_from_url(url).unwrap_or_default().to_string()
+            } else {
+                p
+            }
+        };
+
         if normalized == "youtube" || is_youtube_url(url) {
             return self.hydrate_youtube_text(url).await;
         }
@@ -393,10 +450,17 @@ impl SocialConnector {
             })
             .await?;
 
-        if !detail.markdown.trim().is_empty() {
-            Ok(detail.markdown)
-        } else {
-            Ok(detail.plain_text)
+        match normalized.as_str() {
+            "twitter" => self.hydrate_twitter_detail(url, &detail).await,
+            "zhihu" => self.hydrate_zhihu_detail(&detail).await,
+            "weibo" => self.hydrate_weibo_detail(&detail).await,
+            _ => {
+                if !detail.markdown.trim().is_empty() {
+                    Ok(detail.markdown)
+                } else {
+                    Ok(detail.plain_text)
+                }
+            }
         }
     }
 
@@ -423,6 +487,198 @@ impl SocialConnector {
         }
     }
 
+    async fn localize_markdown(
+        &self,
+        markdown: &str,
+        extra_images: &[(String, String)],
+        platform: &str,
+    ) -> String {
+        let media_dir = self.media_dir();
+        self.media
+            .localize_markdown_images(markdown, extra_images, platform, media_dir.as_deref())
+            .await
+    }
+
+    async fn localize_items_media(&self, items: &mut [RawFeedItem], platform: &str) {
+        let Some(media_dir) = self.media_dir() else {
+            return;
+        };
+        for item in items {
+            item.content = self
+                .media
+                .localize_markdown_images(&item.content, &[], platform, Some(media_dir.as_path()))
+                .await;
+        }
+    }
+
+    async fn hydrate_weibo_detail(&self, detail: &ContentDetail) -> Result<String, ConnectorError> {
+        let base = if !detail.markdown.trim().is_empty() {
+            detail.markdown.clone()
+        } else {
+            detail.plain_text.clone()
+        };
+        let extra = labeled_images(&detail.media);
+        Ok(self.localize_markdown(&base, &extra, "weibo").await)
+    }
+
+    async fn hydrate_zhihu_detail(&self, detail: &ContentDetail) -> Result<String, ConnectorError> {
+        let (markdown, extra_urls) = match detail.source_kind {
+            ContentKind::Question => {
+                if let Some(rows) = detail.raw.as_array() {
+                    let mut parts = Vec::new();
+                    for row in rows {
+                        let Some(obj) = row.as_object() else {
+                            continue;
+                        };
+                        let author = value_as_string(obj.get("author")).unwrap_or_default();
+                        let raw_body = value_as_string(obj.get("html"))
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| value_as_string(obj.get("content")))
+                            .unwrap_or_default();
+                        let mut body = zhihu_html_to_markdown(&raw_body);
+                        let row_imgs = extract_string_list(obj.get("images"));
+                        append_missing_images(&mut body, &row_imgs);
+                        if !author.is_empty() && !body.is_empty() {
+                            parts.push(format!("### {author}\n\n{body}"));
+                        } else if !body.is_empty() {
+                            parts.push(body);
+                        }
+                    }
+                    let joined = parts.join("\n\n---\n\n");
+                    if !joined.is_empty() {
+                        (joined, Vec::new())
+                    } else {
+                        (detail.markdown.clone(), detail.media.clone())
+                    }
+                } else {
+                    (detail.markdown.clone(), detail.media.clone())
+                }
+            }
+            ContentKind::Answer => {
+                let first_obj = detail
+                    .raw
+                    .as_object()
+                    .or_else(|| detail.raw.as_array().and_then(|a| a.first()).and_then(Value::as_object));
+                if let Some(obj) = first_obj {
+                    let raw_body = value_as_string(obj.get("html"))
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| value_as_string(obj.get("content")))
+                        .unwrap_or_default();
+                    let body = if !raw_body.trim().is_empty() {
+                        zhihu_html_to_markdown(&raw_body)
+                    } else if !detail.markdown.trim().is_empty() {
+                        detail.markdown.clone()
+                    } else {
+                        detail.plain_text.clone()
+                    };
+                    let mut imgs = extract_string_list(obj.get("images"));
+                    for m in &detail.media {
+                        if !imgs.contains(m) {
+                            imgs.push(m.clone());
+                        }
+                    }
+                    (body, imgs)
+                } else {
+                    (detail.markdown.clone(), detail.media.clone())
+                }
+            }
+            _ => {
+                let raw_html = detail.raw.as_object().and_then(|obj| {
+                    value_as_string(obj.get("html"))
+                        .or_else(|| value_as_string(obj.get("raw_html")))
+                        .or_else(|| value_as_string(obj.get("body_html")))
+                });
+                let body = if !detail.markdown.trim().is_empty() {
+                    if looks_like_html_markup(&detail.markdown) {
+                        zhihu_html_to_markdown(&detail.markdown)
+                    } else {
+                        detail.markdown.clone()
+                    }
+                } else if let Some(html) = raw_html {
+                    zhihu_html_to_markdown(&html)
+                } else {
+                    zhihu_html_to_markdown(&detail.plain_text)
+                };
+                (body, detail.media.clone())
+            }
+        };
+
+        let extra = labeled_images(&extra_urls);
+        Ok(self.localize_markdown(&markdown, &extra, "zhihu").await)
+    }
+
+    async fn hydrate_twitter_detail(
+        &self,
+        url: &str,
+        detail: &ContentDetail,
+    ) -> Result<String, ConnectorError> {
+        // Direct X Article read (`/i/article/...`)
+        if detail.source_kind == ContentKind::Article {
+            let mut body = if !detail.markdown.trim().is_empty() {
+                detail.markdown.clone()
+            } else {
+                detail.plain_text.clone()
+            };
+            if let Some(title) = detail.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                && !body.starts_with('#')
+            {
+                body = format!("# {title}\n\n{body}");
+            }
+            let extra = labeled_images(&detail.media);
+            return Ok(self.localize_markdown(&body, &extra, "twitter").await);
+        }
+
+        // Tweet status URL -> `twitter/thread` returned array of tweets in `detail.raw`
+        let rows: Vec<&Map<String, Value>> = detail
+            .raw
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+            .unwrap_or_default();
+
+        if !rows.is_empty() {
+            let focal_id = extract_twitter_status_id(url);
+            let focal_idx = focal_id
+                .as_deref()
+                .and_then(|fid| {
+                    rows.iter()
+                        .position(|r| value_as_string(r.get("id")).as_deref() == Some(fid))
+                })
+                .unwrap_or(0);
+            let focal = rows[focal_idx];
+
+            // Upgrade to `twitter/article` when the tweet carries an X Article
+            if tweet_looks_like_x_article(focal)
+                && let Ok(art_res) = self
+                    .webcli
+                    .call("twitter", "article", json!({ "tweet-id": url }))
+                    .await
+                && let Some(article_md) = extract_twitter_article_markdown(&art_res.data)
+            {
+                return Ok(self.localize_markdown(&article_md, &[], "twitter").await);
+            }
+
+            // Stitch same-author self-reply thread (`\n\n---\n\n`)
+            let thread_tweets = select_same_author_thread(&rows, focal_idx);
+            let formatted_parts: Vec<String> = thread_tweets
+                .into_iter()
+                .map(format_twitter_tweet_markdown)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if !formatted_parts.is_empty() {
+                let stitched = formatted_parts.join("\n\n---\n\n");
+                return Ok(self.localize_markdown(&stitched, &[], "twitter").await);
+            }
+        }
+
+        let fallback = if !detail.markdown.trim().is_empty() {
+            detail.markdown.clone()
+        } else {
+            detail.plain_text.clone()
+        };
+        let extra = labeled_images(&detail.media);
+        Ok(self.localize_markdown(&fallback, &extra, "twitter").await)
+    }
+
     async fn search_via_webcli(
         &self,
         site: &str,
@@ -433,11 +689,17 @@ impl SocialConnector {
         sq.limit = Some(limit.min(u32::MAX as usize) as u32);
 
         match self.webcli.search(sq).await {
-            Ok(res) => Ok(res
-                .items
-                .into_iter()
-                .map(|item| map_search_item(site, item))
-                .collect()),
+            Ok(res) => {
+                let mut items: Vec<RawFeedItem> = res
+                    .items
+                    .into_iter()
+                    .map(|item| map_search_item(site, item))
+                    .collect();
+                if is_media_localized_platform(site) {
+                    self.localize_items_media(&mut items, site).await;
+                }
+                Ok(items)
+            }
             Err(WebCliError::EmptyResult { .. }) => Ok(Vec::new()),
             Err(err) => Err(err.into()),
         }
@@ -575,13 +837,17 @@ impl SocialConnector {
             if external_id.is_empty() && url.is_empty() {
                 continue;
             }
-            let content = value_as_string(row.get("text")).unwrap_or_default();
+            let content = format_twitter_tweet_markdown(row);
             let author = value_as_string(row.get("author"))
                 .or_else(|| value_as_string(row.get("name")))
                 .filter(|s| !s.is_empty());
             let title = title_from_text(&content, author.as_deref(), &url);
             let published_at = normalize_timestamp(value_as_string(row.get("created_at")));
-            let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
+            let has_article = row
+                .get("has_article")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let needs_full_text = has_article || content.chars().count() < FULL_TEXT_MIN_CHARS;
 
             items.push(RawFeedItem {
                 external_id,
@@ -637,7 +903,13 @@ impl SocialConnector {
             if external_id.is_empty() && url.is_empty() {
                 continue;
             }
-            let content = value_as_string(row.get("text")).unwrap_or_default();
+            let mut content = value_as_string(row.get("content"))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| value_as_string(row.get("text")))
+                .unwrap_or_default();
+            let extra_imgs = extract_string_list(row.get("images"));
+            append_missing_images(&mut content, &extra_imgs);
+
             let author = value_as_string(row.get("author")).filter(|s| !s.is_empty());
             let title = title_from_text(&content, author.as_deref(), &url);
             let published_at = normalize_timestamp(
@@ -779,10 +1051,17 @@ impl SocialConnector {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| url.clone());
                 let author = value_as_string(row.get("author")).filter(|s| !s.is_empty());
-                let content = value_as_string(row.get("content"))
+                let raw_body = value_as_string(row.get("content_html"))
                     .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        value_as_string(row.get("content")).filter(|s| !s.trim().is_empty())
+                    })
                     .or_else(|| value_as_string(row.get("excerpt")))
                     .unwrap_or_default();
+                let mut content = zhihu_html_to_markdown(&raw_body);
+                let extra_imgs = extract_string_list(row.get("images"));
+                append_missing_images(&mut content, &extra_imgs);
+
                 let published_at = normalize_timestamp(value_as_string(row.get("created_at")));
                 let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
 
@@ -799,7 +1078,8 @@ impl SocialConnector {
                 });
             }
             raw_count += col_items.len();
-            let (filtered, col_truncated) = apply_bookmark_early_stop(col_items, seen_ids, remaining);
+            let (filtered, col_truncated) =
+                apply_bookmark_early_stop(col_items, seen_ids, remaining);
             any_truncated |= col_truncated;
             for item in filtered {
                 if local_seen.insert(item.external_id.clone()) {
@@ -857,6 +1137,193 @@ impl SocialConnector {
     }
 }
 
+fn is_media_localized_platform(platform: &str) -> bool {
+    matches!(platform, "weibo" | "zhihu" | "twitter")
+}
+
+fn labeled_images(urls: &[String]) -> Vec<(String, String)> {
+    urls.iter()
+        .enumerate()
+        .map(|(i, u)| (format!("图片 {}", i + 1), u.clone()))
+        .collect()
+}
+
+fn append_missing_images(markdown: &mut String, image_urls: &[String]) {
+    let mut added = Vec::new();
+    for (idx, raw) in image_urls.iter().enumerate() {
+        let url = raw.trim();
+        if url.is_empty() || url.starts_with("data:") || markdown.contains(url) {
+            continue;
+        }
+        added.push(format!("![图片 {}]({url})", idx + 1));
+    }
+    if !added.is_empty() {
+        if !markdown.trim().is_empty() {
+            markdown.push_str("\n\n");
+        }
+        markdown.push_str(&added.join("\n\n"));
+    }
+}
+
+fn extract_string_list(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn looks_like_html_markup(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with('<')
+        && t.contains('>')
+        && (t.contains("</") || t.contains("<p") || t.contains("<div") || t.contains("<figure"))
+}
+
+fn extract_twitter_status_id(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let segs: Vec<&str> = parsed.path_segments()?.collect();
+    for window in segs.windows(2) {
+        if window[0] == "status" && window[1].chars().all(|c| c.is_ascii_digit()) && !window[1].is_empty() {
+            return Some(window[1].to_string());
+        }
+    }
+    None
+}
+
+fn tweet_looks_like_x_article(tweet: &Map<String, Value>) -> bool {
+    if tweet
+        .get("has_article")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if tweet.get("article_preview").is_some_and(Value::is_object) {
+        return true;
+    }
+    if let Some(card_url) = tweet
+        .get("card")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("url"))
+        .and_then(Value::as_str)
+        && card_url.contains("/i/article/")
+    {
+        return true;
+    }
+    if let Some(text) = tweet.get("text").and_then(Value::as_str) {
+        let trimmed = text.trim();
+        if trimmed.contains("/i/article/") {
+            return true;
+        }
+        // Tweets wrapping an X Article often have only a bare `https://t.co/...` URL in legacy full_text
+        if trimmed.starts_with("https://t.co/")
+            && !trimmed.contains(char::is_whitespace)
+            && !tweet
+                .get("has_media")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            && tweet.get("quoted_tweet").is_none_or(Value::is_null)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_twitter_article_markdown(data: &Value) -> Option<String> {
+    let obj = data
+        .as_object()
+        .or_else(|| data.as_array().and_then(|arr| arr.first()).and_then(Value::as_object))?;
+    let content = value_as_string(obj.get("content"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let title = value_as_string(obj.get("title"))
+        .map(|s| s.trim().to_string())
+        .filter(|t| !t.is_empty() && t != "(Untitled)" && t != "(Note Tweet)");
+    if let Some(t) = title
+        && !content.starts_with('#')
+    {
+        Some(format!("# {t}\n\n{content}"))
+    } else {
+        Some(content)
+    }
+}
+
+fn select_same_author_thread<'a>(
+    rows: &[&'a Map<String, Value>],
+    focal_idx: usize,
+) -> Vec<&'a Map<String, Value>> {
+    let focal = rows[focal_idx];
+    let focal_author = value_as_string(focal.get("author"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if focal_author.is_empty() {
+        return vec![focal];
+    }
+
+    // Walk backward to include earlier self-thread ancestors if present in the conversation
+    let mut ancestors: Vec<&'a Map<String, Value>> = Vec::new();
+    let mut cursor = focal;
+    let mut visited_ids: HashSet<String> = HashSet::new();
+    if let Some(id) = value_as_string(focal.get("id")) {
+        visited_ids.insert(id);
+    }
+    while let Some(parent_id) = value_as_string(cursor.get("in_reply_to")) {
+        let Some(parent) = rows.iter().copied().find(|r| {
+            value_as_string(r.get("id")).as_deref() == Some(parent_id.as_str())
+                && value_as_string(r.get("author"))
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(&focal_author)
+        }) else {
+            break;
+        };
+        if !visited_ids.insert(parent_id) {
+            break;
+        }
+        ancestors.push(parent);
+        cursor = parent;
+    }
+    ancestors.reverse();
+
+    let mut chain = ancestors;
+    chain.push(focal);
+
+    let mut chain_ids: HashSet<String> = chain
+        .iter()
+        .filter_map(|r| value_as_string(r.get("id")))
+        .collect();
+
+    // Walk forward through subsequent tweets in the thread for self-replies by the same author
+    for &row in &rows[focal_idx + 1..] {
+        let author = value_as_string(row.get("author")).unwrap_or_default();
+        if !author.eq_ignore_ascii_case(&focal_author) {
+            continue;
+        }
+        let row_id = value_as_string(row.get("id"));
+        if row_id.as_ref().is_some_and(|id| chain_ids.contains(id)) {
+            continue;
+        }
+        let reply_to = value_as_string(row.get("in_reply_to"));
+        let continues_chain = match reply_to.as_deref() {
+            Some(parent) => chain_ids.contains(parent),
+            None => true,
+        };
+        if continues_chain {
+            chain.push(row);
+            if let Some(id) = row_id {
+                chain_ids.insert(id);
+            }
+        }
+    }
+
+    chain
+}
+
 fn combine_dual_streams(
     first_label: &str,
     first: Result<Vec<RawFeedItem>, ConnectorError>,
@@ -907,7 +1374,59 @@ fn is_youtube_url(raw: &str) -> bool {
 fn map_search_item(platform: &str, item: SearchItem) -> RawFeedItem {
     let url = item.url.unwrap_or_else(|| item.locator.clone());
     let external_id = item.id.unwrap_or_else(|| url.clone());
-    let content = item.snippet.unwrap_or_default();
+
+    let content = match platform {
+        "twitter" => item
+            .raw
+            .as_object()
+            .map(format_twitter_tweet_markdown)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| item.snippet.unwrap_or_default()),
+        "weibo" => {
+            let mut body = item
+                .raw
+                .as_object()
+                .and_then(|obj| value_as_string(obj.get("content")))
+                .filter(|s| !s.trim().is_empty())
+                .or(item.snippet)
+                .unwrap_or_default();
+            append_missing_images(&mut body, &item.media);
+            body
+        }
+        "zhihu" => {
+            let raw_body = item
+                .raw
+                .as_object()
+                .and_then(|obj| value_as_string(obj.get("content")))
+                .filter(|s| !s.trim().is_empty())
+                .or(item.snippet)
+                .unwrap_or_default();
+            let mut body = zhihu_html_to_markdown(&raw_body);
+            let mut imgs = item
+                .raw
+                .as_object()
+                .map(|obj| extract_string_list(obj.get("images")))
+                .unwrap_or_default();
+            if let Some(thumb) = item
+                .raw
+                .as_object()
+                .and_then(|obj| value_as_string(obj.get("thumbnail")))
+                .filter(|s| !s.trim().is_empty())
+                && !imgs.contains(&thumb)
+            {
+                imgs.push(thumb);
+            }
+            for m in &item.media {
+                if !imgs.contains(m) {
+                    imgs.push(m.clone());
+                }
+            }
+            append_missing_images(&mut body, &imgs);
+            body
+        }
+        _ => item.snippet.unwrap_or_default(),
+    };
+
     let title = item
         .title
         .filter(|t| !t.trim().is_empty())
@@ -946,12 +1465,46 @@ fn value_as_string(val: Option<&Value>) -> Option<String> {
     }
 }
 
+fn strip_markdown_inline_for_title(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.starts_with("![") && trimmed.ends_with(')') {
+        return String::new();
+    }
+    if trimmed == "---" || trimmed == "***" {
+        return String::new();
+    }
+    let cleaned = trimmed
+        .trim_start_matches(['>', '#', ' '])
+        .replace("**", "")
+        .replace("__", "");
+    // Unwrap simple [label](url) -> label for cleaner titles
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find("](") {
+            let label = &after_open[..close];
+            let after_mid = &after_open[close + 2..];
+            if let Some(end_paren) = after_mid.find(')') {
+                out.push_str(label);
+                rest = &after_mid[end_paren + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 fn title_from_text(text: &str, author: Option<&str>, fallback_url: &str) -> String {
     let first_line = text
         .lines()
-        .map(str::trim)
+        .map(strip_markdown_inline_for_title)
         .find(|line| !line.is_empty())
-        .unwrap_or("");
+        .unwrap_or_default();
     if !first_line.is_empty() {
         let mut clipped: String = first_line.chars().take(80).collect();
         if first_line.chars().count() > 80 {

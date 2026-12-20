@@ -60,7 +60,7 @@ pub use local_ranker::{
     LocalRankCandidate, LocalRankResult, LocalSemanticRanker, is_valid_model_dir,
     resolve_bundled_model_dir, tokenize_bilingual,
 };
-pub use paths::AppPaths;
+pub use paths::{AppPaths, STORAGE_CONFIG_FILENAME, StorageDirsConfig};
 pub use prompts::PromptPair;
 pub use ranking::{
     DEFAULT_DECAY_TAU_HOURS, DEFAULT_MMR_LAMBDA, LONG_FORM_DECAY_TAU_HOURS, RankInput,

@@ -27,6 +27,7 @@ import type {
   InterestGenerationEvent,
   PiApprovalRequestEvent,
   PiReferenceContext,
+  SettingsConfig,
   SyncLogEntry,
   SyncProgressEvent,
   ViewId,
@@ -135,6 +136,20 @@ export function App() {
     setTheme(next);
     applyTheme(next);
   }, []);
+
+  const handleStorageDirectorySwitched = useCallback(
+    (nextStatus: AppStatus, nextSettings: SettingsConfig, message?: string) => {
+      setStatus(nextStatus);
+      setSyncing(nextStatus.syncing);
+      setLiveProgress(null);
+      setLiveInterestProgress(null);
+      setTheme(nextSettings.theme);
+      applyTheme(nextSettings.theme);
+      setRefreshToken((n) => n + 1);
+      notify(message || `存储目录已切换，当前数据主目录：${nextStatus.data_dir}`);
+    },
+    [notify]
+  );
 
   const handleToggleTheme = useCallback(() => {
     const next: ThemePreference = theme === "dark" ? "light" : "dark";
@@ -423,6 +438,7 @@ export function App() {
               onThemeChange={handleThemeChange}
               onBridgeStatusChange={handleBridgeStatusChange}
               onSettingsSaved={refreshStatus}
+              onStorageDirectorySwitched={handleStorageDirectorySwitched}
               onNotify={notify}
               status={status}
               syncing={syncing}

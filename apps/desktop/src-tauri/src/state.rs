@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ pub enum StateError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("operation blocked: {0}")]
+    Busy(String),
 }
 
 /// Persisted UI preferences stored at `<data_dir>/config/ui_prefs.json`.
@@ -170,14 +173,25 @@ pub struct StudioPptxMeta {
     pub pptx_slide_summaries: Vec<String>,
 }
 
+/// RAII guard that resets an `AtomicBool` flag to `false` on drop.
+pub struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Shared Tauri managed state owning all IdeaDig services.
 pub struct AppState {
-    pub paths: AppPaths,
+    paths: RwLock<AppPaths>,
     pub resource_dir: Option<PathBuf>,
-    pub secrets: SecretStore,
-    pub db: Arc<Database>,
-    pub wiki_store: Arc<WikiStore>,
-    pub social: Arc<SocialConnector>,
+    secrets: RwLock<SecretStore>,
+    db: RwLock<Arc<Database>>,
+    wiki_store: RwLock<Arc<WikiStore>>,
+    social: RwLock<Arc<SocialConnector>>,
     pub rss: RssConnector,
     wiki_updater: RwLock<WikiUpdater>,
     feedback: RwLock<FeedbackService>,
@@ -189,6 +203,8 @@ pub struct AppState {
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub sync_status: Arc<Mutex<SyncRuntimeState>>,
     interest_queue: Arc<Mutex<InterestGenQueueInner>>,
+    bookmark_sync_running: Arc<AtomicBool>,
+    storage_migration_running: Arc<AtomicBool>,
     pub pi_sessions: Arc<Mutex<HashMap<String, PiSessionRecord>>>,
     pub studio_pptx_meta: Arc<Mutex<HashMap<String, StudioPptxMeta>>>,
     pub ui_prefs: Arc<Mutex<UiPrefs>>,
@@ -224,6 +240,7 @@ impl AppState {
             paths.cache_dir().join("webcli"),
             paths.adapters_dir(),
         )?);
+        social.set_media_dir(paths.media_dir());
         let rss = RssConnector::new()?;
 
         let settings = load_settings(&paths)?;
@@ -308,12 +325,12 @@ impl AppState {
         let studio_pptx_meta = load_all_studio_pptx_meta(&paths);
 
         Ok(Self {
-            paths,
+            paths: RwLock::new(paths),
             resource_dir,
-            secrets,
-            db,
-            wiki_store,
-            social,
+            secrets: RwLock::new(secrets),
+            db: RwLock::new(db),
+            wiki_store: RwLock::new(wiki_store),
+            social: RwLock::new(social),
             rss,
             wiki_updater: RwLock::new(wiki_updater),
             feedback: RwLock::new(feedback),
@@ -328,6 +345,8 @@ impl AppState {
                 ..Default::default()
             })),
             interest_queue: Arc::new(Mutex::new(InterestGenQueueInner::default())),
+            bookmark_sync_running: Arc::new(AtomicBool::new(false)),
+            storage_migration_running: Arc::new(AtomicBool::new(false)),
             pi_sessions: Arc::new(Mutex::new(pi_sessions)),
             studio_pptx_meta: Arc::new(Mutex::new(studio_pptx_meta)),
             ui_prefs: Arc::new(Mutex::new(ui_prefs)),
@@ -335,6 +354,308 @@ impl AppState {
             scheduler_handle: Mutex::new(None),
             watcher_handle: Mutex::new(None),
         })
+    }
+
+    pub fn paths(&self) -> AppPaths {
+        self.paths
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn secrets(&self) -> SecretStore {
+        self.secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn db(&self) -> Arc<Database> {
+        Arc::clone(
+            &self
+                .db
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub fn wiki_store(&self) -> Arc<WikiStore> {
+        Arc::clone(
+            &self
+                .wiki_store
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub fn social(&self) -> Arc<SocialConnector> {
+        Arc::clone(
+            &self
+                .social
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub fn is_bookmark_sync_running(&self) -> bool {
+        self.bookmark_sync_running.load(Ordering::SeqCst)
+    }
+
+    pub fn is_storage_migration_running(&self) -> bool {
+        self.storage_migration_running.load(Ordering::SeqCst)
+    }
+
+    /// Acquires exclusive guard for manual bookmark sync; fails if storage migration or
+    /// another manual bookmark sync is active.
+    pub fn try_acquire_bookmark_sync(&self) -> Result<AtomicFlagGuard, String> {
+        if self.is_storage_migration_running() {
+            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+        }
+        if self
+            .bookmark_sync_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("社媒收藏抓取正在进行中，请等待完成后重试".to_owned());
+        }
+        let guard = AtomicFlagGuard {
+            flag: Arc::clone(&self.bookmark_sync_running),
+        };
+        if self.is_storage_migration_running() {
+            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+        }
+        Ok(guard)
+    }
+
+    /// Acquires exclusive guard for storage directory switching/migration; fails if another
+    /// migration, daily sync, interest generation, or manual bookmark sync is running.
+    pub fn try_acquire_storage_migration(&self) -> Result<AtomicFlagGuard, String> {
+        if self
+            .storage_migration_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("存储目录切换正在进行中，请勿重复操作".to_owned());
+        }
+        let guard = AtomicFlagGuard {
+            flag: Arc::clone(&self.storage_migration_running),
+        };
+        {
+            let st = self
+                .sync_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if st.syncing {
+                return Err("每日同步正在进行中，请等待同步完成后再切换存储目录".to_owned());
+            }
+        }
+        if self.interest_gen_runtime().running {
+            return Err("关注点生成/冷启动正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        if self.is_bookmark_sync_running() {
+            return Err("社媒收藏抓取正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        Ok(guard)
+    }
+
+    /// Hot-reloads all storage-backed handles, services, runtime metadata, watcher, and scheduler
+    /// onto `new_paths`. Rejects if daily sync, interest generation, or bookmark sync is running.
+    pub async fn reload_storage_paths(
+        self: &Arc<Self>,
+        new_paths: AppPaths,
+    ) -> Result<(), StateError> {
+        {
+            let st = self
+                .sync_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if st.syncing {
+                return Err(StateError::Busy(
+                    "每日同步正在进行中，请等待同步完成后再切换存储目录".to_owned(),
+                ));
+            }
+        }
+        if self.interest_gen_runtime().running {
+            return Err(StateError::Busy(
+                "关注点生成/冷启动正在进行中，请等待完成后再切换存储目录".to_owned(),
+            ));
+        }
+        if self.is_bookmark_sync_running() {
+            return Err(StateError::Busy(
+                "社媒收藏抓取正在进行中，请等待完成后再切换存储目录".to_owned(),
+            ));
+        }
+
+        self.shutdown_background_tasks();
+        if let Err(err) = self.db().checkpoint_wal() {
+            warn!("failed to checkpoint SQLite WAL before storage reload: {err}");
+        }
+
+        ensure_default_configs(&new_paths)?;
+
+        let new_secrets = SecretStore::encrypted_file(new_paths.secrets_path());
+        let new_db = Arc::new(Database::open(&new_paths.db_path())?);
+        let new_wiki_store = Arc::new(WikiStore::open(&new_paths)?);
+        let new_social = Arc::new(SocialConnector::new(
+            new_paths.cache_dir().join("webcli"),
+            new_paths.adapters_dir(),
+        )?);
+        new_social.set_media_dir(new_paths.media_dir());
+
+        let settings = load_settings(&new_paths)?;
+        sync_pi_models_json(
+            &new_paths.pi_agent_dir(),
+            &settings.llm_base_url,
+            &settings.llm_model,
+        )?;
+
+        let llm = build_llm_client(&settings, &new_secrets)?;
+        let jev = build_jev_client(&settings, &new_secrets)?;
+
+        let new_updater = WikiUpdater::spawn(
+            Arc::clone(&new_wiki_store),
+            Arc::clone(&new_db),
+            new_paths.clone(),
+            llm.clone(),
+        );
+        let new_feedback = FeedbackService::new(
+            new_paths.clone(),
+            Arc::clone(&new_db),
+            Some(new_updater.clone()),
+        );
+        let new_cold_start = ColdStartService::new(
+            new_paths.clone(),
+            Arc::clone(&new_db),
+            llm.clone(),
+            Some(new_updater.clone()),
+            Some((*new_social).clone()),
+        );
+        let new_daily_sync = DailySyncService::new(
+            new_paths.clone(),
+            Arc::clone(&new_db),
+            llm.clone(),
+            jev,
+            self.rss.clone(),
+            Some((*new_social).clone()),
+            Some(Arc::clone(&new_wiki_store)),
+            Some(new_feedback.clone()),
+        )
+        .with_resource_dir(self.resource_dir.clone());
+        let new_doc_studio = DocStudioService::new(
+            new_paths.clone(),
+            Arc::clone(&new_db),
+            llm,
+            Some(Arc::clone(&new_wiki_store)),
+        );
+
+        self.tool_backend.update_storage_and_services(
+            new_paths.clone(),
+            Arc::clone(&new_db),
+            Arc::clone(&new_wiki_store),
+            Arc::clone(&new_social),
+            new_updater.clone(),
+            new_doc_studio.clone(),
+        );
+
+        *self
+            .paths
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_paths.clone();
+        *self
+            .secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_secrets;
+        *self
+            .db
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&new_db);
+        *self
+            .wiki_store
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_wiki_store;
+        *self
+            .social
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_social;
+        *self
+            .wiki_updater
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_updater;
+        *self
+            .feedback
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_feedback;
+        *self
+            .cold_start
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_cold_start;
+        *self
+            .daily_sync
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_daily_sync;
+        *self
+            .doc_studio
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_doc_studio;
+
+        let new_ui_prefs = load_ui_prefs(&new_paths);
+        *self
+            .ui_prefs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = new_ui_prefs;
+
+        let new_pi_sessions = load_pi_sessions(&new_paths);
+        *self
+            .pi_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = new_pi_sessions;
+
+        let new_studio_meta = load_all_studio_pptx_meta(&new_paths);
+        *self
+            .studio_pptx_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = new_studio_meta;
+
+        let last_sync_at = new_db
+            .get_latest_job_run("daily_sync")
+            .ok()
+            .flatten()
+            .and_then(|r| r.finished_at.or(Some(r.started_at)));
+        {
+            let mut st = self
+                .sync_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            st.syncing = false;
+            st.sync_stage = None;
+            st.sync_progress_pct = None;
+            st.jev_degraded = false;
+            st.last_sync_at = last_sync_at;
+        }
+        {
+            let mut q = self
+                .interest_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !q.running {
+                q.last_completed_at = None;
+                q.last_error = None;
+                q.stage = None;
+            }
+        }
+
+        if let Err(err) = self
+            .pi_host
+            .reload_skills(settings.extra_skill_dirs.clone())
+            .await
+        {
+            warn!("failed to reload Pi skills after storage path switch: {err}");
+        }
+
+        self.restart_watcher(settings.corpus_dirs.clone());
+        self.restart_scheduler();
+
+        Ok(())
     }
 
     pub fn attach_app_handle(&self, handle: AppHandle) {
@@ -390,50 +711,56 @@ impl AppState {
     /// Rebuilds LLM/JEV-dependent core services, refreshes `CoreToolBackend` services,
     /// reloads `PiAgentHost` skills, and syncs `pi-agent/models.json` after settings or API keys change.
     pub async fn refresh_clients(&self) -> Result<(), StateError> {
-        let settings = load_settings(&self.paths)?;
+        let paths = self.paths();
+        let secrets = self.secrets();
+        let db = self.db();
+        let wiki_store = self.wiki_store();
+        let social = self.social();
+
+        let settings = load_settings(&paths)?;
         sync_pi_models_json(
-            &self.paths.pi_agent_dir(),
+            &paths.pi_agent_dir(),
             &settings.llm_base_url,
             &settings.llm_model,
         )?;
 
-        let llm = build_llm_client(&settings, &self.secrets)?;
-        let jev = build_jev_client(&settings, &self.secrets)?;
+        let llm = build_llm_client(&settings, &secrets)?;
+        let jev = build_jev_client(&settings, &secrets)?;
 
         let new_updater = WikiUpdater::spawn(
-            Arc::clone(&self.wiki_store),
-            Arc::clone(&self.db),
-            self.paths.clone(),
+            Arc::clone(&wiki_store),
+            Arc::clone(&db),
+            paths.clone(),
             llm.clone(),
         );
         let new_feedback = FeedbackService::new(
-            self.paths.clone(),
-            Arc::clone(&self.db),
+            paths.clone(),
+            Arc::clone(&db),
             Some(new_updater.clone()),
         );
         let new_cold_start = ColdStartService::new(
-            self.paths.clone(),
-            Arc::clone(&self.db),
+            paths.clone(),
+            Arc::clone(&db),
             llm.clone(),
             Some(new_updater.clone()),
-            Some((*self.social).clone()),
+            Some((*social).clone()),
         );
         let new_daily_sync = DailySyncService::new(
-            self.paths.clone(),
-            Arc::clone(&self.db),
+            paths.clone(),
+            Arc::clone(&db),
             llm.clone(),
             jev,
             self.rss.clone(),
-            Some((*self.social).clone()),
-            Some(Arc::clone(&self.wiki_store)),
+            Some((*social).clone()),
+            Some(Arc::clone(&wiki_store)),
             Some(new_feedback.clone()),
         )
         .with_resource_dir(self.resource_dir.clone());
         let new_doc_studio = DocStudioService::new(
-            self.paths.clone(),
-            Arc::clone(&self.db),
+            paths,
+            db,
             llm,
-            Some(Arc::clone(&self.wiki_store)),
+            Some(wiki_store),
         );
 
         self.tool_backend
@@ -479,7 +806,9 @@ impl AppState {
         model: Option<&str>,
         api_key_input: Option<&str>,
     ) -> Result<LlmClient, StateError> {
-        let settings = load_settings(&self.paths)?;
+        let paths = self.paths();
+        let secrets = self.secrets();
+        let settings = load_settings(&paths)?;
         let saved_base_url = settings.llm_base_url;
         let base_url_override = base_url.map(str::trim).filter(|s| !s.is_empty());
         let resolved_base_url = base_url_override
@@ -497,7 +826,7 @@ impl AppState {
             .map(str::to_owned)
             .or_else(|| {
                 allow_saved_secret
-                    .then(|| self.secrets.get_openrouter_token())
+                    .then(|| secrets.get_openrouter_token())
                     .flatten()
             })
             .unwrap_or_default();
@@ -522,7 +851,9 @@ impl AppState {
         model: Option<&str>,
         api_key_input: Option<&str>,
     ) -> Result<JevClient, StateError> {
-        let settings = load_settings(&self.paths)?;
+        let paths = self.paths();
+        let secrets = self.secrets();
+        let settings = load_settings(&paths)?;
         let (saved_is_typesafe, saved_base_url, saved_model) = match settings.jev_mode {
             JevMode::LocalCpu { .. } => (
                 false,
@@ -565,8 +896,8 @@ impl AppState {
                 }
                 match &effective_mode {
                     JevMode::LocalCpu { .. } => None,
-                    JevMode::OpenRouterDecisions { .. } => self.secrets.get_jev_api_key(),
-                    JevMode::TypeSafeDirect { .. } => self.secrets.get_typesafe_api_key(),
+                    JevMode::OpenRouterDecisions { .. } => secrets.get_jev_api_key(),
+                    JevMode::TypeSafeDirect { .. } => secrets.get_typesafe_api_key(),
                 }
             });
         Ok(JevClient::new(effective_mode, resolved_api_key)?)
@@ -574,9 +905,10 @@ impl AppState {
 
     /// Builds an in-memory `PiProviderConfig` for a Pi Agent turn (never persisted to disk).
     pub fn build_pi_provider_config(&self) -> Result<PiProviderConfig, StateError> {
-        let settings = load_settings(&self.paths)?;
+        let paths = self.paths();
+        let settings = load_settings(&paths)?;
         let api_key = self
-            .secrets
+            .secrets()
             .get_openrouter_token()
             .unwrap_or_default();
         Ok(PiProviderConfig {
@@ -588,7 +920,8 @@ impl AppState {
 
     /// Starts (or restarts) the background `DailyScheduler` using current settings.
     pub fn restart_scheduler(self: &Arc<Self>) {
-        let settings = match load_settings(&self.paths) {
+        let paths = self.paths();
+        let settings = match load_settings(&paths) {
             Ok(s) => s,
             Err(err) => {
                 warn!("failed to load settings for scheduler: {err}");
@@ -599,7 +932,7 @@ impl AppState {
         let scheduler = match DailyScheduler::new(
             settings.schedule_cron.clone(),
             settings.daily_time.clone(),
-            Arc::clone(&self.db),
+            self.db(),
         ) {
             Ok(s) => s,
             Err(err) => {
@@ -645,7 +978,7 @@ impl AppState {
 
     /// Returns `true` if `interests.yaml` contains at least one active interest node.
     pub fn has_interests_ready(&self) -> bool {
-        load_interests(&self.paths)
+        load_interests(&self.paths())
             .map(|i| i.has_interest_nodes())
             .unwrap_or(false)
     }
@@ -674,6 +1007,13 @@ impl AppState {
         self: &Arc<Self>,
         req: InterestGenTrigger,
     ) -> bool {
+        if self.is_storage_migration_running() {
+            warn!(
+                reason = %req.reason,
+                "skipping background interest generation while storage directory migration is running"
+            );
+            return false;
+        }
         let (should_spawn, queued_count) = {
             let mut q = self
                 .interest_queue
@@ -739,12 +1079,18 @@ impl AppState {
         self: &Arc<Self>,
         req: InterestGenTrigger,
     ) -> Result<ColdStartResult, String> {
+        if self.is_storage_migration_running() {
+            return Err("存储目录正在切换中，请稍后再执行冷启动/关注点生成".to_owned());
+        }
         let (tx, rx) = oneshot::channel();
         let (spawn_tx, queued_count) = {
             let mut q = self
                 .interest_queue
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            if self.is_storage_migration_running() {
+                return Err("存储目录正在切换中，请稍后再执行冷启动/关注点生成".to_owned());
+            }
             if q.running {
                 q.queued_count = q.queued_count.saturating_add(1);
                 match q.pending.as_mut() {
@@ -823,8 +1169,8 @@ impl AppState {
         });
 
         let new_handle = start_corpus_watcher(
-            self.paths.clone(),
-            Arc::clone(&self.db),
+            self.paths(),
+            self.db(),
             dirs,
             Some(on_ingested),
         );
@@ -878,6 +1224,9 @@ impl AppState {
         trigger: SyncTrigger,
         options: ideadig_core::daily_sync::SyncOptions,
     ) -> Result<ideadig_core::DailySyncStats, String> {
+        if self.is_storage_migration_running() {
+            return Err("存储目录正在切换中，请等待切换完成后再开始同步".to_owned());
+        }
         if !self.has_interests_ready() {
             let running = self.interest_gen_runtime().running;
             let msg = if running {
@@ -893,6 +1242,9 @@ impl AppState {
                 .sync_status
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            if self.is_storage_migration_running() {
+                return Err("存储目录正在切换中，请等待切换完成后再开始同步".to_owned());
+            }
             if st.syncing {
                 return Err("Daily sync is already running".to_owned());
             }
@@ -1013,7 +1365,7 @@ impl AppState {
 
     pub fn save_ui_prefs(&self, prefs: &UiPrefs) -> Result<(), StateError> {
         let encoded = serde_json::to_string_pretty(prefs)?;
-        write_file_atomic(&self.paths.config_dir().join("ui_prefs.json"), &encoded)?;
+        write_file_atomic(&self.paths().config_dir().join("ui_prefs.json"), &encoded)?;
         *self
             .ui_prefs
             .lock()
@@ -1029,7 +1381,7 @@ impl AppState {
         guard.insert(rec.session_id.clone(), rec);
         let list: Vec<PiSessionRecord> = guard.values().cloned().collect();
         if let Ok(encoded) = serde_json::to_string_pretty(&list) {
-            let _ = write_file_atomic(&self.paths.sessions_dir().join("index.json"), &encoded);
+            let _ = write_file_atomic(&self.paths().sessions_dir().join("index.json"), &encoded);
         }
     }
 
@@ -1041,7 +1393,7 @@ impl AppState {
                 .unwrap_or_else(|p| p.into_inner());
             guard.insert(project_id.to_owned(), meta.clone());
         }
-        let dir = self.paths.exports_dir().join(format!("studio-{project_id}"));
+        let dir = self.paths().exports_dir().join(format!("studio-{project_id}"));
         let _ = fs::create_dir_all(&dir);
         if let Ok(encoded) = serde_json::to_string_pretty(&meta) {
             let _ = write_file_atomic(&dir.join("meta.json"), &encoded);
@@ -1163,7 +1515,7 @@ async fn run_interest_generation_loop(
     mut current_waiters: Vec<oneshot::Sender<Result<ColdStartResult, String>>>,
 ) {
     loop {
-        let settings = load_settings(&state.paths).unwrap_or_default();
+        let settings = load_settings(&state.paths()).unwrap_or_default();
         let mut merged_dirs = settings.corpus_dirs.clone();
         for dir in &current_req.corpus_dirs {
             if !merged_dirs.contains(dir) {

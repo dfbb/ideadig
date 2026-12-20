@@ -574,6 +574,48 @@ export interface SettingsConfig {
   theme: "light" | "dark" | "system";
 }
 
+export type StorageDirectoryKind =
+  | "data_root"
+  | "db"
+  | "wiki"
+  | "cache"
+  | "media"
+  | "uploads"
+  | "exports"
+  | "sessions";
+
+export interface StorageDirectoryEntry {
+  kind: StorageDirectoryKind;
+  label: string;
+  description: string;
+  current_path: string;
+  default_path: string;
+  is_custom: boolean;
+  requires_restart: boolean;
+}
+
+export interface StorageDirectoriesStatus {
+  bootstrap_config_path: string;
+  entries: StorageDirectoryEntry[];
+}
+
+export interface UpdateStorageDirectoryRequest {
+  kind: StorageDirectoryKind;
+  new_path?: string | null;
+  move_existing_contents: boolean;
+  restart_if_needed?: boolean;
+}
+
+export interface UpdateStorageDirectoryResult {
+  directories: StorageDirectoriesStatus;
+  app_status: AppStatus;
+  settings: SettingsConfig;
+  moved_items_count: number;
+  requires_restart: boolean;
+  restarting: boolean;
+  message: string;
+}
+
 export interface ImportOpmlRequest {
   opml_xml?: string;
   file_path?: string;

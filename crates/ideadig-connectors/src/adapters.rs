@@ -2,16 +2,34 @@ use crate::error::ConnectorError;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const WEIBO_FORMAT_JS: &str = include_str!("../adapters/weibo/format.js");
 pub const WEIBO_FAVORITES_JS: &str = include_str!("../adapters/weibo/favorites.js");
 pub const WEIBO_LIKES_JS: &str = include_str!("../adapters/weibo/likes.js");
+pub const WEIBO_POST_JS: &str = include_str!("../adapters/weibo/post.js");
+pub const WEIBO_SEARCH_JS: &str = include_str!("../adapters/weibo/search.js");
 pub const REDDIT_SAVED_JS: &str = include_str!("../adapters/reddit/saved.js");
+pub const ZHIHU_RICH_HTML_JS: &str = include_str!("../adapters/zhihu/rich-html.js");
 pub const ZHIHU_COLLECTION_JS: &str = include_str!("../adapters/zhihu/collection.js");
+pub const ZHIHU_ANSWER_DETAIL_JS: &str = include_str!("../adapters/zhihu/answer-detail.js");
+pub const ZHIHU_QUESTION_JS: &str = include_str!("../adapters/zhihu/question.js");
+pub const ZHIHU_SEARCH_JS: &str = include_str!("../adapters/zhihu/search.js");
+pub const TWITTER_BOOKMARKS_JS: &str = include_str!("../adapters/twitter/bookmarks.js");
+pub const TWITTER_LIKES_JS: &str = include_str!("../adapters/twitter/likes.js");
 
 const TIER1_ADAPTERS: &[(&str, &str)] = &[
+    ("weibo/format.js", WEIBO_FORMAT_JS),
     ("weibo/favorites.js", WEIBO_FAVORITES_JS),
     ("weibo/likes.js", WEIBO_LIKES_JS),
+    ("weibo/post.js", WEIBO_POST_JS),
+    ("weibo/search.js", WEIBO_SEARCH_JS),
     ("reddit/saved.js", REDDIT_SAVED_JS),
+    ("zhihu/rich-html.js", ZHIHU_RICH_HTML_JS),
     ("zhihu/collection.js", ZHIHU_COLLECTION_JS),
+    ("zhihu/answer-detail.js", ZHIHU_ANSWER_DETAIL_JS),
+    ("zhihu/question.js", ZHIHU_QUESTION_JS),
+    ("zhihu/search.js", ZHIHU_SEARCH_JS),
+    ("twitter/bookmarks.js", TWITTER_BOOKMARKS_JS),
+    ("twitter/likes.js", TWITTER_LIKES_JS),
 ];
 
 /// Materializes the IdeaDig Tier-1 override adapters into `<adapters_dir>`.

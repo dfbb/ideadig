@@ -140,7 +140,7 @@ impl WikiStore {
         let config_path = paths.wiki_config_path();
         let raw_repo_root = paths.wiki_dir();
 
-        ensure_jieba_global_config(&config_path)?;
+        let rebound = ensure_jieba_global_config(&config_path, &raw_repo_root)?;
 
         spaces_create(
             &raw_repo_root,
@@ -163,7 +163,7 @@ impl WikiStore {
             .map_err(|e| CoreError::Wiki(format!("WikiEngine::build failed: {e}")))?;
 
         // Ensure index exists and matches the custom IdeaDig schemas + jieba tokenizer.
-        if schemas_written {
+        if schemas_written || rebound {
             engine
                 .rebuild_index(DEFAULT_WIKI_NAME)
                 .map_err(|e| CoreError::Wiki(format!("rebuild_index failed: {e}")))?;
@@ -1220,7 +1220,17 @@ fn write_and_commit_operations(
 // Schema, config, diff, and section helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_jieba_global_config(config_path: &Path) -> Result<()> {
+fn normalize_wiki_compare_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        resolved
+    }
+}
+
+fn ensure_jieba_global_config(config_path: &Path, raw_repo_root: &Path) -> Result<bool> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1230,18 +1240,38 @@ fn ensure_jieba_global_config(config_path: &Path) -> Result<()> {
             config_path,
             "[index]\ntokenizer = \"jieba\"\n\n[graph]\nsnapshot = false\n",
         )?;
-        return Ok(());
+        return Ok(false);
     }
 
     let mut cfg = load_global(config_path)
         .map_err(|e| CoreError::Wiki(format!("failed to load llm-wiki config: {e}")))?;
+    let mut dirty = false;
+    let mut rebound = false;
+
+    let target_root = normalize_wiki_compare_path(raw_repo_root);
+    let before_len = cfg.wikis.len();
+    cfg.wikis.retain(|entry| {
+        if entry.name != DEFAULT_WIKI_NAME {
+            return true;
+        }
+        normalize_wiki_compare_path(&entry.path) == target_root
+    });
+    if cfg.wikis.len() != before_len {
+        rebound = true;
+        dirty = true;
+    }
+
     if cfg.index.tokenizer != Tokenizer::Jieba || cfg.graph.snapshot {
         cfg.index.tokenizer = Tokenizer::Jieba;
         cfg.graph.snapshot = false;
+        dirty = true;
+    }
+
+    if dirty {
         save_global(&cfg, config_path)
             .map_err(|e| CoreError::Wiki(format!("failed to save llm-wiki config: {e}")))?;
     }
-    Ok(())
+    Ok(rebound)
 }
 
 fn ensure_ideadig_schemas(repo_root: &Path) -> Result<bool> {

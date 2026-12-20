@@ -2,6 +2,7 @@ import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { log } from '@jackwener/opencli/logger';
 import { stripHtml } from './text.js';
+import { buildPinHtml, normalizeZhihuHtml } from './rich-html.js';
 
 const MAX_LIMIT = 500;
 const PAGE_LIMIT = 20;
@@ -87,7 +88,9 @@ function mapCollectionItem(item, rank) {
   }
 
   let title = '';
-  let body = '';
+  let contentHtml = '';
+  let plainBody = '';
+  let images = [];
   let url = '';
   let author = '';
   let votes = 0;
@@ -95,19 +98,29 @@ function mapCollectionItem(item, rank) {
   if (type === 'answer') {
     const question = content.question || {};
     title = question.title || '';
-    body = stripHtml(content.content || '');
+    const normalized = normalizeZhihuHtml(content.content || '');
+    contentHtml = normalized.html;
+    images = normalized.images;
+    plainBody = stripHtml(content.content || '');
     url = content.url || (question.id && content.id ? `https://www.zhihu.com/question/${question.id}/answer/${content.id}` : '');
     author = content.author?.name || '匿名用户';
     votes = content.voteup_count || 0;
   } else if (type === 'article') {
     title = content.title || '';
-    body = stripHtml(content.content || '');
+    const normalized = normalizeZhihuHtml(content.content || '');
+    contentHtml = normalized.html;
+    images = normalized.images;
+    plainBody = stripHtml(content.content || '');
     url = content.url || (content.id ? `https://zhuanlan.zhihu.com/p/${content.id}` : '');
     author = content.author?.name || '匿名用户';
     votes = content.voteup_count || 0;
   } else if (type === 'pin') {
-    title = '想法';
-    body = stripHtml((Array.isArray(content.content) ? content.content : []).map((c) => c.content || '').join(' '));
+    const pin = buildPinHtml(content);
+    contentHtml = pin.html;
+    images = pin.images;
+    plainBody = pin.plainText;
+    const firstLine = plainBody.split('\n').map((s) => s.trim()).find(Boolean) || '';
+    title = content.title || firstLine || '想法';
     url = content.url || (content.id ? `https://www.zhihu.com/pin/${content.id}` : '');
     author = content.author?.name || '匿名用户';
     votes = content.reaction_count || 0;
@@ -126,8 +139,10 @@ function mapCollectionItem(item, rank) {
     author,
     votes,
     created_at: extractCreatedAt(item, content),
-    excerpt: body.substring(0, 150),
-    content: body,
+    excerpt: plainBody.substring(0, 150),
+    content: contentHtml || plainBody,
+    content_html: contentHtml,
+    images,
     url,
   };
 }
@@ -136,7 +151,7 @@ cli({
   site: 'zhihu',
   name: 'collection',
   access: 'read',
-  description: '知乎收藏夹内容列表（跳过不支持类型，上限 500 条）',
+  description: '知乎收藏夹内容列表（保留富文本排版/图片/跳过不支持类型，上限 500 条）',
   domain: 'www.zhihu.com',
   strategy: Strategy.COOKIE,
   browser: true,

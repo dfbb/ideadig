@@ -41,10 +41,10 @@ pub struct PendingEvolutionProposal {
 /// Direct in-process domain tool backend for `PiAgentHost`.
 #[derive(Clone)]
 pub struct CoreToolBackend {
-    paths: AppPaths,
-    db: Arc<Database>,
-    wiki_store: Arc<WikiStore>,
-    social: Arc<SocialConnector>,
+    paths: Arc<RwLock<AppPaths>>,
+    db: Arc<RwLock<Arc<Database>>>,
+    wiki_store: Arc<RwLock<Arc<WikiStore>>>,
+    social: Arc<RwLock<Arc<SocialConnector>>>,
     wiki_updater: Arc<RwLock<WikiUpdater>>,
     doc_studio: Arc<RwLock<DocStudioService>>,
     pending_proposals: Arc<Mutex<Vec<PendingEvolutionProposal>>>,
@@ -60,14 +60,48 @@ impl CoreToolBackend {
         doc_studio: DocStudioService,
     ) -> Self {
         Self {
-            paths,
-            db,
-            wiki_store,
-            social,
+            paths: Arc::new(RwLock::new(paths)),
+            db: Arc::new(RwLock::new(db)),
+            wiki_store: Arc::new(RwLock::new(wiki_store)),
+            social: Arc::new(RwLock::new(social)),
             wiki_updater: Arc::new(RwLock::new(wiki_updater)),
             doc_studio: Arc::new(RwLock::new(doc_studio)),
             pending_proposals: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn paths(&self) -> AppPaths {
+        self.paths
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn db(&self) -> Arc<Database> {
+        Arc::clone(
+            &self
+                .db
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn wiki_store(&self) -> Arc<WikiStore> {
+        Arc::clone(
+            &self
+                .wiki_store
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn social(&self) -> Arc<SocialConnector> {
+        Arc::clone(
+            &self
+                .social
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     pub fn update_services(&self, wiki_updater: WikiUpdater, doc_studio: DocStudioService) {
@@ -79,6 +113,34 @@ impl CoreToolBackend {
             .doc_studio
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = doc_studio;
+    }
+
+    pub fn update_storage_and_services(
+        &self,
+        paths: AppPaths,
+        db: Arc<Database>,
+        wiki_store: Arc<WikiStore>,
+        social: Arc<SocialConnector>,
+        wiki_updater: WikiUpdater,
+        doc_studio: DocStudioService,
+    ) {
+        *self
+            .paths
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = paths;
+        *self
+            .db
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = db;
+        *self
+            .wiki_store
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = wiki_store;
+        *self
+            .social
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = social;
+        self.update_services(wiki_updater, doc_studio);
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
@@ -148,8 +210,8 @@ fn normalize_read_state_filter(raw: &str) -> String {
 impl IdeaDigToolBackend for CoreToolBackend {
     async fn wiki_search(&self, req: WikiSearchParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(10).clamp(1, 50);
-        let hits = self
-            .wiki_store
+        let wiki_store = self.wiki_store();
+        let hits = wiki_store
             .search(&req.query, req.page_type.as_deref(), limit)
             .map_err(map_core_err)?;
 
@@ -157,7 +219,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
             .into_iter()
             .filter(|hit| match req.direction.as_deref() {
                 Some(dir) if !dir.trim().is_empty() => {
-                    page_matches_direction(&self.wiki_store, &hit.slug, dir)
+                    page_matches_direction(&wiki_store, &hit.slug, dir)
                 }
                 _ => true,
             })
@@ -181,7 +243,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
     }
 
     async fn wiki_read(&self, req: WikiReadParams) -> Result<Value, AgentError> {
-        let page = self.wiki_store.read(&req.slug).map_err(map_core_err)?;
+        let wiki_store = self.wiki_store();
+        let page = wiki_store.read(&req.slug).map_err(map_core_err)?;
         Ok(json!({
             "slug": page.slug,
             "title": page.title,
@@ -194,7 +257,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
     async fn wiki_graph(&self, req: WikiGraphParams) -> Result<Value, AgentError> {
         let root = (!req.slug.trim().is_empty()).then_some(req.slug.as_str());
         let depth = req.depth.map(|d| usize::from(d.clamp(1, 2)));
-        let snap = self.wiki_store.graph(root, depth).map_err(map_core_err)?;
+        let wiki_store = self.wiki_store();
+        let snap = wiki_store.graph(root, depth).map_err(map_core_err)?;
         Ok(json!({
             "center": req.slug,
             "node_count": snap.node_count,
@@ -205,8 +269,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn wiki_history(&self, req: WikiHistoryParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(10).clamp(1, 50);
-        let commits = self
-            .wiki_store
+        let wiki_store = self.wiki_store();
+        let commits = wiki_store
             .history(&req.slug, limit)
             .map_err(map_core_err)?;
         Ok(json!({
@@ -217,8 +281,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn wiki_list(&self, req: WikiListParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(100).clamp(1, 200);
-        let pages = self
-            .wiki_store
+        let wiki_store = self.wiki_store();
+        let pages = wiki_store
             .list(req.page_type.as_deref(), 1, limit)
             .map_err(map_core_err)?;
 
@@ -226,7 +290,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
             .into_iter()
             .filter(|p| match req.direction.as_deref() {
                 Some(dir) if !dir.trim().is_empty() => {
-                    page_matches_direction(&self.wiki_store, &p.slug, dir)
+                    page_matches_direction(&wiki_store, &p.slug, dir)
                 }
                 _ => true,
             })
@@ -250,8 +314,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn corpus_search(&self, req: CorpusSearchParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(10).clamp(1, 50);
-        let hits = self
-            .db
+        let db = self.db();
+        let hits = db
             .search_corpus(&req.query, limit)
             .map_err(map_core_err)?;
         Ok(json!({
@@ -263,6 +327,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn feed_query(&self, req: FeedQueryParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
+        let paths = self.paths();
+        let db = self.db();
         let read_state = req
             .feedback
             .as_deref()
@@ -273,7 +339,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
         let matched_nodes = if let Some(dir_filter) =
             req.direction.as_deref().filter(|s| !s.trim().is_empty())
         {
-            let interests = load_interests(&self.paths).map_err(map_core_err)?;
+            let interests = load_interests(&paths).map_err(map_core_err)?;
             let needle = dir_filter.trim().to_lowercase();
             let mut nodes: Vec<String> = interests
                 .directions
@@ -299,7 +365,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
             ..Default::default()
         };
 
-        let rows = self.db.query_feed(&filter).map_err(map_core_err)?;
+        let rows = db.query_feed(&filter).map_err(map_core_err)?;
 
         let items: Vec<Value> = rows
             .into_iter()
@@ -329,6 +395,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
     }
 
     async fn profile_read(&self, req: ProfileReadParams) -> Result<Value, AgentError> {
+        let paths = self.paths();
         let target = req
             .target
             .as_deref()
@@ -338,21 +405,21 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
         match target {
             "profile" => {
-                let profile = load_profile(&self.paths).map_err(map_core_err)?;
+                let profile = load_profile(&paths).map_err(map_core_err)?;
                 Ok(json!({ "profile": profile }))
             }
             "interests" => {
-                let interests = load_interests(&self.paths).map_err(map_core_err)?;
+                let interests = load_interests(&paths).map_err(map_core_err)?;
                 Ok(json!({ "interests": interests }))
             }
             "methodology" => {
-                let methodology = load_methodology(&self.paths).map_err(map_core_err)?;
+                let methodology = load_methodology(&paths).map_err(map_core_err)?;
                 Ok(json!({ "methodology": methodology }))
             }
             _ => {
-                let profile = load_profile(&self.paths).map_err(map_core_err)?;
-                let interests = load_interests(&self.paths).map_err(map_core_err)?;
-                let methodology = load_methodology(&self.paths).map_err(map_core_err)?;
+                let profile = load_profile(&paths).map_err(map_core_err)?;
+                let interests = load_interests(&paths).map_err(map_core_err)?;
+                let methodology = load_methodology(&paths).map_err(map_core_err)?;
                 Ok(json!({
                     "profile": profile,
                     "interests": interests,
@@ -364,9 +431,11 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn social_search(&self, req: SocialSearchParams) -> Result<Value, AgentError> {
         let total_limit = req.limit.unwrap_or(10).clamp(1, 30);
+        let paths = self.paths();
+        let social = self.social();
         let platforms: Vec<String> = match req.platforms {
             Some(list) if !list.is_empty() => list,
-            _ => load_settings(&self.paths)
+            _ => load_settings(&paths)
                 .map(|s| s.enabled_search_platforms)
                 .unwrap_or_else(|_| vec!["hackernews".to_owned(), "arxiv".to_owned()]),
         };
@@ -376,8 +445,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
         let mut errors = Vec::new();
 
         for platform in platforms {
-            match self
-                .social
+            match social
                 .search_platform(&platform, &req.query, per_platform)
                 .await
             {
@@ -410,14 +478,14 @@ impl IdeaDigToolBackend for CoreToolBackend {
     }
 
     async fn social_read(&self, req: SocialReadParams) -> Result<Value, AgentError> {
-        let content = self
-            .social
+        let social = self.social();
+        let content = social
             .hydrate_full_text(&req.url, "")
             .await
             .map_err(|e| AgentError::Backend(format!("social_read failed: {e}")))?;
 
         let comments = if req.include_comments.unwrap_or(false) {
-            self.social
+            social
                 .fetch_comments(&req.url, "", 15)
                 .await
                 .unwrap_or_default()
@@ -496,7 +564,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
                 last_export_path: None,
                 updated_at: Utc::now().to_rfc3339(),
             };
-            self.db
+            self.db()
                 .upsert_studio_project(&project)
                 .map_err(map_core_err)?;
             return Ok(json!({
@@ -551,7 +619,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
                     last_export_path: None,
                     updated_at: Utc::now().to_rfc3339(),
                 };
-                self.db
+                self.db()
                     .upsert_studio_project(&project)
                     .map_err(map_core_err)?;
                 Ok(json!({

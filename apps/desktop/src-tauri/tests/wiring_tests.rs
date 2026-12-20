@@ -72,7 +72,7 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
 
     // 4. Seed sample corpus doc & feed item, then exercise CoreToolBackend methods.
     state
-        .db
+        .db()
         .upsert_corpus_doc(&NewCorpusDoc {
             id: Some("doc_wiring_1".to_owned()),
             path: "/tmp/wiring-note.md".to_owned(),
@@ -89,7 +89,7 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
         .expect("upsert corpus doc");
 
     state
-        .db
+        .db()
         .upsert_feed_item(&NewFeedItem {
             external_id: "hn_999".to_owned(),
             canonical_url: "https://example.com/local-first-desktop".to_owned(),
@@ -221,6 +221,9 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "open_external_path",
         "pick_directory",
         "sync_social_bookmarks",
+        "get_storage_directories",
+        "update_storage_directory",
+        "restart_app",
     ] {
         assert!(
             content.contains(&format!("\"{cmd}\"")),
@@ -506,7 +509,7 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
     );
     assert!(
         state
-            .db
+            .db()
             .list_job_runs(Some("daily_sync"), 10)
             .expect("list daily_sync")
             .is_empty(),
@@ -718,11 +721,11 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     assert_eq!(after.llm_base_url, "http://127.0.0.1:1/v1");
     assert_eq!(after.llm_model, "saved-llm-model");
     assert_eq!(
-        state.secrets.get_openrouter_token().as_deref(),
+        state.secrets().get_openrouter_token().as_deref(),
         Some("saved-llm-secret")
     );
     assert_eq!(
-        state.secrets.get_jev_api_key().as_deref(),
+        state.secrets().get_jev_api_key().as_deref(),
         Some("saved-jev-secret")
     );
 
@@ -1053,4 +1056,470 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
 
     saved_server.abort();
     other_server.abort();
+}
+
+#[test]
+fn media_protocol_filename_validation_and_mime_types() {
+    use ideadig_desktop_lib::{
+        media_content_type, read_media_protocol_file, resolve_media_protocol_filename,
+    };
+
+    let valid_md5 = "e4d909c290d0fb1ca068ffaddf22cbd0";
+    assert_eq!(
+        resolve_media_protocol_filename(&format!("/{valid_md5}.jpg")).as_deref(),
+        Some("e4d909c290d0fb1ca068ffaddf22cbd0.jpg")
+    );
+    assert_eq!(
+        resolve_media_protocol_filename(&format!("/media/{valid_md5}.webp")).as_deref(),
+        Some("e4d909c290d0fb1ca068ffaddf22cbd0.webp")
+    );
+    assert_eq!(
+        resolve_media_protocol_filename("/%654d909c290d0fb1ca068ffaddf22cbd0.png").as_deref(),
+        Some("e4d909c290d0fb1ca068ffaddf22cbd0.png")
+    );
+
+    for bad in [
+        "",
+        "/",
+        "/.",
+        "/..",
+        "/abc.png",
+        "/E4D909C290D0FB1CA068FFADDF22CBD0.jpg",
+        "/e4d909c290d0fb1ca068ffaddf22cbd.jpg",
+        "/e4d909c290d0fb1ca068ffaddf22cbd0.txt",
+        "/e4d909c290d0fb1ca068ffaddf22cbd0.JPG",
+        "/../etc/passwd",
+        "/media/../e4d909c290d0fb1ca068ffaddf22cbd0.jpg",
+        "/sub/e4d909c290d0fb1ca068ffaddf22cbd0.jpg",
+        "/sub\\e4d909c290d0fb1ca068ffaddf22cbd0.jpg",
+        "/%2e%2e/e4d909c290d0fb1ca068ffaddf22cbd0.jpg",
+    ] {
+        assert!(
+            resolve_media_protocol_filename(bad).is_none(),
+            "expected invalid filename to be rejected: {bad}"
+        );
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).expect("mkdir media");
+    let real_img = media_dir.join(format!("{valid_md5}.jpg"));
+    fs::write(&real_img, b"jpeg-bytes").expect("write real img");
+
+    let (bytes, mime) = read_media_protocol_file(&media_dir, &format!("/{valid_md5}.jpg"))
+        .expect("read valid md5 file");
+    assert_eq!(bytes, b"jpeg-bytes");
+    assert_eq!(mime, "image/jpeg");
+
+    assert_eq!(
+        read_media_protocol_file(&media_dir, "/arbitrary.jpg"),
+        Err(400)
+    );
+
+    #[cfg(unix)]
+    {
+        let outside_secret = tmp.path().join("outside_secret.txt");
+        fs::write(&outside_secret, b"top-secret").expect("write outside secret");
+        let symlink_name = "0123456789abcdef0123456789abcdef.png";
+        let symlink_path = media_dir.join(symlink_name);
+        std::os::unix::fs::symlink(&outside_secret, &symlink_path).expect("create symlink");
+        assert_eq!(
+            read_media_protocol_file(&media_dir, &format!("/{symlink_name}")),
+            Err(403),
+            "symlinks inside media_dir must be rejected"
+        );
+    }
+
+    assert_eq!(media_content_type("a.jpg"), "image/jpeg");
+    assert_eq!(media_content_type("a.JPEG"), "image/jpeg");
+    assert_eq!(media_content_type("a.png"), "image/png");
+    assert_eq!(media_content_type("a.gif"), "image/gif");
+    assert_eq!(media_content_type("a.webp"), "image/webp");
+    assert_eq!(media_content_type("a.avif"), "image/avif");
+    assert_eq!(media_content_type("a.svg"), "image/svg+xml");
+    assert_eq!(media_content_type("a.bmp"), "image/bmp");
+}
+
+#[tokio::test]
+async fn storage_directory_switch_migration_and_live_reload() {
+    use std::sync::Arc;
+    use ideadig_core::{StudioProjectRow, load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        StorageDirectoryKind, UpdateStorageDirectoryRequest, apply_storage_directory_update,
+    };
+    use ideadig_desktop_lib::state::StudioPptxMeta;
+
+    let tmp = tempdir().expect("tempdir");
+    let bootstrap_dir = tmp.path().join("bootstrap_data");
+    let initial_paths = AppPaths::new(&bootstrap_dir);
+    initial_paths.ensure_dirs().expect("ensure_dirs");
+
+    let secrets = SecretStore::encrypted_file(initial_paths.secrets_path());
+    let state = Arc::new(
+        AppState::bootstrap(
+            initial_paths.clone(),
+            secrets,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    // Seed settings, DB rows, Studio export artifact + meta, media file, and a Wiki page.
+    let mut cfg = load_settings(&state.paths()).expect("load_settings");
+    cfg.llm_model = "custom/model-before-move".to_owned();
+    save_settings(&state.paths(), &cfg).expect("save_settings");
+
+    state
+        .db()
+        .upsert_corpus_doc(&NewCorpusDoc {
+            id: Some("doc_move_1".to_owned()),
+            path: "/tmp/move-note.md".to_owned(),
+            sha256: "move123".to_owned(),
+            format: "markdown".to_owned(),
+            origin: "watched_dir".to_owned(),
+            title: "存储目录迁移测试笔记".to_owned(),
+            extracted_text: "测试数据库目录切换后语料与信息流完整保留。".to_owned(),
+            word_count: 20,
+            ingested_at: None,
+            status: Some("active".to_owned()),
+        })
+        .expect("upsert corpus doc");
+    state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "move_item_1".to_owned(),
+            canonical_url: "https://example.com/storage-move-test".to_owned(),
+            title: "Storage Move Test Item".to_owned(),
+            author: Some("bob".to_owned()),
+            platform: "zhihu".to_owned(),
+            raw_text: "![img](media/e4d909c290d0fb1ca068ffaddf22cbd0.jpg)".to_owned(),
+            full_text_fetched: true,
+            rank_score: 0.88,
+            ..Default::default()
+        })
+        .expect("upsert feed item");
+
+    let initial_pptx_dir = state.paths().exports_dir().join("studio-ppt_move_1");
+    fs::create_dir_all(&initial_pptx_dir).expect("mkdir initial pptx dir");
+    let initial_pptx_file = initial_pptx_dir.join("deck.pptx");
+    fs::write(&initial_pptx_file, b"fake-pptx-bytes").expect("write fake pptx");
+    state
+        .db()
+        .upsert_studio_project(&StudioProjectRow {
+            id: "ppt_move_1".to_owned(),
+            topic: "Export Remap Deck".to_owned(),
+            output_kind: "ppt".to_owned(),
+            pi_session_id: None,
+            blueprint_json: None,
+            draft_md: None,
+            last_export_path: Some(initial_pptx_file.display().to_string()),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        })
+        .expect("upsert studio project");
+    state.save_studio_pptx_meta(
+        "ppt_move_1",
+        StudioPptxMeta {
+            pptx_phase: Some("build".to_owned()),
+            pptx_outline: Vec::new(),
+            pptx_path: Some(initial_pptx_file.display().to_string()),
+            pptx_slide_summaries: vec!["P1 Intro".to_owned()],
+        },
+    );
+
+    let media_name = "e4d909c290d0fb1ca068ffaddf22cbd0.jpg";
+    fs::write(state.paths().media_dir().join(media_name), b"fake-jpeg-bytes")
+        .expect("write media file");
+
+    let wiki_page_path = state
+        .wiki_store()
+        .wiki_root()
+        .join("concepts")
+        .join("storage-switch.md");
+    fs::create_dir_all(wiki_page_path.parent().expect("parent")).expect("mkdir wiki concepts");
+    fs::write(
+        &wiki_page_path,
+        "---\ntitle: Storage Switch Wiki\ntype: concept\nstatus: active\nconfidence: 0.8\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - engineering\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki page survives directory relocation.\n",
+    )
+    .expect("write wiki page");
+
+    // 0a. Reject directory migration while manual bookmark sync guard is held.
+    {
+        let _bm_guard = state
+            .try_acquire_bookmark_sync()
+            .expect("acquire bookmark sync guard");
+        let busy_err = apply_storage_directory_update(
+            &state,
+            Some(&bootstrap_dir),
+            UpdateStorageDirectoryRequest {
+                kind: StorageDirectoryKind::Media,
+                new_path: Some(tmp.path().join("blocked_media").display().to_string()),
+                move_existing_contents: true,
+                restart_if_needed: false,
+            },
+        )
+        .await;
+        assert!(
+            busy_err.is_err(),
+            "storage migration must be rejected while manual bookmark sync is running"
+        );
+    }
+
+    // 0b. Reject migration into a target directory containing conflicting data without overwriting.
+    let conflict_media = tmp.path().join("conflict_media");
+    fs::create_dir_all(&conflict_media).expect("mkdir conflict_media");
+    fs::write(conflict_media.join(media_name), b"precious-target-bytes")
+        .expect("write conflicting target file");
+    let conflict_err = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Media,
+            new_path: Some(conflict_media.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await;
+    assert!(
+        conflict_err.is_err(),
+        "migration must reject conflicting target files"
+    );
+    assert_eq!(
+        fs::read(conflict_media.join(media_name)).expect("target file untouched"),
+        b"precious-target-bytes"
+    );
+    assert_eq!(
+        fs::read(state.paths().media_dir().join(media_name)).expect("source file untouched"),
+        b"fake-jpeg-bytes"
+    );
+
+    let conflict_db = tmp.path().join("conflict_db");
+    fs::create_dir_all(&conflict_db).expect("mkdir conflict_db");
+    fs::write(conflict_db.join("ideadig.db-wal"), b"existing-wal")
+        .expect("write existing target wal");
+    let db_conflict_err = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Db,
+            new_path: Some(conflict_db.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await;
+    assert!(
+        db_conflict_err.is_err(),
+        "DB migration must reject target dir containing existing DB/WAL files"
+    );
+    assert_eq!(
+        fs::read(conflict_db.join("ideadig.db-wal")).expect("existing wal preserved"),
+        b"existing-wal"
+    );
+
+    // 1. Move media_dir with move_existing_contents = true.
+    let custom_media = tmp.path().join("custom_media");
+    let media_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Media,
+            new_path: Some(custom_media.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("move media dir");
+    assert!(media_res.moved_items_count >= 1);
+    assert!(!media_res.requires_restart);
+    assert!(!media_res.restarting);
+    assert_eq!(state.paths().media_dir(), custom_media);
+    assert_eq!(state.social().media_dir().as_deref(), Some(custom_media.as_path()));
+    assert_eq!(
+        fs::read(custom_media.join(media_name)).expect("read moved media"),
+        b"fake-jpeg-bytes"
+    );
+
+    // Reject moving a directory into its own subdirectory.
+    let nested_media = custom_media.join("nested_sub");
+    let nested_err = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Media,
+            new_path: Some(nested_media.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await;
+    assert!(
+        nested_err.is_err(),
+        "moving directory into its own subdirectory must fail"
+    );
+
+    // 1b. Move exports_dir with move_existing_contents = true and verify Studio path remapping.
+    let custom_exports = tmp.path().join("custom_exports");
+    let exports_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Exports,
+            new_path: Some(custom_exports.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("move exports dir");
+    assert!(exports_res.moved_items_count >= 1);
+    let expected_pptx = custom_exports
+        .join("studio-ppt_move_1")
+        .join("deck.pptx")
+        .display()
+        .to_string();
+    assert!(
+        custom_exports
+            .join("studio-ppt_move_1")
+            .join("deck.pptx")
+            .is_file()
+    );
+    let remapped_row = state
+        .db()
+        .get_studio_project("ppt_move_1")
+        .expect("get studio project")
+        .expect("studio project exists");
+    assert_eq!(
+        remapped_row.last_export_path.as_deref(),
+        Some(expected_pptx.as_str()),
+        "studio_projects.last_export_path must be remapped to new exports dir"
+    );
+    let remapped_meta = state
+        .studio_pptx_meta
+        .lock()
+        .expect("lock studio_pptx_meta")
+        .get("ppt_move_1")
+        .cloned()
+        .expect("studio_pptx_meta reloaded");
+    assert_eq!(
+        remapped_meta.pptx_path.as_deref(),
+        Some(expected_pptx.as_str()),
+        "in-memory studio_pptx_meta.pptx_path must be remapped to new exports dir"
+    );
+
+    // 2. Move db_dir with move_existing_contents = true and verify rows & AppStatus.
+    let custom_db = tmp.path().join("custom_db");
+    let db_move_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Db,
+            new_path: Some(custom_db.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("move db dir");
+    assert!(db_move_res.moved_items_count >= 1);
+    assert!(!db_move_res.requires_restart);
+    assert_eq!(db_move_res.app_status.corpus_count, 1);
+    assert_eq!(db_move_res.app_status.unread_feed_count, 1);
+    let backend_hit = state
+        .tool_backend
+        .corpus_search(CorpusSearchParams {
+            query: "存储目录迁移".to_owned(),
+            limit: Some(5),
+        })
+        .await
+        .expect("backend corpus_search after db move");
+    assert_eq!(backend_hit["count"].as_u64(), Some(1));
+
+    // 3. Switch db_dir with move_existing_contents = false -> fresh empty DB & refreshed AppStatus.
+    let fresh_db = tmp.path().join("fresh_empty_db");
+    let db_switch_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Db,
+            new_path: Some(fresh_db.display().to_string()),
+            move_existing_contents: false,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("switch db dir without moving");
+    assert_eq!(db_switch_res.moved_items_count, 0);
+    assert_eq!(db_switch_res.app_status.corpus_count, 0);
+    assert_eq!(db_switch_res.app_status.unread_feed_count, 0);
+    let backend_empty = state
+        .tool_backend
+        .corpus_search(CorpusSearchParams {
+            query: "存储目录迁移".to_owned(),
+            limit: Some(5),
+        })
+        .await
+        .expect("backend corpus_search on fresh db");
+    assert_eq!(backend_empty["count"].as_u64(), Some(0));
+
+    // 4. Move wiki_dir with move_existing_contents = true (rebinds shared cache config.toml).
+    let custom_wiki = tmp.path().join("custom_wiki");
+    let wiki_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::Wiki,
+            new_path: Some(custom_wiki.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("move wiki dir");
+    assert!(wiki_res.moved_items_count >= 1);
+    assert!(!wiki_res.requires_restart);
+    let moved_page = state
+        .wiki_store()
+        .read("concepts/storage-switch")
+        .expect("read moved wiki page after live reload");
+    assert_eq!(moved_page.title, "Storage Switch Wiki");
+
+    // 5. Move DataRoot with move_existing_contents = true; verify settings migrated,
+    //    requires_restart = true, and storage.json stays in bootstrap_dir.
+    let custom_root = tmp.path().join("custom_root");
+    let root_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            kind: StorageDirectoryKind::DataRoot,
+            new_path: Some(custom_root.display().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("move data_root");
+    assert!(root_res.moved_items_count >= 1);
+    assert!(root_res.requires_restart);
+    assert!(!root_res.restarting);
+    assert_eq!(root_res.app_status.data_dir, custom_root.display().to_string());
+    assert_eq!(root_res.settings.llm_model, "custom/model-before-move");
+    assert!(
+        AppPaths::storage_config_path_in(&bootstrap_dir).is_file(),
+        "storage.json must remain in bootstrap_dir"
+    );
+    assert!(
+        !AppPaths::storage_config_path_in(&custom_root).exists(),
+        "storage.json must never be moved into the new data_root"
+    );
+
+    let persisted = AppPaths::load_storage_config_from(&bootstrap_dir);
+    assert_eq!(persisted.data_root, Some(custom_root));
+    assert_eq!(persisted.media_dir, Some(custom_media));
+    assert_eq!(persisted.exports_dir, Some(custom_exports));
+    assert_eq!(persisted.db_dir, Some(fresh_db));
+    assert_eq!(persisted.wiki_dir, Some(custom_wiki));
+
+    state.shutdown_background_tasks();
 }

@@ -12,10 +12,10 @@ use ideadig_connectors::RawFeedItem;
 use ideadig_core::{
     AppPaths, DEFAULT_METHODOLOGY_MD, Database, Direction, FeedFilter, InterestNode,
     InterestsConfig, JevClient, JevInput, JevMode, JevNodeSpec, JobRunRow, LlmClient, NewCorpusDoc,
-    NewFeedItem, ProfileConfig, SecretStore, Settings, SourceRow, StanceItem, UpsertOutcome,
-    WorldviewItem, WritingSample, WritingStyle, canonicalize_url, dedupe_and_cluster,
-    load_interests, load_methodology, load_profile, load_settings, passes_jev_gate, save_interests,
-    save_methodology, save_profile, save_settings,
+    NewFeedItem, ProfileConfig, SecretStore, Settings, SourceRow, StanceItem, StorageDirsConfig,
+    UpsertOutcome, WikiStore, WorldviewItem, WritingSample, WritingStyle, canonicalize_url,
+    dedupe_and_cluster, load_interests, load_methodology, load_profile, load_settings,
+    passes_jev_gate, save_interests, save_methodology, save_profile, save_settings,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1805,4 +1805,167 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
         "daily sync must not drop items on AlreadyLowered: {:?}",
         ds_res.errors
     );
+}
+
+#[test]
+fn storage_dirs_config_persistence_overrides_and_wal_checkpoint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bootstrap_dir = tmp.path().join("bootstrap");
+    let default_paths = AppPaths::new(&bootstrap_dir);
+    default_paths.ensure_dirs().expect("ensure default dirs");
+    assert_eq!(default_paths.media_dir(), bootstrap_dir.join("media"));
+    assert!(default_paths.media_dir().is_dir());
+
+    let custom_root = tmp.path().join("custom_root");
+    let custom_db = tmp.path().join("custom_db");
+    let custom_wiki = tmp.path().join("custom_wiki");
+    let custom_cache = tmp.path().join("custom_cache");
+    let custom_media = tmp.path().join("custom_media");
+    let custom_uploads = tmp.path().join("custom_uploads");
+    let custom_exports = tmp.path().join("custom_exports");
+    let custom_sessions = tmp.path().join("custom_sessions");
+
+    let cfg = StorageDirsConfig {
+        data_root: Some(custom_root.clone()),
+        db_dir: Some(custom_db.clone()),
+        wiki_dir: Some(custom_wiki.clone()),
+        cache_dir: Some(custom_cache.clone()),
+        media_dir: Some(custom_media.clone()),
+        uploads_dir: Some(custom_uploads.clone()),
+        exports_dir: Some(custom_exports.clone()),
+        sessions_dir: Some(custom_sessions.clone()),
+    };
+
+    AppPaths::save_storage_config_to(&bootstrap_dir, &cfg).expect("save storage.json");
+    let loaded = AppPaths::load_storage_config_from(&bootstrap_dir);
+    assert_eq!(loaded, cfg);
+
+    let paths = AppPaths::from_storage_config(&bootstrap_dir, loaded);
+    assert_eq!(paths.root, custom_root);
+    assert_eq!(paths.db_dir(), custom_db);
+    assert_eq!(paths.wiki_dir(), custom_wiki);
+    assert_eq!(paths.cache_dir(), custom_cache);
+    assert_eq!(paths.media_dir(), custom_media);
+    assert_eq!(paths.uploads_dir(), custom_uploads);
+    assert_eq!(paths.exports_dir(), custom_exports);
+    assert_eq!(paths.sessions_dir(), custom_sessions);
+
+    paths.ensure_dirs().expect("ensure overridden dirs");
+    assert!(custom_media.is_dir());
+    assert!(custom_db.is_dir());
+    assert!(custom_wiki.is_dir());
+    assert!(custom_cache.join("llm-wiki").is_dir());
+
+    let db = Database::open(&paths.db_path()).expect("open db");
+    db.upsert_corpus_doc(&NewCorpusDoc {
+        id: Some("doc_wal_1".to_owned()),
+        path: "/tmp/wal-note.md".to_owned(),
+        sha256: "wal123".to_owned(),
+        format: "markdown".to_owned(),
+        origin: "watched_dir".to_owned(),
+        title: "WAL Checkpoint Note".to_owned(),
+        extracted_text: "Verifies WAL checkpoint truncates cleanly before db move.".to_owned(),
+        word_count: 9,
+        ingested_at: None,
+        status: Some("active".to_owned()),
+    })
+    .expect("insert doc");
+    db.checkpoint_wal().expect("checkpoint_wal must succeed");
+
+    // Verify studio_projects.last_export_path remapping.
+    let old_exports = tmp.path().join("old_exports");
+    let new_exports = tmp.path().join("new_exports");
+    std::fs::create_dir_all(old_exports.join("studio-p1")).expect("mkdir old_exports");
+    let old_pptx = old_exports.join("studio-p1").join("deck.pptx");
+    std::fs::write(&old_pptx, b"pptx").expect("write old pptx");
+
+    db.upsert_studio_project(&ideadig_core::StudioProjectRow {
+        id: "p1".to_owned(),
+        topic: "Remap Test".to_owned(),
+        output_kind: "ppt".to_owned(),
+        pi_session_id: None,
+        blueprint_json: None,
+        draft_md: None,
+        last_export_path: Some(old_pptx.display().to_string()),
+        updated_at: "2026-01-01T00:00:00Z".to_owned(),
+    })
+    .expect("insert studio project");
+    db.upsert_studio_project(&ideadig_core::StudioProjectRow {
+        id: "p2".to_owned(),
+        topic: "Unrelated Path".to_owned(),
+        output_kind: "article".to_owned(),
+        pi_session_id: None,
+        blueprint_json: None,
+        draft_md: None,
+        last_export_path: Some("/tmp/outside/report.md".to_owned()),
+        updated_at: "2026-01-01T00:00:00Z".to_owned(),
+    })
+    .expect("insert unrelated studio project");
+
+    let remapped = db
+        .remap_studio_export_paths(&old_exports, &new_exports)
+        .expect("remap_studio_export_paths");
+    assert_eq!(remapped, 1);
+    let p1 = db.get_studio_project("p1").expect("get p1").expect("some p1");
+    assert_eq!(
+        p1.last_export_path.as_deref(),
+        Some(
+            new_exports
+                .join("studio-p1")
+                .join("deck.pptx")
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    let p2 = db.get_studio_project("p2").expect("get p2").expect("some p2");
+    assert_eq!(p2.last_export_path.as_deref(), Some("/tmp/outside/report.md"));
+}
+
+#[test]
+fn wiki_store_rebinds_cleanly_when_wiki_dir_moves_with_same_cache_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("root");
+    let shared_cache = tmp.path().join("shared_cache");
+    let wiki_a = tmp.path().join("wiki_a");
+    let wiki_b = tmp.path().join("wiki_b");
+
+    let paths_a = AppPaths::with_overrides(
+        &root,
+        StorageDirsConfig {
+            wiki_dir: Some(wiki_a.clone()),
+            cache_dir: Some(shared_cache.clone()),
+            ..Default::default()
+        },
+    );
+    let store_a = WikiStore::open(&paths_a).expect("open wiki A");
+    let page_rel = PathBuf::from("concepts/relocation-test.md");
+    let page_file = store_a.wiki_root().join(&page_rel);
+    std::fs::create_dir_all(page_file.parent().expect("parent")).expect("mkdir concepts");
+    std::fs::write(
+        &page_file,
+        "---\ntitle: Wiki Relocation Test\ntype: concept\nstatus: active\nconfidence: 0.85\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - ai\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki directory moved cleanly while cache stayed in place.\n",
+    )
+    .expect("write page");
+    drop(store_a);
+
+    std::fs::rename(&wiki_a, &wiki_b).expect("move wiki_a to wiki_b");
+
+    let paths_b = AppPaths::with_overrides(
+        &root,
+        StorageDirsConfig {
+            wiki_dir: Some(wiki_b.clone()),
+            cache_dir: Some(shared_cache),
+            ..Default::default()
+        },
+    );
+    let store_b = WikiStore::open(&paths_b).expect("open wiki B after rebinding");
+    let canon_b = std::fs::canonicalize(&wiki_b).expect("canonicalize wiki_b");
+    let canon_repo = std::fs::canonicalize(store_b.repo_root()).expect("canonicalize repo_root");
+    assert_eq!(canon_repo, canon_b);
+
+    let page = store_b
+        .read("concepts/relocation-test")
+        .expect("read moved wiki page");
+    assert_eq!(page.title, "Wiki Relocation Test");
 }

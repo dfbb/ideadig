@@ -68,6 +68,53 @@ function preprocessCitations(md: string): string {
     .replace(/\[W:([^\]]+)\]/g, (_, target: string) => `[W:${target}](ideadig-wiki:${encodeURIComponent(target.trim())})`);
 }
 
+function resolveMediaImageSrc(src?: string): string | undefined {
+  if (!src) return undefined;
+  const trimmed = src.trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("data:")
+  ) {
+    return trimmed;
+  }
+
+  let filename: string | null = null;
+  if (trimmed.startsWith("media/")) {
+    filename = trimmed.slice("media/".length).replace(/^\/+/, "");
+  } else if (trimmed.startsWith("./media/")) {
+    filename = trimmed.slice("./media/".length).replace(/^\/+/, "");
+  } else if (trimmed.startsWith("ideadig-media://")) {
+    const rest = trimmed
+      .slice("ideadig-media://".length)
+      .replace(/^localhost\//i, "")
+      .replace(/^\/+/, "");
+    try {
+      filename = decodeURIComponent(rest);
+    } catch {
+      filename = rest;
+    }
+  }
+
+  if (filename !== null) {
+    if (!filename) return undefined;
+    const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+    if (isTauri) {
+      const isWindows =
+        typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+      return isWindows
+        ? `http://ideadig-media.localhost/${encodeURIComponent(filename)}`
+        : `ideadig-media://localhost/${encodeURIComponent(filename)}`;
+    }
+    return trimmed;
+  }
+
+  return trimmed;
+}
+
+const IDENTITY_URL_TRANSFORM = (url: string) => url;
+
 const LAYER_STYLES: Record<Exclude<LayerKind, "plain">, { blockClass: string; colorVar: string }> = {
   fact: { blockClass: "epistemic-block epistemic-fact", colorVar: "var(--layer-fact)" },
   ext: { blockClass: "epistemic-block epistemic-ext", colorVar: "var(--layer-ext)" },
@@ -116,12 +163,33 @@ export function MarkdownView({
       }
       return <span>{children}</span>;
     },
+    img: ({ src, alt }: { src?: string; alt?: string }) => {
+      const resolvedSrc = resolveMediaImageSrc(src);
+      if (!resolvedSrc) return null;
+      return (
+        <img
+          src={resolvedSrc}
+          alt={alt ?? ""}
+          loading="lazy"
+          draggable={false}
+          className="my-2.5 block max-h-[460px] max-w-full rounded-[6px] border object-contain"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--bg-canvas)",
+          }}
+        />
+      );
+    },
   };
 
   if (!epistemicLayers) {
     return (
       <div className={`prose-editorial selectable ${className}`}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          urlTransform={IDENTITY_URL_TRANSFORM}
+          components={components}
+        >
           {preprocessCitations(markdown)}
         </ReactMarkdown>
       </div>
@@ -137,7 +205,11 @@ export function MarkdownView({
           const combined = sec.heading ? `## ${sec.heading}\n\n${sec.body}` : sec.body;
           return (
             <div key={idx}>
-              <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                urlTransform={IDENTITY_URL_TRANSFORM}
+                components={components}
+              >
                 {preprocessCitations(combined)}
               </ReactMarkdown>
             </div>
@@ -153,7 +225,11 @@ export function MarkdownView({
             >
               <span>{sec.label}</span>
             </div>
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              urlTransform={IDENTITY_URL_TRANSFORM}
+              components={components}
+            >
               {preprocessCitations(sec.body)}
             </ReactMarkdown>
           </section>

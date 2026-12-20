@@ -542,12 +542,7 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
                       </div>
                     </div>
 
-                    <div
-                      className="selectable whitespace-pre-wrap text-[13.5px] leading-relaxed"
-                      style={{ color: "var(--ink)" }}
-                    >
-                      {selectedItem.raw_text}
-                    </div>
+                    <MarkdownView markdown={selectedItem.raw_text} />
                   </section>
 
                   {/* On-demand comments */}

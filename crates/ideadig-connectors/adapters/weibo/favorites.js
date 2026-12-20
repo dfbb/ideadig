@@ -1,6 +1,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
 import { getSelfUid, unwrapEvaluateResult } from './utils.js';
+import { formatWeiboStatusMarkdown, hydrateWeiboLongTexts, stripHtml } from './format.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 500;
@@ -12,20 +13,6 @@ function parseLimit(value) {
     throw new ArgumentError('weibo favorites limit must be a positive integer');
   }
   return Math.min(number, MAX_LIMIT);
-}
-
-function stripHtml(html) {
-  if (!html) return '';
-  return String(html)
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
 }
 
 function mapFavoriteStatus(entry) {
@@ -50,22 +37,16 @@ function mapFavoriteStatus(entry) {
     url = `https://weibo.com/detail/${idstr}`;
   }
 
-  let text = status.text_raw ? String(status.text_raw).trim() : stripHtml(status.text || '');
-  if (status.retweeted_status) {
-    const rt = status.retweeted_status;
-    const rtAuthor = rt.user?.screen_name || '';
-    const rtText = rt.text_raw ? String(rt.text_raw).trim() : stripHtml(rt.text || '');
-    if (rtText) {
-      const prefix = rtAuthor ? `// @${rtAuthor}: ` : '// ';
-      text = text ? `${text}\n${prefix}${rtText}` : `${prefix}${rtText}`;
-    }
-  }
+  const formatted = formatWeiboStatusMarkdown(status);
 
   return {
     id: idstr || mblogid,
     mblogid,
     author: String(user.screen_name || ''),
-    text,
+    text: formatted.markdown,
+    content: formatted.markdown,
+    images: formatted.images,
+    retweeted_images: formatted.retweeted_images,
     time: String(status.created_at || ''),
     source: stripHtml(status.source || ''),
     likes: String(status.attitudes_count ?? 0),
@@ -79,7 +60,7 @@ cli({
   site: 'weibo',
   name: 'favorites',
   access: 'read',
-  description: '我的微博收藏列表（AJAX 分页，上限 500 条）',
+  description: '我的微博收藏列表（AJAX 分页，保留排版/长文/原图，上限 500 条）',
   domain: 'weibo.com',
   strategy: Strategy.COOKIE,
   browser: true,
@@ -93,11 +74,11 @@ cli({
     await page.goto('https://weibo.com');
 
     const uid = await getSelfUid(page);
-    const collected = [];
+    const rawEntries = [];
     const seen = new Set();
     const maxPages = Math.ceil(limit / 10) + 10;
 
-    for (let currentPage = 1; currentPage <= maxPages && collected.length < limit; currentPage += 1) {
+    for (let currentPage = 1; currentPage <= maxPages && rawEntries.length < limit; currentPage += 1) {
       const apiPath = `/ajax/favorites/all_fav?uid=${encodeURIComponent(uid)}&page=${currentPage}`;
       const payload = unwrapEvaluateResult(await page.evaluate(`
         (async () => {
@@ -112,7 +93,7 @@ cli({
         if (status === 401 || status === 403) {
           throw new AuthRequiredError('weibo.com', 'Weibo favorites request unauthorized; please log in.');
         }
-        if (collected.length === 0) {
+        if (rawEntries.length === 0) {
           throw new CommandExecutionError(
             status ? `Weibo favorites AJAX request failed (HTTP ${status})` : 'Weibo favorites AJAX request failed',
           );
@@ -132,24 +113,29 @@ cli({
 
       let addedThisPage = 0;
       for (const entry of rawList) {
-        const mapped = mapFavoriteStatus(entry);
-        if (!mapped) continue;
-        const key = mapped.id || mapped.url;
-        if (seen.has(key)) continue;
+        const status = entry?.status && typeof entry.status === 'object' ? entry.status : entry;
+        if (!status || typeof status !== 'object') continue;
+        const idstr = String(status.idstr || status.id || '').trim();
+        const mblogid = String(status.mblogid || status.bid || '').trim();
+        const key = idstr || mblogid;
+        if (!key || seen.has(key)) continue;
         seen.add(key);
-        collected.push(mapped);
+        rawEntries.push(status);
         addedThisPage += 1;
-        if (collected.length >= limit) break;
+        if (rawEntries.length >= limit) break;
       }
 
       if (addedThisPage === 0) break;
     }
 
-    if (collected.length === 0) {
+    if (rawEntries.length === 0) {
       throw new EmptyResultError('weibo favorites', 'No favorites returned from Weibo favorites API');
     }
 
-    return collected.slice(0, limit);
+    const bounded = rawEntries.slice(0, limit);
+    await hydrateWeiboLongTexts(page, bounded, 4);
+
+    return bounded.map(mapFavoriteStatus).filter(Boolean);
   },
 });
 

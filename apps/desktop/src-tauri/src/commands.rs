@@ -5,22 +5,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use ideadig_agent::{AgentMode, ChatTurnRequest, PiStreamEvent, StudioPptxPhase};
 use ideadig_connectors::parse_opml;
 use ideadig_core::{
-    BUNDLED_MODEL_NAME, BlueprintCounterargument, BlueprintReference, BlueprintRequest,
+    AppPaths, BUNDLED_MODEL_NAME, BlueprintCounterargument, BlueprintReference, BlueprintRequest,
     BlueprintSection, CriterionItem, DEFAULT_LLM_INITIAL_CONCURRENCY, Direction, DocumentBlueprint,
     FeedFilter, FeedbackAction, InterestNode, InterestsConfig, JevInput, JevMode, JevNodeSpec,
-    LlmConcurrencyLimiter, LocalEmbedder, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, SourceRow,
+    LlmConcurrencyLimiter, LocalEmbedder, MAX_BOOKMARKS_HARD_CAP, ProfileConfig,
+    STORAGE_CONFIG_FILENAME, SourceRow,
     StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger, WikiEvolveJob,
     WikiSourcePayload, WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle,
     default_openrouter_base_url, load_interests, load_methodology, load_profile, load_settings,
     next_run_after, save_interests as core_save_interests,
     save_methodology as core_save_methodology, save_profile as core_save_profile,
-    save_settings as core_save_settings, strip_think_tags,
+    save_settings as core_save_settings, strip_think_tags, write_file_atomic,
 };
 use ideadig_ingest::parse_file;
 use serde::{Deserialize, Serialize};
@@ -982,6 +983,57 @@ pub struct SyncBookmarksResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
+pub enum StorageDirectoryKind {
+    DataRoot,
+    Db,
+    Wiki,
+    Cache,
+    Media,
+    Uploads,
+    Exports,
+    Sessions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct StorageDirectoryEntry {
+    pub kind: StorageDirectoryKind,
+    pub label: String,
+    pub description: String,
+    pub current_path: String,
+    pub default_path: String,
+    pub is_custom: bool,
+    pub requires_restart: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct StorageDirectoriesStatus {
+    pub bootstrap_config_path: String,
+    pub entries: Vec<StorageDirectoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct UpdateStorageDirectoryRequest {
+    pub kind: StorageDirectoryKind,
+    #[serde(default)]
+    pub new_path: Option<String>,
+    pub move_existing_contents: bool,
+    #[serde(default)]
+    pub restart_if_needed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct UpdateStorageDirectoryResult {
+    pub directories: StorageDirectoriesStatus,
+    pub app_status: AppStatus,
+    pub settings: SettingsConfig,
+    pub moved_items_count: u32,
+    pub requires_restart: bool,
+    pub restarting: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
 pub enum InterestGenerationEventKind {
     Started,
     Progress,
@@ -1093,11 +1145,10 @@ pub struct JobErrorEvent {
 // 41 Frozen Tauri Commands
 // ---------------------------------------------------------------------------
 
-// 1. get_app_status
-#[tauri::command(rename_all = "snake_case")]
-pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus, String> {
-    let st = Arc::clone(state.inner());
+pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String> {
+    let st = Arc::clone(state);
     let (
+        paths,
         settings,
         interests_ready,
         corpus_count,
@@ -1106,20 +1157,20 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
         runtime,
         interest_runtime,
     ) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let settings = load_settings(&st.paths).map_err(|e| e.to_string())?;
+        let paths = st.paths();
+        let db = st.db();
+        let wiki_store = st.wiki_store();
+        let settings = load_settings(&paths).map_err(|e| e.to_string())?;
         let interests_ready = st.has_interests_ready();
-        let corpus_count = st
-            .db
+        let corpus_count = db
             .list_corpus_docs(Some("active"))
             .map(|v| v.len() as u32)
             .unwrap_or(0);
-        let wiki_page_count = st
-            .wiki_store
+        let wiki_page_count = wiki_store
             .list(None, 1, 1000)
             .map(|v| v.len() as u32)
             .unwrap_or(0);
-        let unread_feed_count = st
-            .db
+        let unread_feed_count = db
             .query_feed(&FeedFilter {
                 read_state: Some("unread".to_owned()),
                 exclude_useless: true,
@@ -1135,6 +1186,7 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
             .clone();
         let interest_runtime = st.interest_gen_runtime();
         Ok((
+            paths,
             settings,
             interests_ready,
             corpus_count,
@@ -1162,7 +1214,7 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
             .ok()
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string());
 
-    let bridge = state.social.bridge_status().await;
+    let bridge = state.social().bridge_status().await;
 
     Ok(AppStatus {
         initialized: interests_ready || corpus_count > 0 || wiki_page_count > 0,
@@ -1170,7 +1222,7 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
         interest_gen_running: interest_runtime.running,
         interest_gen_queued: interest_runtime.queued_count,
         interest_gen_stage: interest_runtime.stage,
-        data_dir: state.paths.root.display().to_string(),
+        data_dir: paths.root.display().to_string(),
         corpus_count,
         wiki_page_count,
         unread_feed_count,
@@ -1186,6 +1238,12 @@ pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus
     })
 }
 
+// 1. get_app_status
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_app_status(state: State<'_, Arc<AppState>>) -> Result<AppStatus, String> {
+    build_app_status(state.inner()).await
+}
+
 // 2. run_cold_start
 #[tauri::command(rename_all = "snake_case")]
 pub async fn run_cold_start(
@@ -1193,12 +1251,16 @@ pub async fn run_cold_start(
     _app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ColdStartResultDto, String> {
+    if state.is_storage_migration_running() {
+        return Err("存储目录正在切换中，请稍后再执行冷启动".to_owned());
+    }
     let dirs: Vec<PathBuf> = dedup_dir_paths(&req.corpus_dirs);
+    let paths = state.paths();
     if !dirs.is_empty()
-        && let Ok(mut settings) = load_settings(&state.paths)
+        && let Ok(mut settings) = load_settings(&paths)
     {
         settings.corpus_dirs = dirs.clone();
-        let _ = core_save_settings(&state.paths, &settings);
+        let _ = core_save_settings(&paths, &settings);
         state.inner().restart_watcher(dirs.clone());
     }
 
@@ -1258,7 +1320,9 @@ pub async fn list_feed(
 ) -> Result<Vec<FeedItemDto>, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let interests = load_interests(&state.paths).unwrap_or_default();
+        let paths = state.paths();
+        let db = state.db();
+        let interests = load_interests(&paths).unwrap_or_default();
         let mut node_to_dir: HashMap<String, String> = HashMap::new();
         for dir in &interests.directions {
             for node in &dir.nodes {
@@ -1314,7 +1378,7 @@ pub async fn list_feed(
             ..Default::default()
         };
 
-        let rows = state.db.query_feed(&db_filter).map_err(|e| e.to_string())?;
+        let rows = db.query_feed(&db_filter).map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(rows.len());
 
         for row in rows {
@@ -1400,7 +1464,7 @@ pub async fn submit_feedback(
     }
 
     let read_state = state
-        .db
+        .db()
         .get_feed_item(&req.item_id)
         .ok()
         .flatten()
@@ -1426,8 +1490,8 @@ pub async fn hydrate_item(
     req: HydrateItemRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<HydrateItemResult, String> {
-    let item = state
-        .db
+    let db = state.db();
+    let item = db
         .get_feed_item(&req.item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Feed item '{}' not found", req.item_id))?;
@@ -1435,19 +1499,17 @@ pub async fn hydrate_item(
     let full_text = if req.parse_arxiv_pdf.unwrap_or(false)
         && item.canonical_url.contains("arxiv.org")
     {
-        fetch_and_parse_arxiv_pdf(&state.paths.cache_dir(), &item.canonical_url).await?
+        fetch_and_parse_arxiv_pdf(&state.paths().cache_dir(), &item.canonical_url).await?
     } else {
         state
-            .social
+            .social()
             .hydrate_full_text(&item.canonical_url, &item.platform)
             .await
             .map_err(|e| e.to_string())?
     };
 
     if !full_text.trim().is_empty() {
-        state
-            .db
-            .update_feed_item_full_text(&item.id, &full_text)
+        db.update_feed_item_full_text(&item.id, &full_text)
             .map_err(|e| e.to_string())?;
     }
 
@@ -1473,14 +1535,14 @@ pub async fn load_comments(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FeedComment>, String> {
     let item = state
-        .db
+        .db()
         .get_feed_item(&req.item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Feed item '{}' not found", req.item_id))?;
 
     let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
     let comments = state
-        .social
+        .social()
         .fetch_comments(&item.canonical_url, &item.platform, limit)
         .await
         .map_err(|e| e.to_string())?;
@@ -1506,9 +1568,9 @@ pub async fn wiki_list(
 ) -> Result<Vec<WikiPageSummaryDto>, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
+        let wiki_store = state.wiki_store();
         let type_str = req.page_type.map(wiki_page_type_str);
-        let listed = state
-            .wiki_store
+        let listed = wiki_store
             .list(type_str, 1, 500)
             .map_err(|e| e.to_string())?;
 
@@ -1520,7 +1582,7 @@ pub async fn wiki_list(
 
         let mut out = Vec::with_capacity(listed.len());
         for summary in listed {
-            let detail = state.wiki_store.read(&summary.slug).ok();
+            let detail = wiki_store.read(&summary.slug).ok();
             let (directions, updated_at, source_count) = if let Some(ref page) = detail {
                 (
                     extract_string_list(&page.frontmatter, "directions"),
@@ -1564,7 +1626,7 @@ pub async fn wiki_read(
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
         let page = state
-            .wiki_store
+            .wiki_store()
             .read(&page_id)
             .map_err(|e| e.to_string())?;
         let fm = &page.frontmatter;
@@ -1599,17 +1661,16 @@ pub async fn wiki_search(
 ) -> Result<Vec<WikiSearchHitDto>, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
+        let wiki_store = state.wiki_store();
         let limit = req.limit.unwrap_or(12).clamp(1, 50) as usize;
-        let hits = state
-            .wiki_store
+        let hits = wiki_store
             .search(&req.query, None, limit)
             .map_err(|e| e.to_string())?;
 
         Ok(hits
             .into_iter()
             .map(|h| {
-                let page_type = state
-                    .wiki_store
+                let page_type = wiki_store
                     .read(&h.slug)
                     .map(|p| parse_wiki_page_type(&p.page_type))
                     .unwrap_or(WikiPageType::Digest);
@@ -1636,14 +1697,14 @@ pub async fn wiki_graph(
 ) -> Result<WikiGraph, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
+        let wiki_store = state.wiki_store();
         let root = req
             .center_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let depth = req.depth.map(|d| (d as usize).clamp(1, 3));
-        let snap = state
-            .wiki_store
+        let snap = wiki_store
             .graph(root, depth)
             .map_err(|e| e.to_string())?;
 
@@ -1715,7 +1776,7 @@ pub async fn wiki_graph(
 
         // Fallback: if graph JSON used a different schema or was empty, synthesize from wiki pages.
         if nodes.is_empty()
-            && let Ok(pages) = state.wiki_store.list(None, 1, 200)
+            && let Ok(pages) = wiki_store.list(None, 1, 200)
         {
             for p in pages {
                 nodes.push(WikiGraphNode {
@@ -1724,7 +1785,7 @@ pub async fn wiki_graph(
                     page_type: parse_wiki_page_type(&p.page_type),
                     confidence: f64::from(p.confidence),
                 });
-                if let Ok(detail) = state.wiki_store.read(&p.slug) {
+                if let Ok(detail) = wiki_store.read(&p.slug) {
                     for link in extract_links(&detail.frontmatter) {
                         edges.push(WikiGraphEdge {
                             source: p.slug.clone(),
@@ -1750,6 +1811,7 @@ pub async fn wiki_history(
 ) -> Result<Vec<WikiCommitEntry>, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
+        let wiki_store = state.wiki_store();
         let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
         if let Some(page_id) = req
             .page_id
@@ -1757,8 +1819,7 @@ pub async fn wiki_history(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let commits = state
-                .wiki_store
+            let commits = wiki_store
                 .history(page_id, limit)
                 .map_err(|e| e.to_string())?;
             return Ok(commits
@@ -1779,13 +1840,12 @@ pub async fn wiki_history(
         }
 
         // Aggregate recent history across indexed pages when no specific page_id is selected.
-        let pages = state
-            .wiki_store
+        let pages = wiki_store
             .list(None, 1, 50)
             .map_err(|e| e.to_string())?;
         let mut by_oid: HashMap<String, WikiCommitEntry> = HashMap::new();
         for p in pages {
-            if let Ok(commits) = state.wiki_store.history(&p.slug, 5) {
+            if let Ok(commits) = wiki_store.history(&p.slug, 5) {
                 for c in commits {
                     let file_name = format!("{}.md", p.slug);
                     by_oid
@@ -1828,15 +1888,15 @@ pub async fn corpus_search(
 ) -> Result<Vec<CorpusHitDto>, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
+        let db = state.db();
         let limit = req.limit.unwrap_or(20).clamp(1, 100) as usize;
-        let hits = state
-            .db
+        let hits = db
             .search_corpus(&req.query, limit)
             .map_err(|e| e.to_string())?;
 
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
-            let doc = state.db.get_corpus_doc(&hit.doc_id).ok().flatten();
+            let doc = db.get_corpus_doc(&hit.doc_id).ok().flatten();
             let (format, origin, word_count) = if let Some(d) = doc {
                 (
                     d.format,
@@ -1878,7 +1938,8 @@ pub async fn upload_personal_doc(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<UploadPersonalDocResult, String> {
-    state.paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
     let safe_name = Path::new(&req.file_name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1887,8 +1948,7 @@ pub async fn upload_personal_doc(
     let target_path = if let Some(ref src) = req.source_path {
         PathBuf::from(src)
     } else if let Some(ref text) = req.content_text {
-        let dest = state
-            .paths
+        let dest = paths
             .uploads_dir()
             .join(format!("{}-{safe_name}", Uuid::new_v4().simple()));
         fs::write(&dest, text).map_err(|e| e.to_string())?;
@@ -1944,6 +2004,7 @@ pub async fn pi_send_message(
         .build_pi_provider_config()
         .map_err(|e| e.to_string())?;
 
+    let paths = state.paths();
     let mode = match req.mode {
         AgentModeKind::WikiChat => AgentMode::WikiChat,
         AgentModeKind::StudioPptx => {
@@ -1951,7 +2012,7 @@ pub async fn pi_send_message(
                 .project_id
                 .clone()
                 .unwrap_or_else(|| format!("ppt_{}", Uuid::new_v4().simple()));
-            let export_dir = state.paths.exports_dir().join(format!("studio-{project_id}"));
+            let export_dir = paths.exports_dir().join(format!("studio-{project_id}"));
             let phase = match req.pptx_phase.unwrap_or(StudioPptxPhaseDto::Outline) {
                 StudioPptxPhaseDto::Outline => StudioPptxPhase::Outline,
                 StudioPptxPhaseDto::Build => StudioPptxPhase::Build,
@@ -1965,8 +2026,8 @@ pub async fn pi_send_message(
         }
     };
 
-    let profile = load_profile(&state.paths).unwrap_or_default();
-    let methodology_md = load_methodology(&state.paths).unwrap_or_default();
+    let profile = load_profile(&paths).unwrap_or_default();
+    let methodology_md = load_methodology(&paths).unwrap_or_default();
     let methodology_names = extract_methodology_names(&methodology_md);
     let profile_summary = format_profile_summary(&profile);
 
@@ -1997,7 +2058,7 @@ pub async fn pi_send_message(
         studio_expected_slides: None,
         studio_phase_payload: None,
         max_tool_iterations: Some(12),
-        python_bin: load_settings(&state.paths).ok().and_then(|s| s.python_path),
+        python_bin: load_settings(&paths).ok().and_then(|s| s.python_path),
     };
 
     let mut rx = state
@@ -2087,7 +2148,7 @@ pub async fn pi_abort_session(
 pub async fn pi_list_skills(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<PiSkillSummary>, String> {
-    let builtin_dir = state.paths.skills_dir();
+    let builtin_dir = state.paths().skills_dir();
     Ok(state
         .pi_host
         .list_skills()
@@ -2251,7 +2312,7 @@ pub async fn studio_list_projects(
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
         let rows = state
-            .db
+            .db()
             .list_studio_projects()
             .map_err(|e| e.to_string())?;
         let pptx_meta_map = state
@@ -2320,7 +2381,7 @@ pub async fn studio_generate_doc_draft(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     if let Some(existing) = state
-        .db
+        .db()
         .get_studio_project(&req.project_id)
         .map_err(|e| e.to_string())?
         && existing.output_kind == "ppt"
@@ -2394,7 +2455,7 @@ pub async fn studio_generate_doc_draft(
                 );
                 return;
             }
-            match state_arc.db.get_studio_project(&project_id) {
+            match state_arc.db().get_studio_project(&project_id) {
                 Ok(Some(row))
                     if row
                         .draft_md
@@ -2457,8 +2518,8 @@ pub async fn studio_export_doc(
     req: ExportDocRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ExportDocResult, String> {
-    if let Some(mut proj) = state
-        .db
+    let db = state.db();
+    if let Some(mut proj) = db
         .get_studio_project(&req.project_id)
         .map_err(|e| e.to_string())?
     {
@@ -2467,9 +2528,7 @@ pub async fn studio_export_doc(
         }
         proj.draft_md = Some(req.draft_md);
         proj.updated_at = Utc::now().to_rfc3339();
-        state
-            .db
-            .upsert_studio_project(&proj)
+        db.upsert_studio_project(&proj)
             .map_err(|e| e.to_string())?;
     }
 
@@ -2508,7 +2567,9 @@ pub async fn studio_start_pptx(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ppt_{}", Uuid::new_v4().simple()));
-    let export_dir = state.paths.exports_dir().join(format!("studio-{project_id}"));
+    let paths = state.paths();
+    let db = state.db();
+    let export_dir = paths.exports_dir().join(format!("studio-{project_id}"));
     fs::create_dir_all(&export_dir).map_err(|e| e.to_string())?;
 
     let phase = match req.phase {
@@ -2517,7 +2578,7 @@ pub async fn studio_start_pptx(
         StudioPptxPhaseDto::Revise => StudioPptxPhase::Revise,
     };
 
-    let existing_row = state.db.get_studio_project(&project_id).ok().flatten();
+    let existing_row = db.get_studio_project(&project_id).ok().flatten();
     if let Some(ref row) = existing_row
         && row.output_kind != "ppt"
     {
@@ -2584,7 +2645,7 @@ pub async fn studio_start_pptx(
         studio_expected_slides: Some(req.target_slides),
         studio_phase_payload: Some(phase_payload),
         max_tool_iterations: Some(16),
-        python_bin: load_settings(&state.paths).ok().and_then(|s| s.python_path),
+        python_bin: load_settings(&paths).ok().and_then(|s| s.python_path),
     };
 
     let mut rx = state
@@ -2616,9 +2677,7 @@ pub async fn studio_start_pptx(
         last_export_path: None,
         updated_at: Utc::now().to_rfc3339(),
     };
-    state
-        .db
-        .upsert_studio_project(&proj_row)
+    db.upsert_studio_project(&proj_row)
         .map_err(|e| e.to_string())?;
 
     let mut meta = state
@@ -2742,11 +2801,11 @@ pub async fn studio_start_pptx(
                         state_arc.save_studio_pptx_meta(&bg_project_id, cur_meta);
 
                         if let Some(ref p_str) = pptx_path_str
-                            && let Ok(Some(mut row)) = state_arc.db.get_studio_project(&bg_project_id)
+                            && let Ok(Some(mut row)) = state_arc.db().get_studio_project(&bg_project_id)
                         {
                             row.last_export_path = Some(p_str.clone());
                             row.updated_at = Utc::now().to_rfc3339();
-                            let _ = state_arc.db.upsert_studio_project(&row);
+                            let _ = state_arc.db().upsert_studio_project(&row);
                         }
 
                         let _ = app.emit(
@@ -2805,9 +2864,10 @@ pub async fn save_profile(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileConfigDto, String> {
-    let before = load_profile(&state.paths).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    let before = load_profile(&paths).map_err(|e| e.to_string())?;
     let after = dto_to_core_profile(&profile, &before);
-    core_save_profile(&state.paths, &after).map_err(|e| e.to_string())?;
+    core_save_profile(&paths, &after).map_err(|e| e.to_string())?;
 
     let updater = state.wiki_updater();
     tokio::spawn(async move {
@@ -2838,8 +2898,9 @@ pub async fn resolve_profile_suggestion(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileConfigDto, String> {
-    let suggestions = state
-        .db
+    let paths = state.paths();
+    let db = state.db();
+    let suggestions = db
         .list_profile_suggestions(Some("pending"))
         .map_err(|e| e.to_string())?;
     let target = suggestions
@@ -2848,7 +2909,7 @@ pub async fn resolve_profile_suggestion(
         .ok_or_else(|| format!("Profile suggestion '{}' not found", req.suggestion_id))?;
 
     if req.accept {
-        let before = load_profile(&state.paths).map_err(|e| e.to_string())?;
+        let before = load_profile(&paths).map_err(|e| e.to_string())?;
         let mut profile = before.clone();
         apply_profile_suggestion_to_config(
             &mut profile,
@@ -2856,7 +2917,7 @@ pub async fn resolve_profile_suggestion(
             &target.payload_json,
             &target.source_ref,
         );
-        core_save_profile(&state.paths, &profile).map_err(|e| e.to_string())?;
+        core_save_profile(&paths, &profile).map_err(|e| e.to_string())?;
 
         let updater = state.wiki_updater();
         tokio::spawn(async move {
@@ -2879,9 +2940,7 @@ pub async fn resolve_profile_suggestion(
     }
 
     let next_status = if req.accept { "accepted" } else { "dismissed" };
-    state
-        .db
-        .update_profile_suggestion_status(&req.suggestion_id, next_status)
+    db.update_profile_suggestion_status(&req.suggestion_id, next_status)
         .map_err(|e| e.to_string())?;
 
     build_profile_dto(&state)
@@ -2892,8 +2951,10 @@ pub async fn resolve_profile_suggestion(
 pub async fn get_interests(state: State<'_, Arc<AppState>>) -> Result<InterestsConfigDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let cfg = load_interests(&state.paths).map_err(|e| e.to_string())?;
-        Ok(core_to_dto_interests(&cfg, &state.db))
+        let paths = state.paths();
+        let db = state.db();
+        let cfg = load_interests(&paths).map_err(|e| e.to_string())?;
+        Ok(core_to_dto_interests(&cfg, &db))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2905,10 +2966,12 @@ pub async fn save_interests(
     interests: InterestsConfigDto,
     state: State<'_, Arc<AppState>>,
 ) -> Result<InterestsConfigDto, String> {
-    let existing = load_interests(&state.paths).unwrap_or_default();
+    let paths = state.paths();
+    let db = state.db();
+    let existing = load_interests(&paths).unwrap_or_default();
     let core_cfg = dto_to_core_interests(&interests, &existing);
-    core_save_interests(&state.paths, &core_cfg).map_err(|e| e.to_string())?;
-    Ok(core_to_dto_interests(&core_cfg, &state.db))
+    core_save_interests(&paths, &core_cfg).map_err(|e| e.to_string())?;
+    Ok(core_to_dto_interests(&core_cfg, &db))
 }
 
 // 31. accept_interest_candidate
@@ -2917,7 +2980,9 @@ pub async fn accept_interest_candidate(
     req: AcceptInterestCandidateRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<InterestsConfigDto, String> {
-    let mut cfg = load_interests(&state.paths).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    let db = state.db();
+    let mut cfg = load_interests(&paths).map_err(|e| e.to_string())?;
     if let Some(pos) = cfg
         .pending_candidates
         .iter()
@@ -2951,10 +3016,10 @@ pub async fn accept_interest_candidate(
                 });
             }
         }
-        core_save_interests(&state.paths, &cfg).map_err(|e| e.to_string())?;
+        core_save_interests(&paths, &cfg).map_err(|e| e.to_string())?;
     }
 
-    Ok(core_to_dto_interests(&cfg, &state.db))
+    Ok(core_to_dto_interests(&cfg, &db))
 }
 
 // 32. get_methodology
@@ -2962,8 +3027,9 @@ pub async fn accept_interest_candidate(
 pub async fn get_methodology(state: State<'_, Arc<AppState>>) -> Result<MethodologyDoc, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let content_md = load_methodology(&state.paths).map_err(|e| e.to_string())?;
-        let updated_at = fs::metadata(state.paths.methodology_path())
+        let paths = state.paths();
+        let content_md = load_methodology(&paths).map_err(|e| e.to_string())?;
+        let updated_at = fs::metadata(paths.methodology_path())
             .ok()
             .and_then(|m| m.modified().ok())
             .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339())
@@ -2983,7 +3049,8 @@ pub async fn save_methodology(
     content_md: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<MethodologyDoc, String> {
-    core_save_methodology(&state.paths, &content_md).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    core_save_methodology(&paths, &content_md).map_err(|e| e.to_string())?;
     Ok(MethodologyDoc {
         content_md,
         updated_at: Utc::now().to_rfc3339(),
@@ -3005,7 +3072,10 @@ pub async fn save_settings(
     settings: SettingsConfig,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsConfig, String> {
-    let mut core_settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    let secrets = state.secrets();
+    let db = state.db();
+    let mut core_settings = load_settings(&paths).map_err(|e| e.to_string())?;
     core_settings.schedule_cron = settings.schedule_cron.clone();
     if let Some(hhmm) = extract_hhmm(&settings.schedule_time_label) {
         core_settings.daily_time = hhmm;
@@ -3043,9 +3113,9 @@ pub async fn save_settings(
     let prev_corpus_dirs = core_settings.corpus_dirs.clone();
     core_settings.corpus_dirs = dedup_dir_paths(&settings.corpus_dirs);
     core_settings.extra_skill_dirs =
-        normalize_extra_skill_dirs(&state.paths.skills_dir(), &settings.skill_dirs);
+        normalize_extra_skill_dirs(&paths.skills_dir(), &settings.skill_dirs);
 
-    core_save_settings(&state.paths, &core_settings).map_err(|e| e.to_string())?;
+    core_save_settings(&paths, &core_settings).map_err(|e| e.to_string())?;
 
     // Persist secrets in local AES-256-GCM encrypted file (never in settings.toml or models.json).
     if let Some(token) = settings
@@ -3054,8 +3124,7 @@ pub async fn save_settings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        state
-            .secrets
+        secrets
             .set_openrouter_token(token)
             .map_err(|e| e.to_string())?;
     }
@@ -3067,12 +3136,10 @@ pub async fn save_settings(
     {
         match settings.jev_mode {
             JevProviderMode::LocalCpu => {}
-            JevProviderMode::TypesafeDirect => state
-                .secrets
+            JevProviderMode::TypesafeDirect => secrets
                 .set_typesafe_api_key(jev_key)
                 .map_err(|e| e.to_string())?,
-            JevProviderMode::OpenrouterDecisions => state
-                .secrets
+            JevProviderMode::OpenrouterDecisions => secrets
                 .set_jev_api_key(jev_key)
                 .map_err(|e| e.to_string())?,
         }
@@ -3088,7 +3155,7 @@ pub async fn save_settings(
             "category": feed.category,
         })
         .to_string();
-        let _ = state.db.upsert_source(&SourceRow {
+        let _ = db.upsert_source(&SourceRow {
             id: feed.id.clone(),
             kind: "rss".to_owned(),
             platform: "rss".to_owned(),
@@ -3101,9 +3168,7 @@ pub async fn save_settings(
             last_error: feed.last_error.clone(),
         });
     }
-    state
-        .db
-        .delete_rss_sources_except(&keep_ids)
+    db.delete_rss_sources_except(&keep_ids)
         .map_err(|e| e.to_string())?;
 
     let prefs = crate::state::UiPrefs {
@@ -3169,9 +3234,9 @@ pub async fn import_opml(
         return Err("Either opml_xml or file_path must be provided".to_owned());
     };
 
+    let db = state.db();
     let feeds = parse_opml(&xml).map_err(|e| e.to_string())?;
-    let existing = state
-        .db
+    let existing = db
         .list_sources(Some("rss"))
         .map_err(|e| e.to_string())?;
     let mut existing_urls: HashSet<String> = existing
@@ -3193,9 +3258,7 @@ pub async fn import_opml(
                 "category": feed.category,
             })
             .to_string();
-            state
-                .db
-                .upsert_source(&SourceRow {
+            db.upsert_source(&SourceRow {
                     id: format!("rss_{}", Uuid::new_v4().simple()),
                     kind: "rss".to_owned(),
                     platform: "rss".to_owned(),
@@ -3212,8 +3275,7 @@ pub async fn import_opml(
         }
     }
 
-    let total_feeds = state
-        .db
+    let total_feeds = db
         .list_sources(Some("rss"))
         .map(|v| v.len() as u32)
         .unwrap_or(imported_count);
@@ -3251,7 +3313,8 @@ pub async fn run_api_connectivity_test(
         Err(err) => (false, None, format!("LLM 连接失败：{err}")),
     };
 
-    let saved_settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    let saved_settings = load_settings(&paths).map_err(|e| e.to_string())?;
     let effective_jev_mode = req_ref.and_then(|r| r.jev_mode).unwrap_or(match saved_settings.jev_mode {
         JevMode::LocalCpu { .. } => JevProviderMode::LocalCpu,
         JevMode::OpenRouterDecisions { .. } => JevProviderMode::OpenrouterDecisions,
@@ -3263,7 +3326,7 @@ pub async fn run_api_connectivity_test(
         JevProviderMode::LocalCpu
     ) {
         let res_dir = state.resource_dir.clone();
-        let data_dir = state.paths.root.clone();
+        let data_dir = paths.root.clone();
         let start = Instant::now();
         let probe_res = tokio::task::spawn_blocking(move || {
             let embedder = LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
@@ -3349,7 +3412,8 @@ pub async fn test_api_connectivity(
 pub async fn check_chrome_bridge(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ChromeBridgeDiagnostics, String> {
-    let bridge = state.social.bridge_status().await;
+    let social = state.social();
+    let bridge = social.bridge_status().await;
     let endpoint = format!("http://127.0.0.1:{}", bridge.port);
     let targets = ["twitter", "zhihu", "weibo", "reddit"];
 
@@ -3366,7 +3430,7 @@ pub async fn check_chrome_bridge(
             })
             .collect()
     } else {
-        match state.social.auth_status(&targets).await {
+        match social.auth_status(&targets).await {
             Ok(rows) => rows
                 .into_iter()
                 .map(|r| PlatformAuthStatus {
@@ -3403,7 +3467,7 @@ pub async fn trigger_platform_login(
     req: TriggerPlatformLoginRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<TriggerPlatformLoginResult, String> {
-    match state.social.auth_login(&req.platform).await {
+    match state.social().auth_login(&req.platform).await {
         Ok(res) => Ok(TriggerPlatformLoginResult {
             platform: res.site,
             started: true,
@@ -3433,7 +3497,7 @@ pub async fn list_job_runs(
     tokio::task::spawn_blocking(move || {
         let lim = limit.unwrap_or(20).clamp(1, 200) as usize;
         let rows = state
-            .db
+            .db()
             .list_job_runs(None, lim)
             .map_err(|e| e.to_string())?;
 
@@ -3505,11 +3569,23 @@ pub async fn open_external_path(
     let canonical = fs::canonicalize(target)
         .map_err(|e| format!("target path does not exist or cannot be canonicalized: {e}"))?;
 
+    let paths = state.paths();
     let mut allowed_roots = Vec::new();
-    if let Ok(root) = fs::canonicalize(&state.paths.root) {
-        allowed_roots.push(root);
+    for dir in [
+        paths.root.clone(),
+        paths.db_dir(),
+        paths.wiki_dir(),
+        paths.cache_dir(),
+        paths.media_dir(),
+        paths.uploads_dir(),
+        paths.exports_dir(),
+        paths.sessions_dir(),
+    ] {
+        if let Ok(canon) = fs::canonicalize(&dir) {
+            allowed_roots.push(canon);
+        }
     }
-    if let Ok(settings) = load_settings(&state.paths) {
+    if let Ok(settings) = load_settings(&paths) {
         for dir in settings.corpus_dirs {
             if let Ok(canon_dir) = fs::canonicalize(&dir) {
                 allowed_roots.push(canon_dir);
@@ -3620,7 +3696,8 @@ pub async fn pick_directory(
 pub async fn sync_social_bookmarks(
     state: State<'_, Arc<AppState>>,
 ) -> Result<SyncBookmarksResult, String> {
-    let settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let bookmark_guard = state.try_acquire_bookmark_sync()?;
+    let settings = load_settings(&state.paths()).map_err(|e| e.to_string())?;
     let platforms = settings.enabled_bookmark_platforms.clone();
     if platforms.is_empty() {
         return Err("未启用任何社媒收藏平台，请先在「4 平台外部收藏同步」勾选平台".to_owned());
@@ -3654,6 +3731,7 @@ pub async fn sync_social_bookmarks(
         .sync_bookmarks_for_interests_with_progress(&platforms, cap, Some(tx))
         .await;
     let _ = forwarder.await;
+    drop(bookmark_guard);
     let summary = summary_res.map_err(|e| e.to_string())?;
 
     if !summary.bridge_connected {
@@ -3731,6 +3809,763 @@ pub async fn sync_social_bookmarks(
     })
 }
 
+/// Builds a snapshot of all 8 top-level storage directories and their custom/default status.
+pub fn build_storage_directories_status(
+    paths: &AppPaths,
+    bootstrap_dir: &Path,
+) -> StorageDirectoriesStatus {
+    let entries = vec![
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::DataRoot,
+            label: "数据主目录".to_owned(),
+            description: "全局配置（settings / profile / interests / 密钥）、内置 Skills、适配器与未单独覆盖子目录的默认根路径".to_owned(),
+            current_path: paths.root.display().to_string(),
+            default_path: bootstrap_dir.display().to_string(),
+            is_custom: paths.overrides.data_root.is_some(),
+            requires_restart: true,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Db,
+            label: "数据库目录（SQLite）".to_owned(),
+            description: "存放 ideadig.db（Feed 信息流、个人语料索引、反馈记录、任务历史与向量缓存）".to_owned(),
+            current_path: paths.db_dir().display().to_string(),
+            default_path: paths.root.join("db").display().to_string(),
+            is_custom: paths.overrides.db_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Wiki,
+            label: "LLM Wiki 知识库目录".to_owned(),
+            description: "存放 Git 管理的 Markdown Wiki 页面与 Schema 定义".to_owned(),
+            current_path: paths.wiki_dir().display().to_string(),
+            default_path: paths.root.join("wiki").display().to_string(),
+            is_custom: paths.overrides.wiki_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Cache,
+            label: "缓存与索引目录".to_owned(),
+            description: "存放 Wiki 全文检索索引、arXiv PDF 缓存与社媒 WebCLI 状态".to_owned(),
+            current_path: paths.cache_dir().display().to_string(),
+            default_path: paths.root.join("cache").display().to_string(),
+            is_custom: paths.overrides.cache_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Media,
+            label: "社媒图片媒体目录".to_owned(),
+            description: "存放微博、知乎、Twitter/X 本地化缓存的 MD5 命名图片资源".to_owned(),
+            current_path: paths.media_dir().display().to_string(),
+            default_path: paths.root.join("media").display().to_string(),
+            is_custom: paths.overrides.media_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Uploads,
+            label: "个人上传文档目录".to_owned(),
+            description: "存放手动上传的 Markdown / PDF / DOCX / TXT 等个人写作文档".to_owned(),
+            current_path: paths.uploads_dir().display().to_string(),
+            default_path: paths.root.join("uploads").display().to_string(),
+            is_custom: paths.overrides.uploads_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Exports,
+            label: "创作导出目录".to_owned(),
+            description: "存放文稿工作室导出的 Markdown / DOCX / PPTX 成果与项目元数据".to_owned(),
+            current_path: paths.exports_dir().display().to_string(),
+            default_path: paths.root.join("exports").display().to_string(),
+            is_custom: paths.overrides.exports_dir.is_some(),
+            requires_restart: false,
+        },
+        StorageDirectoryEntry {
+            kind: StorageDirectoryKind::Sessions,
+            label: "Pi Agent 会话目录".to_owned(),
+            description: "存放对话与文稿工作室的 Pi Agent 会话索引与运行记录".to_owned(),
+            current_path: paths.sessions_dir().display().to_string(),
+            default_path: paths.root.join("sessions").display().to_string(),
+            is_custom: paths.overrides.sessions_dir.is_some(),
+            requires_restart: true,
+        },
+    ];
+
+    StorageDirectoriesStatus {
+        bootstrap_config_path: AppPaths::storage_config_path_in(bootstrap_dir)
+            .display()
+            .to_string(),
+        entries,
+    }
+}
+
+fn storage_dir_label(kind: StorageDirectoryKind) -> &'static str {
+    match kind {
+        StorageDirectoryKind::DataRoot => "数据主目录",
+        StorageDirectoryKind::Db => "数据库目录",
+        StorageDirectoryKind::Wiki => "LLM Wiki 知识库目录",
+        StorageDirectoryKind::Cache => "缓存与索引目录",
+        StorageDirectoryKind::Media => "社媒图片媒体目录",
+        StorageDirectoryKind::Uploads => "个人上传文档目录",
+        StorageDirectoryKind::Exports => "创作导出目录",
+        StorageDirectoryKind::Sessions => "Pi Agent 会话目录",
+    }
+}
+
+fn resolve_storage_dir_for_kind(paths: &AppPaths, kind: StorageDirectoryKind) -> PathBuf {
+    match kind {
+        StorageDirectoryKind::DataRoot => paths.root.clone(),
+        StorageDirectoryKind::Db => paths.db_dir(),
+        StorageDirectoryKind::Wiki => paths.wiki_dir(),
+        StorageDirectoryKind::Cache => paths.cache_dir(),
+        StorageDirectoryKind::Media => paths.media_dir(),
+        StorageDirectoryKind::Uploads => paths.uploads_dir(),
+        StorageDirectoryKind::Exports => paths.exports_dir(),
+        StorageDirectoryKind::Sessions => paths.sessions_dir(),
+    }
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_prefix(path: &Path) -> PathBuf {
+    let clean = lexical_normalize_path(path);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = clean.as_path();
+    loop {
+        if cur.exists() {
+            let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            let s = base.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                base = PathBuf::from(stripped);
+            }
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return clean,
+        }
+    }
+}
+
+fn same_dir_path_normalized(a: &Path, b: &Path) -> bool {
+    normalize_path_for_prefix(a) == normalize_path_for_prefix(b)
+}
+
+fn is_descendant_path(candidate: &Path, ancestor: &Path) -> bool {
+    let norm_cand = normalize_path_for_prefix(candidate);
+    let norm_anc = normalize_path_for_prefix(ancestor);
+    norm_cand != norm_anc && norm_cand.starts_with(&norm_anc)
+}
+
+#[derive(Default)]
+struct MigrationCopyManifest {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    source_files: Vec<PathBuf>,
+    source_dirs: Vec<PathBuf>,
+    wal_source_dirs: Vec<PathBuf>,
+    copied_count: u32,
+}
+
+impl MigrationCopyManifest {
+    /// Removes only files and directories newly created at the destination during this migration.
+    fn rollback_targets(&self) {
+        for file in self.created_files.iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    /// Cleans up migrated source files & empty source directories ONLY after the new paths have
+    /// been live-reloaded and `storage.json` persisted.
+    fn cleanup_sources(&self) {
+        for src_file in &self.source_files {
+            if let Err(err) = fs::remove_file(src_file) {
+                warn!(
+                    path = %src_file.display(),
+                    "migrated source file could not be removed after switch: {err}"
+                );
+            }
+        }
+        for wal_dir in &self.wal_source_dirs {
+            let _ = fs::remove_file(wal_dir.join("ideadig.db-wal"));
+            let _ = fs::remove_file(wal_dir.join("ideadig.db-shm"));
+        }
+        for src_dir in self.source_dirs.iter().rev() {
+            let _ = fs::remove_dir(src_dir);
+        }
+    }
+}
+
+fn ensure_dir_tracked(dir: &Path, manifest: &mut MigrationCopyManifest) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let mut to_create = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    for next in to_create.into_iter().rev() {
+        fs::create_dir(&next)
+            .map_err(|e| format!("创建目标目录 {} 失败：{e}", next.display()))?;
+        manifest.created_dirs.push(next);
+    }
+    Ok(())
+}
+
+fn preflight_check_dir_conflicts(
+    src: &Path,
+    dst: &Path,
+    skip_sqlite_wal_sidecars: bool,
+) -> Result<(), String> {
+    if skip_sqlite_wal_sidecars {
+        for db_file in ["ideadig.db", "ideadig.db-wal", "ideadig.db-shm"] {
+            let candidate = dst.join(db_file);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                return Err(format!(
+                    "目标数据库目录已存在 {}；为避免覆盖已有数据，请选择空目录或选择「仅切换目录（不移动内容）」",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    if !src.is_dir() {
+        return Ok(());
+    }
+
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("读取原目录 {} 失败：{e}", src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("遍历目录项失败：{e}"))?;
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str() {
+            if name_str == STORAGE_CONFIG_FILENAME {
+                continue;
+            }
+            if skip_sqlite_wal_sidecars
+                && (name_str.ends_with("-wal") || name_str.ends_with("-shm"))
+            {
+                continue;
+            }
+        }
+
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型 {} 失败：{e}", src_path.display()))?;
+
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+            if ft.is_dir() && dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                preflight_check_dir_conflicts(&src_path, &dst_path, skip_sqlite_wal_sidecars)?;
+            } else {
+                return Err(format!(
+                    "目标目录已存在同名文件或目录：{}；为避免覆盖已有数据，请选择空目录或选择「仅切换目录（不移动内容）」",
+                    dst_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_directory_tracked(
+    src: &Path,
+    dst: &Path,
+    skip_sqlite_wal_sidecars: bool,
+    manifest: &mut MigrationCopyManifest,
+) -> Result<(), String> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    ensure_dir_tracked(dst, manifest)?;
+    if skip_sqlite_wal_sidecars {
+        manifest.wal_source_dirs.push(src.to_path_buf());
+    }
+
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("读取原目录 {} 失败：{e}", src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("遍历目录项失败：{e}"))?;
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str() {
+            if name_str == STORAGE_CONFIG_FILENAME {
+                continue;
+            }
+            if skip_sqlite_wal_sidecars
+                && (name_str.ends_with("-wal") || name_str.ends_with("-shm"))
+            {
+                continue;
+            }
+        }
+
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型 {} 失败：{e}", src_path.display()))?;
+
+        if ft.is_dir() {
+            manifest.source_dirs.push(src_path.clone());
+            copy_directory_tracked(&src_path, &dst_path, skip_sqlite_wal_sidecars, manifest)?;
+        } else {
+            #[cfg(unix)]
+            if ft.is_symlink() {
+                let target = fs::read_link(&src_path)
+                    .map_err(|e| format!("读取符号链接 {} 失败：{e}", src_path.display()))?;
+                std::os::unix::fs::symlink(&target, &dst_path).map_err(|e| {
+                    format!(
+                        "复制符号链接 {} -> {} 失败：{e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+                manifest.created_files.push(dst_path);
+                manifest.source_files.push(src_path);
+                manifest.copied_count = manifest.copied_count.saturating_add(1);
+                continue;
+            }
+
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "复制文件 {} -> {} 失败：{e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            manifest.created_files.push(dst_path);
+            manifest.source_files.push(src_path);
+            manifest.copied_count = manifest.copied_count.saturating_add(1);
+        }
+    }
+
+    Ok(())
+}
+
+fn remap_export_path(path_str: &str, old_exports: &Path, new_exports: &Path) -> Option<String> {
+    let p = Path::new(path_str);
+    if let Ok(rel) = p.strip_prefix(old_exports) {
+        return Some(new_exports.join(rel).display().to_string());
+    }
+    let old_norm = normalize_path_for_prefix(old_exports);
+    let p_norm = normalize_path_for_prefix(p);
+    if let Ok(rel) = p_norm.strip_prefix(&old_norm) {
+        return Some(new_exports.join(rel).display().to_string());
+    }
+    None
+}
+
+fn remap_studio_pptx_meta_files(
+    new_exports_dir: &Path,
+    old_exports_dir: &Path,
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(new_exports_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("studio-") {
+            continue;
+        }
+        let meta_path = entry.path().join("meta.json");
+        if !meta_path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&meta_path)
+            .map_err(|e| format!("读取导出元数据 {} 失败：{e}", meta_path.display()))?;
+        let Ok(mut meta) = serde_json::from_str::<StudioPptxMeta>(&raw) else {
+            continue;
+        };
+        if let Some(ref old_pptx_path) = meta.pptx_path
+            && let Some(remapped) = remap_export_path(old_pptx_path, old_exports_dir, new_exports_dir)
+        {
+            meta.pptx_path = Some(remapped);
+            let encoded = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+            write_file_atomic(&meta_path, &encoded).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn restart_background_tasks_for_paths(state: &Arc<AppState>, paths: &AppPaths) {
+    let dirs = load_settings(paths)
+        .map(|s| s.corpus_dirs)
+        .unwrap_or_default();
+    state.restart_watcher(dirs);
+    state.restart_scheduler();
+}
+
+/// Applies a storage directory override (or reset to default), optionally migrating existing
+/// contents via conflict-checked copy-first -> reload -> persist -> cleanup, hot-reloading
+/// `AppState`, and persisting `<bootstrap_dir>/storage.json`.
+pub async fn apply_storage_directory_update(
+    state: &Arc<AppState>,
+    bootstrap_dir: Option<&Path>,
+    req: UpdateStorageDirectoryRequest,
+) -> Result<UpdateStorageDirectoryResult, String> {
+    let _migration_guard = state.try_acquire_storage_migration()?;
+
+    let bootstrap_dir_buf = bootstrap_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(AppPaths::default_user_dir);
+    let old_paths = state.paths();
+    let mut cfg = old_paths.overrides.clone();
+
+    let requested_path = req
+        .new_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(ref p) = requested_path {
+        if !p.is_absolute() {
+            return Err("存储目录路径必须是绝对路径".to_owned());
+        }
+        if p.exists() && !p.is_dir() {
+            return Err(format!("目标路径 {} 已存在且不是目录", p.display()));
+        }
+    }
+
+    let default_target = match req.kind {
+        StorageDirectoryKind::DataRoot => bootstrap_dir_buf.clone(),
+        StorageDirectoryKind::Db => old_paths.root.join("db"),
+        StorageDirectoryKind::Wiki => old_paths.root.join("wiki"),
+        StorageDirectoryKind::Cache => old_paths.root.join("cache"),
+        StorageDirectoryKind::Media => old_paths.root.join("media"),
+        StorageDirectoryKind::Uploads => old_paths.root.join("uploads"),
+        StorageDirectoryKind::Exports => old_paths.root.join("exports"),
+        StorageDirectoryKind::Sessions => old_paths.root.join("sessions"),
+    };
+
+    let effective_override =
+        requested_path.filter(|p| !same_dir_path_normalized(p, &default_target));
+
+    match req.kind {
+        StorageDirectoryKind::DataRoot => cfg.data_root = effective_override,
+        StorageDirectoryKind::Db => cfg.db_dir = effective_override,
+        StorageDirectoryKind::Wiki => cfg.wiki_dir = effective_override,
+        StorageDirectoryKind::Cache => cfg.cache_dir = effective_override,
+        StorageDirectoryKind::Media => cfg.media_dir = effective_override,
+        StorageDirectoryKind::Uploads => cfg.uploads_dir = effective_override,
+        StorageDirectoryKind::Exports => cfg.exports_dir = effective_override,
+        StorageDirectoryKind::Sessions => cfg.sessions_dir = effective_override,
+    }
+    cfg.normalize();
+
+    let new_paths = AppPaths::from_storage_config(&bootstrap_dir_buf, cfg.clone());
+    let old_dir = resolve_storage_dir_for_kind(&old_paths, req.kind);
+    let new_dir = resolve_storage_dir_for_kind(&new_paths, req.kind);
+
+    if same_dir_path_normalized(&old_dir, &new_dir) {
+        AppPaths::save_storage_config_to(&bootstrap_dir_buf, &cfg).map_err(|e| e.to_string())?;
+        let directories = build_storage_directories_status(&old_paths, &bootstrap_dir_buf);
+        let app_status = build_app_status(state).await?;
+        let st = Arc::clone(state);
+        let settings = tokio::task::spawn_blocking(move || build_settings_dto(&st))
+            .await
+            .map_err(|e| e.to_string())??;
+        return Ok(UpdateStorageDirectoryResult {
+            directories,
+            app_status,
+            settings,
+            moved_items_count: 0,
+            requires_restart: false,
+            restarting: false,
+            message: format!("{}路径未发生变化", storage_dir_label(req.kind)),
+        });
+    }
+
+    if req.move_existing_contents && is_descendant_path(&new_dir, &old_dir) {
+        return Err(format!(
+            "不能将{}内容移动到当前目录的子目录中（{} -> {}）",
+            storage_dir_label(req.kind),
+            old_dir.display(),
+            new_dir.display()
+        ));
+    }
+
+    let old_exports_dir = old_paths.exports_dir();
+    let new_exports_dir = new_paths.exports_dir();
+    let exports_migrated = req.move_existing_contents
+        && matches!(
+            req.kind,
+            StorageDirectoryKind::Exports | StorageDirectoryKind::DataRoot
+        )
+        && !same_dir_path_normalized(&old_exports_dir, &new_exports_dir);
+
+    let migration_manifest: Option<MigrationCopyManifest> = if req.move_existing_contents {
+        state.shutdown_background_tasks();
+        if matches!(
+            req.kind,
+            StorageDirectoryKind::DataRoot | StorageDirectoryKind::Db
+        ) && let Err(err) = state.db().checkpoint_wal()
+        {
+            restart_background_tasks_for_paths(state, &old_paths);
+            return Err(format!("数据库 WAL 刷盘失败：{err}"));
+        }
+
+        let old_paths_move = old_paths.clone();
+        let new_paths_move = new_paths.clone();
+        let old_dir_move = old_dir.clone();
+        let new_dir_move = new_dir.clone();
+        let old_exports_move = old_exports_dir.clone();
+        let new_exports_move = new_exports_dir.clone();
+        let kind = req.kind;
+
+        let copy_res = tokio::task::spawn_blocking(move || -> Result<MigrationCopyManifest, String> {
+            let mut pairs: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+            match kind {
+                StorageDirectoryKind::DataRoot => {
+                    let mut managed_subdirs: Vec<(&str, bool)> = vec![("config", false)];
+                    if old_paths_move.overrides.db_dir.is_none() {
+                        managed_subdirs.push(("db", true));
+                    }
+                    if old_paths_move.overrides.wiki_dir.is_none() {
+                        managed_subdirs.push(("wiki", false));
+                    }
+                    if old_paths_move.overrides.cache_dir.is_none() {
+                        managed_subdirs.push(("cache", false));
+                    }
+                    if old_paths_move.overrides.media_dir.is_none() {
+                        managed_subdirs.push(("media", false));
+                    }
+                    if old_paths_move.overrides.uploads_dir.is_none() {
+                        managed_subdirs.push(("uploads", false));
+                    }
+                    if old_paths_move.overrides.exports_dir.is_none() {
+                        managed_subdirs.push(("exports", false));
+                    }
+                    if old_paths_move.overrides.sessions_dir.is_none() {
+                        managed_subdirs.push(("sessions", false));
+                    }
+                    managed_subdirs.push(("skills", false));
+                    managed_subdirs.push(("pi-agent", false));
+                    managed_subdirs.push(("adapters", false));
+
+                    for (subdir, skip_wal) in managed_subdirs {
+                        let src_sub = old_paths_move.root.join(subdir);
+                        let dst_sub = new_paths_move.root.join(subdir);
+                        if src_sub.is_dir() && !same_dir_path_normalized(&src_sub, &dst_sub) {
+                            pairs.push((src_sub, dst_sub, skip_wal));
+                        }
+                    }
+                }
+                StorageDirectoryKind::Db => {
+                    pairs.push((old_dir_move, new_dir_move, true));
+                }
+                _ => {
+                    pairs.push((old_dir_move, new_dir_move, false));
+                }
+            }
+
+            // 1. Preflight conflict scan BEFORE writing a single byte to target.
+            for (src, dst, skip_wal) in &pairs {
+                preflight_check_dir_conflicts(src, dst, *skip_wal)?;
+            }
+
+            // 2. Copy all items into destination, rolling back newly created targets on any error.
+            let mut manifest = MigrationCopyManifest::default();
+            if kind == StorageDirectoryKind::DataRoot
+                && let Err(err) = ensure_dir_tracked(&new_paths_move.root, &mut manifest)
+            {
+                manifest.rollback_targets();
+                return Err(err);
+            }
+            for (src, dst, skip_wal) in &pairs {
+                if kind == StorageDirectoryKind::DataRoot {
+                    manifest.source_dirs.push(src.clone());
+                }
+                if let Err(err) = copy_directory_tracked(src, dst, *skip_wal, &mut manifest) {
+                    manifest.rollback_targets();
+                    return Err(err);
+                }
+            }
+
+            // 3. Remap Studio PPTX `meta.json` paths on copied destination before live reload.
+            if exports_migrated
+                && let Err(err) =
+                    remap_studio_pptx_meta_files(&new_exports_move, &old_exports_move)
+            {
+                manifest.rollback_targets();
+                return Err(err);
+            }
+
+            Ok(manifest)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        match copy_res {
+            Ok(manifest) => Some(manifest),
+            Err(err) => {
+                restart_background_tasks_for_paths(state, &old_paths);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = state.reload_storage_paths(new_paths.clone()).await {
+        if let Some(ref manifest) = migration_manifest {
+            manifest.rollback_targets();
+        }
+        restart_background_tasks_for_paths(state, &old_paths);
+        return Err(err.to_string());
+    }
+
+    if let Err(err) = AppPaths::save_storage_config_to(&bootstrap_dir_buf, &cfg) {
+        let _ = state.reload_storage_paths(old_paths.clone()).await;
+        if let Some(ref manifest) = migration_manifest {
+            manifest.rollback_targets();
+        }
+        return Err(err.to_string());
+    }
+
+    if exports_migrated
+        && let Err(err) = state
+            .db()
+            .remap_studio_export_paths(&old_exports_dir, &new_exports_dir)
+    {
+        warn!("failed to remap studio_projects.last_export_path after export dir migration: {err}");
+    }
+
+    let moved_items_count = if let Some(manifest) = migration_manifest {
+        let count = manifest.copied_count;
+        let _ = tokio::task::spawn_blocking(move || {
+            manifest.cleanup_sources();
+        })
+        .await;
+        count
+    } else {
+        0
+    };
+
+    let requires_restart = matches!(
+        req.kind,
+        StorageDirectoryKind::DataRoot | StorageDirectoryKind::Sessions
+    );
+    let directories = build_storage_directories_status(&new_paths, &bootstrap_dir_buf);
+    let app_status = build_app_status(state).await?;
+    let st = Arc::clone(state);
+    let settings = tokio::task::spawn_blocking(move || build_settings_dto(&st))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let label = storage_dir_label(req.kind);
+    let message = if req.move_existing_contents {
+        if requires_restart {
+            format!(
+                "已将{label}切换至 {} 并迁移 {moved_items_count} 项内容（建议重启应用以刷新进程级运行环境）",
+                new_dir.display()
+            )
+        } else {
+            format!(
+                "已将{label}切换至 {} 并迁移 {moved_items_count} 项内容，已实时生效",
+                new_dir.display()
+            )
+        }
+    } else if requires_restart {
+        format!(
+            "已将{label}切换至 {}（未移动原内容，建议重启应用以刷新进程级运行环境）",
+            new_dir.display()
+        )
+    } else {
+        format!(
+            "已将{label}切换至 {}（未移动原内容），已实时生效",
+            new_dir.display()
+        )
+    };
+
+    Ok(UpdateStorageDirectoryResult {
+        directories,
+        app_status,
+        settings,
+        moved_items_count,
+        requires_restart,
+        restarting: false,
+        message,
+    })
+}
+
+// 44. get_storage_directories
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_storage_directories(
+    state: State<'_, Arc<AppState>>,
+) -> Result<StorageDirectoriesStatus, String> {
+    let paths = state.paths();
+    let bootstrap_dir = AppPaths::default_user_dir();
+    Ok(build_storage_directories_status(&paths, &bootstrap_dir))
+}
+
+// 45. update_storage_directory
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_storage_directory(
+    req: UpdateStorageDirectoryRequest,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<UpdateStorageDirectoryResult, String> {
+    let restart_if_needed = req.restart_if_needed;
+    let mut result = apply_storage_directory_update(state.inner(), None, req).await?;
+    if result.requires_restart && restart_if_needed {
+        result.restarting = true;
+        let app_clone = app.clone();
+        let state_clone = Arc::clone(state.inner());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            state_clone.shutdown_background_tasks();
+            app_clone.restart();
+        });
+    }
+    Ok(result)
+}
+
+// 46. restart_app
+#[tauri::command(rename_all = "snake_case")]
+pub async fn restart_app(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let app_clone = app.clone();
+    let state_clone = Arc::clone(state.inner());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        state_clone.shutdown_background_tasks();
+        app_clone.restart();
+    });
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // tauri-specta Builder & TypeScript export
 // ---------------------------------------------------------------------------
@@ -3781,6 +4616,9 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         open_external_path,
         pick_directory,
         sync_social_bookmarks,
+        get_storage_directories,
+        update_storage_directory,
+        restart_app,
     ])
 }
 
@@ -3984,9 +4822,9 @@ fn emit_studio_pptx_log(app: &AppHandle, project_id: &str, ev: &PiStreamEvent) {
 }
 
 fn build_profile_dto(state: &AppState) -> Result<ProfileConfigDto, String> {
-    let core = load_profile(&state.paths).map_err(|e| e.to_string())?;
+    let core = load_profile(&state.paths()).map_err(|e| e.to_string())?;
     let suggestions = state
-        .db
+        .db()
         .list_profile_suggestions(Some("pending"))
         .map_err(|e| e.to_string())?;
 
@@ -4300,15 +5138,17 @@ fn dto_to_core_interests(
 }
 
 fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
-    let settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let paths = state.paths();
+    let secrets = state.secrets();
+    let db = state.db();
+    let settings = load_settings(&paths).map_err(|e| e.to_string())?;
     let prefs = state
         .ui_prefs
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    let rss_sources = state
-        .db
+    let rss_sources = db
         .list_sources(Some("rss"))
         .map_err(|e| e.to_string())?;
     let rss_feeds: Vec<RssFeedSource> = rss_sources
@@ -4361,29 +5201,29 @@ fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         })
         .collect();
 
-    let llm_api_key_configured = state.secrets.get_openrouter_token().is_some();
+    let llm_api_key_configured = secrets.get_openrouter_token().is_some();
     let (jev_mode, jev_base_url, jev_model, jev_api_key_configured) = match &settings.jev_mode {
         JevMode::LocalCpu { model_name } => (
             JevProviderMode::LocalCpu,
             default_openrouter_base_url(),
             model_name.clone(),
-            state.secrets.get_jev_api_key().is_some(),
+            secrets.get_jev_api_key().is_some(),
         ),
         JevMode::OpenRouterDecisions { base_url, model } => (
             JevProviderMode::OpenrouterDecisions,
             base_url.clone(),
             model.clone(),
-            state.secrets.get_jev_api_key().is_some(),
+            secrets.get_jev_api_key().is_some(),
         ),
         JevMode::TypeSafeDirect { base_url } => (
             JevProviderMode::TypesafeDirect,
             base_url.clone(),
             "typesafe-systemone".to_owned(),
-            state.secrets.get_typesafe_api_key().is_some(),
+            secrets.get_typesafe_api_key().is_some(),
         ),
     };
 
-    let skill_dirs = collect_skill_dirs(&state.paths.skills_dir(), &settings.extra_skill_dirs);
+    let skill_dirs = collect_skill_dirs(&paths.skills_dir(), &settings.extra_skill_dirs);
 
     Ok(SettingsConfig {
         rss_feeds,

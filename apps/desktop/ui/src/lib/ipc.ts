@@ -45,6 +45,7 @@ import type {
   SettingsConfig,
   StartPptxRequest,
   StartPptxResult,
+  StorageDirectoriesStatus,
   StudioEvent,
   StudioProject,
   SubmitFeedbackRequest,
@@ -55,6 +56,8 @@ import type {
   TriggerDailySyncRequest,
   TriggerPlatformLoginRequest,
   TriggerPlatformLoginResult,
+  UpdateStorageDirectoryRequest,
+  UpdateStorageDirectoryResult,
   UploadPersonalDocRequest,
   UploadPersonalDocResult,
   WikiCommitEntry,
@@ -511,6 +514,86 @@ let previewSettings: SettingsConfig = {
   theme: "light",
 };
 
+const PREVIEW_DATA_ROOT_DEFAULT = "~/Library/Application Support/IdeaDig";
+
+let previewStorageDirs: StorageDirectoriesStatus = {
+  bootstrap_config_path: `${PREVIEW_DATA_ROOT_DEFAULT}/bootstrap.toml`,
+  entries: [
+    {
+      kind: "data_root",
+      label: "数据主目录",
+      description: "应用默认根数据目录（未单独覆盖的子目录将自动跟随主目录）",
+      current_path: PREVIEW_DATA_ROOT_DEFAULT,
+      default_path: PREVIEW_DATA_ROOT_DEFAULT,
+      is_custom: false,
+      requires_restart: true,
+    },
+    {
+      kind: "db",
+      label: "数据库目录",
+      description: "SQLite 元数据、阅读流、收藏索引与任务日志",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/db`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/db`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "wiki",
+      label: "Wiki 知识库目录",
+      description: "四层认知隔离 Markdown 知识库与内置 Git 版本仓库",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/wiki`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/wiki`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "cache",
+      label: "缓存目录",
+      description: "RSS 条件请求缓存、抓取临时文件与本地索引缓存",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/cache`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/cache`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "media",
+      label: "社媒图片目录",
+      description: "微博、知乎、Twitter 等社媒收藏本地化 MD5 媒体图片",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/media`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/media`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "uploads",
+      label: "上传文档目录",
+      description: "手动上传的个人写作、演讲稿与 PDF/Word 参考资料",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/uploads`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/uploads`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "exports",
+      label: "导出产物目录",
+      description: "创作台生成的文章、报告与 PPTX 演示文稿输出目录",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/exports`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/exports`,
+      is_custom: false,
+      requires_restart: false,
+    },
+    {
+      kind: "sessions",
+      label: "会话目录",
+      description: "Pi Agent 对话历史、工作区上下文与工具执行记录",
+      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/sessions`,
+      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/sessions`,
+      is_custom: false,
+      requires_restart: true,
+    },
+  ],
+};
+
 const previewProjects: StudioProject[] = [
   {
     id: "proj-doc-1",
@@ -605,7 +688,9 @@ export function getAppStatus(): Promise<AppStatus> {
     interest_gen_running: false,
     interest_gen_queued: 0,
     interest_gen_stage: null,
-    data_dir: "~/Library/Application Support/IdeaDig",
+    data_dir:
+      previewStorageDirs.entries.find((e) => e.kind === "data_root")?.current_path ??
+      PREVIEW_DATA_ROOT_DEFAULT,
     corpus_count: 67,
     wiki_page_count: Object.keys(previewWikiPages).length,
     unread_feed_count: previewFeed.filter((i) => i.read_state === "unread").length,
@@ -1371,6 +1456,63 @@ export function syncSocialBookmarks(): Promise<SyncBookmarksResult> {
     interest_gen_queued_behind_active: false,
     message: "已抓取 12 条新收藏（累计 42 条），已自动启动关注点生成",
   }));
+}
+
+// 44. get_storage_directories
+export function getStorageDirectories(): Promise<StorageDirectoriesStatus> {
+  return callCommand("get_storage_directories", undefined, () =>
+    structuredClone(previewStorageDirs)
+  );
+}
+
+// 45. update_storage_directory
+export function updateStorageDirectory(
+  req: UpdateStorageDirectoryRequest
+): Promise<UpdateStorageDirectoryResult> {
+  return callCommand("update_storage_directory", { req }, async () => {
+    const entry = previewStorageDirs.entries.find((e) => e.kind === req.kind);
+    if (!entry) {
+      throw new Error(`Unknown storage directory kind: ${req.kind}`);
+    }
+    const trimmed = req.new_path?.trim() || null;
+    const nextPath = trimmed ?? entry.default_path;
+    const isCustom = Boolean(trimmed && trimmed !== entry.default_path);
+    entry.current_path = nextPath;
+    entry.is_custom = isCustom;
+
+    if (req.kind === "data_root") {
+      for (const child of previewStorageDirs.entries) {
+        if (child.kind === "data_root") continue;
+        const nextDefault = `${nextPath}/${child.kind}`;
+        child.default_path = nextDefault;
+        if (!child.is_custom) {
+          child.current_path = nextDefault;
+        }
+      }
+    }
+
+    const movedItemsCount = req.move_existing_contents ? 12 : 0;
+    const appStatus = await getAppStatus();
+    const restarting = Boolean(entry.requires_restart && req.restart_if_needed);
+    return {
+      directories: structuredClone(previewStorageDirs),
+      app_status: appStatus,
+      settings: structuredClone(previewSettings),
+      moved_items_count: movedItemsCount,
+      requires_restart: entry.requires_restart,
+      restarting,
+      message: req.move_existing_contents
+        ? `已将「${entry.label}」切换至 ${nextPath}（已迁移 ${movedItemsCount} 项内容）`
+        : `已将「${entry.label}」切换至 ${nextPath}（未移动原目录内容）`,
+    };
+  });
+}
+
+// 46. restart_app
+export function restartApp(): Promise<void> {
+  return callCommand("restart_app", undefined, () => {
+    window.location.reload();
+  });
 }
 
 // ---------------------------------------------------------------------------
