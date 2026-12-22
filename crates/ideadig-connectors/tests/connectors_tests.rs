@@ -5,10 +5,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use ideadig_connectors::{
-    AudioTranscriber, ConnectorError, MediaLocalizer, NoopVideoConnector, RawFeedItem,
-    RssConnector, SocialConnector, VideoConnector, apply_bookmark_early_stop,
-    clamp_bookmark_limit, detect_image_extension, format_twitter_tweet_markdown,
-    infer_platform_from_url, materialize_tier1_adapters, md5_hex, parse_opml, referer_for_image,
+    AudioTranscriber, ConnectorError, DEFAULT_OPENROUTER_ASR_MODEL, MAX_ASR_CHUNK_BYTES,
+    MAX_ASR_CHUNKS, MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS, MediaLocalizer, NoopVideoConnector,
+    OpenRouterAsrConfig, RawFeedItem, RssConnector, SocialConnector, VideoConnector,
+    apply_bookmark_early_stop, clamp_bookmark_limit, detect_image_extension,
+    format_asr_transcript_markdown, format_twitter_tweet_markdown, infer_platform_from_url,
+    is_youtube_url, materialize_tier1_adapters, md5_hex, parse_opml, referer_for_image,
     should_skip_image_url, zhihu_html_to_markdown,
 };
 use serde_json::{Value, json};
@@ -323,15 +325,16 @@ fn dispatch_mock_eval(code: &str, current_url: &str) -> Value {
         return json!({ "url_token": "ideadig-tester" });
     }
     if code.contains("/api/v4/people/ideadig-tester/collections") {
+        let mut col = json!({
+            "id": 83283292,
+            "title": "AI Systems",
+            "description": "Core readings"
+        });
+        if code.contains("item_count") {
+            col["item_count"] = json!(4);
+        }
         return json!({
-            "data": [
-                {
-                    "id": 83283292,
-                    "title": "AI Systems",
-                    "item_count": 4,
-                    "description": "Core readings"
-                }
-            ],
+            "data": [col],
             "paging": { "is_end": true, "totals": 1 }
         });
     }
@@ -572,7 +575,7 @@ fn materializes_tier1_override_adapters() {
     let adapters_dir = tmp.path().join("adapters");
 
     let paths = materialize_tier1_adapters(&adapters_dir).expect("materialize Tier-1 adapters");
-    assert_eq!(paths.len(), 13);
+    assert_eq!(paths.len(), 18);
     for rel in [
         "weibo/format.js",
         "weibo/favorites.js",
@@ -581,12 +584,17 @@ fn materializes_tier1_override_adapters() {
         "weibo/search.js",
         "reddit/saved.js",
         "zhihu/rich-html.js",
+        "zhihu/collections.js",
         "zhihu/collection.js",
         "zhihu/answer-detail.js",
         "zhihu/question.js",
         "zhihu/search.js",
+        "twitter/rich-tweet.js",
+        "twitter/article.js",
         "twitter/bookmarks.js",
         "twitter/likes.js",
+        "twitter/search.js",
+        "twitter/thread.js",
     ] {
         assert!(adapters_dir.join(rel).is_file(), "missing materialized {rel}");
     }
@@ -598,12 +606,16 @@ fn materializes_tier1_override_adapters() {
         ("weibo", "post"),
         ("weibo", "search"),
         ("reddit", "saved"),
+        ("zhihu", "collections"),
         ("zhihu", "collection"),
         ("zhihu", "answer-detail"),
         ("zhihu", "question"),
         ("zhihu", "search"),
+        ("twitter", "article"),
         ("twitter", "bookmarks"),
         ("twitter", "likes"),
+        ("twitter", "search"),
+        ("twitter", "thread"),
     ] {
         assert_eq!(
             webcli
@@ -662,6 +674,7 @@ async fn bookmark_cap_clamps_to_500_and_early_stops_on_5_seen() {
     assert_eq!(report.platform, "zhihu");
     assert_eq!(report.items.len(), 2);
     assert_eq!(report.skipped_unsupported, 2);
+    assert_eq!(report.remote_total, Some(4));
     assert!(report.items.iter().all(|item| item.is_bookmark));
     assert_eq!(
         report.items[0].url,
@@ -777,6 +790,21 @@ async fn weibo_and_reddit_override_adapters_paginate_past_50_and_100() {
         .await
         .expect("sync capped reddit saved");
     assert_eq!(reddit_capped.items.len(), 115);
+
+    // 4. Verify adapter-level seen_ids early-stop returns 0 duplicate items on re-sync
+    let mut seen_all_weibo = seen_favs.clone();
+    seen_all_weibo.extend((1..=40).map(|n| format!("600000{n:04}")));
+    let weibo_repeat = connector
+        .sync_bookmarks("weibo", 120, &seen_all_weibo)
+        .await
+        .expect("repeat sync weibo with all top items seen");
+    assert!(weibo_repeat.items.is_empty(), "already-fetched weibo bookmarks must not be re-fetched");
+
+    let reddit_repeat = connector
+        .sync_bookmarks("reddit", 150, &reddit_ids)
+        .await
+        .expect("repeat sync reddit with all items seen");
+    assert!(reddit_repeat.items.is_empty(), "already-fetched reddit bookmarks must not be re-fetched");
 }
 
 #[tokio::test]
@@ -852,6 +880,35 @@ async fn live_chrome_social_bookmarks_smoke() {
             report.skipped_unsupported
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires live mac-host Chrome with OpenCLI Browser Bridge connected"]
+async fn live_chrome_twitter_search_smoke() {
+    let tmp = TempDir::new().unwrap();
+    let connector = SocialConnector::new(
+        tmp.path().join("webcli-state"),
+        tmp.path().join("adapters"),
+    )
+    .expect("create live SocialConnector");
+
+    let bridge = connector
+        .wait_for_bridge_connected(std::time::Duration::from_secs(3))
+        .await;
+    assert!(bridge.connected, "Chrome bridge not connected: {bridge:?}");
+
+    let query = "\"agent harness\" OR \"context engineering\" moat sandbox memory evals";
+    let items = connector
+        .search_platform("twitter", query, 15)
+        .await
+        .unwrap_or_else(|e| panic!("live twitter search failed: {e}"));
+    assert!(!items.is_empty(), "expected non-empty live twitter search results");
+    eprintln!(
+        "[live-smoke] twitter search count={}, first={} | {}",
+        items.len(),
+        items[0].author.as_deref().unwrap_or("-"),
+        items[0].url
+    );
 }
 
 
@@ -1646,3 +1703,604 @@ async fn twitter_typography_tco_quote_video_poster_and_thread_localization() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn rss_connector_preserves_markdown_typography_from_html_feeds() {
+    let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Typography &amp; Layout RSS</title>
+    <link>https://blog.example.com</link>
+    <description>Rich RSS Formatting Test</description>
+    <item>
+      <guid>rss-rich-1</guid>
+      <title>NotebookLM&#039;s Layout &amp; WeChat Sections</title>
+      <link>https://blog.example.com/posts/layout</link>
+      <description>Short summary teaser.</description>
+      <content:encoded><![CDATA[
+        <h2>Part 1: Overview</h2>
+        <p>First paragraph with <strong>bold insight</strong> and a <a href="/guides/intro">relative guide</a>.</p>
+        <p><img data-src="https://img.example.com/chart.png" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Chart" /></p>
+        <section>WeChat section paragraph A.</section>
+        <section>WeChat section paragraph B.</section>
+        <div>Tweet line 1<br/><br/><a class="timestamp" data-timestamp="147">02:27</a> Key takeaway</div>
+        <ul>
+          <li>Point one</li>
+          <li>Point two</li>
+        </ul>
+      ]]></content:encoded>
+      <pubDate>Sun, 20 Dec 2026 10:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>"#;
+
+    let app = Router::new().route(
+        "/rich.xml",
+        get(move || async move {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                rss_xml,
+            )
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let connector = RssConnector::new().expect("create RssConnector");
+    let res = connector
+        .fetch_feed(&format!("http://{addr}/rich.xml"), None, None)
+        .await
+        .expect("fetch rich rss");
+
+    assert_eq!(res.items.len(), 1);
+    let item = &res.items[0];
+    assert_eq!(item.title, "NotebookLM's Layout & WeChat Sections");
+    assert!(item.content.contains("## Part 1: Overview"), "got:\n{}", item.content);
+    assert!(
+        item.content
+            .contains("[relative guide](https://blog.example.com/guides/intro)"),
+        "got:\n{}",
+        item.content
+    );
+    assert!(
+        item.content
+            .contains("![Chart](https://img.example.com/chart.png)"),
+        "got:\n{}",
+        item.content
+    );
+    assert!(
+        item.content
+            .contains("WeChat section paragraph A.\n\nWeChat section paragraph B."),
+        "got:\n{}",
+        item.content
+    );
+    assert!(item.content.contains("02:27 Key takeaway"), "got:\n{}", item.content);
+    assert!(item.content.contains("Point one"), "got:\n{}", item.content);
+
+    server.abort();
+}
+
+#[test]
+fn arxiv_url_normalization_and_latexml_html_to_markdown() {
+    use ideadig_connectors::{arxiv_html_to_markdown, arxiv_html_url, is_arxiv_url};
+
+    assert!(is_arxiv_url("https://arxiv.org/abs/2612.31345v1"));
+    assert!(is_arxiv_url("https://export.arxiv.org/rss/cs.AI"));
+    assert!(!is_arxiv_url("https://blog.example.com/abs/2612.31345"));
+
+    assert_eq!(
+        arxiv_html_url("http://arxiv.org/abs/2612.31345v1").as_deref(),
+        Some("https://arxiv.org/html/2612.31345v1")
+    );
+    assert_eq!(
+        arxiv_html_url("https://arxiv.org/pdf/2612.31345v1.pdf").as_deref(),
+        Some("https://arxiv.org/html/2612.31345v1")
+    );
+    assert_eq!(
+        arxiv_html_url("https://arxiv.org/abs/cs/9301113").as_deref(),
+        Some("https://arxiv.org/html/cs/9301113")
+    );
+    assert_eq!(
+        arxiv_html_url("oai:arXiv.org:2612.04192v2").as_deref(),
+        Some("https://arxiv.org/html/2612.04192v2")
+    );
+    assert_eq!(
+        arxiv_html_url("2612.04192").as_deref(),
+        Some("https://arxiv.org/html/2612.04192")
+    );
+
+    // Non-LaTeXML error/landing page must return None so caller preserves abstract
+    assert!(
+        arxiv_html_to_markdown(
+            "<html><body><h1>HTML is not available for this paper</h1></body></html>",
+            "https://arxiv.org/html/2401.99999"
+        )
+        .is_none()
+    );
+
+    let sample_html = r##"<!DOCTYPE html>
+<html>
+<body>
+  <nav class="ltx_page_navbar"><a href="/">arXiv</a><img src="https://static.arxiv.org/static/logos/arxiv-logo.svg" alt="archive"></nav>
+  <nav class="ltx_TOC"><ul><li>TOC noise</li></ul></nav>
+  <article class="ltx_document ltx_authors_1line">
+    <h1 class="ltx_title ltx_title_document">AuroRUA: Open-Source Robot-Use Agents</h1>
+    <div class="ltx_authors">
+      <span class="ltx_creator ltx_role_author">
+        <span class="ltx_personname">Rui Li<sup class="ltx_sup">1</sup>, Xingang Pan<sup class="ltx_sup">1</sup></span>
+        <span class="ltx_author_notes"><span class="ltx_contact">Affiliation: NTU<br><a href="https://auro-rua.github.io/">https://auro-rua.github.io/</a></span></span>
+      </span>
+    </div>
+    <div class="ltx_abstract">
+      <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+      <p class="ltx_p">We propose <span class="ltx_text ltx_font_bold">reflective fine-tuning</span> with <span class="ltx_text ltx_font_italic">targeted exploration</span> at scale <math class="ltx_Math" alttext="N \times K" display="inline"><semantics><mo>×</mo><annotation encoding="application/x-tex">N \times K</annotation></semantics></math>.</p>
+    </div>
+    <section class="ltx_section">
+      <h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">I </span>Introduction</h2>
+      <p class="ltx_p">Prior work <a href="#bib.bib1" class="ltx_ref">[1]</a> models policy rollouts as:</p>
+      <table id="S3.E1" class="ltx_equation ltx_eqn_table">
+        <tbody><tr class="ltx_equation ltx_eqn_row">
+          <td class="ltx_eqn_cell"></td>
+          <td class="ltx_eqn_cell"><math alttext="(Z,A)\sim P_{\theta}(\cdot\mid S,O,H)" display="block"><semantics><mi>Z</mi></semantics></math></td>
+          <td class="ltx_eqn_cell ltx_eqn_eqno"><span class="ltx_tag ltx_tag_equation">(1)</span></td>
+        </tr></tbody>
+      </table>
+      <figure class="ltx_figure">
+        <img src="2612.31345v1/fig2_reft.png" class="ltx_graphics" width="476" height="132" alt="Refer to caption">
+        <figcaption class="ltx_caption"><span class="ltx_tag">Fig. 2: </span>Overview of ReFT pipeline.</figcaption>
+      </figure>
+      <table class="ltx_tabular">
+        <tbody class="ltx_tbody">
+          <tr class="ltx_tr"><th class="ltx_th">Model</th><td class="ltx_td" colspan="2">Success Rate</td></tr>
+          <tr class="ltx_tr"><td class="ltx_td">Baseline</td><td class="ltx_td">71.2%</td><td class="ltx_td">64.0%</td></tr>
+          <tr class="ltx_tr"><td class="ltx_td">AuroRUA</td><td class="ltx_td">92.8%</td><td class="ltx_td">88.5%</td></tr>
+        </tbody>
+      </table>
+    </section>
+    <section class="ltx_bibliography">
+      <h2 class="ltx_title ltx_title_bibliography">References</h2>
+      <ul class="ltx_biblist">
+        <li id="bib.bib1" class="ltx_bibitem">[1] J. Doe (2025) Robot Learning. <span class="ltx_bibblock ltx_bib_cited">Cited by: <a href="#S1">§I</a>.</span></li>
+      </ul>
+    </section>
+    <footer class="ltx_page_footer"><img alt="[LOGO]" src="data:image/png;base64,iVBORw0KGgo=">Generated by LaTeXML</footer>
+  </article>
+</body>
+</html>"##;
+
+    let md = arxiv_html_to_markdown(sample_html, "https://arxiv.org/html/2612.31345v1")
+        .expect("convert LaTeXML HTML");
+
+    assert!(!md.contains("TOC noise"), "navbar/TOC must be stripped:\n{md}");
+    assert!(!md.contains("static.arxiv.org"), "arXiv UI logo must be stripped:\n{md}");
+    assert!(!md.contains("Generated by LaTeXML"), "footer must be stripped:\n{md}");
+    assert!(!md.contains("# AuroRUA:"), "duplicate top H1 must be stripped:\n{md}");
+    assert!(md.contains("Rui Li1, Xingang Pan1"), "authors missing:\n{md}");
+    assert!(
+        md.contains("[https://auro-rua.github.io/](https://auro-rua.github.io/)"),
+        "external project link missing:\n{md}"
+    );
+    assert!(md.contains("## Abstract"), "Abstract heading missing:\n{md}");
+    assert!(
+        md.contains("**reflective fine-tuning** with *targeted exploration* at scale $N \\times K$."),
+        "inline formatting or math broken:\n{md}"
+    );
+    assert!(md.contains("## I Introduction"), "section heading missing:\n{md}");
+    assert!(
+        md.contains("Prior work \\[1\\] models") && !md.contains("#bib.bib1"),
+        "internal citation anchor should unwrap cleanly:\n{md}"
+    );
+    assert!(
+        md.contains("$$\n(Z,A)\\sim P_{\\theta}(\\cdot\\mid S,O,H) \\quad (1)\n$$"),
+        "display equation table conversion broken:\n{md}"
+    );
+    assert!(
+        md.contains("![](https://arxiv.org/html/2612.31345v1/fig2_reft.png)"),
+        "relative figure URL resolution broken:\n{md}"
+    );
+    assert!(
+        md.contains("*Fig. 2: Overview of ReFT pipeline.*"),
+        "figcaption missing:\n{md}"
+    );
+    assert!(
+        md.contains("| Model | Success Rate |  |\n| --- | --- | --- |\n| Baseline | 71.2% | 64.0% |\n| AuroRUA | 92.8% | 88.5% |"),
+        "ltx_tabular GFM table conversion broken:\n{md}"
+    );
+    assert!(!md.contains("Cited by:"), "bib back-citations must be stripped:\n{md}");
+}
+
+#[tokio::test]
+async fn arxiv_search_directly_fetches_html_full_text_with_404_abstract_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let base_for_atom = base.clone();
+    let app = Router::new()
+        .route(
+            "/api/query",
+            get(move || {
+                let b = base_for_atom.clone();
+                let recent_ts = chrono::Utc::now().to_rfc3339();
+                async move {
+                    let atom = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>ArXiv Query</title>
+  <entry>
+    <id>{b}/abs/2612.10001v1</id>
+    <updated>{recent_ts}</updated>
+    <published>{recent_ts}</published>
+    <title>Paper One With HTML</title>
+    <summary>Short abstract for paper one.</summary>
+    <author><name>Alice Researcher</name></author>
+    <link href="{b}/abs/2612.10001v1" rel="alternate" type="text/html"/>
+  </entry>
+  <entry>
+    <id>{b}/abs/2612.10002v1</id>
+    <updated>{recent_ts}</updated>
+    <published>{recent_ts}</published>
+    <title>Paper Two PDF Only</title>
+    <summary>Fallback abstract for paper two when HTML returns 404.</summary>
+    <author><name>Bob Theorist</name></author>
+    <link href="{b}/abs/2612.10002v1" rel="alternate" type="text/html"/>
+  </entry>
+</feed>"#
+                    );
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")],
+                        atom,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/html/2612.10001v1",
+            get(|| async {
+                let html = r#"<!DOCTYPE html>
+<html><body>
+<article class="ltx_document">
+  <h1 class="ltx_title ltx_title_document">Paper One With HTML</h1>
+  <div class="ltx_abstract">
+    <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+    <p class="ltx_p">Full HTML abstract for paper one.</p>
+  </div>
+  <section class="ltx_section">
+    <h2 class="ltx_title ltx_title_section">1 Methodology</h2>
+    <p class="ltx_p">Detailed full-text section from arXiv HTML with formula <math alttext="\alpha + \beta = 1" display="inline"></math> and figure:</p>
+    <figure class="ltx_figure">
+      <img src="2612.10001v1/arch.png" alt="Refer to caption">
+      <figcaption class="ltx_caption">Figure 1: System architecture.</figcaption>
+    </figure>
+  </section>
+</article>
+</body></html>"#;
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+            }),
+        )
+        .route(
+            "/html/2612.10002v1",
+            get(|| async { (StatusCode::NOT_FOUND, "No HTML available") }),
+        );
+
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let webcli = build_mock_webcli(&tmp.path().join("adapters"));
+    let social = SocialConnector::with_webcli(webcli);
+
+    let items = social
+        .search_arxiv_atom_from_endpoint(&format!("{base}/api/query"), "agent", 5)
+        .await
+        .expect("search arxiv with direct HTML fetch");
+
+    assert_eq!(items.len(), 2);
+
+    let p1 = &items[0];
+    assert_eq!(p1.title, "Paper One With HTML");
+    assert!(!p1.needs_full_text);
+    assert!(p1.content.contains("## Abstract"), "got:\n{}", p1.content);
+    assert!(p1.content.contains("## 1 Methodology"), "got:\n{}", p1.content);
+    assert!(
+        p1.content.contains("$\\alpha + \\beta = 1$"),
+        "got:\n{}",
+        p1.content
+    );
+    assert!(
+        p1.content
+            .contains(&format!("![]({base}/html/2612.10001v1/arch.png)")),
+        "got:\n{}",
+        p1.content
+    );
+
+    let p2 = &items[1];
+    assert_eq!(p2.title, "Paper Two PDF Only");
+    assert!(!p2.needs_full_text);
+    assert_eq!(
+        p2.content,
+        "Fallback abstract for paper two when HTML returns 404."
+    );
+
+    // Direct HTTP hydration for arXiv also fetches HTML without touching browser bridge
+    let hydrated = social
+        .hydrate_full_text(&format!("{base}/abs/2612.10001v1"), "arxiv")
+        .await
+        .expect("hydrate arxiv html");
+    assert!(hydrated.contains("## 1 Methodology"));
+
+    let hydrated_404 = social
+        .hydrate_full_text(&format!("{base}/abs/2612.10002v1"), "arxiv")
+        .await
+        .expect("hydrate arxiv 404 gracefully");
+    assert!(hydrated_404.is_empty());
+
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "hits live export.arxiv.org and arxiv.org/html"]
+async fn live_arxiv_search_fetches_html_full_text_smoke() {
+    let tmp = tempfile::tempdir().unwrap();
+    let webcli = build_mock_webcli(&tmp.path().join("adapters"));
+    let social = SocialConnector::with_webcli(webcli);
+
+    let items = social
+        .search_platform("arxiv", "vision language model", 2)
+        .await
+        .expect("live arxiv search");
+    assert!(!items.is_empty(), "expected at least 1 arXiv result");
+    for it in &items {
+        println!(
+            "LIVE ARXIV: title={} url={} chars={} has_sections={}",
+            it.title,
+            it.url,
+            it.content.chars().count(),
+            it.content.contains("## ")
+        );
+    }
+    assert!(
+        items.iter().any(|it| it.content.chars().count() > 4000 && it.content.contains("## ")),
+        "expected full HTML Markdown (>4000 chars with ## sections) for live arXiv paper"
+    );
+}
+
+#[test]
+fn test_youtube_url_exports_and_social_asr_hot_config() {
+    assert_eq!(DEFAULT_OPENROUTER_ASR_MODEL, "cohere/transcribe-2-nano:floor");
+    assert_eq!(MAX_ASR_CHUNK_BYTES, 8 * 1024 * 1024);
+    assert_eq!(MAX_ASR_CHUNKS, 6);
+    assert_eq!(MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS, 15);
+
+    assert!(is_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+    assert!(is_youtube_url("https://youtu.be/dQw4w9WgXcQ"));
+    assert!(is_youtube_url("https://m.youtube.com/shorts/abc123"));
+    assert!(!is_youtube_url("https://arxiv.org/abs/2612.10001"));
+    assert!(!is_youtube_url("https://notyoutube.com/watch?v=1"));
+
+    let formatted = format_asr_transcript_markdown(
+        "First sentence about Rust audio processing. Second sentence continues the explanation.",
+    );
+    assert_eq!(
+        formatted,
+        "First sentence about Rust audio processing. Second sentence continues the explanation."
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let vidcli_tmp = tmp.path().join("vidcli_tmp");
+    std::fs::create_dir_all(&vidcli_tmp).unwrap();
+    let stale_file = vidcli_tmp.join("stale_leftover.mp3");
+    std::fs::write(&stale_file, b"stale").unwrap();
+    assert!(stale_file.exists());
+
+    let webcli = build_mock_webcli(&tmp.path().join("adapters"));
+    let social = SocialConnector::with_webcli(webcli).with_vidcli_temp_dir(vidcli_tmp.clone());
+    assert!(vidcli_tmp.is_dir());
+    assert!(
+        !stale_file.exists(),
+        "with_vidcli_temp_dir must clear stale leftover files on init"
+    );
+
+    let cloned = social.clone();
+    assert!(cloned.asr_config().is_none());
+    let cfg = OpenRouterAsrConfig {
+        base_url: "https://openrouter.ai/api/v1".to_string(),
+        model: DEFAULT_OPENROUTER_ASR_MODEL.to_string(),
+        api_key: Some("sk-or-test".to_string()),
+    };
+    social.set_asr_config(Some(cfg.clone()));
+    assert_eq!(cloned.asr_config(), Some(cfg));
+    social.set_asr_config(None);
+    assert!(cloned.asr_config().is_none());
+}
+
+#[test]
+fn test_active_search_30d_timestamps_keys_and_twitter_formatting() {
+    use chrono::TimeZone;
+    use ideadig_connectors::{
+        active_search_item_keys, apply_twitter_since_operator, format_paragraphs_with_hard_breaks,
+        format_twitter_tweet_markdown, is_published_within_days,
+    };
+
+    let now = chrono::Utc.with_ymd_and_hms(2026, 12, 21, 12, 0, 0).unwrap();
+
+    // 30-day window across Twitter, Reddit float Unix, YouTube relative, RFC3339, and Weibo partial
+    assert!(is_published_within_days(
+        Some("Sun Dec 20 19:49:10 +0000 2026"),
+        now,
+        30
+    ));
+    assert!(!is_published_within_days(
+        Some("Mon Jul 13 13:00:34 +0000 2026"),
+        now,
+        30
+    ));
+    let recent_reddit_epoch = format!("{}.147", (now - chrono::Duration::days(5)).timestamp());
+    let old_reddit_epoch = format!("{}.512", (now - chrono::Duration::days(45)).timestamp());
+    assert!(is_published_within_days(Some(&recent_reddit_epoch), now, 30));
+    assert!(!is_published_within_days(Some(&old_reddit_epoch), now, 30));
+    assert!(is_published_within_days(Some("3d ago"), now, 30));
+    assert!(is_published_within_days(Some("4w ago"), now, 30));
+    assert!(is_published_within_days(Some("Streamed 9 hours ago"), now, 30));
+    assert!(!is_published_within_days(Some("1mo ago"), now, 30));
+    assert!(!is_published_within_days(Some("1y ago"), now, 30));
+    assert!(is_published_within_days(Some("12月15日 10:00"), now, 30));
+    assert!(!is_published_within_days(Some("10月01日 10:00"), now, 30));
+    assert!(!is_published_within_days(None, now, 30));
+
+    // Twitter since: operator parenthesizes OR queries cleanly
+    assert_eq!(
+        apply_twitter_since_operator("agent harness OR \"context engineering\"", "2026-11-21"),
+        "(agent harness OR \"context engineering\") since:2026-11-21"
+    );
+    assert_eq!(
+        apply_twitter_since_operator("deepseek v4 since:2026-12-01", "2026-11-21"),
+        "deepseek v4 since:2026-12-01"
+    );
+
+    // Cross-variant dedup keys match /i/status/ vs /user/status/, watch?v= vs youtu.be, arxiv v1 vs bare
+    let tw_a = active_search_item_keys("twitter", "2132946297845850355", "https://x.com/i/status/2132946297845850355");
+    let tw_b = active_search_item_keys("rss", "", "https://twitter.com/karpathy/status/2132946297845850355");
+    assert!(tw_a.contains(&"tw:2132946297845850355".to_string()));
+    assert!(tw_b.contains(&"tw:2132946297845850355".to_string()));
+
+    let ax_a = active_search_item_keys("arxiv", "", "https://arxiv.org/abs/2612.31339v1");
+    let ax_b = active_search_item_keys("rss", "", "https://arxiv.org/abs/2612.31339");
+    assert!(ax_a.contains(&"arxiv:2612.31339".to_string()));
+    assert!(ax_b.contains(&"arxiv:2612.31339".to_string()));
+
+    let yt_a = active_search_item_keys("youtube", "dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    let yt_b = active_search_item_keys("rss", "", "https://youtu.be/dQw4w9WgXcQ");
+    assert!(yt_a.contains(&"yt:dQw4w9WgXcQ".to_string()));
+    assert!(yt_b.contains(&"yt:dQw4w9WgXcQ".to_string()));
+
+    // Hard breaks preserve emoji bullets while leaving code fences and standard lists clean
+    let formatted = format_paragraphs_with_hard_breaks(
+        "Key results:\n🔹 More compute\n🔹 Larger KV cache\n\n- List A\n- List B\n\n```py\nx = 1\ny = 2\n```",
+    );
+    assert!(formatted.contains("Key results:  \n🔹 More compute  \n🔹 Larger KV cache"));
+    assert!(formatted.contains("- List A\n- List B"));
+    assert!(formatted.contains("```py\nx = 1\ny = 2\n```"));
+
+    // X Article full Markdown formatting
+    let row = serde_json::json!({
+        "id": "123",
+        "text": "https://t.co/xyz",
+        "has_article": true,
+        "article_title": "Deep Dive Into Agent Harnesses",
+        "article_markdown": "## Section One\n\nFirst paragraph.\n\n- Bullet 1\n- Bullet 2",
+        "article_preview": {
+            "title": "Deep Dive Into Agent Harnesses",
+            "cover_image_url": "https://pbs.twimg.com/media/cover.jpg"
+        }
+    });
+    let md = format_twitter_tweet_markdown(row.as_object().unwrap());
+    assert!(md.contains("### Deep Dive Into Agent Harnesses"));
+    assert!(md.contains("![文章封面](https://pbs.twimg.com/media/cover.jpg)"));
+    assert!(md.contains("## Section One"));
+    assert!(!md.contains("https://t.co/xyz"));
+}
+
+#[tokio::test]
+async fn url_titled_twitter_items_fetch_linked_webpage_title_and_markdown() {
+    use ideadig_connectors::{
+        RawFeedItem, derive_non_url_title_from_markdown, is_bare_url_title,
+        is_url_titled_twitter_item,
+    };
+
+    assert!(is_bare_url_title("https://t.co/DyWxl936y5"));
+    assert!(!is_bare_url_title("Claude Code 的上下文工程 https://t.co/DyWxl936y5"));
+    assert!(is_url_titled_twitter_item(
+        "rss",
+        "https://x.com/dotey/status/2135266792629055938",
+        "https://t.co/DyWxl936y5"
+    ));
+    assert!(is_url_titled_twitter_item(
+        "twitter",
+        "https://x.com/i/status/2091553924725502324",
+        "https://t.co/phmv7KQC0l"
+    ));
+
+    // xgo.ing boilerplate & counter lines must never be picked as a derived title
+    let xgo_stub = "[x.com/i/article/2135…](https://x.com/i/article/2135265722074816512)\n\n💬18🔄7❤️33👀9147📊25\n\n[⚡ Powered by xgo.ing](https://xgo.ing)";
+    assert_eq!(derive_non_url_title_from_markdown(xgo_stub), None);
+    assert_eq!(
+        derive_non_url_title_from_markdown("# 齐俊元深度访谈：从 Today AI 到个人智能体新网络\n\n正文段落"),
+        Some("齐俊元深度访谈：从 Today AI 到个人智能体新网络".to_string())
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let app = Router::new().route(
+        "/post/context-engineering",
+        get(|| async {
+            let html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <meta property="og:title" content="Context Engineering for Long-Horizon Agents" />
+  <title>Fallback Title</title>
+</head>
+<body>
+  <article>
+    <h2>Memory and Tool Harness</h2>
+    <p>Long-horizon agents rely on structured external memory, deterministic tool sandboxes, and clean context compaction boundaries across multi-hour execution sessions.</p>
+  </article>
+</body>
+</html>"#;
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                html,
+            )
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let webcli = build_mock_webcli(&tmp.path().join("adapters"));
+    let social = SocialConnector::with_webcli(webcli);
+
+    let mut items = vec![RawFeedItem {
+        external_id: "2135266792629055938".to_string(),
+        url: "https://x.com/dotey/status/2135266792629055938".to_string(),
+        title: "https://t.co/DyWxl936y5".to_string(),
+        author: Some("宝玉 (@dotey)".to_string()),
+        platform: "rss".to_string(),
+        published_at: Some("2026-12-22T06:50:49+00:00".to_string()),
+        content: format!(
+            "[article]({base}/post/context-engineering)\n\n💬18🔄7❤️33👀9147📊25\n\n[⚡ Powered by xgo.ing](https://xgo.ing)"
+        ),
+        is_bookmark: false,
+        needs_full_text: true,
+    }];
+
+    let enriched = social
+        .enrich_url_titled_twitter_items(&mut items, false)
+        .await;
+    assert_eq!(enriched, 1);
+    assert_eq!(items[0].title, "Context Engineering for Long-Horizon Agents");
+    assert!(!items[0].needs_full_text);
+    assert!(
+        items[0].content.contains("Memory and Tool Harness")
+            && items[0].content.contains("structured external memory"),
+        "got:\n{}",
+        items[0].content
+    );
+
+    server.abort();
+}
+

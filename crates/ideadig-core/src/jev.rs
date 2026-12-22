@@ -2,6 +2,7 @@
 //! `P05` LLM fallback on 403/429/5xx/network/unconfigured errors.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::error::{CoreError, Result};
-use crate::llm::{ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit};
+use crate::llm::{ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit, LocalHealthSlot};
 use crate::llm_log;
 use crate::local_ranker::BUNDLED_MODEL_NAME;
 use crate::prompts::{
@@ -23,6 +24,7 @@ const JEV_CONTENT_MAX_CHARS: usize = 1500;
 const FALLBACK_SNIPPET_MAX_CHARS: usize = 1200;
 const FALLBACK_BATCH_SIZE: usize = 8;
 const DEFAULT_JEV_TIMEOUT_SECS: u64 = 30;
+const LOCAL_JEV_CONNECT_TIMEOUT_SECS: u64 = 5;
 
 fn default_local_cpu_model_name() -> String {
     BUNDLED_MODEL_NAME.to_owned()
@@ -97,13 +99,23 @@ pub fn normalize_five_level_score(raw_score: f64) -> f64 {
     (raw_score / 4.0).clamp(0.0, 1.0)
 }
 
+#[derive(Debug)]
+struct LocalJevPrimary {
+    http: reqwest::Client,
+    mode: JevMode,
+    api_key: Option<String>,
+    health: LocalHealthSlot,
+}
+
 /// JEV client supporting OpenRouter `/decisions` (`cloudflare/clef-flash`), TypeSafe direct
-/// `/v1/systemone`, and automatic fallback to `P05` LLM batch scoring.
+/// `/v1/systemone`, optional local primary endpoint with health-gated fallback, and automatic
+/// fallback to `P05` LLM batch scoring.
 #[derive(Debug, Clone)]
 pub struct JevClient {
     http: reqwest::Client,
     mode: Option<JevMode>,
     api_key: Option<String>,
+    local_primary: Option<Arc<LocalJevPrimary>>,
 }
 
 impl JevClient {
@@ -127,6 +139,7 @@ impl JevClient {
             api_key: api_key
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            local_primary: None,
         })
     }
 
@@ -135,9 +148,58 @@ impl JevClient {
         Self::new(JevMode::default(), None)
     }
 
-    /// Returns the configured routing mode, if any.
+    /// Attaches a local primary JEV endpoint gated by `health`.
+    pub fn with_local_primary(
+        mut self,
+        local_mode: JevMode,
+        local_api_key: Option<String>,
+        health: LocalHealthSlot,
+    ) -> Result<Self> {
+        let base_url = match &local_mode {
+            JevMode::LocalCpu { .. } => None,
+            JevMode::OpenRouterDecisions { base_url, .. }
+            | JevMode::TypeSafeDirect { base_url } => Some(base_url.as_str()),
+        };
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(LOCAL_JEV_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(DEFAULT_JEV_TIMEOUT_SECS));
+        if let Some(url) = base_url
+            && crate::llm::is_loopback_url(url)
+        {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
+        self.local_primary = Some(Arc::new(LocalJevPrimary {
+            http,
+            mode: local_mode,
+            api_key: local_api_key
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            health,
+        }));
+        Ok(self)
+    }
+
+    /// Returns the currently active routing mode (local primary when healthy, otherwise external).
     pub fn mode(&self) -> Option<&JevMode> {
+        if let Some(local) = self.local_primary.as_deref()
+            && local.health.is_available()
+        {
+            return Some(&local.mode);
+        }
         self.mode.as_ref()
+    }
+
+    /// Always returns the external fallback routing mode, if configured.
+    pub fn external_mode(&self) -> Option<&JevMode> {
+        self.mode.as_ref()
+    }
+
+    /// Marks the attached local primary JEV endpoint unavailable, if present.
+    pub fn mark_local_unavailable(&self, err: impl Into<String>) {
+        if let Some(local) = self.local_primary.as_deref() {
+            local.health.mark_unavailable(err);
+        }
     }
 
     /// Creates an unconfigured JEV client that immediately degrades to `P05` LLM fallback.
@@ -149,6 +211,7 @@ impl JevClient {
             http,
             mode: None,
             api_key: None,
+            local_primary: None,
         })
     }
 
@@ -240,10 +303,11 @@ impl JevClient {
                 for (local_idx, item) in items[offset..end].iter().enumerate() {
                     let client = self.clone();
                     let cloned = item.clone();
-                    set.spawn(async move {
+                    let prio = crate::llm::current_llm_priority();
+                    set.spawn(crate::llm::with_llm_priority(prio, async move {
                         let res = client.evaluate_jev_only(&cloned).await;
                         (local_idx, cloned.item_id, res)
-                    });
+                    }));
                 }
 
                 let mut chunk_res: Vec<Option<(String, Result<JevEvaluation>)>> =
@@ -402,13 +466,14 @@ impl JevClient {
                         };
                         let chunk_owned = fallback_chunks[cidx].to_vec();
                         let llm_clone = llm.clone();
-                        set.spawn(async move {
+                        let prio = crate::llm::current_llm_priority();
+                        set.spawn(crate::llm::with_llm_priority(prio, async move {
                             let (permit, res) = LlmClient::run_with_permit(permit, async move {
                                 evaluate_batch_with_llm(&chunk_owned, &llm_clone).await
                             })
                             .await;
                             (cidx, permit, res)
-                        });
+                        }));
                     }
                 }
             }
@@ -432,6 +497,42 @@ impl JevClient {
     }
 
     async fn evaluate_jev_only(&self, item: &JevInput) -> Result<JevEvaluation> {
+        if let Some(local) = self.local_primary.as_deref()
+            && local.health.is_available()
+        {
+            if matches!(local.mode, JevMode::LocalCpu { .. }) {
+                return Err(CoreError::Jev(
+                    "local_cpu mode is evaluated via LocalSemanticRanker".to_owned(),
+                ));
+            }
+            match evaluate_jev_request(
+                &local.http,
+                &local.mode,
+                local.api_key.as_deref(),
+                ".local",
+                item,
+            )
+            .await
+            {
+                Ok(eval) => return Ok(eval),
+                Err(err) => {
+                    local.health.mark_unavailable(err.to_string());
+                    let external_is_remote = matches!(
+                        self.mode.as_ref(),
+                        Some(JevMode::OpenRouterDecisions { .. } | JevMode::TypeSafeDirect { .. })
+                    );
+                    if external_is_remote {
+                        warn!(
+                            error = %err,
+                            "local JEV failed; marked unavailable and falling back to external JEV"
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
         let Some(mode) = &self.mode else {
             return Err(CoreError::Jev("JEV mode is not configured".to_owned()));
         };
@@ -441,58 +542,81 @@ impl JevClient {
             ));
         }
 
-        let (endpoint, payload) = build_jev_request(mode, item);
-        let payload_json = serde_json::to_string(&payload)?;
-        let (kind, model_label) = match mode {
-            JevMode::LocalCpu { model_name } => ("local_cpu", model_name.as_str()),
-            JevMode::OpenRouterDecisions { model, .. } => ("jev.decisions", model.as_str()),
-            JevMode::TypeSafeDirect { .. } => ("jev.typesafe", "typesafe/systemone"),
-        };
-        let req_id = llm_log::next_request_id();
-        llm_log::log_request(req_id, kind, 1, 1, &endpoint, model_label, &payload_json);
-        let started = Instant::now();
-
-        let mut req = self
-            .http
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload_json);
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = match req.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                let err = CoreError::Jev(format!("JEV network error: {}", CoreError::Http(e)));
-                llm_log::log_error(req_id, kind, 1, started.elapsed().as_millis(), &err.to_string());
-                return Err(err);
-            }
-        };
-
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        llm_log::log_response(
-            req_id,
-            kind,
-            1,
-            status.as_u16(),
-            started.elapsed().as_millis(),
-            &body,
-        );
-        if !status.is_success() {
-            return Err(CoreError::Jev(format!(
-                "JEV HTTP {}: {}",
-                status.as_u16(),
-                body.chars().take(300).collect::<String>()
-            )));
-        }
-
-        let parsed: Value = serde_json::from_str(&body)
-            .map_err(|e| CoreError::Jev(format!("invalid JEV response JSON: {e}")))?;
-
-        parse_jev_response(&parsed, &item.nodes)
+        evaluate_jev_request(&self.http, mode, self.api_key.as_deref(), "", item).await
     }
+}
+
+async fn evaluate_jev_request(
+    http: &reqwest::Client,
+    mode: &JevMode,
+    api_key: Option<&str>,
+    kind_suffix: &str,
+    item: &JevInput,
+) -> Result<JevEvaluation> {
+    let (endpoint, payload) = build_jev_request(mode, item);
+    let payload_json = serde_json::to_string(&payload)?;
+    let (base_kind, model_label) = match mode {
+        JevMode::LocalCpu { model_name } => ("local_cpu", model_name.as_str()),
+        JevMode::OpenRouterDecisions { model, .. } => ("jev.decisions", model.as_str()),
+        JevMode::TypeSafeDirect { .. } => ("jev.typesafe", "typesafe/systemone"),
+    };
+    let kind = if kind_suffix.is_empty() {
+        base_kind.to_owned()
+    } else {
+        format!("{base_kind}{kind_suffix}")
+    };
+    let req_id = llm_log::next_request_id();
+    llm_log::log_request(req_id, &kind, 1, 1, &endpoint, model_label, &payload_json);
+    let started = Instant::now();
+
+    let _local_gpu_permit = if crate::llm::is_loopback_url(&endpoint)
+        && !crate::llm::has_held_local_gpu_permit()
+    {
+        Some(crate::llm::LocalGpuPriorityLimiter::global().acquire().await)
+    } else {
+        None
+    };
+
+    let mut req = http
+        .post(&endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload_json);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            let err = CoreError::Jev(format!("JEV network error: {}", CoreError::Http(e)));
+            llm_log::log_error(req_id, &kind, 1, started.elapsed().as_millis(), &err.to_string());
+            return Err(err);
+        }
+    };
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    drop(_local_gpu_permit);
+    llm_log::log_response(
+        req_id,
+        &kind,
+        1,
+        status.as_u16(),
+        started.elapsed().as_millis(),
+        &body,
+    );
+    if !status.is_success() {
+        return Err(CoreError::Jev(format!(
+            "JEV HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(300).collect::<String>()
+        )));
+    }
+
+    let parsed: Value = serde_json::from_str(&body)
+        .map_err(|e| CoreError::Jev(format!("invalid JEV response JSON: {e}")))?;
+
+    parse_jev_response(&parsed, &item.nodes)
 }
 
 /// Builds the empirically verified `/decisions` or TypeSafe `/v1/systemone` request JSON.

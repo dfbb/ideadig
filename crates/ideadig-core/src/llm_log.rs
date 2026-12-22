@@ -10,6 +10,15 @@ use std::path::PathBuf;
 /// Filename created in the running executable's directory in debug builds.
 pub const DEBUG_LLM_LOG_FILENAME: &str = "llm-requests.log";
 
+/// Formats an elapsed duration in milliseconds for human-readable debug logs.
+pub fn format_elapsed_ms(ms: u128) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2}s ({ms} ms)", ms as f64 / 1000.0)
+    }
+}
+
 #[cfg(debug_assertions)]
 mod imp {
     use std::fs::{File, OpenOptions};
@@ -20,7 +29,7 @@ mod imp {
 
     use chrono::Utc;
 
-    use super::DEBUG_LLM_LOG_FILENAME;
+    use super::{DEBUG_LLM_LOG_FILENAME, format_elapsed_ms};
 
     struct LoggerState {
         path: PathBuf,
@@ -198,8 +207,10 @@ mod imp {
         let ts = Utc::now().to_rfc3339();
         let bytes = body.len();
         let chars = body.chars().count();
+        let elapsed_str = format_elapsed_ms(elapsed_ms);
         let entry = format!(
             "[{ts}] <<< RESPONSE #{req_id} (attempt {attempt}) | kind={kind} | status={status} | elapsed_ms={elapsed_ms} | response_bytes={bytes} | response_chars={chars}\n\
+             请求耗时: {elapsed_str} | status={status}\n\
              --- RESPONSE BODY ---\n\
              {body}\n\n"
         );
@@ -213,8 +224,10 @@ mod imp {
         elapsed_ms: u128,
     ) {
         let ts = Utc::now().to_rfc3339();
+        let elapsed_str = format_elapsed_ms(elapsed_ms);
         let entry = format!(
-            "[{ts}] <<< RESPONSE HEADERS #{req_id} | kind={kind} | status={status} | ttfb_ms={elapsed_ms}\n\n"
+            "[{ts}] <<< RESPONSE HEADERS #{req_id} | kind={kind} | status={status} | ttfb_ms={elapsed_ms}\n\
+             首包耗时(TTFB): {elapsed_str}\n\n"
         );
         write_entry(&entry);
     }
@@ -223,8 +236,10 @@ mod imp {
         let ts = Utc::now().to_rfc3339();
         let bytes = assembled.len();
         let chars = assembled.chars().count();
+        let elapsed_str = format_elapsed_ms(elapsed_ms);
         let entry = format!(
             "[{ts}] <<< STREAM DONE #{req_id} | kind={kind} | elapsed_ms={elapsed_ms} | output_bytes={bytes} | output_chars={chars}\n\
+             流式总耗时: {elapsed_str}\n\
              --- STREAM OUTPUT ---\n\
              {assembled}\n\n"
         );
@@ -239,8 +254,10 @@ mod imp {
         error: &str,
     ) {
         let ts = Utc::now().to_rfc3339();
+        let elapsed_str = format_elapsed_ms(elapsed_ms);
         let entry = format!(
             "[{ts}] !!! ERROR #{req_id} (attempt {attempt}) | kind={kind} | elapsed_ms={elapsed_ms}\n\
+             请求耗时: {elapsed_str}\n\
              error: {error}\n\n"
         );
         write_entry(&entry);

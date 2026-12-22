@@ -11,25 +11,13 @@ use crate::error::Result;
 
 pub const STORAGE_CONFIG_FILENAME: &str = "storage.json";
 
-/// Optional per-directory overrides persisted at `<bootstrap_dir>/storage.json`.
+/// Persisted root data directory override at `<bootstrap_dir>/storage.json`.
+/// All subdirectories (`config`, `db`, `wiki`, `cache`, `media`, `uploads`,
+/// `exports`, `sessions`, `skills`, `pi-agent`, `adapters`) strictly follow `data_root`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageDirsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_root: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub db_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wiki_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uploads_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exports_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sessions_dir: Option<PathBuf>,
 }
 
 fn normalize_opt_path(slot: &mut Option<PathBuf>) {
@@ -47,37 +35,19 @@ impl StorageDirsConfig {
     /// Trims whitespace and clears empty override entries.
     pub fn normalize(&mut self) {
         normalize_opt_path(&mut self.data_root);
-        normalize_opt_path(&mut self.db_dir);
-        normalize_opt_path(&mut self.wiki_dir);
-        normalize_opt_path(&mut self.cache_dir);
-        normalize_opt_path(&mut self.media_dir);
-        normalize_opt_path(&mut self.uploads_dir);
-        normalize_opt_path(&mut self.exports_dir);
-        normalize_opt_path(&mut self.sessions_dir);
     }
 }
 
-/// Canonical directory layout rooted at `<data_dir>` with optional per-directory overrides.
+/// Canonical directory layout rooted at `<data_dir>`.
+/// Every subdirectory is strictly derived from `root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub root: PathBuf,
-    pub overrides: StorageDirsConfig,
 }
 
 impl AppPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            overrides: StorageDirsConfig::default(),
-        }
-    }
-
-    pub fn with_overrides(root: impl Into<PathBuf>, mut overrides: StorageDirsConfig) -> Self {
-        overrides.normalize();
-        Self {
-            root: root.into(),
-            overrides,
-        }
+        Self { root: root.into() }
     }
 
     pub fn storage_config_path_in(bootstrap_dir: &Path) -> PathBuf {
@@ -88,12 +58,8 @@ impl AppPaths {
         cfg.normalize();
         let root = cfg
             .data_root
-            .clone()
             .unwrap_or_else(|| bootstrap_dir.to_path_buf());
-        Self {
-            root,
-            overrides: cfg,
-        }
+        Self { root }
     }
 
     /// Loads `<bootstrap_dir>/storage.json`, falling back to empty overrides if absent or invalid.
@@ -230,17 +196,11 @@ impl AppPaths {
     }
 
     pub fn sessions_dir(&self) -> PathBuf {
-        self.overrides
-            .sessions_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("sessions"))
+        self.root.join("sessions")
     }
 
     pub fn db_dir(&self) -> PathBuf {
-        self.overrides
-            .db_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("db"))
+        self.root.join("db")
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -248,10 +208,7 @@ impl AppPaths {
     }
 
     pub fn wiki_dir(&self) -> PathBuf {
-        self.overrides
-            .wiki_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("wiki"))
+        self.root.join("wiki")
     }
 
     pub fn wiki_config_path(&self) -> PathBuf {
@@ -259,34 +216,26 @@ impl AppPaths {
     }
 
     pub fn media_dir(&self) -> PathBuf {
-        self.overrides
-            .media_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("media"))
+        self.root.join("media")
     }
 
     pub fn uploads_dir(&self) -> PathBuf {
-        self.overrides
-            .uploads_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("uploads"))
+        self.root.join("uploads")
     }
 
     pub fn exports_dir(&self) -> PathBuf {
-        self.overrides
-            .exports_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("exports"))
+        self.root.join("exports")
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.overrides
-            .cache_dir
-            .clone()
-            .unwrap_or_else(|| self.root.join("cache"))
+        self.root.join("cache")
     }
 
-    /// Creates all required directories (honoring configured overrides).
+    pub fn rss_dir(&self) -> PathBuf {
+        self.root.join("rss")
+    }
+
+    /// Creates all required directories rooted at `self.root`.
     pub fn ensure_dirs(&self) -> Result<()> {
         let dirs = [
             self.root.clone(),
@@ -302,6 +251,7 @@ impl AppPaths {
             self.exports_dir(),
             self.cache_dir(),
             self.cache_dir().join("llm-wiki"),
+            self.rss_dir(),
         ];
         for dir in dirs {
             fs::create_dir_all(dir)?;

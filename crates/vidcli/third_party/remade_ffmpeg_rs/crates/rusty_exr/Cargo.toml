@@ -1,0 +1,56 @@
+[package]
+name = "rusty_exr"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+authors = ["Mata Network <https://www.mata.network>"]
+description = "Pure-Rust OpenEXR decoder and encoder: scanline, tiled (all levels) and multi-part files, half/float/uint channels, every compression (None, RLE, ZIPS, ZIP, PIZ, PXR24, B44, B44A, DWAA, DWAB). Decoded data is bit-identical to OpenEXR C++; hostile input errors, never panics. No C."
+readme = "README.md"
+keywords = ["exr", "openexr", "hdr", "image", "decoder"]
+categories = ["multimedia::images", "multimedia::encoding"]
+include = ["/LICENSE", "/NOTICE.md", "/README.md", "/src/"]
+
+[dependencies]
+# Inflate (ZIP, ZIPS, PXR24, DWA sections) and `Deflate::Fast` through
+# rusty_zlib, the house pure-Rust zlib (a fork of zlib-rs 0.6.9, output
+# byte-identical to it), the same inflater rusty_tiff and rusty_png ship. No
+# C zlib. 0.1.2 detects AVX2 at run time in every build (with or without
+# `std`), so the SIMD adler32/inflate paths run without a feature flag.
+# `miniz-compat` is rusty_zlib's vendored miniz_oxide 0.8.9 compressor
+# (`rusty_zlib::compat::miniz`, no unsafe): the default writer's ZIP/ZIPS/
+# PXR24 output at level 4 must stay byte-identical to the `exr` crate's (a
+# documented gate), and DWA writes its AC/DC sections at miniz level 9.
+rusty_zlib = { version = "0.1.4", features = ["miniz-compat"] }
+
+[dev-dependencies]
+# Bench/example roots only (project convention, see CLAUDE.md): every
+# encoder-carrying binary declares rusty_alloc as its global allocator. The
+# library itself never does.
+rusty_alloc-api.workspace = true
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+cast_precision_loss = "allow"
+float_cmp = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+needless_range_loop = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+unreadable_literal = "allow"
+match_same_arms = "allow"
+too_many_arguments = "allow"
+excessive_precision = "allow"
+# Prose names (OpenEXR, DWAA, B44A) are not code.
+doc_markdown = "allow"
+# Tiny bit-reader and wavelet helpers inside the hottest decode loops.
+inline_always = "allow"

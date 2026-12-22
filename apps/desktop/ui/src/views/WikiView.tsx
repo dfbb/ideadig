@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Modal } from "../components/Modal";
+import { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -8,10 +9,10 @@ import {
   Network,
   PanelRightClose,
   PanelRightOpen,
-  Search,
   Upload,
 } from "lucide-react";
-import { isEditableTarget } from "../lib/desktopShell";
+import { useListNavigation } from "../lib/useListNavigation";
+import { SearchField } from "../components/SearchField";
 import {
   openExternalPath,
   uploadPersonalDoc,
@@ -27,11 +28,13 @@ import type {
   WikiPageDetail,
   WikiPageSummary,
   WikiPageType,
+  WikiSearchHit,
 } from "../lib/types";
 import { MarkdownView } from "../components/MarkdownView";
 import { WikiGraphPanel } from "../components/WikiGraphPanel";
 
 interface WikiViewProps {
+  onDirtyChange: (dirty: boolean) => void;
   initialPageId?: string | null;
   onAskPiWithWiki: (page: WikiPageDetail) => void;
   onNotify: (msg: string) => void;
@@ -50,6 +53,7 @@ const PAGE_TYPE_META: Array<{ type: WikiPageType; label: string }> = [
 type DrawerTab = "graph" | "sources" | "history";
 
 export function WikiView({
+  onDirtyChange,
   initialPageId,
   onAskPiWithWiki,
   onNotify,
@@ -57,14 +61,16 @@ export function WikiView({
 }: WikiViewProps) {
   const [pages, setPages] = useState<WikiPageSummary[]>([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [listLimit, setListLimit] = useState(500);
+  const [hasMore, setHasMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<string[] | null>(null);
+  const [searchHits, setSearchHits] = useState<WikiSearchHit[] | null>(null);
   const [collapsedTypes, setCollapsedTypes] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(initialPageId ?? null);
   const [pageDetail, setPageDetail] = useState<WikiPageDetail | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
 
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(() => window.matchMedia("(min-width: 1221px)").matches);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("graph");
   const [graph, setGraph] = useState<WikiGraph | null>(null);
   const [loadingGraph, setLoadingGraph] = useState(false);
@@ -76,27 +82,25 @@ export function WikiView({
   const [uploadFileName, setUploadFileName] = useState("");
   const [uploadContent, setUploadContent] = useState("");
   const [uploading, setUploading] = useState(false);
-
-  const loadList = useCallback(async () => {
-    setLoadingList(true);
-    try {
-      const list = await wikiList();
-      setPages(list);
-      setSelectedId((prev) => {
-        if (initialPageId && list.some((p) => p.id === initialPageId)) return initialPageId;
-        if (prev && list.some((p) => p.id === prev)) return prev;
-        return list[0]?.id ?? null;
-      });
-    } catch (err) {
-      onNotify(`加载知识库目录失败：${String(err)}`);
-    } finally {
-      setLoadingList(false);
-    }
-  }, [initialPageId, onNotify]);
+  const hasDraft = !!uploadFileName || !!uploadContent;
+  useEffect(() => { onDirtyChange(hasDraft); }, [hasDraft, onDirtyChange]);
 
   useEffect(() => {
-    void loadList();
-  }, [loadList, refreshToken]);
+    let cancelled = false;
+    setLoadingList(true);
+    wikiList({ preview_only: true, limit: listLimit + 1 })
+      .then((list) => {
+        if (cancelled) return;
+        setPages(list.slice(0, listLimit));
+        setHasMore(list.length > listLimit);
+        setSelectedId((prev) => prev ?? list[0]?.id ?? null);
+      })
+      .catch((err) => {
+        if (!cancelled) onNotify(`加载知识库目录失败：${String(err)}`);
+      })
+      .finally(() => { if (!cancelled) setLoadingList(false); });
+    return () => { cancelled = true; };
+  }, [onNotify, listLimit, refreshToken]);
 
   useEffect(() => {
     if (initialPageId) {
@@ -111,13 +115,16 @@ export function WikiView({
       setSearchHits(null);
       return;
     }
-    const timer = window.setTimeout(() => {
-      wikiSearch({ query: q, limit: 30 })
-        .then((hits) => setSearchHits(hits.map((h) => h.id)))
-        .catch(() => setSearchHits([]));
-    }, 140);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
+    let cancelled = false;
+    wikiSearch({ query: q, limit: 30 })
+      .then((hits) => { if (!cancelled) setSearchHits(hits); })
+      .catch((err) => {
+        if (cancelled) return;
+        setSearchHits([]);
+        onNotify(`检索失败：${String(err)}`);
+      });
+    return () => { cancelled = true; };
+  }, [searchQuery, onNotify, refreshToken]);
 
   // Load selected page Markdown immediately without waiting for graph or git2 history.
   useEffect(() => {
@@ -131,6 +138,7 @@ export function WikiView({
     }
     let cancelled = false;
     setLoadingPage(true);
+    setPageDetail((page) => page?.id === selectedId ? page : null);
     setGraph(null);
     setCommits([]);
     setExpandedCommit(null);
@@ -194,39 +202,17 @@ export function WikiView({
     };
   }, [selectedId, drawerOpen, drawerTab, refreshToken, onNotify]);
 
-  const visiblePages = useMemo(() => {
-    if (searchHits === null) return pages;
-    const set = new Set(searchHits);
-    return pages.filter((p) => set.has(p.id));
-  }, [pages, searchHits]);
+  const pagesById = useMemo(() => new Map(pages.map((page) => [page.id, page])), [pages]);
+  const visiblePages = useMemo(() => searchHits?.map((hit) => pagesById.get(hit.id) ?? hit) ?? pages,
+    [pages, pagesById, searchHits]);
 
-  // Keyboard J/K & ArrowUp/ArrowDown navigation in Wiki list (DK-05)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (uploadModalOpen) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          setUploadModalOpen(false);
-        }
-        return;
-      }
-      if (isEditableTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (visiblePages.length === 0) return;
-
-      const idx = visiblePages.findIndex((p) => p.id === selectedId);
-      if (e.key === "j" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = Math.min(visiblePages.length - 1, Math.max(0, idx + 1));
-        setSelectedId(visiblePages[next].id);
-      } else if (e.key === "k" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = Math.max(0, idx - 1);
-        setSelectedId(visiblePages[prev].id);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visiblePages, selectedId, uploadModalOpen]);
+  const groups = useMemo(() => PAGE_TYPE_META.map(({ type, label }) => ({
+    type, label, group: visiblePages.filter((p) => p.page_type === type),
+    collapsed: !searchQuery && Boolean(collapsedTypes[type]),
+  })), [visiblePages, collapsedTypes, searchQuery]);
+  const expanded = useMemo(() => groups.flatMap((g) => g.collapsed ? [] : g.group), [groups]);
+  const tabStop = expanded.some((p) => p.id === selectedId) ? selectedId : expanded[0]?.id;
+  const listRef = useListNavigation(expanded, selectedId, setSelectedId);
 
   const handleUploadSubmit = async () => {
     if (!uploadFileName.trim() || !uploadContent.trim()) {
@@ -256,40 +242,25 @@ export function WikiView({
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Left tree grouped by type + instant search */}
       <div
-        className="flex w-[240px] shrink-0 flex-col border-r"
+        className="flex w-[clamp(204px,18vw,240px)] shrink-0 flex-col border-r"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
         }}
       >
         <div className="border-b p-2.5" style={{ borderColor: "var(--border)" }}>
-          <div className="relative flex items-center">
-            <Search
-              size={13}
-              className="pointer-events-none absolute left-2.5"
-              style={{ color: "var(--ink-muted)" }}
-            />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tantivy 即时检索…"
-              spellCheck={false}
-              autoComplete="off"
-              className="input-desktop w-full pl-7"
-            />
-          </div>
+          <SearchField label="搜索知识库" onSearch={setSearchQuery} />
         </div>
 
-        <div className="scroll-region flex-1 px-2 py-2">
-          {PAGE_TYPE_META.map(({ type, label }) => {
-            const group = visiblePages.filter((p) => p.page_type === type);
+        <div ref={listRef} className="scroll-region flex-1 px-2 py-2">
+          {groups.map(({ type, label, group, collapsed }) => {
             if (group.length === 0) return null;
-            const collapsed = Boolean(collapsedTypes[type]);
             return (
               <div key={type} className="mb-2">
                 <button
                   type="button"
+                  aria-expanded={!collapsed}
+                  disabled={!!searchQuery}
                   onClick={() =>
                     setCollapsedTypes((prev) => ({ ...prev, [type]: !prev[type] }))
                   }
@@ -310,13 +281,16 @@ export function WikiView({
                         key={p.id}
                         type="button"
                         aria-selected={p.id === selectedId}
+                        tabIndex={p.id === tabStop ? 0 : -1}
                         onClick={() => setSelectedId(p.id)}
                         className="list-row flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[12.5px]"
                       >
-                        <span className="truncate">{p.title}</span>
-                        <span className="ml-1.5 shrink-0 tabular-nums text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                          {Math.round(p.confidence * 100)}%
-                        </span>
+                        <span className="truncate" title={p.title}>{p.title}</span>
+                        {"confidence" in p && (
+                          <span className="ml-1.5 shrink-0 tabular-nums text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            {Math.round(p.confidence * 100)}%
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -324,13 +298,19 @@ export function WikiView({
               </div>
             );
           })}
+          {hasMore && !searchQuery && (
+            <button type="button" disabled={loadingList} className="btn-base btn-ghost w-full"
+              onClick={() => setListLimit((n) => n + 500)}>
+              {loadingList ? "正在加载…" : "加载更多页面"}
+            </button>
+          )}
           {loadingList && pages.length === 0 ? (
             <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
               正在加载知识库目录…
             </div>
           ) : visiblePages.length === 0 ? (
             <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              未找到匹配的 Wiki 页面。
+              {searchQuery ? "未找到匹配的页面。" : "知识库还没有页面。"}
             </div>
           ) : null}
         </div>
@@ -342,14 +322,13 @@ export function WikiView({
         style={{ backgroundColor: "var(--bg-surface)" }}
       >
         <div
-          className="chrome flex shrink-0 items-center justify-between border-b px-5 py-2"
+          className="chrome flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2"
           style={{ borderColor: "var(--border)" }}
         >
           <div className="flex min-w-0 items-center gap-2 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-            <span className="selectable font-mono truncate">{pageDetail?.path ?? "只读知识库"}</span>
-            {pageDetail && (
-              <span className="tabular-nums">· 置信度 {Math.round(pageDetail.confidence * 100)}%</span>
-            )}
+            <span className="selectable truncate font-mono" title={pageDetail?.path}>
+              {pageDetail?.path ?? "只读知识库"}
+            </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -359,7 +338,7 @@ export function WikiView({
               className="btn-base btn-secondary btn-sm"
             >
               <Upload size={12} />
-              <span>上传新写作</span>
+              <span>{hasDraft ? "继续编辑写作" : "上传新写作"}</span>
             </button>
             {pageDetail && (
               <button
@@ -368,7 +347,7 @@ export function WikiView({
                 className="btn-base btn-primary btn-sm"
               >
                 <MessageSquarePlus size={12} />
-                <span>就本页向 Pi 发问</span>
+                <span>向 Pi 提问</span>
               </button>
             )}
             <button
@@ -376,14 +355,15 @@ export function WikiView({
               onClick={() => setDrawerOpen((v) => !v)}
               className="btn-base btn-ghost btn-sm px-1.5"
               title={drawerOpen ? "收起右侧抽屉" : "展开图谱与历史"}
-              aria-label="切换右侧抽屉"
+              aria-label={drawerOpen ? "收起图谱与历史" : "展开图谱与历史"}
+              aria-expanded={drawerOpen}
             >
               {drawerOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
             </button>
           </div>
         </div>
 
-        <div className="scroll-region flex-1 px-7 py-5">
+        <div key={selectedId} className="scroll-region flex-1 px-5 py-5 xl:px-7">
           {loadingPage && !pageDetail ? (
             <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
               正在读取 Wiki 页面…
@@ -394,8 +374,9 @@ export function WikiView({
             </div>
           ) : (
             <div className="mx-auto max-w-[720px]">
-              {/* Metadata line without decorative badge clutter */}
-              <div className="mb-3 flex flex-wrap items-center gap-3 text-[12px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+              <h1 className="selectable mb-2 text-[19px] font-semibold [overflow-wrap:anywhere]">{pageDetail.title}</h1>
+              <div className="selectable mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] tabular-nums [overflow-wrap:anywhere]" style={{ color: "var(--ink-muted)" }}>
+                <span>置信度 {Math.round(pageDetail.confidence * 100)}%</span>
                 <span>方向：{pageDetail.directions.join(" / ") || "未分组"}</span>
                 <span>方法论：{pageDetail.methodologies_applied.join("、") || "基础归档"}</span>
                 <span>更新：{pageDetail.updated_at.slice(0, 16).replace("T", " ")}</span>
@@ -404,7 +385,7 @@ export function WikiView({
               <MarkdownView
                 markdown={pageDetail.markdown}
                 epistemicLayers
-                onSelectWikiId={(targetId) => setSelectedId(targetId)}
+                onSelectWikiId={setSelectedId}
               />
             </div>
           )}
@@ -414,14 +395,14 @@ export function WikiView({
       {/* Right collapsible drawer: Concept Graph / Sources / Git2 History & Diff */}
       {drawerOpen && (
         <div
-          className="flex w-[330px] shrink-0 flex-col border-l"
+          className="flex w-[clamp(282px,24vw,330px)] shrink-0 flex-col border-l"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--bg-surface)",
           }}
         >
           <div className="chrome border-b p-2" style={{ borderColor: "var(--border)" }}>
-            <div className="segmented w-full" role="tablist">
+            <div className="segmented w-full" role="tablist" aria-label="知识页详情">
               <button
                 type="button"
                 role="tab"
@@ -464,7 +445,8 @@ export function WikiView({
                 <WikiGraphPanel
                   graph={graph}
                   activePageId={selectedId}
-                  onSelectPage={(id) => setSelectedId(id)}
+                  pagesById={pagesById}
+                  onSelectPage={setSelectedId}
                 />
               ))}
 
@@ -587,13 +569,7 @@ export function WikiView({
 
       {/* Upload new personal writing modal */}
       {uploadModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="upload-doc-title"
-          className="fixed inset-0 z-40 flex items-center justify-center p-4"
-          style={{ backgroundColor: "rgba(15, 17, 21, 0.42)" }}
-        >
+        <Modal labelledBy="upload-doc-title" onDismiss={() => { if (!uploading) setUploadModalOpen(false); }}>
           <div
             className="w-full max-w-[520px] rounded-[8px] border p-4 shadow-lg"
             style={{
@@ -601,7 +577,7 @@ export function WikiView({
               borderColor: "var(--border-strong)",
             }}
           >
-            <h2 id="upload-doc-title" className="mb-1 font-semibold" style={{ fontSize: "14px" }}>
+            <h2 id="upload-doc-title" className="mb-1 text-[14px] font-semibold">
               上传个人新写作
             </h2>
             <p className="mb-3 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
@@ -611,6 +587,8 @@ export function WikiView({
             <div className="mb-2.5 flex items-center gap-2">
               <input
                 type="text"
+                aria-label="文档文件名"
+                disabled={uploading}
                 value={uploadFileName}
                 onChange={(e) => setUploadFileName(e.target.value)}
                 placeholder="文件名，例如：2026-认知系统复盘.md"
@@ -618,23 +596,34 @@ export function WikiView({
                 autoComplete="off"
                 className="input-desktop flex-1"
               />
-              <label className="btn-base btn-secondary">
+              <label className="btn-base btn-secondary focus-within:outline-2 focus-within:outline-[var(--accent)]">
                 <span>选择文件</span>
                 <input
                   type="file"
+                  disabled={uploading}
                   accept=".md,.txt"
-                  className="hidden"
-                  onChange={(e) => {
+                  className="sr-only"
+                  onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
-                    setUploadFileName(file.name);
-                    file.text().then((txt) => setUploadContent(txt));
+                    setUploading(true);
+                    try {
+                      const text = await file.text();
+                      setUploadFileName(file.name);
+                      setUploadContent(text);
+                    } catch (err) {
+                      onNotify(`读取文件失败：${String(err)}`);
+                    } finally {
+                      setUploading(false);
+                    }
                   }}
                 />
               </label>
             </div>
 
             <textarea
+              aria-label="文档正文"
+              disabled={uploading}
               value={uploadContent}
               onChange={(e) => setUploadContent(e.target.value)}
               rows={8}
@@ -645,14 +634,15 @@ export function WikiView({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
+                disabled={uploading}
                 onClick={() => setUploadModalOpen(false)}
                 className="btn-base btn-secondary"
               >
-                取消
+                {hasDraft ? "稍后继续" : "取消"}
               </button>
               <button
                 type="button"
-                disabled={uploading}
+                disabled={uploading || !uploadFileName.trim() || !uploadContent.trim()}
                 onClick={() => void handleUploadSubmit()}
                 className="btn-base btn-primary"
               >
@@ -660,7 +650,7 @@ export function WikiView({
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

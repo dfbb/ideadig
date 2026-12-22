@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react";
-import type { WikiEdgeRelation, WikiGraph, WikiPageType } from "../lib/types";
+import type { WikiEdgeRelation, WikiGraph, WikiPageSummary, WikiPageType } from "../lib/types";
 
 interface WikiGraphPanelProps {
   graph: WikiGraph | null;
+  pagesById: ReadonlyMap<string, WikiPageSummary>;
   activePageId: string | null;
   onSelectPage: (pageId: string) => void;
 }
@@ -17,6 +18,7 @@ const NODE_COLORS: Record<WikiPageType, string> = {
 };
 
 const RELATION_LABELS: Record<WikiEdgeRelation, string> = {
+  related: "关联",
   builds_on: "构建于",
   supports: "支持",
   contradicts: "矛盾",
@@ -25,6 +27,7 @@ const RELATION_LABELS: Record<WikiEdgeRelation, string> = {
 
 export function WikiGraphPanel({
   graph,
+  pagesById,
   activePageId,
   onSelectPage,
 }: WikiGraphPanelProps) {
@@ -37,11 +40,16 @@ export function WikiGraphPanel({
     const cx = width / 2;
     const cy = height / 2;
 
-    const ordered = [...graph.nodes].sort((a, b) => {
-      if (a.id === activePageId) return -1;
-      if (b.id === activePageId) return 1;
-      return a.id.localeCompare(b.id);
-    });
+    // 小图只展现当前页及最近的八个节点，完整节点仍可在下方选择。
+    const neighbors = new Set<string>();
+    for (const edge of graph.edges) {
+      if (edge.source === activePageId) neighbors.add(edge.target);
+      if (edge.target === activePageId) neighbors.add(edge.source);
+    }
+    const priority = (id: string) => id === activePageId ? 0 : neighbors.has(id) ? 1 : 2;
+    const ordered = [...graph.nodes].sort((a, b) =>
+      priority(a.id) - priority(b.id) || a.id.localeCompare(b.id)
+    ).slice(0, 9);
 
     const positioned = ordered.map((node, index) => {
       if (index === 0) {
@@ -88,7 +96,7 @@ export function WikiGraphPanel({
           borderColor: "var(--border)",
         }}
       >
-        <svg viewBox="0 0 320 280" className="block h-[260px] w-full">
+        <svg viewBox="0 0 320 280" className="block w-full">
           {layout.edges.map((edge, idx) => {
             const highlighted =
               hoveredId === edge.source ||
@@ -127,8 +135,9 @@ export function WikiGraphPanel({
             const isActive = node.id === activePageId;
             const isHover = node.id === hoveredId;
             const stroke = NODE_COLORS[node.page_type] ?? "var(--accent)";
-            const shortTitle =
-              node.title.length > 12 ? `${node.title.slice(0, 12)}…` : node.title;
+            const chars = Array.from(node.title);
+            const max = layout.nodes.length > 6 ? 7 : 9;
+            const shortTitle = chars.length > max ? `${chars.slice(0, max).join("")}…` : node.title;
             return (
               <g
                 key={node.id}
@@ -136,6 +145,9 @@ export function WikiGraphPanel({
                 onMouseEnter={() => setHoveredId(node.id)}
                 onMouseLeave={() => setHoveredId(null)}
                 role="button"
+                aria-label={node.title}
+                onFocus={() => setHoveredId(node.id)}
+                onBlur={() => setHoveredId(null)}
                 tabIndex={0}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -144,6 +156,7 @@ export function WikiGraphPanel({
                   }
                 }}
               >
+                <title>{node.title}</title>
                 <circle
                   cx={node.x}
                   cy={node.y}
@@ -171,9 +184,12 @@ export function WikiGraphPanel({
       {/* Node list for reliable keyboard access */}
       <div className="space-y-1">
         <div className="text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
-          点击节点跳转（{graph.nodes.length} 节点 · {graph.edges.length} 关联）
+          {graph.nodes.length} 个节点 · {graph.edges.length} 条关联
+          {graph.nodes.length > layout.nodes.length && ` · 图中显示 ${layout.nodes.length} 个节点`}
         </div>
-        {graph.nodes.map((node) => (
+        {graph.nodes.map((node) => {
+          const confidence = pagesById.get(node.id)?.confidence ?? node.confidence;
+          return (
           <button
             key={node.id}
             type="button"
@@ -188,11 +204,14 @@ export function WikiGraphPanel({
               />
               <span className="truncate">{node.title}</span>
             </span>
-            <span className="tabular-nums text-[11px]" style={{ color: "var(--ink-muted)" }}>
-              {Math.round(node.confidence * 100)}%
-            </span>
+            {confidence != null && (
+              <span className="shrink-0 pl-1 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                {Math.round(confidence * 100)}%
+              </span>
+            )}
           </button>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

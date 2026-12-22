@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Modal } from "./Modal";
 import { ShieldAlert } from "lucide-react";
 import type { PiApprovalRequestEvent } from "../lib/types";
 
@@ -8,28 +8,10 @@ interface ApprovalModalProps {
 }
 
 export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
-  useEffect(() => {
-    if (!request) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onRespond(request.request_id, false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [request, onRespond]);
-
   if (!request) return null;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="approval-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: "rgba(15, 17, 21, 0.45)" }}
-    >
+    <Modal labelledBy="approval-modal-title" onDismiss={() => onRespond(request.request_id, false)}>
       <div
         className="w-full max-w-[460px] rounded-[8px] border p-4 shadow-lg"
         style={{
@@ -39,7 +21,7 @@ export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
       >
         <div className="mb-2 flex items-center gap-2">
           <ShieldAlert size={16} style={{ color: "var(--warning)" }} />
-          <h2 id="approval-modal-title" className="font-semibold" style={{ fontSize: "14px" }}>
+          <h2 id="approval-modal-title" className="text-[14px] font-semibold">
             Pi Agent 工具执行确认
           </h2>
         </div>
@@ -76,6 +58,6 @@ export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

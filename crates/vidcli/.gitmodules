@@ -1,0 +1,6 @@
+[submodule "third_party/rdlp"]
+	path = third_party/rdlp
+	url = https://github.com/hasandotprayoga/rdlp.git
+[submodule "third_party/remade_ffmpeg_rs"]
+	path = third_party/remade_ffmpeg_rs
+	url = https://github.com/Remade-With-Rust/remade_ffmpeg_rs.git

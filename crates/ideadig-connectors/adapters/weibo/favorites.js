@@ -70,6 +70,11 @@ cli({
   columns: ['id', 'author', 'text', 'time', 'source', 'likes', 'comments', 'reposts', 'url'],
   func: async (page, kwargs) => {
     const limit = parseLimit(kwargs.limit);
+    const knownSeen = new Set(
+      Array.isArray(kwargs.seen_ids)
+        ? kwargs.seen_ids.map((x) => String(x).trim()).filter(Boolean)
+        : [],
+    );
 
     await page.goto('https://weibo.com');
 
@@ -77,6 +82,11 @@ cli({
     const rawEntries = [];
     const seen = new Set();
     const maxPages = Math.ceil(limit / 10) + 10;
+    let apiTotal = null;
+    let exhausted = false;
+    let consecutiveSeen = 0;
+    let skippedKnown = 0;
+    let earlyStopped = false;
 
     for (let currentPage = 1; currentPage <= maxPages && rawEntries.length < limit; currentPage += 1) {
       const apiPath = `/ajax/favorites/all_fav?uid=${encodeURIComponent(uid)}&page=${currentPage}`;
@@ -101,6 +111,16 @@ cli({
         break;
       }
 
+      if (apiTotal === null) {
+        const rawTotal = payload.total_number ?? payload.data?.total_number ?? payload.data?.total;
+        if (rawTotal !== null && rawTotal !== undefined && rawTotal !== '') {
+          const candidateTotal = Number(rawTotal);
+          if (Number.isInteger(candidateTotal) && candidateTotal >= 0) {
+            apiTotal = candidateTotal;
+          }
+        }
+      }
+
       const rawList = Array.isArray(payload.data)
         ? payload.data
         : Array.isArray(payload.data?.list)
@@ -109,9 +129,13 @@ cli({
             ? payload.favorites
             : [];
 
-      if (rawList.length === 0) break;
+      if (rawList.length === 0) {
+        exhausted = true;
+        break;
+      }
 
       let addedThisPage = 0;
+      let skippedKnownThisPage = 0;
       for (const entry of rawList) {
         const status = entry?.status && typeof entry.status === 'object' ? entry.status : entry;
         if (!status || typeof status !== 'object') continue;
@@ -120,22 +144,50 @@ cli({
         const key = idstr || mblogid;
         if (!key || seen.has(key)) continue;
         seen.add(key);
+        if ((idstr && knownSeen.has(idstr)) || (mblogid && knownSeen.has(mblogid))) {
+          skippedKnown += 1;
+          skippedKnownThisPage += 1;
+          consecutiveSeen += 1;
+          if (consecutiveSeen >= 5) {
+            earlyStopped = true;
+            break;
+          }
+          continue;
+        }
+        consecutiveSeen = 0;
         rawEntries.push(status);
         addedThisPage += 1;
         if (rawEntries.length >= limit) break;
       }
 
-      if (addedThisPage === 0) break;
+      if (earlyStopped) {
+        break;
+      }
+
+      if (addedThisPage === 0 && skippedKnownThisPage === 0) {
+        exhausted = true;
+        break;
+      }
     }
 
+    const remoteTotal = apiTotal !== null
+      ? Math.max(apiTotal, rawEntries.length + skippedKnown)
+      : (!earlyStopped && exhausted ? rawEntries.length + skippedKnown : null);
+
     if (rawEntries.length === 0) {
+      if (skippedKnown > 0) {
+        return remoteTotal !== null ? { items: [], remote_total: remoteTotal } : [];
+      }
       throw new EmptyResultError('weibo favorites', 'No favorites returned from Weibo favorites API');
     }
 
     const bounded = rawEntries.slice(0, limit);
     await hydrateWeiboLongTexts(page, bounded, 4);
 
-    return bounded.map(mapFavoriteStatus).filter(Boolean);
+    return bounded
+      .map(mapFavoriteStatus)
+      .filter(Boolean)
+      .map((row) => (remoteTotal !== null ? { ...row, remote_total: remoteTotal } : row));
   },
 });
 

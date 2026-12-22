@@ -1,0 +1,61 @@
+[package]
+name = "vidcli"
+version = "0.1.0"
+edition = "2024"
+description = "Self-contained pure-Rust audio and subtitle extraction library for Douyin, Bilibili, XiaoHongShu, YouTube, and Twitter/X"
+license = "Apache-2.0"
+
+[lib]
+name = "vidcli"
+path = "src/lib.rs"
+
+[features]
+default = ["codec-flac", "codec-vorbis"]
+codec-flac = ["dep:rff-codec-flac", "dep:rff-format-flac"]
+codec-vorbis = ["dep:rff-codec-vorbis"]
+
+[dependencies]
+# Upstream extractor / download engine (CLI / clap disabled)
+rdlp = { path = "third_party/rdlp", default-features = false }
+
+# Granular pure-Rust media sub-crates from remade_ffmpeg_rs (21 crates, 0 video/image codecs, 0 NASM)
+rff-core = { path = "third_party/remade_ffmpeg_rs/crates/rff-core" }
+rff-codec = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec" }
+rff-format = { path = "third_party/remade_ffmpeg_rs/crates/rff-format" }
+rff-subtitle = { path = "third_party/remade_ffmpeg_rs/crates/rff-subtitle" }
+rff-resample = { path = "third_party/remade_ffmpeg_rs/crates/rff-resample" }
+
+rff-format-mp4 = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-mp4" }
+rff-format-mkv = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-mkv" }
+rff-format-ts = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-ts" }
+rff-format-wav = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-wav" }
+rff-format-ogg = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-ogg" }
+rff-format-mp3 = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-mp3" }
+rff-format-flac = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-flac", optional = true }
+rff-format-srt = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-srt" }
+rff-format-webvtt = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-webvtt" }
+rff-format-ass = { path = "third_party/remade_ffmpeg_rs/crates/rff-format-ass" }
+
+rff-codec-aac = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-aac" }
+rff-codec-opus = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-opus" }
+rff-codec-mp3 = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-mp3" }
+rff-codec-vorbis = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-vorbis", optional = true }
+rff-codec-flac = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-flac", optional = true }
+rff-codec-pcm = { path = "third_party/remade_ffmpeg_rs/crates/rff-codec-pcm" }
+
+# Async runtime, HTTP, loopback CDP WebSocket, embedded QuickJS, Bilibili WBI MD5
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "cookies", "socks", "gzip", "brotli", "deflate"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+rquickjs = { version = "0.12.2", features = ["array-buffer"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+url = "2.5"
+md-5 = "0.11"
+dirs = "7.0"
+
+[dev-dependencies]
+tempfile = "3"

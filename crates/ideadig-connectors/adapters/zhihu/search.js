@@ -43,6 +43,37 @@ function normalizeSearchUrl(url) {
 const MAX_LIMIT = 1000;
 const PAGE_SIZE = 20;
 const TYPES = ['all', 'answer', 'article', 'question'];
+const TIME_INTERVALS = ['', 'a_day', 'a_week', 'a_month', 'three_months', 'half_a_year', 'a_year'];
+
+function extractPublishedAt(item, obj) {
+  const candidates = [
+    obj?.created_time,
+    obj?.created,
+    obj?.published_time,
+    obj?.updated_time,
+    obj?.updated,
+    item?.created_time,
+    item?.created,
+    obj?.question?.created_time,
+    obj?.question?.created,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      const trimmed = raw.trim();
+      if (/^\d{9,13}$/.test(trimmed)) {
+        const num = Number(trimmed);
+        const ms = trimmed.length >= 13 ? num : num * 1000;
+        if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
+      }
+      return trimmed;
+    }
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      const ms = raw > 1e12 ? raw : raw * 1000;
+      return new Date(ms).toISOString();
+    }
+  }
+  return '';
+}
 
 function parseLimit(value) {
   const limit = Number(value ?? 10);
@@ -139,6 +170,8 @@ function normalizeResultItem(item) {
       || '',
   );
 
+  const publishedAt = extractPublishedAt(item, obj);
+
   return {
     item,
     key,
@@ -148,6 +181,8 @@ function normalizeResultItem(item) {
       type: obj.type,
       author: obj.author?.name || '',
       votes: obj.voteup_count || 0,
+      published_at: publishedAt,
+      created_at: publishedAt,
       content: normalized.html || stripHtml(rawContent),
       excerpt: stripHtml(obj.excerpt || obj.content || ''),
       images,
@@ -161,27 +196,37 @@ cli({
   site: 'zhihu',
   name: 'search',
   access: 'read',
-  description: '知乎搜索（保留正文内容与配图）',
+  description: '知乎搜索（保留正文内容、发布时间与配图）',
   domain: 'www.zhihu.com',
   strategy: Strategy.COOKIE,
   args: [
     { name: 'query', required: true, positional: true, help: 'Search query' },
     { name: 'limit', type: 'int', default: 10, help: 'Number of results (max 1000; use normal-sized requests)' },
     { name: 'type', default: 'all', choices: TYPES, help: 'Result type: all, answer, article, or question' },
+    { name: 'time_interval', default: '', choices: TIME_INTERVALS, help: 'Time filter: a_day, a_week, a_month, three_months, half_a_year, a_year' },
   ],
-  columns: ['rank', 'title', 'type', 'author', 'votes', 'url'],
+  columns: ['rank', 'title', 'type', 'author', 'votes', 'published_at', 'url'],
   func: async (page, kwargs) => {
     const query = requireQuery(kwargs.query);
     const resultLimit = parseLimit(kwargs.limit);
     const type = requireType(kwargs.type);
+    const timeInterval = typeof kwargs.time_interval === 'string' && TIME_INTERVALS.includes(kwargs.time_interval)
+      ? kwargs.time_interval
+      : '';
+    const knownSeen = Array.isArray(kwargs.seen_ids) && kwargs.seen_ids.length > 0
+      ? new Set(kwargs.seen_ids.map(String))
+      : null;
     await page.goto('https://www.zhihu.com');
     let url = 'https://www.zhihu.com/api/v4/search_v3'
-      + `?q=${encodeURIComponent(query)}&t=general&offset=0&limit=${PAGE_SIZE}`;
+      + `?q=${encodeURIComponent(query)}&t=general&offset=0&limit=${PAGE_SIZE}`
+      + (timeInterval ? `&time_interval=${encodeURIComponent(timeInterval)}` : '');
     const results = [];
     const seen = new Set();
     const visited = new Set();
-    while (url && results.length < resultLimit && !visited.has(url)) {
+    let maxPages = knownSeen ? 3 : 10;
+    while (url && results.length < resultLimit && !visited.has(url) && maxPages > 0) {
       visited.add(url);
+      maxPages -= 1;
       const data = requireSearchPayload(await page.evaluate(`
         (async () => {
           try {
@@ -201,6 +246,9 @@ cli({
         if (type !== 'all' && normalized.row.type !== type) continue;
         if (seen.has(normalized.key)) continue;
         seen.add(normalized.key);
+        if (knownSeen && (knownSeen.has(normalized.row.id) || knownSeen.has(normalized.key))) {
+          continue;
+        }
         results.push(normalized.row);
         if (results.length >= resultLimit) break;
       }

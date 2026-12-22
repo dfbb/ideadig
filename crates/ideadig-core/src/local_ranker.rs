@@ -17,7 +17,9 @@ use model2vec_rs::model::StaticModel;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::config::{InterestsConfig, ProfileConfig};
+use crate::config::{
+    CUSTOM_KEYWORDS_DIRECTION_ID, CUSTOM_KEYWORDS_DIRECTION_NAME, InterestsConfig, ProfileConfig,
+};
 use crate::db::Database;
 use crate::error::{CoreError, Result};
 use crate::jev::JevEvaluation;
@@ -36,6 +38,7 @@ pub const DEFAULT_DAILY_TOP_N: usize = 40;
 const EMBED_BODY_MAX_CHARS: usize = 500;
 const CORPUS_BODY_MAX_CHARS: usize = 1200;
 const BM25_BODY_MAX_CHARS: usize = 800;
+const ACTIVE_SEARCH_DEDUP_EMBED_COS_THRESHOLD: f64 = 0.88;
 const RECENT_NOVELTY_DAYS: i64 = 7;
 const MAX_CACHED_CORPUS_DOCS: usize = 200;
 const MAX_FEEDBACK_ITEMS: usize = 300;
@@ -397,6 +400,22 @@ impl LocalSemanticRanker {
                     content_hash: hash,
                 });
             }
+        }
+        for node in &interests.custom_keywords {
+            let title_part = format!("{} {}", CUSTOM_KEYWORDS_DIRECTION_NAME, node.name.trim());
+            let desc_part = node.description.trim().to_owned();
+            let hash = hash_pair("node", &title_part, &desc_part);
+            nodes.push(NodeMeta {
+                id: node.id.clone(),
+                direction_id: CUSTOM_KEYWORDS_DIRECTION_ID.to_owned(),
+                direction_name: CUSTOM_KEYWORDS_DIRECTION_NAME.to_owned(),
+                direction_desc: String::new(),
+                name: node.name.clone(),
+                desc: node.description.clone(),
+                weight: node.weight.clamp(0.05, 1.0),
+                cache_key: format!("node:{}", node.id),
+                content_hash: hash,
+            });
         }
 
         let corpus_docs = db
@@ -1302,6 +1321,220 @@ impl Bm25FCorpus {
     }
 }
 
+/// Candidate or existing item evaluated by [`dedupe_active_search_bm25`].
+#[derive(Debug, Clone)]
+pub struct ActiveSearchDedupItem {
+    pub id: String,
+    pub platform: String,
+    pub author: Option<String>,
+    pub title: String,
+    pub content: String,
+    /// Tie-breaker when dropping duplicates among new candidates (higher quality / length wins).
+    pub quality_len: usize,
+}
+
+/// Result of high-similarity deduplication for active-search clusters.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveSearchDedupReport {
+    /// `(candidate_index, existing_db_item_id)` dropped against retained DB items (DB item always wins).
+    pub dropped_against_existing: Vec<(usize, String)>,
+    /// `(dropped_candidate_index, kept_candidate_index)` dropped against a higher-quality new candidate.
+    pub dropped_against_new: Vec<(usize, usize)>,
+}
+
+/// High-similarity deduplication for active-search clusters using IdeaDig's built-in bilingual
+/// BM25F scorer + token overlap guard, optionally augmented by `blink-multilingual-64M-int8`
+/// title+body embeddings when the bundled model is available.
+pub fn dedupe_active_search_bm25(
+    candidates: &[ActiveSearchDedupItem],
+    existing: &[ActiveSearchDedupItem],
+    db: &Database,
+    resource_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> ActiveSearchDedupReport {
+    if candidates.is_empty() || (existing.is_empty() && candidates.len() < 2) {
+        return ActiveSearchDedupReport::default();
+    }
+    let embedder = LocalEmbedder::load_bundled(resource_dir, data_dir).ok();
+    dedupe_active_search_with_embedder(candidates, existing, db, embedder.as_ref())
+}
+
+fn dedupe_active_search_with_embedder(
+    candidates: &[ActiveSearchDedupItem],
+    existing: &[ActiveSearchDedupItem],
+    db: &Database,
+    embedder: Option<&LocalEmbedder>,
+) -> ActiveSearchDedupReport {
+    let mut report = ActiveSearchDedupReport::default();
+    if candidates.is_empty() || (existing.is_empty() && candidates.len() < 2) {
+        return report;
+    }
+
+    let ex_len = existing.len();
+    let total_n = ex_len + candidates.len();
+    let all_items: Vec<&ActiveSearchDedupItem> =
+        existing.iter().chain(candidates.iter()).collect();
+
+    let bm25_docs: Vec<LocalRankCandidate> = all_items
+        .iter()
+        .map(|item| LocalRankCandidate {
+            item_id: item.id.clone(),
+            platform: item.platform.clone(),
+            author: item.author.clone(),
+            title: item.title.clone(),
+            content: item.content.clone(),
+            cluster_size: 1,
+            is_bookmark: false,
+        })
+        .collect();
+    let corpus = Bm25FCorpus::build(&bm25_docs);
+
+    let mut queries: Vec<HashMap<String, f64>> = Vec::with_capacity(total_n);
+    let mut self_scores: Vec<f64> = Vec::with_capacity(total_n);
+    let mut title_sets: Vec<HashSet<String>> = Vec::with_capacity(total_n);
+    let mut token_sets: Vec<HashSet<String>> = Vec::with_capacity(total_n);
+
+    for (i, item) in all_items.iter().enumerate() {
+        let body_lead = truncate_chars(&item.content, BM25_BODY_MAX_CHARS);
+        let mut q = HashMap::new();
+        add_weighted_tokens(&mut q, &item.title, 1.6);
+        add_weighted_tokens(&mut q, &body_lead, 0.7);
+        let self_s = corpus.score_norm(i, &q);
+        queries.push(q);
+        self_scores.push(self_s);
+
+        let t_set: HashSet<String> = tokenize_bilingual(&item.title).into_iter().collect();
+        let mut all_set = t_set.clone();
+        all_set.extend(tokenize_bilingual(&body_lead));
+        title_sets.push(t_set);
+        token_sets.push(all_set);
+    }
+
+    let embeddings: Option<Vec<Option<Vec<f32>>>> = embedder.map(|emb| {
+        let mut vecs: Vec<Option<Vec<f32>>> = vec![None; total_n];
+        let mut existing_keys: Vec<String> = Vec::with_capacity(ex_len);
+        let mut existing_hashes: Vec<String> = Vec::with_capacity(ex_len);
+        for item in existing {
+            existing_keys.push(format!("feed:{}", item.id));
+            let lead = truncate_chars(&item.content, EMBED_BODY_MAX_CHARS);
+            existing_hashes.push(hash_pair("feed", &item.title, &lead));
+        }
+        let cached = db
+            .get_embeddings_batch(emb.model_id(), &existing_keys)
+            .unwrap_or_default();
+
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut missing_pairs: Vec<(String, String)> = Vec::new();
+        for (i, item) in existing.iter().enumerate() {
+            if let Some((cached_hash, vec)) = cached.get(&existing_keys[i])
+                && *cached_hash == existing_hashes[i]
+                && !is_zero_vec(vec)
+            {
+                vecs[i] = Some(vec.clone());
+            } else {
+                missing_indices.push(i);
+                missing_pairs.push((item.title.clone(), item.content.clone()));
+            }
+        }
+        for (offset, item) in candidates.iter().enumerate() {
+            missing_indices.push(ex_len + offset);
+            missing_pairs.push((item.title.clone(), item.content.clone()));
+        }
+        if !missing_pairs.is_empty() {
+            let computed =
+                emb.embed_title_body_batch(&missing_pairs, 0.60, EMBED_BODY_MAX_CHARS);
+            for (idx, vec) in missing_indices.into_iter().zip(computed) {
+                if !is_zero_vec(&vec) {
+                    vecs[idx] = Some(vec);
+                }
+            }
+        }
+        vecs
+    });
+
+    let is_duplicate = |a: usize, b: usize| -> bool {
+        if self_scores[a] > 1e-6 && self_scores[b] > 1e-6 {
+            let ratio_ab = corpus.score_norm(a, &queries[b]) / self_scores[b];
+            let ratio_ba = corpus.score_norm(b, &queries[a]) / self_scores[a];
+            let bm25_sym = ratio_ab.min(ratio_ba);
+            let comb_dice = set_dice(&token_sets[a], &token_sets[b]);
+            let comb_jaccard = set_jaccard(&token_sets[a], &token_sets[b]);
+            let title_dice = set_dice(&title_sets[a], &title_sets[b]);
+            let min_tokens = token_sets[a].len().min(token_sets[b].len());
+            let min_title = title_sets[a].len().min(title_sets[b].len());
+            if (min_tokens >= 4 && bm25_sym >= 0.78 && comb_dice >= 0.65 && comb_jaccard >= 0.48)
+                || (min_title >= 4 && title_dice >= 0.88 && bm25_sym >= 0.72 && comb_dice >= 0.50)
+            {
+                return true;
+            }
+        }
+        if let Some(vecs) = &embeddings
+            && let (Some(va), Some(vb)) = (&vecs[a], &vecs[b])
+            && cosine_similarity(va, vb) >= ACTIVE_SEARCH_DEDUP_EMBED_COS_THRESHOLD
+        {
+            return true;
+        }
+        false
+    };
+
+    // Pass 1: Existing retained DB items always win over new candidates.
+    let mut surviving: Vec<usize> = Vec::with_capacity(candidates.len());
+    for cand_idx in 0..candidates.len() {
+        let doc_idx = ex_len + cand_idx;
+        if let Some(ex_idx) = (0..ex_len).find(|&ex| is_duplicate(doc_idx, ex)) {
+            report
+                .dropped_against_existing
+                .push((cand_idx, existing[ex_idx].id.clone()));
+        } else {
+            surviving.push(cand_idx);
+        }
+    }
+
+    // Pass 2: Among surviving new candidates, higher quality / longer content always wins.
+    surviving.sort_by(|&a, &b| {
+        candidates[b]
+            .quality_len
+            .cmp(&candidates[a].quality_len)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut kept: Vec<usize> = Vec::with_capacity(surviving.len());
+    for cand_idx in surviving {
+        let doc_idx = ex_len + cand_idx;
+        if let Some(&kept_idx) = kept.iter().find(|&&k| is_duplicate(doc_idx, ex_len + k)) {
+            report.dropped_against_new.push((cand_idx, kept_idx));
+        } else {
+            kept.push(cand_idx);
+        }
+    }
+
+    report
+}
+
+fn set_intersection_len(a: &HashSet<String>, b: &HashSet<String>) -> usize {
+    if a.len() <= b.len() {
+        a.iter().filter(|tok| b.contains(*tok)).count()
+    } else {
+        b.iter().filter(|tok| a.contains(*tok)).count()
+    }
+}
+
+fn set_dice(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let denom = a.len() + b.len();
+    if denom == 0 {
+        return 0.0;
+    }
+    (2.0 * set_intersection_len(a, b) as f64) / denom as f64
+}
+
+fn set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let inter = set_intersection_len(a, b);
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        return 0.0;
+    }
+    inter as f64 / union as f64
+}
+
 fn count_tf(tokens: &[String]) -> HashMap<String, u32> {
     let mut map = HashMap::with_capacity(tokens.len());
     for tok in tokens {
@@ -1488,6 +1721,7 @@ mod tests {
         // Full hybrid ranking test with Rocchio positive & negative feedback.
         let db = Database::open_in_memory().expect("db");
         let interests = InterestsConfig {
+            custom_keywords: Vec::new(),
             directions: vec![
                 Direction {
                     id: "dir_ai".to_owned(),
@@ -1604,5 +1838,135 @@ mod tests {
         assert!(res[0].eval.is_relevant > res[3].eval.is_relevant + 0.25);
         assert!(res[1].eval.is_relevant > res[3].eval.is_relevant + 0.15);
         assert!(res[4].rocchio_delta < -0.05, "spam should receive negative Rocchio penalty");
+    }
+
+    #[test]
+    fn test_local_ranker_scores_with_only_custom_keywords() {
+        let model_dir = resolve_bundled_model_dir(None, None)
+            .expect("data/blink-multilingual-64M-int8 must resolve in workspace");
+        let embedder = LocalEmbedder::load(&model_dir).expect("load bundled model2vec");
+        let db = Database::open_in_memory().expect("db");
+        let interests = InterestsConfig {
+            custom_keywords: vec![InterestNode {
+                id: "kw_rust_audio".to_owned(),
+                name: "Rust 端侧音频转写与推理".to_owned(),
+                description: "纯 Rust MP3 编码、ASR 语音转写与本地大模型推理".to_owned(),
+                weight: 0.9,
+                source: "user".to_owned(),
+            }],
+            directions: Vec::new(),
+            pending_candidates: Vec::new(),
+        };
+        let candidates = vec![
+            LocalRankCandidate {
+                item_id: "c_match".to_owned(),
+                platform: "rss".to_owned(),
+                author: Some("dev".to_owned()),
+                title: "Pure Rust MP3 audio transcription and local LLM inference pipeline"
+                    .to_owned(),
+                content: "Building a 16kHz MP3 speech transcription pipeline in Rust for local AI workflows."
+                    .to_owned(),
+                cluster_size: 1,
+                is_bookmark: false,
+            },
+            LocalRankCandidate {
+                item_id: "c_unrelated".to_owned(),
+                platform: "rss".to_owned(),
+                author: Some("chef".to_owned()),
+                title: "春季家常红烧排骨怎么炖更软烂入味".to_owned(),
+                content: "冷水下锅焯水去腥，加入冰糖炒糖色，小火慢炖四十分钟收汁。".to_owned(),
+                cluster_size: 1,
+                is_bookmark: false,
+            },
+        ];
+
+        let ranker = LocalSemanticRanker::new(embedder);
+        let res = ranker
+            .evaluate_batch(&candidates, &interests, &ProfileConfig::default(), &db, None)
+            .expect("evaluate_batch with only custom_keywords");
+
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].eval.matched_node, "kw_rust_audio");
+        assert!(
+            res[0].eval.is_relevant > res[1].eval.is_relevant + 0.2,
+            "matching candidate ({}) must beat unrelated ({})",
+            res[0].eval.is_relevant,
+            res[1].eval.is_relevant
+        );
+    }
+
+    #[test]
+    fn test_dedupe_active_search_bm25_pure_mode() {
+        let db = Database::open_in_memory().expect("db");
+        let existing = vec![ActiveSearchDedupItem {
+            id: "db_1".to_owned(),
+            platform: "hackernews".to_owned(),
+            author: Some("alice".to_owned()),
+            title: "DeepSeek releases sparse attention weights for local GPU inference".to_owned(),
+            content: "DeepSeek released open-source sparse attention weights today, lowering memory bandwidth and improving token throughput for local GPU inference.".to_owned(),
+            quality_len: 120,
+        }];
+
+        let candidates = vec![
+            // Near-duplicate mirror of existing DB item -> must drop against existing "db_1".
+            ActiveSearchDedupItem {
+                id: "c_mirror_db".to_owned(),
+                platform: "reddit".to_owned(),
+                author: Some("bob".to_owned()),
+                title: "DeepSeek releases sparse attention weights for local GPU inference mirror"
+                    .to_owned(),
+                content: "DeepSeek released open-source sparse attention weights today, lowering memory bandwidth and improving token throughput for local GPU inference on consumer cards.".to_owned(),
+                quality_len: 180,
+            },
+            // Distinct same-topic article sharing generic keywords -> must survive.
+            ActiveSearchDedupItem {
+                id: "c_distinct_topic".to_owned(),
+                platform: "arxiv".to_owned(),
+                author: Some("carol".to_owned()),
+                title: "Benchmarking KV cache quantization policies on mobile NPU inference"
+                    .to_owned(),
+                content: "We evaluate INT4 and FP8 KV cache compression strategies across edge NPU accelerators, comparing latency spikes, perplexity degradation, and thermal throttling.".to_owned(),
+                quality_len: 160,
+            },
+            // Short copy of new item c_new_rich -> must drop against c_new_rich (higher quality_len wins).
+            ActiveSearchDedupItem {
+                id: "c_new_short".to_owned(),
+                platform: "twitter".to_owned(),
+                author: Some("dave".to_owned()),
+                title: "OpenAI launches sandboxed Codex CLI written in Rust".to_owned(),
+                content: "OpenAI launches sandboxed Codex CLI written in Rust with local file permissions and command execution.".to_owned(),
+                quality_len: 140,
+            },
+            // Richer version of the same announcement -> must win pairwise dedup.
+            ActiveSearchDedupItem {
+                id: "c_new_rich".to_owned(),
+                platform: "hackernews".to_owned(),
+                author: Some("eve".to_owned()),
+                title: "OpenAI launches sandboxed Codex CLI written in Rust".to_owned(),
+                content: "OpenAI launches sandboxed Codex CLI written in Rust with local file permissions, command execution, and reproducible developer workflows.".to_owned(),
+                quality_len: 210,
+            },
+            // Identical short title keyword phrase with totally different bodies -> must survive.
+            ActiveSearchDedupItem {
+                id: "c_shared_short_title_a".to_owned(),
+                platform: "reddit".to_owned(),
+                author: Some("frank".to_owned()),
+                title: "AI Agent Architecture".to_owned(),
+                content: "Comparing episodic recall graphs, BM25 lexical retrieval, and semantic reranking for autonomous software engineering agents.".to_owned(),
+                quality_len: 140,
+            },
+            ActiveSearchDedupItem {
+                id: "c_shared_short_title_b".to_owned(),
+                platform: "zhihu".to_owned(),
+                author: Some("grace".to_owned()),
+                title: "AI Agent Architecture".to_owned(),
+                content: "Securing OAuth token scoping, container network isolation, and human approval gates in enterprise deployment pipelines.".to_owned(),
+                quality_len: 145,
+            },
+        ];
+
+        let report = dedupe_active_search_with_embedder(&candidates, &existing, &db, None);
+        assert_eq!(report.dropped_against_existing, vec![(0, "db_1".to_owned())]);
+        assert_eq!(report.dropped_against_new, vec![(2, 3)]);
     }
 }

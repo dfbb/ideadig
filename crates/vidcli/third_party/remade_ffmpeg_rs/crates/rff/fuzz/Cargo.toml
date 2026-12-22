@@ -1,0 +1,50 @@
+# cargo-fuzz harness for the demuxers + decoders. Detached from the main
+# workspace (its own empty [workspace] table) so libfuzzer-sys never enters the
+# normal build or the cargo-deny graph. Runs on Linux/macOS (libfuzzer needs
+# clang's sanitizer runtime; Windows/MSVC is unsupported):
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run demux            # fuzz the demuxers
+#   cargo +nightly fuzz run decode           # fuzz the decoders
+#   cargo +nightly fuzz run mpf              # fuzz the JPEG MPF index
+#   cargo +nightly fuzz run decode -- -runs=100000   # bounded run (CI)
+[package]
+name = "rff-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The facade's package is `remade-ffmpeg` (the short name is taken on
+# crates.io); its library, and so this dependency's name, is still `rff`.
+rff = { path = "..", package = "remade-ffmpeg" }
+rff-core = { path = "../../rff-core" }
+rff-format-jpeg = { path = "../../rff-format-jpeg" }
+
+[[bin]]
+name = "demux"
+path = "fuzz_targets/demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mpf"
+path = "fuzz_targets/mpf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+# Detach from the parent workspace.
+[workspace]

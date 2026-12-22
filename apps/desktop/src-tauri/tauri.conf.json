@@ -10,6 +10,7 @@
     "frontendDist": "../ui/dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
@@ -20,9 +21,10 @@
         "minHeight": 700,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "allowLinkPreview": false,
         "trafficLightPosition": {
           "x": 14,
-          "y": 19
+          "y": 21
         },
         "backgroundColor": "#F7F6F2"
       }

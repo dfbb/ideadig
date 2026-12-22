@@ -1,17 +1,27 @@
 // Frozen 41-Command & 6-Event Tauri IPC Contract for IdeaDig.
 // Field names follow Rust serde snake_case conventions for 1-to-1 parity with apps/desktop/src-tauri/src/commands.rs.
 
+import type { ThemePreference } from "./desktopShell";
+
 export type ViewId = "feed" | "wiki" | "chat" | "studio" | "profile" | "settings";
 
 export type ReadState = "unread" | "read" | "agreed" | "disagreed" | "useless";
 export type FeedbackAction = "agree" | "disagree" | "useless" | "read" | "external_bookmark";
 export type WikiPageType = "direction" | "concept" | "claim" | "digest" | "contradiction" | "opportunity";
-export type WikiEdgeRelation = "builds_on" | "supports" | "contradicts" | "inspires";
+export type WikiEdgeRelation = "related" | "builds_on" | "supports" | "contradicts" | "inspires";
 export type OutputKind = "article" | "report" | "speech" | "ppt";
 export type StudioPptxPhase = "outline" | "build" | "revise";
 export type AgentModeKind = "wiki_chat" | "studio_pptx";
 export type JevProviderMode = "local_cpu" | "openrouter_decisions" | "typesafe_direct";
-export type JobKind = "cold_start" | "daily_sync" | "wiki_evolve" | "doc_ingest" | "profile_reconcile";
+export type WidgetFeedMode = "all" | "recommended";
+export type JobKind =
+  | "cold_start"
+  | "daily_sync"
+  | "active_search"
+  | "bookmark_sync"
+  | "wiki_evolve"
+  | "doc_ingest"
+  | "profile_reconcile";
 export type JobStatus = "running" | "succeeded" | "failed" | "cancelled";
 
 // ---------------------------------------------------------------------------
@@ -31,12 +41,20 @@ export interface AppStatus {
   syncing: boolean;
   sync_stage: string | null;
   sync_progress_pct: number | null;
+  active_search_running: boolean;
+  active_search_stage: string | null;
+  active_search_progress_pct: number | null;
+  bookmark_sync_running: boolean;
+  bookmark_sync_stage: string | null;
+  bookmark_sync_progress_pct: number | null;
   jev_mode: JevProviderMode;
   jev_model: string;
   jev_degraded: boolean;
   next_scheduled_sync: string | null;
   last_sync_at: string | null;
   chrome_bridge_connected: boolean;
+  chrome_unauthenticated_platforms: string[];
+  pending_chrome_disconnect_dialog: boolean;
 }
 
 export interface RunColdStartRequest {
@@ -44,6 +62,7 @@ export interface RunColdStartRequest {
   include_bookmarks: boolean;
   bookmark_platforms: string[];
   max_bookmarks_per_platform: number;
+  reset_existing?: boolean;
 }
 
 export interface ColdStartResult {
@@ -57,6 +76,17 @@ export interface ColdStartResult {
 export interface TriggerDailySyncRequest {
   force: boolean;
   platforms?: string[];
+  rss_only?: boolean;
+}
+
+export interface TriggerActiveSearchRequest {
+  platforms?: string[];
+}
+
+export interface BackgroundTaskStartResult {
+  job_id: string;
+  started: boolean;
+  message: string;
 }
 
 export interface DailySyncResult {
@@ -72,7 +102,7 @@ export interface SyncLogEntry {
   id: string;
   timestamp: string;
   job_id: string;
-  category?: "daily_sync" | "interest_gen";
+  category?: "daily_sync" | "active_search" | "bookmark_sync" | "interest_gen";
   stage: string;
   detail: string;
   completed: number;
@@ -85,12 +115,23 @@ export interface SyncLogEntry {
 // Feed & Feedback
 // ---------------------------------------------------------------------------
 
-export type FeedTabFilter = "all" | "unread" | "high_gain" | "bookmarks" | "direction";
+export type FeedTabFilter =
+  | "recommended"
+  | "all"
+  | "unread"
+  | "high_gain"
+  | "bookmarks"
+  | "direction"
+  | "active_search";
 
 export interface FeedFilterRequest {
   tab: FeedTabFilter;
+  preview_only?: boolean;
+  date?: string | null;
   direction_id?: string | null;
   platform?: string | null;
+  active_search_only?: boolean;
+  strict_feed_date?: boolean;
   query?: string | null;
   limit?: number;
   offset?: number;
@@ -114,6 +155,9 @@ export interface FeedItem {
   published_at: string | null;
   fetched_at: string;
   raw_text: string;
+  translated_title: string | null;
+  translated_text: string | null;
+  can_translate: boolean;
   full_text_fetched: boolean;
   summary_md: string;
   recommend_reason: string;
@@ -128,7 +172,26 @@ export interface FeedItem {
   is_bookmark: boolean;
   read_state: ReadState;
   is_arxiv: boolean;
+  is_recommended?: boolean;
+  feed_date?: string | null;
+  widget_clicked?: boolean;
 }
+
+export interface GuiFeedReadStateEvent {
+  item_id: string;
+  read_state: ReadState;
+}
+
+export interface WidgetOpenItemEvent {
+  item_id: string;
+  feed_date: string;
+  target_tab: FeedTabFilter;
+  platform: string;
+}
+
+export type FeedFocusRequest = WidgetOpenItemEvent & {
+  seq: number;
+};
 
 export interface SubmitFeedbackRequest {
   item_id: string;
@@ -153,6 +216,21 @@ export interface HydrateItemResult {
   full_text: string;
   full_text_fetched: boolean;
   char_count: number;
+  translated_title: string | null;
+  translated_text: string | null;
+  can_translate: boolean;
+}
+
+export interface TranslateItemRequest {
+  item_id: string;
+}
+
+export interface TranslateItemResult {
+  item_id: string;
+  translated_title: string | null;
+  translated_text: string;
+  full_text: string;
+  full_text_fetched: boolean;
 }
 
 export interface FeedComment {
@@ -166,6 +244,73 @@ export interface FeedComment {
 export interface LoadCommentsRequest {
   item_id: string;
   limit?: number;
+}
+
+export interface BookmarkTreeRequest {
+  query?: string | null;
+}
+
+export interface BookmarkTreeEntry {
+  id: string;
+  platform: string;
+  title: string;
+  translated_title: string | null;
+  author: string | null;
+  published_at: string | null;
+  fetched_at: string;
+  read_state: ReadState;
+}
+
+export interface RssDirectoryRequest {
+  date: string;
+  query?: string | null;
+}
+
+export interface RssDirectoryEntry {
+  id: string;
+  source_id: string | null;
+  source_title: string;
+  source_category: string | null;
+  feed_date: string;
+  title: string;
+  translated_title: string | null;
+  author: string | null;
+  url: string;
+  published_at: string | null;
+  fetched_at: string;
+  read_state: ReadState;
+  is_recommended: boolean;
+  widget_clicked?: boolean;
+}
+
+export interface GetFeedItemDetailRequest {
+  item_id: string;
+}
+
+export interface ClearFetchedFeedResult {
+  deleted_items: number;
+  reset_rss_sources: number;
+}
+
+export interface ClearFetchedActiveSearchResult {
+  deleted_items: number;
+}
+
+export type CollectionTaskKind = "cold_start" | "rss_sync" | "active_search";
+
+export interface CancelCollectionTaskRequest {
+  task: CollectionTaskKind;
+}
+
+export interface CancelCollectionTaskResult {
+  task: CollectionTaskKind;
+  cancelled: boolean;
+  message: string;
+}
+
+export interface ClearGeneratedProfileResult {
+  cleared_watched_docs: number;
+  preserved_custom_keywords: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +356,8 @@ export interface WikiPageDetail {
 }
 
 export interface WikiListRequest {
+  preview_only?: boolean;
+  limit?: number;
   page_type?: WikiPageType | null;
   direction?: string | null;
 }
@@ -238,7 +385,7 @@ export interface WikiGraphNode {
   id: string;
   title: string;
   page_type: WikiPageType;
-  confidence: number;
+  confidence: number | null;
 }
 
 export interface WikiGraphEdge {
@@ -517,6 +664,7 @@ export interface PendingInterestCandidate {
 }
 
 export interface InterestsConfig {
+  custom_keywords: InterestNode[];
   directions: InterestDirection[];
   pending_candidates: PendingInterestCandidate[];
 }
@@ -551,10 +699,19 @@ export interface PlatformToggleConfig {
   enabled: boolean;
 }
 
+export interface PlatformBookmarkStat {
+  platform: string;
+  fetched_count: number;
+  remote_total: number | null;
+}
+
 export interface SettingsConfig {
   rss_feeds: RssFeedSource[];
   active_search_platforms: PlatformToggleConfig[]; // twitter, zhihu, reddit, hn, arxiv, youtube
+  active_search_max_per_hour: number; // default 15
+  active_search_interval_mins: number; // default 2
   bookmark_platforms: PlatformToggleConfig[]; // twitter, zhihu, weibo, reddit
+  bookmark_platform_stats: PlatformBookmarkStat[];
   max_bookmarks_per_platform: number; // hard-clamped <= 500
   corpus_dirs: string[];
   skill_dirs: string[];
@@ -562,45 +719,121 @@ export interface SettingsConfig {
   llm_model: string;
   llm_api_key_configured: boolean;
   llm_api_key_input?: string; // write-only transient field when updating local encrypted secret store
+  translate_base_url: string;
+  translate_model: string;
+  translate_api_key_configured: boolean;
+  translate_api_key_input?: string; // write-only transient field
+  asr_base_url: string;
+  asr_model: string;
+  asr_api_key_configured: boolean;
+  asr_api_key_input?: string; // write-only transient field
   jev_mode: JevProviderMode;
   jev_base_url: string;
   jev_model: string;
   jev_api_key_configured: boolean;
   jev_api_key_input?: string; // write-only transient field
+  local_llm_base_url: string;
+  local_llm_model: string;
+  local_llm_api_key_configured: boolean;
+  local_llm_api_key_input?: string;
+  local_llm_available: boolean;
+  local_llm_last_error?: string | null;
+  local_translate_base_url: string;
+  local_translate_model: string;
+  local_translate_api_key_configured: boolean;
+  local_translate_api_key_input?: string;
+  local_translate_available: boolean;
+  local_translate_last_error?: string | null;
+  local_asr_base_url: string;
+  local_asr_model: string;
+  local_asr_api_key_configured: boolean;
+  local_asr_api_key_input?: string;
+  local_asr_available: boolean;
+  local_asr_last_error?: string | null;
+  local_jev_enabled: boolean;
+  local_jev_mode: JevProviderMode;
+  local_jev_base_url: string;
+  local_jev_model: string;
+  local_jev_api_key_configured: boolean;
+  local_jev_api_key_input?: string;
+  local_jev_available: boolean;
+  local_jev_last_error?: string | null;
   schedule_cron: string;
   schedule_time_label: string;
+  rss_interval_mins: number;
+  bookmark_interval_mins: number;
+  active_search_schedule_mins: number;
   tray_enabled: boolean;
   catch_up_on_start: boolean;
-  theme: "light" | "dark" | "system";
+  theme: ThemePreference;
+  desktop_widget_enabled: boolean;
+  ui_font_family: string;
+  ui_font_size: number;
+  widget_font_family: string;
+  widget_font_size: number;
+  widget_feed_mode: WidgetFeedMode;
+  widget_page_interval_secs: number;
 }
 
-export type StorageDirectoryKind =
-  | "data_root"
-  | "db"
-  | "wiki"
-  | "cache"
-  | "media"
-  | "uploads"
-  | "exports"
-  | "sessions";
+export interface UiPrefsConfig {
+  theme: ThemePreference;
+  tray_enabled: boolean;
+  desktop_widget_enabled: boolean;
+  widget_x: number | null;
+  widget_y: number | null;
+  widget_width: number;
+  widget_height: number;
+  ui_font_family: string;
+  ui_font_size: number;
+  widget_font_family: string;
+  widget_font_size: number;
+  widget_feed_mode: WidgetFeedMode;
+  widget_page_interval_secs: number;
+}
 
-export interface StorageDirectoryEntry {
-  kind: StorageDirectoryKind;
+export interface UiAppearanceUpdateRequest {
+  theme?: ThemePreference;
+  tray_enabled?: boolean;
+  desktop_widget_enabled?: boolean;
+  ui_font_family?: string;
+  ui_font_size?: number;
+  widget_font_family?: string;
+  widget_font_size?: number;
+  widget_feed_mode?: WidgetFeedMode;
+  widget_page_interval_secs?: number;
+  reset_widget_bounds?: boolean;
+}
+
+export interface ResizeDesktopWidgetRequest {
+  width: number;
+  height: number;
+  persist: boolean;
+}
+
+export interface MoveDesktopWidgetRequest {
+  drag_seq: number;
+  dx: number;
+  dy: number;
+  persist: boolean;
+}
+
+export interface StorageSubdirectoryEntry {
+  name: string;
   label: string;
   description: string;
-  current_path: string;
-  default_path: string;
-  is_custom: boolean;
-  requires_restart: boolean;
+  path: string;
 }
 
 export interface StorageDirectoriesStatus {
   bootstrap_config_path: string;
-  entries: StorageDirectoryEntry[];
+  current_path: string;
+  default_path: string;
+  is_custom: boolean;
+  requires_restart: boolean;
+  subdirectories: StorageSubdirectoryEntry[];
 }
 
 export interface UpdateStorageDirectoryRequest {
-  kind: StorageDirectoryKind;
   new_path?: string | null;
   move_existing_contents: boolean;
   restart_if_needed?: boolean;
@@ -627,9 +860,16 @@ export interface ImportOpmlResult {
 }
 
 export interface TestApiConnectivityRequest {
+  target_tier?: "external" | "local";
   llm_base_url?: string;
   llm_model?: string;
   llm_api_key_input?: string;
+  translate_base_url?: string;
+  translate_model?: string;
+  translate_api_key_input?: string;
+  asr_base_url?: string;
+  asr_model?: string;
+  asr_api_key_input?: string;
   jev_mode?: JevProviderMode;
   jev_base_url?: string;
   jev_model?: string;
@@ -640,6 +880,12 @@ export interface ApiConnectivityResult {
   llm_ok: boolean;
   llm_latency_ms: number | null;
   llm_message: string;
+  translate_ok: boolean;
+  translate_latency_ms: number | null;
+  translate_message: string;
+  asr_ok: boolean;
+  asr_latency_ms: number | null;
+  asr_message: string;
   jev_ok: boolean;
   jev_latency_ms: number | null;
   jev_message: string;
@@ -692,6 +938,10 @@ export interface PickDirectoryRequest {
   default_path?: string;
 }
 
+export interface SyncBookmarksRequest {
+  reset_existing?: boolean;
+}
+
 export interface SyncBookmarksResult {
   fetched_count: number;
   total_bookmarks: number;
@@ -702,7 +952,7 @@ export interface SyncBookmarksResult {
 }
 
 export interface InterestGenerationEvent {
-  kind: "started" | "progress" | "queued" | "completed" | "failed";
+  kind: "started" | "progress" | "queued" | "completed" | "failed" | "cancelled";
   stage: string;
   detail: string;
   completed: number;

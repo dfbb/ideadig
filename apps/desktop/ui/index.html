@@ -9,15 +9,38 @@
     <script>
       (function () {
         try {
+          var isWidget =
+            new URLSearchParams(window.location.search).get("window") === "widget";
+          if (isWidget) {
+            document.documentElement.dataset.windowKind = "widget";
+          }
           var pref = localStorage.getItem("ideadig-theme") || "system";
-          var dark =
-            pref === "dark" ||
-            (pref === "system" &&
-              window.matchMedia &&
-              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var bootMap = {
+            light: [false, "#F7F6F2"],
+            dark: [true, "#141517"],
+            catppuccin_mocha: [true, "#1E1E2E"],
+            catppuccin_latte: [false, "#EFF1F5"],
+            tokyo_night: [true, "#1A1B26"],
+            tokyo_night_day: [false, "#E1E2E7"],
+            dracula: [true, "#282A36"],
+            gruvbox_dark: [true, "#282828"],
+            nord: [true, "#2E3440"],
+            rose_pine: [true, "#191724"],
+            solarized_dark: [true, "#002B36"],
+            solarized_light: [false, "#FDF6E3"]
+          };
+          var entry = bootMap[pref];
+          var sysDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var dark = entry ? entry[0] : sysDark;
+          var bg = entry ? entry[1] : dark ? "#141517" : "#F7F6F2";
+          document.documentElement.dataset.theme = entry ? pref : "system";
           if (dark) {
             document.documentElement.classList.add("dark");
-            document.documentElement.style.backgroundColor = "#151412";
+          }
+          if (!isWidget) {
+            document.documentElement.style.backgroundColor = bg;
           }
         } catch (e) {}
       })();

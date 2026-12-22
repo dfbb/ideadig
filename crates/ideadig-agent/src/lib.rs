@@ -12,8 +12,9 @@ pub mod tools;
 
 pub use backend::{
     CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams, SocialReadParams,
-    SocialSearchParams, StudioCreateBlueprintParams, WikiGraphParams, WikiHistoryParams,
-    WikiListParams, WikiProposeEvolutionParams, WikiReadParams, WikiSearchParams,
+    SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope, WikiGraphParams,
+    WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
+    WikiSearchParams,
 };
 pub use config_sync::{configure_pi_process_env, pi_env_test_lock, sync_pi_models_json};
 pub use error::AgentError;

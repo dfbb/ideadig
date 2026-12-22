@@ -3,7 +3,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
@@ -121,6 +121,8 @@ pub struct ChatTurnRequest {
     pub session_id: Option<String>,
     pub mode: AgentMode,
     pub provider: PiProviderConfig,
+    #[serde(default)]
+    pub fallback_provider: Option<PiProviderConfig>,
     pub user_message: String,
     #[serde(default)]
     pub profile_summary: Option<String>,
@@ -213,6 +215,7 @@ struct StoredSession {
     provider_model_id: String,
     provider_api_key: String,
     skills_generation: u64,
+    active_turn_permit: crate::tools::ActiveTurnPermitSlot,
 }
 
 struct SessionTurnCommand {
@@ -222,6 +225,8 @@ struct SessionTurnCommand {
     >,
 }
 
+type LocalLlmFailureHook = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Embedded Pi Agent host owning one dedicated OS thread running the `asupersync` runtime
 /// and bridging turns, tools, and streaming events with Tokio.
 pub struct PiAgentHost {
@@ -230,6 +235,7 @@ pub struct PiAgentHost {
     skills_dir: PathBuf,
     loaded_skills: Arc<RwLock<LoadedSkills>>,
     skills_generation: Arc<AtomicU64>,
+    local_llm_failure_hook: Arc<Mutex<Option<LocalLlmFailureHook>>>,
     worker_thread: Option<JoinHandle<()>>,
 }
 
@@ -266,6 +272,9 @@ impl PiAgentHost {
         let active_aborts: Arc<Mutex<HashMap<String, AbortHandle>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let worker_aborts = Arc::clone(&active_aborts);
+        let local_llm_failure_hook: Arc<Mutex<Option<LocalLlmFailureHook>>> =
+            Arc::new(Mutex::new(None));
+        let worker_failure_hook = Arc::clone(&local_llm_failure_hook);
 
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), AgentError>>(1);
 
@@ -306,6 +315,7 @@ impl PiAgentHost {
                     tokio_handle,
                     approval_cb,
                     active_aborts: worker_aborts,
+                    local_llm_failure_hook: worker_failure_hook,
                     models_sync_lock: Mutex::new(()),
                 });
 
@@ -321,8 +331,19 @@ impl PiAgentHost {
             skills_dir,
             loaded_skills,
             skills_generation,
+            local_llm_failure_hook,
             worker_thread: Some(worker_thread),
         })
+    }
+
+    /// Registers a callback invoked when a turn's local primary LLM fails before emitting text
+    /// and falls back to `fallback_provider`.
+    pub fn set_local_llm_failure_hook(&self, hook: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        let mut guard = self
+            .local_llm_failure_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = hook;
     }
 
     /// Dispatches a turn onto the dedicated Pi Agent host and returns a Tokio stream of events.
@@ -426,6 +447,7 @@ struct WorkerContext {
     tokio_handle: tokio::runtime::Handle,
     approval_cb: ApprovalCallback,
     active_aborts: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    local_llm_failure_hook: Arc<Mutex<Option<LocalLlmFailureHook>>>,
     models_sync_lock: Mutex<()>,
 }
 
@@ -557,16 +579,23 @@ fn spawn_session_worker(
     Ok((turn_tx, join))
 }
 
-async fn handle_send_turn(
+fn notify_local_llm_failure(ctx: &WorkerContext, err_msg: String) {
+    let hook = ctx
+        .local_llm_failure_hook
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(cb) = hook {
+        cb(err_msg);
+    }
+}
+
+async fn prepare_provider_session(
     ctx: &WorkerContext,
     slot_guard: &mut Option<StoredSession>,
     session_key: &str,
-    req: ChatTurnRequest,
-    reply_tx: tokio::sync::oneshot::Sender<
-        Result<tokio::sync::mpsc::Receiver<PiStreamEvent>, AgentError>,
-    >,
-) {
-
+    req: &ChatTurnRequest,
+) -> Result<(), AgentError> {
     let sync_res = {
         let _models_guard = ctx
             .models_sync_lock
@@ -578,10 +607,7 @@ async fn handle_send_turn(
             &req.provider.model_id,
         )
     };
-    if let Err(err) = sync_res {
-        let _ = reply_tx.send(Err(err));
-        return;
-    }
+    sync_res?;
 
     let current_skills_gen = ctx.skills_generation.load(Ordering::SeqCst);
     let can_reuse = slot_guard.as_ref().is_some_and(|existing| {
@@ -596,22 +622,42 @@ async fn handle_send_turn(
         if let Some(old) = slot_guard.take() {
             let _ = old.handle.shutdown_owned_resources().await;
         }
-        match open_or_create_session(ctx, session_key, &req).await {
-            Ok(stored) => {
-                *slot_guard = Some(stored);
-            }
-            Err(err) => {
-                let _ = reply_tx.send(Err(err));
+        let stored = open_or_create_session(ctx, session_key, req).await?;
+        *slot_guard = Some(stored);
+    }
+    Ok(())
+}
+
+async fn handle_send_turn(
+    ctx: &WorkerContext,
+    slot_guard: &mut Option<StoredSession>,
+    session_key: &str,
+    mut req: ChatTurnRequest,
+    reply_tx: tokio::sync::oneshot::Sender<
+        Result<tokio::sync::mpsc::Receiver<PiStreamEvent>, AgentError>,
+    >,
+) {
+    let mut fallback_provider = req.fallback_provider.take();
+
+    if let Err(err) = prepare_provider_session(ctx, slot_guard, session_key, &req).await {
+        if let Some(ext_provider) = fallback_provider.take() {
+            notify_local_llm_failure(ctx, err.to_string());
+            req.provider = ext_provider;
+            if let Err(ext_err) =
+                prepare_provider_session(ctx, slot_guard, session_key, &req).await
+            {
+                let _ = reply_tx.send(Err(ext_err));
                 return;
             }
+        } else {
+            let _ = reply_tx.send(Err(err));
+            return;
         }
     }
 
-    let stored = slot_guard
+    let session_path = slot_guard
         .as_mut()
-        .expect("stored session populated above");
-
-    let session_path = stored
+        .expect("stored session populated above")
         .handle
         .with_session(|s| s.path.clone())
         .await
@@ -626,90 +672,176 @@ async fn handle_send_turn(
         })
         .await;
 
-    let (abort_handle, abort_signal) = AgentSessionHandle::new_abort_handle();
-    {
-        let mut guard = ctx
-            .active_aborts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(session_key.to_string(), abort_handle);
-    }
-
     if reply_tx.send(Ok(event_rx)).is_err() {
-        let mut guard = ctx
-            .active_aborts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(session_key);
         return;
     }
 
     let prompt_text = format_user_turn(ctx, &req);
-    let debug_turn_id = next_debug_pi_turn_id();
-    let debug_turn_started = std::time::Instant::now();
-    append_debug_pi_request(
-        debug_turn_id,
-        session_key,
-        &req.mode,
-        &req.provider.base_url,
-        &req.provider.model_id,
-        &prompt_text,
-    );
 
-    let stream_session_id = session_key.to_string();
-    let stream_tx = event_tx.clone();
-    let think_filter = std::sync::Mutex::new(ThinkTagStreamFilter::default());
-    let turn_result = stored
-        .handle
-        .prompt_with_abort(prompt_text, abort_signal, move |event| {
-            let mut filter = think_filter
+    loop {
+        let (abort_handle, abort_signal) = AgentSessionHandle::new_abort_handle();
+        {
+            let mut guard = ctx
+                .active_aborts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            forward_agent_event(&stream_session_id, &stream_tx, event, &mut filter);
-        })
-        .await;
-
-    {
-        let mut guard = ctx
-            .active_aborts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(session_key);
-    }
-
-    match turn_result {
-        Ok(assistant) => {
-            let full_text = extract_assistant_text(&assistant.content);
-            let stop_reason = format!("{:?}", assistant.stop_reason);
-            append_debug_pi_response(
-                debug_turn_id,
-                session_key,
-                &stop_reason,
-                debug_turn_started.elapsed().as_millis(),
-                &full_text,
-            );
-            let _ = event_tx
-                .send(PiStreamEvent::TurnComplete {
-                    session_id: session_key.to_string(),
-                    full_text,
-                    stop_reason,
-                })
-                .await;
+            guard.insert(session_key.to_string(), abort_handle);
         }
-        Err(err) => {
-            let err_text = err.to_string();
-            append_debug_pi_error(
-                debug_turn_id,
-                session_key,
-                debug_turn_started.elapsed().as_millis(),
-                &err_text,
-            );
-            let _ = event_tx
-                .send(PiStreamEvent::Error {
-                    session_id: Some(session_key.to_string()),
-                    message: err_text,
-                })
-                .await;
+
+        let debug_turn_id = next_debug_pi_turn_id();
+        let debug_turn_started = std::time::Instant::now();
+        append_debug_pi_request(
+            debug_turn_id,
+            session_key,
+            &req.mode,
+            &req.provider.base_url,
+            &req.provider.model_id,
+            &prompt_text,
+        );
+
+        let stream_session_id = session_key.to_string();
+        let stream_tx = event_tx.clone();
+        let emitted_any_text = Arc::new(AtomicBool::new(false));
+        let emitted_flag = Arc::clone(&emitted_any_text);
+        let think_filter = std::sync::Mutex::new(ThinkTagStreamFilter::default());
+        let stored = slot_guard
+            .as_mut()
+            .expect("stored session populated above");
+        let turn_permit = {
+            let backend = Arc::clone(&ctx.backend);
+            let base_url = req.provider.base_url.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            ctx.tokio_handle.spawn(async move {
+                let permit = backend.acquire_turn_permit(&base_url).await;
+                let _ = tx.send(permit);
+            });
+            match rx.await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let _ = event_tx
+                        .send(PiStreamEvent::Error {
+                            session_id: Some(session_key.to_string()),
+                            message: AgentError::HostShutdown.to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        };
+        *stored
+            .active_turn_permit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&turn_permit));
+        let turn_result = stored
+            .handle
+            .prompt_with_abort(prompt_text.clone(), abort_signal, move |event| {
+                let mut filter = think_filter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                forward_agent_event(
+                    &stream_session_id,
+                    &stream_tx,
+                    event,
+                    &mut filter,
+                    &emitted_flag,
+                );
+            })
+            .await;
+        *stored
+            .active_turn_permit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        turn_permit.close();
+
+        {
+            let mut guard = ctx
+                .active_aborts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(session_key);
+        }
+
+        match turn_result {
+            Ok(assistant) => {
+                let full_text = extract_assistant_text(&assistant.content);
+                let stop_reason = format!("{:?}", assistant.stop_reason);
+                if stop_reason.eq_ignore_ascii_case("error")
+                    && full_text.trim().is_empty()
+                    && !emitted_any_text.load(Ordering::Acquire)
+                    && let Some(ext_provider) = fallback_provider.take()
+                {
+                    let err_text = format!("local provider returned stop_reason={stop_reason}");
+                    append_debug_pi_error(
+                        debug_turn_id,
+                        session_key,
+                        debug_turn_started.elapsed().as_millis(),
+                        &err_text,
+                    );
+                    notify_local_llm_failure(ctx, err_text);
+                    req.provider = ext_provider;
+                    if let Err(ext_err) =
+                        prepare_provider_session(ctx, slot_guard, session_key, &req).await
+                    {
+                        let _ = event_tx
+                            .send(PiStreamEvent::Error {
+                                session_id: Some(session_key.to_string()),
+                                message: ext_err.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                    continue;
+                }
+                append_debug_pi_response(
+                    debug_turn_id,
+                    session_key,
+                    &stop_reason,
+                    debug_turn_started.elapsed().as_millis(),
+                    &full_text,
+                );
+                let _ = event_tx
+                    .send(PiStreamEvent::TurnComplete {
+                        session_id: session_key.to_string(),
+                        full_text,
+                        stop_reason,
+                    })
+                    .await;
+                return;
+            }
+            Err(err) => {
+                let err_text = err.to_string();
+                append_debug_pi_error(
+                    debug_turn_id,
+                    session_key,
+                    debug_turn_started.elapsed().as_millis(),
+                    &err_text,
+                );
+                if !emitted_any_text.load(Ordering::Acquire)
+                    && let Some(ext_provider) = fallback_provider.take()
+                {
+                    notify_local_llm_failure(ctx, err_text);
+                    req.provider = ext_provider;
+                    if let Err(ext_err) =
+                        prepare_provider_session(ctx, slot_guard, session_key, &req).await
+                    {
+                        let _ = event_tx
+                            .send(PiStreamEvent::Error {
+                                session_id: Some(session_key.to_string()),
+                                message: ext_err.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                    continue;
+                }
+                let _ = event_tx
+                    .send(PiStreamEvent::Error {
+                        session_id: Some(session_key.to_string()),
+                        message: err_text,
+                    })
+                    .await;
+                return;
+            }
         }
     }
 }
@@ -810,15 +942,20 @@ async fn open_or_create_session(
 
     let skills_generation = ctx.skills_generation.load(Ordering::SeqCst);
     let system_prompt = render_system_prompt(ctx, req);
+    let active_turn_permit: crate::tools::ActiveTurnPermitSlot = Arc::new(Mutex::new(None));
     let tool_factory = Arc::new(IdeaDigToolFactory::with_shared_skills(
         req.mode.clone(),
         Arc::clone(&ctx.backend),
         ctx.tokio_handle.clone(),
         Arc::clone(&ctx.loaded_skills),
         req.python_bin.clone(),
+        Arc::clone(&active_turn_permit),
     ));
-    let tool_approval =
-        build_tool_approval_handler(Arc::clone(&ctx.approval_cb), ctx.tokio_handle.clone());
+    let tool_approval = build_tool_approval_handler(
+        Arc::clone(&ctx.approval_cb),
+        ctx.tokio_handle.clone(),
+        Arc::clone(&active_turn_permit),
+    );
 
     let skills_prompt = {
         let guard = ctx
@@ -859,6 +996,7 @@ async fn open_or_create_session(
         provider_model_id: req.provider.model_id.clone(),
         provider_api_key: req.provider.api_key.clone(),
         skills_generation,
+        active_turn_permit,
     })
 }
 
@@ -968,6 +1106,7 @@ fn format_user_turn(ctx: &WorkerContext, req: &ChatTurnRequest) -> String {
 fn build_tool_approval_handler(
     approval_cb: ApprovalCallback,
     tokio_handle: tokio::runtime::Handle,
+    turn_permit_slot: crate::tools::ActiveTurnPermitSlot,
 ) -> ToolApprovalHandler {
     Arc::new(move |request: ToolApprovalRequest| {
         if KNOWN_IDEADIG_TOOLS.contains(&request.tool_name.as_str()) {
@@ -976,22 +1115,26 @@ fn build_tool_approval_handler(
 
         let cb = Arc::clone(&approval_cb);
         let handle = tokio_handle.clone();
+        let slot = Arc::clone(&turn_permit_slot);
         let prompt = ApprovalPrompt {
             tool_name: request.tool_name,
             args_preview: preview_json(&request.arguments, 400),
         };
 
         Box::pin(async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            handle.spawn(async move {
-                let approved = (cb)(prompt).await;
-                let _ = tx.send(approved);
-            });
-            match rx.await {
-                Ok(true) => ToolApprovalDecision::Allow,
-                Ok(false) => ToolApprovalDecision::deny("Denied by user approval policy"),
-                Err(_) => ToolApprovalDecision::deny("Approval channel closed"),
-            }
+            crate::tools::with_suspended_turn_permit(&slot, handle.clone(), async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                handle.spawn(async move {
+                    let approved = (cb)(prompt).await;
+                    let _ = tx.send(approved);
+                });
+                match rx.await {
+                    Ok(true) => ToolApprovalDecision::Allow,
+                    Ok(false) => ToolApprovalDecision::deny("Denied by user approval policy"),
+                    Err(_) => ToolApprovalDecision::deny("Approval channel closed"),
+                }
+            })
+            .await
         })
     })
 }
@@ -1085,21 +1228,48 @@ fn trailing_partial_tag_len(buf: &str, tag: &str) -> usize {
 }
 
 fn strip_think_tags(raw: &str) -> String {
+    const PAIRS: [(&str, &str); 3] = [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<seed:think>", "</seed:think>"),
+    ];
     let mut text = raw.to_owned();
-    while let Some(start) = text.find("<think>") {
-        if let Some(end_rel) = text[start..].find("</think>") {
-            let end = start + end_rel + "</think>".len();
+    loop {
+        let earliest = PAIRS
+            .iter()
+            .filter_map(|&(open, close)| find_ascii_ci(&text, open).map(|pos| (pos, close)))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((start, close)) = earliest else {
+            break;
+        };
+        if let Some(end_rel) = find_ascii_ci(&text[start..], close) {
+            let end = start + end_rel + close.len();
             text.replace_range(start..end, "");
         } else {
             text.truncate(start);
             break;
         }
     }
-    while let Some(end_pos) = text.find("</think>") {
-        let after = end_pos + "</think>".len();
-        text.replace_range(..after, "");
+    loop {
+        let earliest_close = PAIRS
+            .iter()
+            .filter_map(|&(_, close)| find_ascii_ci(&text, close).map(|pos| (pos, close.len())))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((end_pos, close_len)) = earliest_close else {
+            break;
+        };
+        text.replace_range(..end_pos + close_len, "");
     }
     text.trim().to_owned()
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn send_stream_event(
@@ -1117,6 +1287,7 @@ fn forward_agent_event(
     tx: &tokio::sync::mpsc::Sender<PiStreamEvent>,
     event: AgentEvent,
     think_filter: &mut ThinkTagStreamFilter,
+    emitted_any_text: &AtomicBool,
 ) {
     match event {
         AgentEvent::MessageUpdate {
@@ -1133,6 +1304,7 @@ fn forward_agent_event(
                         delta: chunk,
                     }
                 } else {
+                    emitted_any_text.store(true, Ordering::Release);
                     PiStreamEvent::TextDelta {
                         session_id: session_id.to_string(),
                         delta: chunk,
@@ -1168,6 +1340,7 @@ fn forward_agent_event(
                         delta: chunk,
                     }
                 } else {
+                    emitted_any_text.store(true, Ordering::Release);
                     PiStreamEvent::TextDelta {
                         session_id: session_id.to_string(),
                         delta: chunk,
@@ -1346,6 +1519,14 @@ mod debug_llm_log {
         append_entry(&entry);
     }
 
+    fn format_elapsed_ms(ms: u128) -> String {
+        if ms < 1000 {
+            format!("{ms} ms")
+        } else {
+            format!("{:.2}s", ms as f64 / 1000.0)
+        }
+    }
+
     pub fn log_response(
         turn_id: u64,
         session_id: &str,
@@ -1356,8 +1537,10 @@ mod debug_llm_log {
         let ts = Utc::now().to_rfc3339();
         let bytes = full_text.len();
         let chars = full_text.chars().count();
+        let elapsed_human = format_elapsed_ms(elapsed_ms);
         let entry = format!(
             "[{ts}] <<< RESPONSE #pi-{turn_id} | kind=pi_agent | session={session_id} | stop_reason={stop_reason} | elapsed_ms={elapsed_ms} | response_bytes={bytes} | response_chars={chars}\n\
+             请求耗时: {elapsed_human} ({elapsed_ms} ms)\n\
              --- PI AGENT ASSISTANT TEXT ---\n\
              {full_text}\n\n"
         );
@@ -1366,8 +1549,10 @@ mod debug_llm_log {
 
     pub fn log_error(turn_id: u64, session_id: &str, elapsed_ms: u128, error: &str) {
         let ts = Utc::now().to_rfc3339();
+        let elapsed_human = format_elapsed_ms(elapsed_ms);
         let entry = format!(
             "[{ts}] !!! ERROR #pi-{turn_id} | kind=pi_agent | session={session_id} | elapsed_ms={elapsed_ms}\n\
+             请求耗时: {elapsed_human} ({elapsed_ms} ms)\n\
              error: {error}\n\n"
         );
         append_entry(&entry);

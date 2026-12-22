@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ideadig_core::{AppPaths, ColdStartService, Database, LlmClient};
+use ideadig_core::{AppPaths, ColdStartService, CorpusDocRow, Database, LlmClient};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -34,13 +34,13 @@ impl Drop for CorpusWatcherHandle {
 /// after a 2-second quiet window following any filesystem change.
 ///
 /// When `on_docs_ingested` is provided and newly added or modified documents are reconciled,
-/// the callback is invoked with the count of ingested documents so the app can enqueue an
-/// interest-generation update.
+/// the callback is invoked with the newly ingested document rows so the app can incrementally
+/// enqueue them into `WikiUpdater` (or trigger icebreaker when interests are not ready yet).
 pub fn start_corpus_watcher(
     paths: AppPaths,
     db: Arc<Database>,
     watched_dirs: Vec<PathBuf>,
-    on_docs_ingested: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_docs_ingested: Option<Arc<dyn Fn(Vec<CorpusDocRow>) + Send + Sync>>,
 ) -> CorpusWatcherHandle {
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let existing_dirs: Vec<PathBuf> = watched_dirs
@@ -140,10 +140,10 @@ pub fn start_corpus_watcher(
                                     "corpus watcher reconciled watched directories"
                                 );
                             }
-                            if report.newly_ingested > 0
+                            if !report.newly_ingested_docs.is_empty()
                                 && let Some(ref cb) = on_docs_ingested
                             {
-                                cb(report.newly_ingested);
+                                cb(report.newly_ingested_docs);
                             }
                         }
                         Ok(Err(err)) => {

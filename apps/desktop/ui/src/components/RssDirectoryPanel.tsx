@@ -1,0 +1,323 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
+import { useListNavigation } from "../lib/useListNavigation";
+import { FeedReader } from "./FeedReader";
+import { listRssDirectoryTree } from "../lib/ipc";
+import type { FeedFocusRequest, RssDirectoryEntry, FeedItem } from "../lib/types";
+import { formatAge } from "./FeedDetailPane";
+
+interface RssDirectoryPanelProps {
+  feedDate: string;
+  query: string;
+  refreshToken: number;
+  focusRequest?: FeedFocusRequest | null;
+  onConsumeFocusRequest?: (seq: number) => void;
+  onAskPiWithFeed: (item: FeedItem) => void;
+  onNotify: (msg: string) => void;
+  onRefreshStatus?: () => void;
+}
+
+interface RssSourceGroup {
+  key: string;
+  label: string;
+  unreadCount: number;
+  items: RssDirectoryEntry[];
+}
+
+export function RssDirectoryPanel({
+  feedDate,
+  query,
+  refreshToken,
+  focusRequest = null,
+  onConsumeFocusRequest,
+  onAskPiWithFeed,
+  onNotify,
+  onRefreshStatus,
+}: RssDirectoryPanelProps) {
+  const [entries, setEntries] = useState<RssDirectoryEntry[]>([]);
+  const [loadingTree, setLoadingTree] = useState(true);
+  const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const treeReqSeqRef = useRef(0);
+  const retriedFocusSeqRef = useRef(0);
+
+  const loadTree = useCallback(async () => {
+    const seq = ++treeReqSeqRef.current;
+    setLoadingTree(true);
+    try {
+      const list = await listRssDirectoryTree({
+        date: feedDate,
+        query: query.trim() || null,
+      });
+      if (seq !== treeReqSeqRef.current) return;
+      setEntries(list);
+    } catch (err) {
+      if (seq === treeReqSeqRef.current) {
+        setEntries([]);
+        onNotify(`加载 RSS 日期目录失败：${String(err)}`);
+      }
+    } finally {
+      if (seq === treeReqSeqRef.current) {
+        setLoadingTree(false);
+      }
+    }
+  }, [feedDate, query, onNotify]);
+
+  useEffect(() => {
+    void loadTree();
+  }, [loadTree, refreshToken]);
+
+  const groups = useMemo<RssSourceGroup[]>(() => {
+    const bySource = new Map<string, RssDirectoryEntry[]>();
+    for (const entry of entries) {
+      const key = entry.source_title || "RSS 订阅";
+      const bucket = bySource.get(key);
+      if (bucket) {
+        bucket.push(entry);
+      } else {
+        bySource.set(key, [entry]);
+      }
+    }
+    return Array.from(bySource.entries())
+      .sort(([a], [b]) => a.localeCompare(b, "zh-CN"))
+      .map(([key, items]) => ({
+        key,
+        label: key,
+        unreadCount: items.filter((i) => i.read_state === "unread").length,
+        items,
+      }));
+  }, [entries]);
+
+  const isSearching = query.trim().length > 0;
+
+  const visibleEntries = useMemo<RssDirectoryEntry[]>(() => {
+    const flat: RssDirectoryEntry[] = [];
+    for (const g of groups) {
+      const collapsed = isSearching ? false : (collapsedSources[g.key] ?? false);
+      if (!collapsed) {
+        flat.push(...g.items);
+      }
+    }
+    return flat;
+  }, [groups, collapsedSources, isSearching]);
+
+  useEffect(() => {
+    setSelectedId((prev) => {
+      if (prev && visibleEntries.some((e) => e.id === prev)) return prev;
+      return visibleEntries[0]?.id ?? null;
+    });
+  }, [visibleEntries]);
+
+  const allCollapsed = groups.length > 0 && groups.every((g) => collapsedSources[g.key] ?? false);
+  const selection = visibleEntries.find((row) => row.id === selectedId);
+  const [explicitId, setExplicitId] = useState<string | null>(null);
+  const select = (id: string) => {
+    setExplicitId(id);
+    setSelectedId(id);
+  };
+  const listRef = useListNavigation(visibleEntries, selectedId, select);
+
+  useEffect(() => {
+    if (!focusRequest || loadingTree) return;
+    const targetId = focusRequest.item_id;
+    const reqSeq = focusRequest.seq;
+    const match = entries.find((e) => e.id === targetId);
+    if (!match) {
+      if (retriedFocusSeqRef.current !== reqSeq) {
+        retriedFocusSeqRef.current = reqSeq;
+        void loadTree();
+      } else {
+        onConsumeFocusRequest?.(reqSeq);
+      }
+      return;
+    }
+    const groupKey = match.source_title || "RSS 订阅";
+    if (!isSearching && (collapsedSources[groupKey] ?? false)) {
+      setCollapsedSources((prev) => ({ ...prev, [groupKey]: false }));
+      return;
+    }
+    setExplicitId(targetId);
+    setSelectedId(targetId);
+    onConsumeFocusRequest?.(reqSeq);
+  }, [
+    focusRequest,
+    loadingTree,
+    entries,
+    isSearching,
+    collapsedSources,
+    loadTree,
+    onConsumeFocusRequest,
+  ]);
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Left 2-level RSS directory tree for the selected date */}
+      <div
+        ref={listRef}
+        role="tree"
+        aria-busy={loadingTree}
+        aria-label={`${feedDate} RSS 抓取目录`}
+        className="scroll-region w-[340px] shrink-0 border-r p-2"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--bg-canvas)",
+        }}
+      >
+        <div
+          className="mb-1.5 flex items-center justify-between border-b px-2 pb-1.5 text-[11.5px]"
+          style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
+        >
+          <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
+            <FolderOpen size={12} style={{ color: "var(--accent)" }} />
+            <span className="truncate">rss/{feedDate}</span>
+          </span>
+          <span className="flex shrink-0 items-center gap-2 tabular-nums">
+            <span>{entries.length} 篇</span>
+            {groups.length > 1 && !isSearching && (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextState = !allCollapsed;
+                  const map: Record<string, boolean> = {};
+                  for (const g of groups) map[g.key] = nextState;
+                  setCollapsedSources(map);
+                }}
+                className="underline-offset-2 hover:underline"
+                style={{ color: "var(--accent)" }}
+              >
+                {allCollapsed ? "全部展开" : "全部收起"}
+              </button>
+            )}
+          </span>
+        </div>
+
+        {loadingTree && entries.length === 0 ? (
+          <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+            正在加载 {feedDate} RSS 目录…
+          </div>
+        ) : groups.length === 0 ? (
+          <div className="p-3 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+            {isSearching
+              ? `在 ${feedDate} 未匹配到对应 RSS 内容。`
+              : `${feedDate} 暂无已保存的 RSS 抓取记录。可切换其他日期或点击右上角「立即同步」。`}
+          </div>
+        ) : (
+          groups.map((group) => {
+            const collapsed = isSearching ? false : (collapsedSources[group.key] ?? false);
+            return (
+              <div key={group.key} className="mb-1">
+                <button
+                  type="button"
+                  role="treeitem"
+                  aria-expanded={!collapsed}
+                  onClick={() => {
+                    if (isSearching) return;
+                    setCollapsedSources((prev) => ({
+                      ...prev,
+                      [group.key]: !(prev[group.key] ?? false),
+                    }));
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-[4px] px-1.5 py-1 text-[12px] font-semibold"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  <span className="flex min-w-0 items-center gap-1">
+                    {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    <span className="truncate">{group.label}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                    {group.unreadCount > 0 && (
+                      <span style={{ color: "var(--accent)" }}>{group.unreadCount} 未读</span>
+                    )}
+                    <span>{group.items.length}</span>
+                  </span>
+                </button>
+
+                {!collapsed && (
+                  <div className="mt-0.5 space-y-0.5 pl-3" role="group">
+                    {group.items.map((entry) => {
+                      const selected = entry.id === selectedId;
+                      const isUnread = entry.read_state === "unread";
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          role="treeitem"
+                          tabIndex={selected ? 0 : -1}
+                          aria-selected={selected}
+                          onClick={() => select(entry.id)}
+                          className="list-row block w-full rounded-[4px] px-2 py-1.5 text-left"
+                          style={{
+                            opacity: entry.read_state === "useless" ? 0.56 : 1,
+                          }}
+                        >
+                          <div className="flex items-start gap-1.5">
+                            {isUnread && (
+                              <span
+                                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: "var(--accent)" }}
+                                aria-label="未读"
+                              />
+                            )}
+                            <div
+                              className="line-clamp-2 text-[12.5px] leading-snug"
+                              style={{
+                                fontWeight: isUnread ? 600 : 400,
+                                color: isUnread ? "var(--ink)" : "var(--ink-secondary)",
+                              }}
+                            >
+                              {entry.translated_title || entry.title}
+                            </div>
+                          </div>
+
+                          <div
+                            className="mt-0.5 flex items-center justify-between gap-2 text-[11px] tabular-nums"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5 truncate">
+                              {entry.is_recommended && (
+                                <span style={{ color: "var(--accent)" }}>推荐</span>
+                              )}
+                              <span className="truncate">
+                                {entry.author ? entry.author : formatAge(entry.published_at ?? entry.fetched_at)}
+                              </span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              {entry.read_state === "read" && <span>已读</span>}
+                              {entry.read_state === "agreed" && (
+                                <span style={{ color: "var(--success)" }}>已赞同</span>
+                              )}
+                              {entry.read_state === "disagreed" && (
+                                <span style={{ color: "var(--warning)" }}>已反对</span>
+                              )}
+                              {entry.read_state === "useless" && <span>已没用</span>}
+                              {entry.author && (
+                                <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
+                              )}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Shared right detail reader */}
+      <FeedReader
+        selection={selection}
+        setRows={setEntries}
+        markRead={explicitId === selectedId}
+        loading={loadingTree}
+        refreshToken={refreshToken}
+        onNotify={onNotify}
+        onRefreshStatus={onRefreshStatus}
+        emptyText="在左侧 RSS 日期目录中选择条目展开阅读（快捷键 J / K）"
+        onAskPiWithFeed={onAskPiWithFeed}
+      />
+    </div>
+  );
+}

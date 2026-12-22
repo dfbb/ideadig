@@ -2,16 +2,18 @@
 
 pub mod backend_impl;
 pub mod commands;
+pub mod notify_os;
 pub mod state;
 pub mod tray;
 pub mod watcher;
+pub mod widget;
 
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use ideadig_core::{AppPaths, SecretStore, load_settings};
-use tauri::Manager;
+use tauri::{Emitter, Listener, Manager};
 use tracing::warn;
 
 use crate::state::AppState;
@@ -141,6 +143,7 @@ pub fn run(paths: AppPaths) {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
@@ -184,8 +187,15 @@ pub fn run(paths: AppPaths) {
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);
             state.restart_scheduler();
+            state.spawn_active_search_title_backfill();
 
             app.manage(state);
+            widget::sync_desktop_widget_window(app.handle());
+            app.manage(tray::ExitGuard::default());
+            let handle = app.handle().clone();
+            app.listen("draft-state", move |event| {
+                handle.state::<tray::ExitGuard>().set_dirty(event.payload() == "true");
+            });
 
             #[cfg(target_os = "macos")]
             setup_macos_menu(app)?;
@@ -196,16 +206,53 @@ pub fn run(paths: AppPaths) {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running IdeaDig desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building IdeaDig desktop application")
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if app.state::<tray::ExitGuard>().confirm_if_needed(app) {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => app.state::<Arc<AppState>>().shutdown_background_tasks(),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                let main_visible = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if !main_visible {
+                    tray::show_main_window(app);
+                }
+            }
+            _ => {}
+        });
 }
 
 #[cfg(target_os = "macos")]
 fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{AboutMetadata, MenuBuilder, SubmenuBuilder};
 
+    let settings = tauri::menu::MenuItemBuilder::with_id("open-settings", "设置…")
+        .accelerator("Cmd+,")
+        .build(app)?;
+    // macOS 预定义 quit 直接调用 terminate:，绕过 Tauri 的 ExitRequested。
+    let quit = tauri::menu::MenuItemBuilder::with_id("quit-ideadig", "退出 IdeaDig")
+        .accelerator("Cmd+Q")
+        .build(app)?;
+    app.on_menu_event(|app, event| {
+        if event.id().as_ref() == "open-settings" {
+            tray::show_main_window(app);
+            let _ = app.emit("open-settings", ());
+        } else if event.id().as_ref() == "quit-ideadig" {
+            app.exit(0);
+        }
+    });
+
     let app_menu = SubmenuBuilder::new(app, "IdeaDig")
         .about(Some(AboutMetadata::default()))
+        .separator()
+        .item(&settings)
         .separator()
         .services()
         .separator()
@@ -213,10 +260,10 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        .item(&quit)
         .build()?;
 
-    let edit_menu = SubmenuBuilder::new(app, "Edit")
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
         .undo()
         .redo()
         .separator()
@@ -226,7 +273,7 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .select_all()
         .build()?;
 
-    let window_menu = SubmenuBuilder::new(app, "Window")
+    let window_menu = SubmenuBuilder::new(app, "窗口")
         .minimize()
         .maximize()
         .separator()

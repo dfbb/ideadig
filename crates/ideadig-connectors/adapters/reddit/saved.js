@@ -66,6 +66,11 @@ cli({
     }
 
     const limit = parseLimit(kwargs.limit);
+    const knownSeen = new Set(
+      Array.isArray(kwargs.seen_ids)
+        ? kwargs.seen_ids.map((x) => String(x).trim()).filter(Boolean)
+        : [],
+    );
     await page.goto('https://www.reddit.com');
 
     const me = await fetchRedditJson(page, '/api/me.json?raw_json=1');
@@ -77,10 +82,15 @@ cli({
     const collected = [];
     const seen = new Set();
     let after = null;
+    let exhausted = false;
+    let consecutiveSeen = 0;
+    let skippedKnown = 0;
+    let earlyStopped = false;
     const maxPages = Math.ceil(limit / PAGE_SIZE) + 5;
 
     for (let pageIndex = 0; pageIndex < maxPages && collected.length < limit; pageIndex += 1) {
-      const batchLimit = Math.min(PAGE_SIZE, limit - collected.length);
+      const remainingWanted = limit - collected.length;
+      const batchLimit = Math.min(PAGE_SIZE, knownSeen.size > 0 ? Math.max(remainingWanted, 25) : remainingWanted);
       const afterQuery = after ? `&after=${encodeURIComponent(after)}` : '';
       const path = `/user/${encodeURIComponent(username)}/saved.json?limit=${batchLimit}${afterQuery}&raw_json=1`;
       const payload = await fetchRedditJson(page, path, `/user/${username}/saved.json`);
@@ -90,22 +100,48 @@ cli({
         throw new CommandExecutionError('Reddit saved listing returned malformed payload (missing data.children).');
       }
 
-      if (children.length === 0) break;
+      if (children.length === 0) {
+        exhausted = true;
+        break;
+      }
 
       for (const child of children) {
         const mapped = mapSavedChild(child);
         if (!mapped || seen.has(mapped.id)) continue;
         seen.add(mapped.id);
+        if (knownSeen.has(mapped.id)) {
+          skippedKnown += 1;
+          consecutiveSeen += 1;
+          if (consecutiveSeen >= 5) {
+            earlyStopped = true;
+            break;
+          }
+          continue;
+        }
+        consecutiveSeen = 0;
         collected.push(mapped);
         if (collected.length >= limit) break;
       }
 
+      if (earlyStopped) {
+        break;
+      }
+
       const nextAfter = payload?.data?.after || null;
-      if (!nextAfter || nextAfter === after) break;
+      if (!nextAfter || nextAfter === after) {
+        exhausted = true;
+        break;
+      }
       after = nextAfter;
     }
 
-    return collected.slice(0, limit);
+    const remoteTotal = !earlyStopped && exhausted ? collected.length + skippedKnown : null;
+    if (collected.length === 0 && remoteTotal !== null) {
+      return { items: [], remote_total: remoteTotal };
+    }
+    return collected
+      .slice(0, limit)
+      .map((row) => (remoteTotal !== null ? { ...row, remote_total: remoteTotal } : row));
   },
 });
 

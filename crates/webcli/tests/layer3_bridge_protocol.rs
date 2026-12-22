@@ -1548,3 +1548,100 @@ async fn bug7_connect_timeout_does_not_eat_command_timeout() {
     delayed_ext.abort();
     cli.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_cdp_navigate_installs_mute_init_script_once_before_navigation() {
+    let seen_methods: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_ws = Arc::clone(&seen_methods);
+
+    let app = Router::new().route(
+        "/devtools/page/mute",
+        get(move |ws: WebSocketUpgrade| {
+            let seen = Arc::clone(&seen_for_ws);
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxumWsMsg::Text(txt))) = socket.next().await {
+                        let req: Value = serde_json::from_str(txt.as_str()).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap().to_string();
+                        let params = req.get("params").cloned().unwrap_or(Value::Null);
+                        seen.lock().unwrap().push((method.clone(), params));
+                        let result = match method.as_str() {
+                            "Page.navigate" => json!({ "frameId": "frame-m1" }),
+                            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "1" }),
+                            _ => json!({}),
+                        };
+                        let reply = json!({ "id": id, "result": result });
+                        let _ = socket.send(AxumWsMsg::Text(reply.to_string().into())).await;
+                    }
+                })
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = Arc::new(
+        WebCliBuilder::new()
+            .bridge_mode(BridgeMode::DirectCdp(format!(
+                "ws://{addr}/devtools/page/mute"
+            )))
+            .into_config(),
+    );
+    let transport = AdaptiveTransport::new(cfg);
+
+    // First navigate (default muted=true) must install init script BEFORE Page.navigate
+    transport
+        .send_command(BridgeCommandRequest {
+            action: "navigate".to_string(),
+            payload: json!({ "url": "https://example.com/1" }),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap();
+
+    // Second navigate must NOT duplicate Page.addScriptToEvaluateOnNewDocument
+    transport
+        .send_command(BridgeCommandRequest {
+            action: "navigate".to_string(),
+            payload: json!({ "url": "https://example.com/2", "muted": true }),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .unwrap();
+
+    let calls = seen_methods.lock().unwrap().clone();
+    let add_script_indices: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, _))| m == "Page.addScriptToEvaluateOnNewDocument")
+        .map(|(i, _)| i)
+        .collect();
+    let nav_indices: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, _))| m == "Page.navigate")
+        .map(|(i, _)| i)
+        .collect();
+
+    assert_eq!(add_script_indices.len(), 1, "mute init script should be installed once");
+    assert_eq!(nav_indices.len(), 2);
+    assert!(
+        add_script_indices[0] < nav_indices[0],
+        "mute init script must be installed before first Page.navigate"
+    );
+    let src = calls[add_script_indices[0]]
+        .1
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(src.contains("__wcm_proto") && src.contains("HTMLMediaElement"));
+
+    server.abort();
+}

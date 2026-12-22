@@ -1,6 +1,8 @@
 //! OpenAI-compatible LLM client (`/chat/completions`) supporting text, robust JSON parsing,
 //! reasoning-model responses, and SSE streaming.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,13 +11,169 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 
-use crate::config::{DEFAULT_LLM_MODEL, DEFAULT_OPENROUTER_BASE_URL};
+use crate::config::{DEFAULT_OPENROUTER_BASE_URL, ensure_openrouter_floor_model};
 use crate::error::{CoreError, Result};
+use crate::gpu::{CachedGpuSampler, GpuSampler};
 use crate::llm_log;
 
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 240;
+const LOCAL_CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_TRANSPORT_ATTEMPTS: usize = 3;
 const TRANSPORT_RETRY_BACKOFFS_MS: [u64; 2] = [800, 2000];
+
+/// Identifies a local/external model slot in [`LocalModelHealthRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelSlotKind {
+    Llm,
+    Translate,
+    Asr,
+    Jev,
+}
+
+type HealthChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe health state for a single local model endpoint.
+#[derive(Clone)]
+pub struct LocalHealthSlot {
+    available: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    notify: Arc<Notify>,
+    on_change: Arc<Mutex<Option<HealthChangeCallback>>>,
+}
+
+impl std::fmt::Debug for LocalHealthSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalHealthSlot")
+            .field("available", &self.available.load(Ordering::Acquire))
+            .field("last_error", &self.last_error())
+            .finish()
+    }
+}
+
+impl LocalHealthSlot {
+    pub fn new(notify: Arc<Notify>) -> Self {
+        Self {
+            available: Arc::new(AtomicBool::new(true)),
+            last_error: Arc::new(Mutex::new(None)),
+            notify,
+            on_change: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn mark_unavailable(&self, err: impl Into<String>) {
+        let msg = err.into();
+        let cb = {
+            let mut guard = self.last_error.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(msg);
+            self.available.store(false, Ordering::Release);
+            self.on_change
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        self.notify.notify_one();
+        if let Some(callback) = cb {
+            callback();
+        }
+    }
+
+    pub fn mark_available(&self) {
+        let prev = self.available.swap(true, Ordering::AcqRel);
+        {
+            let mut guard = self.last_error.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = None;
+        }
+        if !prev {
+            let cb = self
+                .on_change
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(callback) = cb {
+                callback();
+            }
+        }
+    }
+
+    pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut guard = self.on_change.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = cb;
+    }
+
+    pub fn raw_parts(
+        &self,
+    ) -> (
+        Arc<AtomicBool>,
+        Arc<Mutex<Option<String>>>,
+        Arc<Notify>,
+    ) {
+        (
+            Arc::clone(&self.available),
+            Arc::clone(&self.last_error),
+            Arc::clone(&self.notify),
+        )
+    }
+}
+
+/// Shared health registry for all four local model slots (`llm`, `translate`, `asr`, `jev`).
+#[derive(Debug, Clone)]
+pub struct LocalModelHealthRegistry {
+    pub llm: LocalHealthSlot,
+    pub translate: LocalHealthSlot,
+    pub asr: LocalHealthSlot,
+    pub jev: LocalHealthSlot,
+    notify: Arc<Notify>,
+}
+
+impl Default for LocalModelHealthRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalModelHealthRegistry {
+    pub fn new() -> Self {
+        let notify = Arc::new(Notify::new());
+        Self {
+            llm: LocalHealthSlot::new(Arc::clone(&notify)),
+            translate: LocalHealthSlot::new(Arc::clone(&notify)),
+            asr: LocalHealthSlot::new(Arc::clone(&notify)),
+            jev: LocalHealthSlot::new(Arc::clone(&notify)),
+            notify,
+        }
+    }
+
+    pub fn slot(&self, kind: ModelSlotKind) -> &LocalHealthSlot {
+        match kind {
+            ModelSlotKind::Llm => &self.llm,
+            ModelSlotKind::Translate => &self.translate,
+            ModelSlotKind::Asr => &self.asr,
+            ModelSlotKind::Jev => &self.jev,
+        }
+    }
+
+    pub fn unhealthy_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.llm.set_on_change(cb.clone());
+        self.translate.set_on_change(cb.clone());
+        self.asr.set_on_change(cb.clone());
+        self.jev.set_on_change(cb);
+    }
+}
 
 /// Initial maximum concurrent LLM requests shared globally across all queues.
 pub const DEFAULT_LLM_INITIAL_CONCURRENCY: usize = 8;
@@ -24,10 +182,80 @@ pub const LLM_CONCURRENCY_BACKOFF_STEP: usize = 2;
 /// Floor concurrency when backing off on errors.
 pub const MIN_LLM_CONCURRENCY: usize = 1;
 
+const LOCAL_GPU_THROTTLE_HIGH_PCT: u8 = 50;
+const LOCAL_GPU_THROTTLE_LOW_PCT: u8 = 45;
+const LOCAL_GPU_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Priority tier for on-Mac loopback LLM scheduling when GPU utilization exceeds 50%.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LlmPriority {
+    /// Interactive foreground requests (chat, studio, connectivity tests, manual actions).
+    Foreground = 0,
+    /// Daily RSS sync and recommendation pipeline.
+    Rss = 1,
+    /// External bookmark hydration/translation/matching.
+    Bookmarks = 2,
+    /// Multi-platform active search (`P03` / `P20` / `P19` / `P06`) and title backfill.
+    ActiveSearch = 3,
+    /// Background `WikiUpdater` evolution and 7-day incremental interest rebuild.
+    WikiUpdater = 4,
+}
+
 static GLOBAL_LLM_CONCURRENCY_LIMITER: OnceLock<LlmConcurrencyLimiter> = OnceLock::new();
+static GLOBAL_LOCAL_GPU_LIMITER: OnceLock<LocalGpuPriorityLimiter> = OnceLock::new();
+static LAST_TOTAL_LLM_FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 tokio::task_local! {
-    static HELD_LLM_LIMITER_ID: usize;
+    static HELD_LLM_PERMIT_SLOT: Arc<Mutex<Option<LlmConcurrencyPermit>>>;
+    static TASK_LLM_PRIORITY: LlmPriority;
+}
+
+/// Runs `fut` with `priority` bound in task-local storage for local GPU scheduling.
+pub async fn with_llm_priority<F: Future>(priority: LlmPriority, fut: F) -> F::Output {
+    TASK_LLM_PRIORITY.scope(priority, fut).await
+}
+
+/// Returns the current task-local [`LlmPriority`], defaulting to [`LlmPriority::Foreground`].
+pub fn current_llm_priority() -> LlmPriority {
+    TASK_LLM_PRIORITY.try_with(|&p| p).unwrap_or(LlmPriority::Foreground)
+}
+
+/// Returns `true` when the current task already holds a permit from [`LocalGpuPriorityLimiter::global`].
+pub fn has_held_local_gpu_permit() -> bool {
+    let target_id = LocalGpuPriorityLimiter::global().id();
+    HELD_LLM_PERMIT_SLOT
+        .try_with(|slot| {
+            slot.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(LlmConcurrencyPermit::limiter_id)
+                == Some(target_id)
+        })
+        .unwrap_or(false)
+}
+
+fn last_total_llm_failure_slot() -> &'static Mutex<Option<String>> {
+    LAST_TOTAL_LLM_FAILURE.get_or_init(|| Mutex::new(None))
+}
+
+/// Records the summary of a total LLM failure (after retries/fallback are exhausted).
+pub fn record_total_llm_failure(summary: &str) {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = last_total_llm_failure_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = Some(truncate_error(trimmed, 300));
+}
+
+/// Takes and clears the most recent total LLM failure summary, if any.
+pub fn take_total_llm_failure() -> Option<String> {
+    let mut guard = last_total_llm_failure_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.take()
 }
 
 /// Computes the next lower concurrency level on error (`8 -> 6 -> 4 -> 2 -> 1`, floored at 1).
@@ -66,10 +294,25 @@ pub struct LlmConcurrencyLimiter {
     notify: Arc<Notify>,
 }
 
+#[derive(Debug)]
+enum PermitInner {
+    Remote(LlmConcurrencyLimiter),
+    LocalGpu(LocalGpuPriorityLimiter),
+}
+
+impl PermitInner {
+    fn id(&self) -> usize {
+        match self {
+            Self::Remote(l) => l.id(),
+            Self::LocalGpu(l) => l.id(),
+        }
+    }
+}
+
 /// Active concurrency slot held for one in-flight LLM task/request.
 #[derive(Debug)]
 pub struct LlmConcurrencyPermit {
-    limiter: LlmConcurrencyLimiter,
+    inner: Option<PermitInner>,
     acquired_limit: usize,
 }
 
@@ -78,21 +321,31 @@ impl LlmConcurrencyPermit {
     pub fn acquired_limit(&self) -> usize {
         self.acquired_limit
     }
+
+    fn limiter_id(&self) -> Option<usize> {
+        self.inner.as_ref().map(PermitInner::id)
+    }
 }
 
 impl Drop for LlmConcurrencyPermit {
     fn drop(&mut self) {
-        let has_capacity = {
-            let mut guard = self
-                .limiter
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.in_flight = guard.in_flight.saturating_sub(1);
-            guard.in_flight < guard.limit
+        let Some(inner) = self.inner.take() else {
+            return;
         };
-        if has_capacity {
-            self.limiter.notify.notify_one();
+        match inner {
+            PermitInner::Remote(limiter) => {
+                let has_capacity = {
+                    let mut guard = limiter.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.in_flight = guard.in_flight.saturating_sub(1);
+                    guard.in_flight < guard.limit
+                };
+                if has_capacity {
+                    limiter.notify.notify_one();
+                }
+            }
+            PermitInner::LocalGpu(limiter) => {
+                limiter.release_slot();
+            }
         }
     }
 }
@@ -190,7 +443,7 @@ impl LlmConcurrencyLimiter {
                 if guard.in_flight < guard.limit {
                     guard.in_flight += 1;
                     return LlmConcurrencyPermit {
-                        limiter: self.clone(),
+                        inner: Some(PermitInner::Remote(self.clone())),
                         acquired_limit: guard.limit,
                     };
                 }
@@ -199,20 +452,9 @@ impl LlmConcurrencyLimiter {
         }
     }
 
-    async fn acquire_if_unheld(&self) -> Option<LlmConcurrencyPermit> {
-        let my_id = self.id();
-        if HELD_LLM_LIMITER_ID
-            .try_with(|&held_id| held_id == my_id)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-        Some(self.acquire().await)
-    }
-
-    /// Runs `fut` while marking `permit` as already held on this task so inner
-    /// `LlmClient` requests reuse it without double-acquiring. Returns `(permit, output)`
-    /// so callers can perform [`Self::backoff_from`] before releasing the slot.
+    /// Runs `fut` while holding `permit` in task-local storage so inner `LlmClient` requests
+    /// reuse it without double-acquiring, and can atomically release-before-reacquire if
+    /// primary/fallback routing switches pools (preventing cross-pool cyclic wait deadlocks).
     pub async fn run_with_permit<F, T>(
         permit: LlmConcurrencyPermit,
         fut: F,
@@ -220,9 +462,359 @@ impl LlmConcurrencyLimiter {
     where
         F: std::future::Future<Output = T>,
     {
-        let limiter_id = permit.limiter.id();
-        let out = HELD_LLM_LIMITER_ID.scope(limiter_id, fut).await;
-        (permit, out)
+        let fallback_limit = permit.acquired_limit;
+        let slot = Arc::new(Mutex::new(Some(permit)));
+        let out = HELD_LLM_PERMIT_SLOT.scope(Arc::clone(&slot), fut).await;
+        let returned = slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap_or(LlmConcurrencyPermit {
+                inner: None,
+                acquired_limit: fallback_limit,
+            });
+        (returned, out)
+    }
+}
+
+#[derive(Debug)]
+struct PriorityWaiter {
+    priority: LlmPriority,
+    seq: u64,
+    granted: bool,
+    notify: Arc<Notify>,
+}
+
+#[derive(Debug)]
+struct LocalGpuLimiterState {
+    limit: usize,
+    in_flight: usize,
+    gpu_throttled: bool,
+    next_seq: u64,
+    waiters: Vec<PriorityWaiter>,
+    recheck_task_running: bool,
+}
+
+fn effective_limit_locked(state: &LocalGpuLimiterState) -> usize {
+    if state.gpu_throttled {
+        MIN_LLM_CONCURRENCY
+    } else {
+        state.limit.max(MIN_LLM_CONCURRENCY)
+    }
+}
+
+fn apply_gpu_sample_locked(state: &mut LocalGpuLimiterState, gpu_pct: Option<u8>) {
+    match gpu_pct {
+        Some(v) if v > LOCAL_GPU_THROTTLE_HIGH_PCT => state.gpu_throttled = true,
+        Some(v) if v <= LOCAL_GPU_THROTTLE_LOW_PCT => state.gpu_throttled = false,
+        None => state.gpu_throttled = false,
+        Some(_) => {} // 46..=50 hysteresis band: keep previous state.
+    }
+}
+
+fn dispatch_waiters_locked(state: &mut LocalGpuLimiterState) -> Vec<Arc<Notify>> {
+    let eff = effective_limit_locked(state);
+    let mut wake = Vec::new();
+    while state.in_flight < eff {
+        let next_idx = state
+            .waiters
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.granted)
+            .min_by_key(|(_, w)| (w.priority, w.seq))
+            .map(|(i, _)| i);
+        let Some(idx) = next_idx else {
+            break;
+        };
+        state.waiters[idx].granted = true;
+        state.in_flight += 1;
+        wake.push(Arc::clone(&state.waiters[idx].notify));
+    }
+    wake
+}
+
+fn notify_all(wake: Vec<Arc<Notify>>) {
+    for n in wake {
+        n.notify_one();
+    }
+}
+
+struct PriorityWaiterGuard<'a> {
+    limiter: &'a LocalGpuPriorityLimiter,
+    seq: u64,
+    active: bool,
+}
+
+impl Drop for PriorityWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let wake = {
+            let mut guard = self.limiter.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = guard.waiters.iter().position(|w| w.seq == self.seq) {
+                let removed = guard.waiters.remove(pos);
+                if removed.granted {
+                    guard.in_flight = guard.in_flight.saturating_sub(1);
+                    dispatch_waiters_locked(&mut guard)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        notify_all(wake);
+    }
+}
+
+/// On-Mac loopback LLM concurrency limiter with IOKit GPU `> 50%` serialization,
+/// `<= 45%` hysteresis recovery, and 5-tier cancel-safe priority dispatch.
+#[derive(Debug, Clone)]
+pub struct LocalGpuPriorityLimiter {
+    state: Arc<Mutex<LocalGpuLimiterState>>,
+    sampler: CachedGpuSampler,
+}
+
+impl LocalGpuPriorityLimiter {
+    /// Returns the process-global shared local GPU priority limiter.
+    pub fn global() -> Self {
+        GLOBAL_LOCAL_GPU_LIMITER
+            .get_or_init(|| Self::new(DEFAULT_LLM_INITIAL_CONCURRENCY))
+            .clone()
+    }
+
+    /// Creates an isolated limiter backed by the system IOKit GPU sampler (2s cache TTL).
+    pub fn new(initial: usize) -> Self {
+        Self::with_cached_sampler(initial, CachedGpuSampler::system())
+    }
+
+    /// Creates an isolated limiter backed by a custom [`GpuSampler`] (uncached for deterministic tests).
+    pub fn with_sampler(initial: usize, sampler: GpuSampler) -> Self {
+        Self::with_cached_sampler(initial, CachedGpuSampler::from_sampler(Duration::ZERO, sampler))
+    }
+
+    fn with_cached_sampler(initial: usize, sampler: CachedGpuSampler) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(LocalGpuLimiterState {
+                limit: initial.max(MIN_LLM_CONCURRENCY),
+                in_flight: 0,
+                gpu_throttled: false,
+                next_seq: 0,
+                waiters: Vec::new(),
+                recheck_task_running: false,
+            })),
+            sampler,
+        }
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.state) as usize
+    }
+
+    /// Returns true if `self` and `other` share the same underlying limiter state.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    fn refresh_gpu_state(&self) -> (usize, bool) {
+        let gpu_pct = self.sampler.sample();
+        let (eff, throttled, wake) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            apply_gpu_sample_locked(&mut guard, gpu_pct);
+            let wake = dispatch_waiters_locked(&mut guard);
+            (effective_limit_locked(&guard), guard.gpu_throttled, wake)
+        };
+        notify_all(wake);
+        (eff, throttled)
+    }
+
+    fn release_slot(&self) {
+        let gpu_pct = self.sampler.sample();
+        let wake = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            apply_gpu_sample_locked(&mut guard, gpu_pct);
+            dispatch_waiters_locked(&mut guard)
+        };
+        notify_all(wake);
+    }
+
+    fn maybe_spawn_recheck_task(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.recheck_task_running = false;
+            return;
+        };
+        let state_weak = Arc::downgrade(&self.state);
+        let sampler = self.sampler.clone();
+        handle.spawn(async move {
+            loop {
+                tokio::time::sleep(LOCAL_GPU_RECHECK_INTERVAL).await;
+                let Some(state_arc) = state_weak.upgrade() else {
+                    break;
+                };
+                let gpu_pct = sampler.sample();
+                let (keep_running, wake) = {
+                    let mut guard = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    apply_gpu_sample_locked(&mut guard, gpu_pct);
+                    let wake = dispatch_waiters_locked(&mut guard);
+                    let keep = guard.gpu_throttled && !guard.waiters.is_empty();
+                    if !keep {
+                        guard.recheck_task_running = false;
+                    }
+                    (keep, wake)
+                };
+                notify_all(wake);
+                if !keep_running {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Adaptive concurrency ceiling before GPU throttling (`8 -> 6 -> 4 -> 2 -> 1`).
+    pub fn limit(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).limit
+    }
+
+    /// Effective concurrency ceiling after sampling GPU utilization (`1` when throttled).
+    pub fn effective_limit(&self) -> usize {
+        self.refresh_gpu_state().0
+    }
+
+    /// Current number of active in-flight permits held against this limiter.
+    pub fn in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_flight
+    }
+
+    /// Returns whether GPU throttling is currently active after applying hysteresis.
+    pub fn is_gpu_throttled(&self) -> bool {
+        self.refresh_gpu_state().1
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiters
+            .iter()
+            .filter(|w| !w.granted)
+            .count()
+    }
+
+    /// Resets the adaptive concurrency ceiling (e.g. after switching local model/endpoint).
+    pub fn reset(&self, limit: usize) {
+        let gpu_pct = self.sampler.sample();
+        let wake = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.limit = limit.max(MIN_LLM_CONCURRENCY);
+            apply_gpu_sample_locked(&mut guard, gpu_pct);
+            dispatch_waiters_locked(&mut guard)
+        };
+        notify_all(wake);
+    }
+
+    /// Atomically reduces the adaptive ceiling by 2 (floored at 1) if still `>= observed_limit`.
+    pub fn backoff_from(&self, observed_limit: usize) -> ConcurrencyBackoff {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.limit < observed_limit {
+            return ConcurrencyBackoff::AlreadyLowered {
+                prev: observed_limit,
+                current: guard.limit,
+            };
+        }
+        if guard.limit <= MIN_LLM_CONCURRENCY {
+            return ConcurrencyBackoff::AtMinimum;
+        }
+        let prev = guard.limit;
+        let next = step_down_llm_concurrency(prev);
+        guard.limit = next;
+        ConcurrencyBackoff::SteppedDown { prev, next }
+    }
+
+    /// Atomically reduces the adaptive ceiling by 2 (down to 1) if still `>= observed_limit`.
+    pub fn step_down_from(&self, observed_limit: usize) -> Option<(usize, usize)> {
+        match self.backoff_from(observed_limit) {
+            ConcurrencyBackoff::SteppedDown { prev, next } => Some((prev, next)),
+            ConcurrencyBackoff::AlreadyLowered { .. } | ConcurrencyBackoff::AtMinimum => None,
+        }
+    }
+
+    /// Acquires a permit ordered by `(current_llm_priority(), FIFO seq)`. Cancel-safe.
+    pub async fn acquire(&self) -> LlmConcurrencyPermit {
+        let priority = current_llm_priority();
+        let gpu_pct = self.sampler.sample();
+        let (immediate, queued, spawn_recheck, wake) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            apply_gpu_sample_locked(&mut guard, gpu_pct);
+            let wake = dispatch_waiters_locked(&mut guard);
+            let eff = effective_limit_locked(&guard);
+            let has_higher_or_equal_waiter = guard
+                .waiters
+                .iter()
+                .any(|w| !w.granted && w.priority <= priority);
+            if guard.in_flight < eff && !has_higher_or_equal_waiter {
+                guard.in_flight += 1;
+                (Some(eff), None, false, wake)
+            } else {
+                let seq = guard.next_seq;
+                guard.next_seq = guard.next_seq.wrapping_add(1);
+                let notify = Arc::new(Notify::new());
+                guard.waiters.push(PriorityWaiter {
+                    priority,
+                    seq,
+                    granted: false,
+                    notify: Arc::clone(&notify),
+                });
+                let spawn_recheck = guard.gpu_throttled && !guard.recheck_task_running;
+                if spawn_recheck {
+                    guard.recheck_task_running = true;
+                }
+                (None, Some((seq, notify)), spawn_recheck, wake)
+            }
+        };
+        notify_all(wake);
+        if spawn_recheck {
+            self.maybe_spawn_recheck_task();
+        }
+        if let Some(acquired_limit) = immediate {
+            return LlmConcurrencyPermit {
+                inner: Some(PermitInner::LocalGpu(self.clone())),
+                acquired_limit,
+            };
+        }
+
+        let (seq, notify) = queued.expect("queued waiter must exist");
+        let mut waiter_guard = PriorityWaiterGuard {
+            limiter: self,
+            seq,
+            active: true,
+        };
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(pos) = guard.waiters.iter().position(|w| w.seq == seq)
+                    && guard.waiters[pos].granted
+                {
+                    guard.waiters.remove(pos);
+                    let acquired_limit = effective_limit_locked(&guard);
+                    waiter_guard.active = false;
+                    return LlmConcurrencyPermit {
+                        inner: Some(PermitInner::LocalGpu(self.clone())),
+                        acquired_limit,
+                    };
+                }
+            }
+            notified.await;
+        }
     }
 }
 
@@ -255,13 +847,27 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LlmClient {
+#[derive(Debug)]
+struct LocalLlmPrimary {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
     model: String,
+    health: LocalHealthSlot,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmClient {
+    http: reqwest::Client,
+    timeout: Duration,
+    base_url: String,
+    api_key: String,
+    model: String,
+    local_primary: Option<Arc<LocalLlmPrimary>>,
     concurrency: LlmConcurrencyLimiter,
+    local_gpu_concurrency: LocalGpuPriorityLimiter,
+    explicit_remote_limiter: bool,
+    report_total_failure: bool,
 }
 
 impl LlmClient {
@@ -299,49 +905,128 @@ impl LlmClient {
         }
         let http = builder.build()?;
         let model_raw = model.into();
-        let model = if model_raw.trim().is_empty() {
-            DEFAULT_LLM_MODEL.to_owned()
-        } else {
-            model_raw.trim().to_owned()
-        };
+        let model = ensure_openrouter_floor_model(&base, &model_raw);
         Ok(Self {
             http,
+            timeout,
             base_url: base,
             api_key: api_key.into(),
             model,
+            local_primary: None,
             concurrency: LlmConcurrencyLimiter::global(),
+            local_gpu_concurrency: LocalGpuPriorityLimiter::global(),
+            explicit_remote_limiter: false,
+            report_total_failure: true,
         })
     }
 
-    /// Returns the shared adaptive concurrency limiter used by this client.
+    /// Disables recording failures from this client into the global `take_total_llm_failure`
+    /// anomaly slot (used for 5-minute health probes and user draft connectivity tests).
+    pub fn without_total_failure_reporting(mut self) -> Self {
+        self.report_total_failure = false;
+        self
+    }
+
+    /// Attaches an optional local primary endpoint. While `health.is_available()`, requests
+    /// try the local endpoint once; any failure marks it unavailable and seamlessly falls back
+    /// to the external endpoint.
+    pub fn with_local_primary(
+        mut self,
+        local_base_url: impl Into<String>,
+        local_api_key: impl Into<String>,
+        local_model: impl Into<String>,
+        health: LocalHealthSlot,
+    ) -> Result<Self> {
+        let base_raw = local_base_url.into();
+        let base = base_raw.trim().trim_end_matches('/').to_owned();
+        let model_raw = local_model.into();
+        let model_trimmed = model_raw.trim();
+        if base.is_empty() || model_trimmed.is_empty() {
+            return Ok(self);
+        }
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(LOCAL_CONNECT_TIMEOUT_SECS))
+            .timeout(self.timeout)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Duration::from_secs(3));
+        if is_loopback_url(&base) {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
+        let model = ensure_openrouter_floor_model(&base, model_trimmed);
+        self.local_primary = Some(Arc::new(LocalLlmPrimary {
+            http,
+            base_url: base,
+            api_key: local_api_key.into(),
+            model,
+            health,
+        }));
+        Ok(self)
+    }
+
+    fn active_local(&self) -> Option<&LocalLlmPrimary> {
+        self.local_primary
+            .as_deref()
+            .filter(|local| local.health.is_available())
+    }
+
+    fn uses_local_gpu_pool(&self) -> bool {
+        if let Some(local) = self.active_local() {
+            is_loopback_url(&local.base_url)
+        } else {
+            !self.explicit_remote_limiter && is_loopback_url(&self.base_url)
+        }
+    }
+
+    /// Returns the shared adaptive remote concurrency limiter attached to this client.
     pub fn concurrency_limiter(&self) -> &LlmConcurrencyLimiter {
         &self.concurrency
     }
 
-    /// Returns the current adaptive concurrency ceiling (`8 -> 6 -> 4 -> 2 -> 1`).
+    /// Returns the current concurrency ceiling for the active pool (remote adaptive ceiling,
+    /// or local GPU-throttled effective ceiling when routed to an on-Mac loopback URL).
     pub fn current_concurrency(&self) -> usize {
-        self.concurrency.limit()
+        if self.uses_local_gpu_pool() {
+            self.local_gpu_concurrency.effective_limit()
+        } else {
+            self.concurrency.limit()
+        }
     }
 
-    /// Returns the current number of active in-flight LLM permits across all queues sharing this limiter.
+    /// Returns the current number of active in-flight LLM permits for the active pool.
     pub fn in_flight_concurrency(&self) -> usize {
-        self.concurrency.in_flight()
+        if self.uses_local_gpu_pool() {
+            self.local_gpu_concurrency.in_flight()
+        } else {
+            self.concurrency.in_flight()
+        }
     }
 
-    /// Reduces the shared concurrency ceiling by 2 (floored at 1) if still `>= observed_limit`.
+    /// Reduces the active pool's adaptive ceiling by 2 (floored at 1) if still `>= observed_limit`.
     pub fn step_down_concurrency_from(&self, observed_limit: usize) -> Option<(usize, usize)> {
-        self.concurrency.step_down_from(observed_limit)
+        if self.uses_local_gpu_pool() {
+            self.local_gpu_concurrency.step_down_from(observed_limit)
+        } else {
+            self.concurrency.step_down_from(observed_limit)
+        }
     }
 
-    /// Attempts adaptive concurrency backoff from `observed_limit`, distinguishing
-    /// `AlreadyLowered` (by another concurrent queue) from `AtMinimum`.
+    /// Attempts adaptive concurrency backoff from `observed_limit` on the active pool.
     pub fn backoff_concurrency_from(&self, observed_limit: usize) -> ConcurrencyBackoff {
-        self.concurrency.backoff_from(observed_limit)
+        if self.uses_local_gpu_pool() {
+            self.local_gpu_concurrency.backoff_from(observed_limit)
+        } else {
+            self.concurrency.backoff_from(observed_limit)
+        }
     }
 
-    /// Acquires a permit from this client's shared concurrency limiter (cancel-safe).
+    /// Acquires a permit from this client's active pool (cancel-safe).
     pub async fn acquire_concurrency_permit(&self) -> LlmConcurrencyPermit {
-        self.concurrency.acquire().await
+        if self.uses_local_gpu_pool() {
+            self.local_gpu_concurrency.acquire().await
+        } else {
+            self.concurrency.acquire().await
+        }
     }
 
     /// Runs `fut` using a pre-acquired permit so inner `LlmClient` calls reuse that slot.
@@ -355,32 +1040,61 @@ impl LlmClient {
         LlmConcurrencyLimiter::run_with_permit(permit, fut).await
     }
 
-    /// Replaces this client's limiter with a specific shared or isolated [`LlmConcurrencyLimiter`].
+    /// Replaces this client's remote limiter with a specific shared or isolated [`LlmConcurrencyLimiter`].
     pub fn with_concurrency_limiter(mut self, limiter: LlmConcurrencyLimiter) -> Self {
         self.concurrency = limiter;
+        self.explicit_remote_limiter = true;
+        self
+    }
+
+    /// Replaces this client's on-Mac loopback GPU priority limiter.
+    pub fn with_local_gpu_limiter(mut self, limiter: LocalGpuPriorityLimiter) -> Self {
+        self.local_gpu_concurrency = limiter;
+        self.explicit_remote_limiter = false;
         self
     }
 
     /// Overrides this client to use an isolated concurrency limiter starting at `initial` (clamped to `>= 1`).
     pub fn with_initial_concurrency(mut self, initial: usize) -> Self {
         self.concurrency = LlmConcurrencyLimiter::new(initial);
+        self.explicit_remote_limiter = true;
         self
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        if let Some(local) = self.active_local() {
+            &local.base_url
+        } else {
+            &self.base_url
+        }
     }
 
     pub fn model(&self) -> &str {
+        if let Some(local) = self.active_local() {
+            &local.model
+        } else {
+            &self.model
+        }
+    }
+
+    pub fn external_base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn external_model(&self) -> &str {
         &self.model
     }
 
+    /// Returns `true` when either a local primary endpoint, a loopback test/local base URL,
+    /// or a non-empty external API key is configured.
+    pub fn is_usable(&self) -> bool {
+        self.local_primary.is_some()
+            || !self.api_key.trim().is_empty()
+            || is_loopback_url(&self.base_url)
+    }
+
     fn endpoint(&self) -> String {
-        if self.base_url.ends_with("/chat/completions") {
-            self.base_url.clone()
-        } else {
-            format!("{}/chat/completions", self.base_url)
-        }
+        chat_endpoint(&self.base_url)
     }
 
     pub async fn chat_text(&self, system: &str, user: &str) -> Result<String> {
@@ -396,8 +1110,189 @@ impl LlmClient {
         Ok(completion.cleaned)
     }
 
+    /// Ensures this task holds a permit for `want_local_gpu` (releasing any permit from the
+    /// opposite pool FIRST before `.await` so a task never holds two pool permits simultaneously).
+    async fn ensure_pool_permit(
+        &self,
+        want_local_gpu: bool,
+        owned_guard: &mut Option<LlmConcurrencyPermit>,
+    ) {
+        let target_id = if want_local_gpu {
+            self.local_gpu_concurrency.id()
+        } else {
+            self.concurrency.id()
+        };
+        if let Ok(slot) = HELD_LLM_PERMIT_SLOT.try_with(Arc::clone) {
+            {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.as_ref().and_then(LlmConcurrencyPermit::limiter_id) == Some(target_id) {
+                    return;
+                }
+                let prev = guard.take();
+                drop(guard);
+                drop(prev);
+            }
+            let next = if want_local_gpu {
+                self.local_gpu_concurrency.acquire().await
+            } else {
+                self.concurrency.acquire().await
+            };
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(next);
+            return;
+        }
+        if owned_guard
+            .as_ref()
+            .and_then(LlmConcurrencyPermit::limiter_id)
+            == Some(target_id)
+        {
+            return;
+        }
+        drop(owned_guard.take());
+        *owned_guard = Some(if want_local_gpu {
+            self.local_gpu_concurrency.acquire().await
+        } else {
+            self.concurrency.acquire().await
+        });
+    }
+
+    fn detach_stream_permit(owned_guard: &mut Option<LlmConcurrencyPermit>) -> Option<LlmConcurrencyPermit> {
+        if let Some(p) = owned_guard.take() {
+            return Some(p);
+        }
+        HELD_LLM_PERMIT_SLOT
+            .try_with(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).take())
+            .ok()
+            .flatten()
+    }
+
+    /// Invokes chat completions with messages dynamically built for the active model ID.
+    /// If the local primary fails or returns empty content, marks it unavailable and rebuilds
+    /// the messages for the external fallback model.
+    pub async fn chat_messages_for_model<F>(&self, build_messages: F) -> Result<String>
+    where
+        F: Fn(&str) -> Vec<ChatMessage>,
+    {
+        let active_local = self.active_local();
+        let used_local_pool = match active_local {
+            Some(local) => is_loopback_url(&local.base_url),
+            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
+        };
+        let mut _permit = None;
+        self.ensure_pool_permit(used_local_pool, &mut _permit).await;
+        if let Some(local) = active_local {
+            let local_messages = build_messages(&local.model);
+            match send_chat_once(
+                &local.http,
+                &local.base_url,
+                &local.api_key,
+                &local.model,
+                "llm.chat.local",
+                &local_messages,
+            )
+            .await
+            {
+                Ok(completion) if !completion.cleaned.trim().is_empty() => {
+                    return Ok(completion.cleaned);
+                }
+                Ok(completion) => {
+                    let err_msg = completion.empty_content_error();
+                    local.health.mark_unavailable(&err_msg);
+                    tracing::warn!(
+                        local_base_url = %local.base_url,
+                        local_model = %local.model,
+                        fallback_model = %self.model,
+                        error = %err_msg,
+                        "local LLM returned empty content; falling back to external model"
+                    );
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    local.health.mark_unavailable(&err_msg);
+                    tracing::warn!(
+                        local_base_url = %local.base_url,
+                        local_model = %local.model,
+                        fallback_model = %self.model,
+                        error = %err_msg,
+                        "local LLM request failed; falling back to external model"
+                    );
+                }
+            }
+            let fallback_uses_local =
+                !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
+            if used_local_pool != fallback_uses_local {
+                self.ensure_pool_permit(fallback_uses_local, &mut _permit)
+                    .await;
+            }
+        }
+        let external_messages = build_messages(&self.model);
+        let completion = self
+            .send_external_chat_with_retries(&external_messages)
+            .await?;
+        if completion.cleaned.trim().is_empty() {
+            return Err(CoreError::Llm(completion.empty_content_error()));
+        }
+        Ok(completion.cleaned)
+    }
+
     async fn chat_messages_raw(&self, messages: &[ChatMessage]) -> Result<RawChatCompletion> {
-        let _permit = self.concurrency.acquire_if_unheld().await;
+        let active_local = self.active_local();
+        let used_local_pool = match active_local {
+            Some(local) => is_loopback_url(&local.base_url),
+            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
+        };
+        let mut _permit = None;
+        self.ensure_pool_permit(used_local_pool, &mut _permit).await;
+        if let Some(local) = active_local {
+            match send_chat_once(
+                &local.http,
+                &local.base_url,
+                &local.api_key,
+                &local.model,
+                "llm.chat.local",
+                messages,
+            )
+            .await
+            {
+                Ok(completion) if !completion.cleaned.trim().is_empty() => {
+                    return Ok(completion);
+                }
+                Ok(completion) => {
+                    let err_msg = completion.empty_content_error();
+                    local.health.mark_unavailable(&err_msg);
+                    tracing::warn!(
+                        local_base_url = %local.base_url,
+                        local_model = %local.model,
+                        fallback_model = %self.model,
+                        error = %err_msg,
+                        "local LLM returned empty content; falling back to external model"
+                    );
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    local.health.mark_unavailable(&err_msg);
+                    tracing::warn!(
+                        local_base_url = %local.base_url,
+                        local_model = %local.model,
+                        fallback_model = %self.model,
+                        error = %err_msg,
+                        "local LLM request failed; falling back to external model"
+                    );
+                }
+            }
+            let fallback_uses_local =
+                !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
+            if used_local_pool != fallback_uses_local {
+                self.ensure_pool_permit(fallback_uses_local, &mut _permit)
+                    .await;
+            }
+        }
+        self.send_external_chat_with_retries(messages).await
+    }
+
+    async fn send_external_chat_with_retries(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Result<RawChatCompletion> {
         let body = json!({
             "model": self.model,
             "messages": messages,
@@ -408,160 +1303,132 @@ impl LlmClient {
         let endpoint = self.endpoint();
         let req_id = llm_log::next_request_id();
 
-        let mut last_err: Option<CoreError> = None;
-        let (status, raw_text) = 'attempt: {
-            for attempt in 0..MAX_TRANSPORT_ATTEMPTS {
-                let attempt_num = attempt + 1;
-                llm_log::log_request(
-                    req_id,
-                    "llm.chat",
-                    attempt_num,
-                    MAX_TRANSPORT_ATTEMPTS,
-                    &endpoint,
-                    &self.model,
-                    &body_json,
-                );
-                let started = Instant::now();
-                let mut req = self
-                    .http
-                    .post(&endpoint)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_json.clone());
-                if !self.api_key.trim().is_empty() {
-                    req = req.bearer_auth(self.api_key.trim());
-                }
+        let res: Result<RawChatCompletion> = async {
+            let mut last_err: Option<CoreError> = None;
+            let (status, raw_text) = 'attempt: {
+                for attempt in 0..MAX_TRANSPORT_ATTEMPTS {
+                    let attempt_num = attempt + 1;
+                    llm_log::log_request(
+                        req_id,
+                        "llm.chat",
+                        attempt_num,
+                        MAX_TRANSPORT_ATTEMPTS,
+                        &endpoint,
+                        &self.model,
+                        &body_json,
+                    );
+                    let started = Instant::now();
+                    let mut req = self
+                        .http
+                        .post(&endpoint)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(body_json.clone());
+                    if !self.api_key.trim().is_empty() {
+                        req = req.bearer_auth(self.api_key.trim());
+                    }
 
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        match resp.text().await {
-                            Ok(text) => {
-                                llm_log::log_response(
-                                    req_id,
-                                    "llm.chat",
-                                    attempt_num,
-                                    status.as_u16(),
-                                    started.elapsed().as_millis(),
-                                    &text,
-                                );
-                                let retryable_status =
-                                    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504);
-                                if retryable_status
-                                    && let Some(&wait_ms) = TRANSPORT_RETRY_BACKOFFS_MS.get(attempt)
-                                {
-                                    tracing::warn!(
-                                        endpoint = %endpoint,
-                                        status = status.as_u16(),
-                                        attempt = attempt_num,
-                                        wait_ms,
-                                        "transient LLM HTTP status; retrying"
+                    match req.send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            match resp.text().await {
+                                Ok(text) => {
+                                    llm_log::log_response(
+                                        req_id,
+                                        "llm.chat",
+                                        attempt_num,
+                                        status.as_u16(),
+                                        started.elapsed().as_millis(),
+                                        &text,
                                     );
-                                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                    continue;
+                                    let retryable_status =
+                                        matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504);
+                                    if retryable_status
+                                        && let Some(&wait_ms) =
+                                            TRANSPORT_RETRY_BACKOFFS_MS.get(attempt)
+                                    {
+                                        tracing::warn!(
+                                            endpoint = %endpoint,
+                                            status = status.as_u16(),
+                                            attempt = attempt_num,
+                                            wait_ms,
+                                            "transient LLM HTTP status; retrying"
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                        continue;
+                                    }
+                                    break 'attempt (status, text);
                                 }
-                                break 'attempt (status, text);
-                            }
-                            Err(err) => {
-                                let core_err = CoreError::Http(err);
-                                llm_log::log_error(
-                                    req_id,
-                                    "llm.chat",
-                                    attempt_num,
-                                    started.elapsed().as_millis(),
-                                    &core_err.to_string(),
-                                );
-                                if let Some(&wait_ms) = TRANSPORT_RETRY_BACKOFFS_MS.get(attempt) {
-                                    tracing::warn!(
-                                        endpoint = %endpoint,
-                                        attempt = attempt_num,
-                                        wait_ms,
-                                        error = %core_err,
-                                        "transient LLM response body error; retrying"
+                                Err(err) => {
+                                    let core_err = CoreError::Http(err);
+                                    llm_log::log_error(
+                                        req_id,
+                                        "llm.chat",
+                                        attempt_num,
+                                        started.elapsed().as_millis(),
+                                        &core_err.to_string(),
                                     );
-                                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                    last_err = Some(core_err);
-                                    continue;
+                                    if let Some(&wait_ms) =
+                                        TRANSPORT_RETRY_BACKOFFS_MS.get(attempt)
+                                    {
+                                        tracing::warn!(
+                                            endpoint = %endpoint,
+                                            attempt = attempt_num,
+                                            wait_ms,
+                                            error = %core_err,
+                                            "transient LLM response body error; retrying"
+                                        );
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                        last_err = Some(core_err);
+                                        continue;
+                                    }
+                                    return Err(core_err);
                                 }
-                                return Err(core_err);
                             }
                         }
-                    }
-                    Err(err) => {
-                        let retryable = err.is_connect()
-                            || err.is_timeout()
-                            || err.is_request()
-                            || err.is_body();
-                        let core_err = CoreError::Http(err);
-                        llm_log::log_error(
-                            req_id,
-                            "llm.chat",
-                            attempt_num,
-                            started.elapsed().as_millis(),
-                            &core_err.to_string(),
-                        );
-                        if retryable
-                            && let Some(&wait_ms) = TRANSPORT_RETRY_BACKOFFS_MS.get(attempt)
-                        {
-                            tracing::warn!(
-                                endpoint = %endpoint,
-                                attempt = attempt_num,
-                                wait_ms,
-                                error = %core_err,
-                                "transient LLM transport error; retrying"
+                        Err(err) => {
+                            let retryable = err.is_connect()
+                                || err.is_timeout()
+                                || err.is_request()
+                                || err.is_body();
+                            let core_err = CoreError::Http(err);
+                            llm_log::log_error(
+                                req_id,
+                                "llm.chat",
+                                attempt_num,
+                                started.elapsed().as_millis(),
+                                &core_err.to_string(),
                             );
-                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                            last_err = Some(core_err);
-                            continue;
+                            if retryable
+                                && let Some(&wait_ms) = TRANSPORT_RETRY_BACKOFFS_MS.get(attempt)
+                            {
+                                tracing::warn!(
+                                    endpoint = %endpoint,
+                                    attempt = attempt_num,
+                                    wait_ms,
+                                    error = %core_err,
+                                    "transient LLM transport error; retrying"
+                                );
+                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                last_err = Some(core_err);
+                                continue;
+                            }
+                            return Err(core_err);
                         }
-                        return Err(core_err);
                     }
                 }
-            }
-            return Err(last_err
-                .unwrap_or_else(|| CoreError::Llm("LLM request failed after retries".to_owned())));
-        };
-        if !status.is_success() {
-            return Err(CoreError::Llm(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                truncate_error(&raw_text, 400)
-            )));
+                return Err(last_err.unwrap_or_else(|| {
+                    CoreError::Llm("LLM request failed after retries".to_owned())
+                }));
+            };
+            parse_chat_completion_response(status, &raw_text)
         }
-
-        let parsed: ChatCompletionResponse = serde_json::from_str(&raw_text).map_err(|e| {
-            CoreError::Llm(format!(
-                "invalid chat completion JSON: {e}; body={}",
-                truncate_error(&raw_text, 300)
-            ))
-        })?;
-
-        let choice = parsed
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| CoreError::Llm("chat completion returned zero choices".to_owned()))?;
-
-        let has_reasoning = choice
-            .message
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || choice
-                .message
-                .reasoning
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        let content = choice
-            .message
-            .content
-            .map(|c| c.into_text())
-            .unwrap_or_default();
-        let cleaned = strip_think_tags(&content);
-        Ok(RawChatCompletion {
-            cleaned,
-            finish_reason: choice.finish_reason,
-            has_reasoning,
-        })
+        .await;
+        if self.report_total_failure
+            && let Err(ref err) = res
+        {
+            record_total_llm_failure(&err.to_string());
+        }
+        res
     }
 
     /// Invokes `/chat/completions` and deserializes a JSON payload, transparently stripping
@@ -608,75 +1475,69 @@ impl LlmClient {
         system: &str,
         user: &str,
     ) -> Result<mpsc::Receiver<Result<String>>> {
-        let permit = self.concurrency.acquire().await;
+        let active_local = self.active_local();
+        let used_local_pool = match active_local {
+            Some(local) => is_loopback_url(&local.base_url),
+            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
+        };
+        let mut owned_permit = None;
+        self.ensure_pool_permit(used_local_pool, &mut owned_permit)
+            .await;
         let messages = [ChatMessage::system(system), ChatMessage::user(user)];
-        let body = json!({
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.3,
-            "stream": true,
-        });
-        let body_json = serde_json::to_string(&body)?;
-        let endpoint = self.endpoint();
-        let req_id = llm_log::next_request_id();
-        llm_log::log_request(
-            req_id,
-            "llm.stream",
-            1,
-            1,
-            &endpoint,
-            &self.model,
-            &body_json,
-        );
-        let started = Instant::now();
 
-        let mut req = self
-            .http
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_json);
-        if !self.api_key.trim().is_empty() {
-            req = req.bearer_auth(self.api_key.trim());
-        }
-
-        let resp = match req.send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                let core_err = CoreError::Http(err);
-                llm_log::log_error(
-                    req_id,
-                    "llm.stream",
-                    1,
-                    started.elapsed().as_millis(),
-                    &core_err.to_string(),
-                );
-                return Err(core_err);
+        let (resp, req_id, started, kind) = 'stream: {
+            if let Some(local) = active_local {
+                match open_stream_request(
+                    &local.http,
+                    &local.base_url,
+                    &local.api_key,
+                    &local.model,
+                    "llm.stream.local",
+                    &messages,
+                )
+                .await
+                {
+                    Ok(opened) => break 'stream opened,
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        local.health.mark_unavailable(&err_msg);
+                        tracing::warn!(
+                            local_base_url = %local.base_url,
+                            local_model = %local.model,
+                            fallback_model = %self.model,
+                            error = %err_msg,
+                            "local LLM stream failed; falling back to external model"
+                        );
+                    }
+                }
+                let fallback_uses_local =
+                    !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
+                if used_local_pool != fallback_uses_local {
+                    self.ensure_pool_permit(fallback_uses_local, &mut owned_permit)
+                        .await;
+                }
+            }
+            match open_stream_request(
+                &self.http,
+                &self.base_url,
+                &self.api_key,
+                &self.model,
+                "llm.stream",
+                &messages,
+            )
+            .await
+            {
+                Ok(opened) => opened,
+                Err(err) => {
+                    if self.report_total_failure {
+                        record_total_llm_failure(&err.to_string());
+                    }
+                    return Err(err);
+                }
             }
         };
-        let status = resp.status();
-        if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
-            llm_log::log_response(
-                req_id,
-                "llm.stream",
-                1,
-                status.as_u16(),
-                started.elapsed().as_millis(),
-                &err_body,
-            );
-            return Err(CoreError::Llm(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                truncate_error(&err_body, 400)
-            )));
-        }
-        llm_log::log_stream_headers(
-            req_id,
-            "llm.stream",
-            status.as_u16(),
-            started.elapsed().as_millis(),
-        );
 
+        let permit = Self::detach_stream_permit(&mut owned_permit);
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let _permit = permit;
@@ -702,7 +1563,7 @@ impl LlmClient {
                             if data == "[DONE]" {
                                 llm_log::log_stream_done(
                                     req_id,
-                                    "llm.stream",
+                                    kind,
                                     started.elapsed().as_millis(),
                                     &assembled,
                                 );
@@ -719,7 +1580,7 @@ impl LlmClient {
                                         if tx.send(Ok(delta_text)).await.is_err() {
                                             llm_log::log_stream_done(
                                                 req_id,
-                                                "llm.stream",
+                                                kind,
                                                 started.elapsed().as_millis(),
                                                 &assembled,
                                             );
@@ -734,7 +1595,7 @@ impl LlmClient {
                         let core_err = CoreError::Http(e);
                         llm_log::log_error(
                             req_id,
-                            "llm.stream",
+                            kind,
                             1,
                             started.elapsed().as_millis(),
                             &core_err.to_string(),
@@ -746,7 +1607,7 @@ impl LlmClient {
             }
             llm_log::log_stream_done(
                 req_id,
-                "llm.stream",
+                kind,
                 started.elapsed().as_millis(),
                 &assembled,
             );
@@ -754,6 +1615,193 @@ impl LlmClient {
 
         Ok(rx)
     }
+}
+
+fn chat_endpoint(base_url: &str) -> String {
+    if base_url.ends_with("/chat/completions") {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/chat/completions")
+    }
+}
+
+async fn send_chat_once(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    kind: &str,
+    messages: &[ChatMessage],
+) -> Result<RawChatCompletion> {
+    let body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2,
+        "stream": false,
+    });
+    let body_json = serde_json::to_string(&body)?;
+    let endpoint = chat_endpoint(base_url);
+    let req_id = llm_log::next_request_id();
+    llm_log::log_request(req_id, kind, 1, 1, &endpoint, model, &body_json);
+    let started = Instant::now();
+    let mut req = http
+        .post(&endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_json);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let core_err = CoreError::Http(err);
+            llm_log::log_error(
+                req_id,
+                kind,
+                1,
+                started.elapsed().as_millis(),
+                &core_err.to_string(),
+            );
+            return Err(core_err);
+        }
+    };
+    let status = resp.status();
+    let raw_text = match resp.text().await {
+        Ok(text) => text,
+        Err(err) => {
+            let core_err = CoreError::Http(err);
+            llm_log::log_error(
+                req_id,
+                kind,
+                1,
+                started.elapsed().as_millis(),
+                &core_err.to_string(),
+            );
+            return Err(core_err);
+        }
+    };
+    llm_log::log_response(
+        req_id,
+        kind,
+        1,
+        status.as_u16(),
+        started.elapsed().as_millis(),
+        &raw_text,
+    );
+    parse_chat_completion_response(status, &raw_text)
+}
+
+fn parse_chat_completion_response(
+    status: reqwest::StatusCode,
+    raw_text: &str,
+) -> Result<RawChatCompletion> {
+    if !status.is_success() {
+        return Err(CoreError::Llm(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            truncate_error(raw_text, 400)
+        )));
+    }
+    let parsed: ChatCompletionResponse = serde_json::from_str(raw_text).map_err(|e| {
+        CoreError::Llm(format!(
+            "invalid chat completion JSON: {e}; body={}",
+            truncate_error(raw_text, 300)
+        ))
+    })?;
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::Llm("chat completion returned zero choices".to_owned()))?;
+    let has_reasoning = choice
+        .message
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || choice
+            .message
+            .reasoning
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let content = choice
+        .message
+        .content
+        .map(|c| c.into_text())
+        .unwrap_or_default();
+    let cleaned = strip_think_tags(&content);
+    Ok(RawChatCompletion {
+        cleaned,
+        finish_reason: choice.finish_reason,
+        has_reasoning,
+    })
+}
+
+async fn open_stream_request(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    kind: &'static str,
+    messages: &[ChatMessage],
+) -> Result<(reqwest::Response, u64, Instant, &'static str)> {
+    let body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.3,
+        "stream": true,
+    });
+    let body_json = serde_json::to_string(&body)?;
+    let endpoint = chat_endpoint(base_url);
+    let req_id = llm_log::next_request_id();
+    llm_log::log_request(req_id, kind, 1, 1, &endpoint, model, &body_json);
+    let started = Instant::now();
+
+    let mut req = http
+        .post(&endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_json);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+
+    let resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            let core_err = CoreError::Http(err);
+            llm_log::log_error(
+                req_id,
+                kind,
+                1,
+                started.elapsed().as_millis(),
+                &core_err.to_string(),
+            );
+            return Err(core_err);
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        llm_log::log_response(
+            req_id,
+            kind,
+            1,
+            status.as_u16(),
+            started.elapsed().as_millis(),
+            &err_body,
+        );
+        return Err(CoreError::Llm(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            truncate_error(&err_body, 400)
+        )));
+    }
+    llm_log::log_stream_headers(
+        req_id,
+        kind,
+        status.as_u16(),
+        started.elapsed().as_millis(),
+    );
+    Ok((resp, req_id, started, kind))
 }
 
 #[derive(Debug)]
@@ -838,24 +1886,53 @@ struct ChatStreamDelta {
     content: Option<String>,
 }
 
-/// Strips `<think>...</think>` blocks emitted by reasoning models, including orphan
-/// `...</think>` prefixes emitted by local servers that inject `<think>` in the prompt template.
+/// Strips `<think>...</think>`, `<thought>...</thought>`, and `<seed:think>...</seed:think>`
+/// blocks (case-insensitive) emitted by reasoning models, including unclosed trailing blocks
+/// and orphan closing prefixes emitted by servers that inject the opening tag in prompts.
 pub fn strip_think_tags(raw: &str) -> String {
+    const PAIRS: [(&str, &str); 3] = [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<seed:think>", "</seed:think>"),
+    ];
+
     let mut text = raw.to_owned();
-    while let Some(start) = text.find("<think>") {
-        if let Some(end_rel) = text[start..].find("</think>") {
-            let end = start + end_rel + "</think>".len();
+    loop {
+        let earliest = PAIRS
+            .iter()
+            .filter_map(|&(open, close)| find_ascii_ci(&text, open).map(|pos| (pos, close)))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((start, close)) = earliest else {
+            break;
+        };
+        if let Some(end_rel) = find_ascii_ci(&text[start..], close) {
+            let end = start + end_rel + close.len();
             text.replace_range(start..end, "");
         } else {
             text.truncate(start);
             break;
         }
     }
-    while let Some(end_pos) = text.find("</think>") {
-        let after = end_pos + "</think>".len();
-        text.replace_range(..after, "");
+    loop {
+        let earliest_close = PAIRS
+            .iter()
+            .filter_map(|&(_, close)| find_ascii_ci(&text, close).map(|pos| (pos, close.len())))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((end_pos, close_len)) = earliest_close else {
+            break;
+        };
+        text.replace_range(..end_pos + close_len, "");
     }
     text.trim().to_owned()
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Extracts a clean JSON object or array string from raw LLM output (handling `<think>` tags,
@@ -1034,7 +2111,7 @@ fn find_balanced_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-pub(crate) fn is_loopback_url(raw: &str) -> bool {
+pub fn is_loopback_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
@@ -1048,4 +2125,226 @@ pub(crate) fn is_loopback_url(raw: &str) -> bool {
 
 fn truncate_error(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU8;
+
+    use tokio::task::JoinSet;
+
+    use super::*;
+
+    fn mock_gpu_sampler(pct: Arc<AtomicU8>) -> GpuSampler {
+        Arc::new(move || Some(pct.load(Ordering::SeqCst)))
+    }
+
+    #[tokio::test]
+    async fn test_gpu_priority_limiter_hysteresis_and_5_tier_order() {
+        let gpu_pct = Arc::new(AtomicU8::new(40));
+        let limiter = LocalGpuPriorityLimiter::with_sampler(8, mock_gpu_sampler(gpu_pct.clone()));
+
+        assert_eq!(limiter.effective_limit(), 8);
+        assert!(!limiter.is_gpu_throttled());
+
+        gpu_pct.store(62, Ordering::SeqCst);
+        assert_eq!(limiter.effective_limit(), 1);
+        assert!(limiter.is_gpu_throttled());
+
+        // Inside 46..=50 hysteresis band: remains throttled.
+        gpu_pct.store(48, Ordering::SeqCst);
+        assert_eq!(limiter.effective_limit(), 1);
+        assert!(limiter.is_gpu_throttled());
+
+        // Hold the sole slot while throttled, enqueue 5 waiters in reverse priority order.
+        let holder = limiter.acquire().await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut set = JoinSet::new();
+        for prio in [
+            LlmPriority::WikiUpdater,
+            LlmPriority::ActiveSearch,
+            LlmPriority::Bookmarks,
+            LlmPriority::Rss,
+            LlmPriority::Foreground,
+        ] {
+            let lim = limiter.clone();
+            let ord = Arc::clone(&order);
+            set.spawn(with_llm_priority(prio, async move {
+                let captured = current_llm_priority();
+                let _permit = lim.acquire().await;
+                ord.lock().unwrap_or_else(|p| p.into_inner()).push(captured);
+            }));
+        }
+
+        while limiter.waiter_count() < 5 {
+            tokio::task::yield_now().await;
+        }
+        drop(holder);
+
+        while set.join_next().await.is_some() {}
+        let acquired = order.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            acquired,
+            vec![
+                LlmPriority::Foreground,
+                LlmPriority::Rss,
+                LlmPriority::Bookmarks,
+                LlmPriority::ActiveSearch,
+                LlmPriority::WikiUpdater,
+            ]
+        );
+
+        // Dropping to <= 45% recovers adaptive limit 8.
+        gpu_pct.store(45, Ordering::SeqCst);
+        assert_eq!(limiter.effective_limit(), 8);
+        assert!(!limiter.is_gpu_throttled());
+    }
+
+    #[tokio::test]
+    async fn test_gpu_priority_limiter_cancel_waiter_hands_off_cleanly() {
+        let gpu_pct = Arc::new(AtomicU8::new(75));
+        let limiter = LocalGpuPriorityLimiter::with_sampler(8, mock_gpu_sampler(gpu_pct));
+        let holder = limiter.acquire().await;
+
+        let lim_fg = limiter.clone();
+        let fg_handle = tokio::spawn(with_llm_priority(LlmPriority::Foreground, async move {
+            let _permit = lim_fg.acquire().await;
+        }));
+        let lim_rss = limiter.clone();
+        let rss_handle = tokio::spawn(with_llm_priority(LlmPriority::Rss, async move {
+            let _permit = lim_rss.acquire().await;
+        }));
+
+        while limiter.waiter_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        fg_handle.abort();
+        let _ = fg_handle.await;
+        while limiter.waiter_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+
+        drop(holder);
+        tokio::time::timeout(Duration::from_secs(2), rss_handle)
+            .await
+            .expect("Rss waiter must wake immediately after Foreground cancellation")
+            .expect("Rss task must succeed");
+        assert_eq!(limiter.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remote_colab_in_local_slot_not_throttled_by_mac_gpu() {
+        let gpu_pct = Arc::new(AtomicU8::new(95));
+        let throttled_local =
+            LocalGpuPriorityLimiter::with_sampler(8, mock_gpu_sampler(gpu_pct));
+        assert_eq!(throttled_local.effective_limit(), 1);
+
+        let remote_pool = LlmConcurrencyLimiter::new(8);
+        let health = LocalHealthSlot::new(Arc::new(Notify::new()));
+        let colab_client = LlmClient::new("https://openrouter.ai/api/v1", "k", "ext-model")
+            .expect("colab client")
+            .with_local_primary("https://my-colab.ngrok-free.app/v1", "lk", "local-m", health)
+            .expect("with local colab")
+            .with_local_gpu_limiter(throttled_local.clone())
+            .with_concurrency_limiter(remote_pool.clone());
+
+        assert!(!is_loopback_url("https://my-colab.ngrok-free.app/v1"));
+        assert!(!colab_client.uses_local_gpu_pool());
+        assert_eq!(colab_client.current_concurrency(), 8);
+
+        let mut permits = Vec::new();
+        for _ in 0..8 {
+            permits.push(
+                tokio::time::timeout(
+                    Duration::from_millis(200),
+                    colab_client.acquire_concurrency_permit(),
+                )
+                .await
+                .expect("remote Colab endpoint must acquire 8 concurrent permits even at 95% Mac GPU"),
+            );
+        }
+        assert_eq!(remote_pool.in_flight(), 8);
+        assert_eq!(throttled_local.in_flight(), 0);
+        drop(permits);
+
+        let loopback_client = LlmClient::new("http://127.0.0.1:11434/v1", "", "local-m")
+            .expect("loopback client")
+            .with_local_gpu_limiter(throttled_local);
+        assert!(loopback_client.uses_local_gpu_pool());
+        assert_eq!(loopback_client.current_concurrency(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_total_llm_failure_flag_recorded_when_retries_exhausted() {
+        let _ = take_total_llm_failure();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let client = LlmClient::with_timeout(
+            format!("http://127.0.0.1:{port}/v1"),
+            "k",
+            "m",
+            Duration::from_secs(2),
+        )
+        .expect("llm client");
+        let err = client
+            .chat_text("sys", "hi")
+            .await
+            .expect_err("unreachable endpoint must fail");
+        assert!(!err.to_string().is_empty());
+        assert!(
+            take_total_llm_failure().is_some(),
+            "take_total_llm_failure must return Some after retries exhausted"
+        );
+        assert!(
+            take_total_llm_failure().is_none(),
+            "take_total_llm_failure must clear slot after first take"
+        );
+
+        let silent_client = client.without_total_failure_reporting();
+        let _ = silent_client.chat_text("sys", "hi").await;
+        assert!(
+            take_total_llm_failure().is_none(),
+            "probe/connectivity client must not pollute global total_llm_failure slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_with_permit_releases_old_pool_before_switching_pools() {
+        let gpu_pct = Arc::new(AtomicU8::new(95));
+        let local_pool = LocalGpuPriorityLimiter::with_sampler(1, mock_gpu_sampler(gpu_pct));
+        let remote_pool = LlmConcurrencyLimiter::new(1);
+        let health = LocalHealthSlot::new(Arc::new(Notify::new()));
+        health.mark_unavailable("down");
+
+        let client = LlmClient::new("https://openrouter.ai/api/v1", "k", "ext-m")
+            .expect("client")
+            .with_concurrency_limiter(remote_pool.clone())
+            .with_local_gpu_limiter(local_pool.clone())
+            .with_local_primary("http://127.0.0.1:11434/v1", "", "loc-m", health.clone())
+            .expect("local primary");
+        // Note: with_local_gpu_limiter resets explicit_remote_limiter = false while keeping remote_pool.
+
+        // Task B pre-acquires Remote while local is unavailable, then health flips to available.
+        let remote_permit = client.acquire_concurrency_permit().await;
+        assert_eq!(remote_pool.in_flight(), 1);
+        assert_eq!(local_pool.in_flight(), 0);
+        health.mark_available();
+
+        let (swapped_permit, ()) = LlmClient::run_with_permit(remote_permit, async {
+            let mut owned = None;
+            client.ensure_pool_permit(true, &mut owned).await;
+            assert_eq!(
+                remote_pool.in_flight(),
+                0,
+                "remote permit must be released BEFORE holding local GPU permit"
+            );
+            assert_eq!(local_pool.in_flight(), 1);
+        })
+        .await;
+        assert_eq!(local_pool.in_flight(), 1);
+        drop(swapped_permit);
+        assert_eq!(local_pool.in_flight(), 0);
+    }
 }

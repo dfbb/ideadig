@@ -18,8 +18,9 @@ secrets.enc
 3rd/
 tests/data/
 docs/superpowers/
+desktop-feel-plans/
 .agents/skills/
-crates/vidcli/
+crates/vidcli/docs/superpowers/
 crates/pi_agent_rust/tests/ext_conformance/
 crates/pi_agent_rust/docs/planning/
 crates/pi_agent_rust/.beads/

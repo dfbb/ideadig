@@ -171,6 +171,11 @@ cli({
 
     const pageOffset = validateNonNegativeInt(offset, 'offset');
     const requestedLimit = validatePositiveInt(limit, 'limit');
+    const knownSeen = new Set(
+      Array.isArray(kwargs.seen_ids)
+        ? kwargs.seen_ids.map((x) => String(x).trim()).filter(Boolean)
+        : [],
+    );
 
     await page.goto('https://www.zhihu.com');
 
@@ -178,6 +183,10 @@ cli({
     const seen = new Set();
     let skippedUnsupported = 0;
     let totals = 0;
+    let exhausted = false;
+    let consecutiveSeen = 0;
+    let skippedKnown = 0;
+    let earlyStopped = false;
     let nextOffset = pageOffset;
     const maxPages = Math.ceil(requestedLimit / PAGE_LIMIT) + 10;
 
@@ -193,16 +202,45 @@ cli({
         if (seen.has(key)) continue;
         seen.add(key);
 
-        const mapped = mapCollectionItem(item, pageOffset + collected.length + 1);
+        const rawId = String(item?.content?.id || '').trim();
+        if (rawId && knownSeen.has(rawId)) {
+          skippedKnown += 1;
+          consecutiveSeen += 1;
+          if (consecutiveSeen >= 5) {
+            earlyStopped = true;
+            break;
+          }
+          continue;
+        }
+
+        const mapped = mapCollectionItem(item, pageOffset + collected.length + skippedKnown + 1);
         if (!mapped) {
           skippedUnsupported += 1;
           continue;
         }
+        if (mapped.id && knownSeen.has(mapped.id)) {
+          skippedKnown += 1;
+          consecutiveSeen += 1;
+          if (consecutiveSeen >= 5) {
+            earlyStopped = true;
+            break;
+          }
+          continue;
+        }
+        consecutiveSeen = 0;
         collected.push(mapped);
         if (collected.length >= requestedLimit) break;
       }
 
-      if (items.length === 0 || paging.is_end || collected.length >= requestedLimit) break;
+      if (earlyStopped) {
+        break;
+      }
+
+      if (items.length === 0 || paging.is_end) {
+        exhausted = true;
+        break;
+      }
+      if (collected.length >= requestedLimit) break;
       if (typeof paging.next === 'string') {
         try {
           const nextUrl = new URL(paging.next);
@@ -213,25 +251,42 @@ cli({
           }
         } catch {}
       }
-      if (items.length < currentFetchLimit) break;
+      if (items.length < currentFetchLimit) {
+        exhausted = true;
+        break;
+      }
       const fallbackOffset = nextOffset + items.length;
       if (fallbackOffset <= nextOffset) break;
       nextOffset = fallbackOffset;
-      if (totals && nextOffset >= totals) break;
+      if (totals && nextOffset >= totals) {
+        exhausted = true;
+        break;
+      }
     }
 
     if (skippedUnsupported > 0) {
       log.warn(`zhihu collection ${collectionId}: skipped_unsupported=${skippedUnsupported}`);
     }
 
-    if (collected.length === 0 && skippedUnsupported === 0) {
+    if (collected.length === 0 && skippedUnsupported === 0 && skippedKnown === 0) {
       throw new EmptyResultError(
         'zhihu collection',
         `No items found for collection ${collectionId}. The collection may be empty, private, or the offset may be out of range.`,
       );
     }
 
-    return collected.slice(0, requestedLimit);
+    const remoteTotal = Number.isInteger(totals) && totals > 0
+      ? totals
+      : (!earlyStopped && exhausted ? collected.length + skippedUnsupported + skippedKnown : null);
+
+    if (collected.length === 0) {
+      return remoteTotal !== null ? { items: [], remote_total: remoteTotal } : [];
+    }
+
+    return collected.slice(0, requestedLimit).map((entry) => ({
+      ...entry,
+      ...(remoteTotal !== null ? { remote_total: remoteTotal } : {}),
+    }));
   },
 });
 

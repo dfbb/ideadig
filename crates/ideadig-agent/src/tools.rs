@@ -1,7 +1,7 @@
 use std::fs;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 
 use crate::backend::{
     CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams, SocialReadParams,
-    SocialSearchParams, StudioCreateBlueprintParams, WikiGraphParams, WikiHistoryParams,
-    WikiListParams, WikiProposeEvolutionParams, WikiReadParams, WikiSearchParams,
+    SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope, WikiGraphParams,
+    WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
+    WikiSearchParams,
 };
 use crate::error::AgentError;
 use crate::sandbox::run_sandboxed_pptx_python;
@@ -306,10 +307,52 @@ impl DomainOp {
     }
 }
 
+pub type ActiveTurnPermitSlot = Arc<Mutex<Option<Arc<dyn TurnPermitScope>>>>;
+
+pub(crate) async fn with_suspended_turn_permit<F, T>(
+    slot: &ActiveTurnPermitSlot,
+    tokio_handle: tokio::runtime::Handle,
+    fut: F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let scope = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(scope) = scope else {
+        return fut.await;
+    };
+    struct ToolPermitDropGuard(Option<Arc<dyn TurnPermitScope>>);
+    impl Drop for ToolPermitDropGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                let _ = s.leave_tool_sync();
+            }
+        }
+    }
+    scope.enter_tool();
+    let mut guard = ToolPermitDropGuard(Some(Arc::clone(&scope)));
+    let out = fut.await;
+    guard.0 = None;
+    if scope.leave_tool_sync() {
+        let scope_for_acq = Arc::clone(&scope);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio_handle.spawn(async move {
+            scope_for_acq.ensure_acquired().await;
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    out
+}
+
 struct DomainTool {
     op: DomainOp,
     backend: Arc<dyn IdeaDigToolBackend>,
     tokio_handle: tokio::runtime::Handle,
+    turn_permit_slot: ActiveTurnPermitSlot,
 }
 
 impl DomainTool {
@@ -317,11 +360,13 @@ impl DomainTool {
         op: DomainOp,
         backend: Arc<dyn IdeaDigToolBackend>,
         tokio_handle: tokio::runtime::Handle,
+        turn_permit_slot: ActiveTurnPermitSlot,
     ) -> Self {
         Self {
             op,
             backend,
             tokio_handle,
+            turn_permit_slot,
         }
     }
 }
@@ -382,106 +427,110 @@ impl Tool for DomainTool {
         let backend = Arc::clone(&self.backend);
         let op = self.op;
         let tool_name = op.name();
+        let tokio_handle = self.tokio_handle.clone();
 
-        let result = match op {
-            DomainOp::WikiSearch => {
-                let req: WikiSearchParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_search(req).await
-                })
-                .await
+        let result = with_suspended_turn_permit(&self.turn_permit_slot, tokio_handle.clone(), async move {
+            match op {
+                DomainOp::WikiSearch => {
+                    let req: WikiSearchParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_search(req).await
+                    })
+                    .await
+                }
+                DomainOp::WikiRead => {
+                    let req: WikiReadParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_read(req).await
+                    })
+                    .await
+                }
+                DomainOp::WikiGraph => {
+                    let req: WikiGraphParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_graph(req).await
+                    })
+                    .await
+                }
+                DomainOp::WikiHistory => {
+                    let req: WikiHistoryParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_history(req).await
+                    })
+                    .await
+                }
+                DomainOp::WikiList => {
+                    let req: WikiListParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_list(req).await
+                    })
+                    .await
+                }
+                DomainOp::CorpusSearch => {
+                    let req: CorpusSearchParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.corpus_search(req).await
+                    })
+                    .await
+                }
+                DomainOp::FeedQuery => {
+                    let req: FeedQueryParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.feed_query(req).await
+                    })
+                    .await
+                }
+                DomainOp::ProfileRead => {
+                    let req: ProfileReadParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.profile_read(req).await
+                    })
+                    .await
+                }
+                DomainOp::SocialSearch => {
+                    let req: SocialSearchParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.social_search(req).await
+                    })
+                    .await
+                }
+                DomainOp::SocialRead => {
+                    let req: SocialReadParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.social_read(req).await
+                    })
+                    .await
+                }
+                DomainOp::WikiProposeEvolution => {
+                    let req: WikiProposeEvolutionParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.wiki_propose_evolution(req).await
+                    })
+                    .await
+                }
+                DomainOp::StudioCreateBlueprint => {
+                    let req: StudioCreateBlueprintParams = serde_json::from_value(input)
+                        .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
+                    run_on_tokio(&tokio_handle, async move {
+                        backend.studio_create_blueprint(req).await
+                    })
+                    .await
+                }
             }
-            DomainOp::WikiRead => {
-                let req: WikiReadParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_read(req).await
-                })
-                .await
-            }
-            DomainOp::WikiGraph => {
-                let req: WikiGraphParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_graph(req).await
-                })
-                .await
-            }
-            DomainOp::WikiHistory => {
-                let req: WikiHistoryParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_history(req).await
-                })
-                .await
-            }
-            DomainOp::WikiList => {
-                let req: WikiListParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_list(req).await
-                })
-                .await
-            }
-            DomainOp::CorpusSearch => {
-                let req: CorpusSearchParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.corpus_search(req).await
-                })
-                .await
-            }
-            DomainOp::FeedQuery => {
-                let req: FeedQueryParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.feed_query(req).await
-                })
-                .await
-            }
-            DomainOp::ProfileRead => {
-                let req: ProfileReadParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.profile_read(req).await
-                })
-                .await
-            }
-            DomainOp::SocialSearch => {
-                let req: SocialSearchParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.social_search(req).await
-                })
-                .await
-            }
-            DomainOp::SocialRead => {
-                let req: SocialReadParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.social_read(req).await
-                })
-                .await
-            }
-            DomainOp::WikiProposeEvolution => {
-                let req: WikiProposeEvolutionParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.wiki_propose_evolution(req).await
-                })
-                .await
-            }
-            DomainOp::StudioCreateBlueprint => {
-                let req: StudioCreateBlueprintParams = serde_json::from_value(input)
-                    .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
-                run_on_tokio(&self.tokio_handle, async move {
-                    backend.studio_create_blueprint(req).await
-                })
-                .await
-            }
-        }
-        .map_err(|err| map_tool_err(tool_name, err))?;
+            .map_err(|err| map_tool_err(tool_name, err))
+        })
+        .await?;
 
         Ok(json_tool_output(result, false))
     }
@@ -683,6 +732,7 @@ pub struct StudioRunPptxPythonTool {
     export_dir: PathBuf,
     python_bin: Option<PathBuf>,
     tokio_handle: tokio::runtime::Handle,
+    turn_permit_slot: ActiveTurnPermitSlot,
 }
 
 impl StudioRunPptxPythonTool {
@@ -691,10 +741,25 @@ impl StudioRunPptxPythonTool {
         python_bin: Option<PathBuf>,
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
+        Self::with_turn_permit_slot(
+            export_dir,
+            python_bin,
+            tokio_handle,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    pub fn with_turn_permit_slot(
+        export_dir: PathBuf,
+        python_bin: Option<PathBuf>,
+        tokio_handle: tokio::runtime::Handle,
+        turn_permit_slot: ActiveTurnPermitSlot,
+    ) -> Self {
         Self {
             export_dir,
             python_bin,
             tokio_handle,
+            turn_permit_slot,
         }
     }
 }
@@ -756,21 +821,24 @@ impl Tool for StudioRunPptxPythonTool {
 
         let export_dir = self.export_dir.clone();
         let python_bin = self.python_bin.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio_handle.spawn_blocking(move || {
-            let res = run_sandboxed_pptx_python(
-                &export_dir,
-                &script_path,
-                python_bin.as_deref(),
-                Duration::from_secs(timeout_secs),
-            );
-            let _ = tx.send(res);
-        });
+        let tokio_handle = self.tokio_handle.clone();
+        let exec = with_suspended_turn_permit(&self.turn_permit_slot, tokio_handle.clone(), async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio_handle.spawn_blocking(move || {
+                let res = run_sandboxed_pptx_python(
+                    &export_dir,
+                    &script_path,
+                    python_bin.as_deref(),
+                    Duration::from_secs(timeout_secs),
+                );
+                let _ = tx.send(res);
+            });
 
-        let exec = rx
-            .await
-            .map_err(|_| PiError::tool("studio_run_pptx_python", "Sandbox worker canceled"))?
-            .map_err(|err| PiError::tool("studio_run_pptx_python", err.to_string()))?;
+            rx.await
+                .map_err(|_| PiError::tool("studio_run_pptx_python", "Sandbox worker canceled"))?
+                .map_err(|err| PiError::tool("studio_run_pptx_python", err.to_string()))
+        })
+        .await?;
 
         let is_error = exec.exit_code != 0;
         let payload = serde_json::to_value(&exec)
@@ -863,6 +931,7 @@ fn build_read_only_tools_with_roots(
     backend: Arc<dyn IdeaDigToolBackend>,
     tokio_handle: tokio::runtime::Handle,
     skill_roots: SkillRoots,
+    turn_permit_slot: ActiveTurnPermitSlot,
 ) -> Vec<Box<dyn Tool>> {
     let ops = [
         DomainOp::WikiSearch,
@@ -883,6 +952,7 @@ fn build_read_only_tools_with_roots(
                 op,
                 Arc::clone(&backend),
                 tokio_handle.clone(),
+                Arc::clone(&turn_permit_slot),
             )) as Box<dyn Tool>
         })
         .collect();
@@ -900,7 +970,12 @@ pub fn build_read_only_tools(
     tokio_handle: tokio::runtime::Handle,
     skill_roots: Vec<PathBuf>,
 ) -> Vec<Box<dyn Tool>> {
-    build_read_only_tools_with_roots(backend, tokio_handle, SkillRoots::Static(skill_roots))
+    build_read_only_tools_with_roots(
+        backend,
+        tokio_handle,
+        SkillRoots::Static(skill_roots),
+        Arc::new(Mutex::new(None)),
+    )
 }
 
 fn build_tool_registry_with_roots(
@@ -909,12 +984,17 @@ fn build_tool_registry_with_roots(
     tokio_handle: tokio::runtime::Handle,
     skill_roots: SkillRoots,
     python_bin: Option<PathBuf>,
+    turn_permit_slot: ActiveTurnPermitSlot,
     config: Option<&Config>,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::without_builtins(config);
 
-    let read_only =
-        build_read_only_tools_with_roots(Arc::clone(&backend), tokio_handle.clone(), skill_roots);
+    let read_only = build_read_only_tools_with_roots(
+        Arc::clone(&backend),
+        tokio_handle.clone(),
+        skill_roots,
+        Arc::clone(&turn_permit_slot),
+    );
     registry.extend(read_only);
 
     match mode {
@@ -923,11 +1003,13 @@ fn build_tool_registry_with_roots(
                 DomainOp::WikiProposeEvolution,
                 Arc::clone(&backend),
                 tokio_handle.clone(),
+                Arc::clone(&turn_permit_slot),
             )));
             registry.push(Box::new(DomainTool::new(
                 DomainOp::StudioCreateBlueprint,
                 backend,
                 tokio_handle,
+                turn_permit_slot,
             )));
         }
         AgentMode::StudioPptx {
@@ -945,10 +1027,11 @@ fn build_tool_registry_with_roots(
             registry.push(create_write_tool(export_dir));
             registry.push(create_edit_tool(export_dir));
             registry.push(create_ls_tool(export_dir));
-            registry.push(Box::new(StudioRunPptxPythonTool::new(
+            registry.push(Box::new(StudioRunPptxPythonTool::with_turn_permit_slot(
                 export_dir.clone(),
                 python_bin,
                 tokio_handle,
+                turn_permit_slot,
             )));
         }
     }
@@ -978,6 +1061,7 @@ pub fn build_tool_registry(
         tokio_handle,
         SkillRoots::Static(skill_roots),
         python_bin,
+        Arc::new(Mutex::new(None)),
         config,
     )
 }
@@ -989,6 +1073,7 @@ pub struct IdeaDigToolFactory {
     tokio_handle: tokio::runtime::Handle,
     skill_roots: SkillRoots,
     python_bin: Option<PathBuf>,
+    turn_permit_slot: ActiveTurnPermitSlot,
 }
 
 impl IdeaDigToolFactory {
@@ -1005,6 +1090,7 @@ impl IdeaDigToolFactory {
             tokio_handle,
             skill_roots: SkillRoots::Static(skill_roots),
             python_bin,
+            turn_permit_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1014,6 +1100,7 @@ impl IdeaDigToolFactory {
         tokio_handle: tokio::runtime::Handle,
         loaded_skills: Arc<RwLock<LoadedSkills>>,
         python_bin: Option<PathBuf>,
+        turn_permit_slot: ActiveTurnPermitSlot,
     ) -> Self {
         Self {
             mode,
@@ -1021,6 +1108,7 @@ impl IdeaDigToolFactory {
             tokio_handle,
             skill_roots: SkillRoots::Shared(loaded_skills),
             python_bin,
+            turn_permit_slot,
         }
     }
 }
@@ -1033,6 +1121,7 @@ impl ToolFactory for IdeaDigToolFactory {
             self.tokio_handle.clone(),
             self.skill_roots.clone(),
             self.python_bin.clone(),
+            Arc::clone(&self.turn_permit_slot),
             Some(config),
         )
     }

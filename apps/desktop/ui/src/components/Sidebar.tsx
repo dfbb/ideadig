@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   BookOpen,
   Compass,
@@ -9,15 +10,17 @@ import {
   Sun,
   UserCheck,
 } from "lucide-react";
-import { formatShortcut, type ThemePreference } from "../lib/desktopShell";
+import { formatShortcut, isThemeDark, type ThemePreference } from "../lib/desktopShell";
 import type { AppStatus, ViewId } from "../lib/types";
 
 interface SidebarProps {
   activeView: ViewId;
+  drafts: Partial<Record<ViewId, boolean>>;
   onSelectView: (view: ViewId) => void;
   status: AppStatus | null;
   theme: ThemePreference;
   onToggleTheme: () => void;
+  onOpenChromeDiagnostics?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -36,11 +39,31 @@ const NAV_ITEMS: Array<{
 
 export function Sidebar({
   activeView,
+  drafts,
   onSelectView,
   status,
   theme,
   onToggleTheme,
+  onOpenChromeDiagnostics,
 }: SidebarProps) {
+  const [systemDark, setSystemDark] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false
+  );
+  useEffect(() => {
+    if (theme !== "system" || typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [theme]);
+  const resolvedDark = isThemeDark(theme, systemDark);
+  const bridgeDisconnected = status != null && !status.chrome_bridge_connected;
+  const unauthPlatforms = status?.chrome_unauthenticated_platforms ?? [];
+  const cookieExpired = Boolean(status?.chrome_bridge_connected && unauthPlatforms.length > 0);
+
   return (
     <aside
       className="chrome flex h-full shrink-0 flex-col border-r"
@@ -61,8 +84,8 @@ export function Sidebar({
       >
         <div
           data-tauri-drag-region
-          className="flex items-center gap-1.5 font-semibold tracking-tight"
-          style={{ fontSize: "14px", color: "var(--ink)" }}
+          className="flex items-center gap-1.5 text-[14px] font-semibold tracking-tight"
+          style={{ color: "var(--ink)" }}
         >
           <Compass size={15} style={{ color: "var(--accent)" }} />
           <span data-tauri-drag-region>IdeaDig</span>
@@ -86,8 +109,7 @@ export function Sidebar({
             <button
               key={item.id}
               type="button"
-              role="tab"
-              aria-selected={selected}
+              aria-current={selected ? "page" : undefined}
               onClick={() => onSelectView(item.id)}
               className="list-row flex w-full items-center justify-between rounded-[5px] px-2.5 text-left"
               style={{
@@ -107,6 +129,11 @@ export function Sidebar({
                 <span className="truncate">{item.label}</span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
+                {drafts[item.id] && (
+                  <span className="size-1.5 rounded-full bg-[var(--accent)]" title="有未保存的内容或正在生成">
+                    <span className="sr-only">有未保存的内容或正在生成</span>
+                  </span>
+                )}
                 {unreadBadge !== null && (
                   <span
                     className="tabular-nums rounded px-1.5 py-0.5 text-[11px] font-medium"
@@ -137,22 +164,52 @@ export function Sidebar({
       >
         <div className="mb-2 flex items-center justify-between tabular-nums">
           <span>语料 {status?.corpus_count ?? 0}</span>
-          <span>Wiki {status?.wiki_page_count ?? 0}</span>
+          <span>知识页 {status?.wiki_page_count ?? 0}</span>
         </div>
-        <div className="flex items-center justify-between">
-          <span className="flex min-w-0 items-center gap-1.5 truncate text-[11px]">
-            <span
-              className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+        <div className="flex items-center justify-between gap-1.5">
+          {bridgeDisconnected || cookieExpired ? (
+            <button
+              type="button"
+              onClick={onOpenChromeDiagnostics}
+              title={
+                bridgeDisconnected
+                  ? "Chrome 扩展桥（19825）未连接，点击前往采集配置诊断"
+                  : `登录态失效：${unauthPlatforms.join(" / ")}（点击前往采集配置诊断）`
+              }
+              className="flex min-w-0 items-center gap-1.5 truncate text-[11px] font-medium"
               style={{
-                backgroundColor: status?.chrome_bridge_connected
-                  ? "var(--success)"
-                  : "var(--ink-muted)",
+                border: "1px solid var(--danger)",
+                backgroundColor: "color-mix(in srgb, var(--danger) 10%, transparent)",
+                color: "var(--danger)",
+                borderRadius: "5px",
+                padding: "3px 7px",
               }}
-            />
-            <span className="truncate">
-              {status?.chrome_bridge_connected ? "Chrome 19825 已连接" : "Chrome 桥未连接"}
+            >
+              <span
+                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: "var(--danger)" }}
+              />
+              <span className="truncate">
+                {bridgeDisconnected
+                  ? "Chrome 桥未连接"
+                  : `社媒未登录 (${unauthPlatforms.length})`}
+              </span>
+            </button>
+          ) : (
+            <span className="flex min-w-0 items-center gap-1.5 truncate text-[11px]">
+              <span
+                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{
+                  backgroundColor: status?.chrome_bridge_connected
+                    ? "var(--success)"
+                    : "var(--ink-muted)",
+                }}
+              />
+              <span className="truncate">
+                {status?.chrome_bridge_connected ? "Chrome 已连接" : "Chrome 桥未连接"}
+              </span>
             </span>
-          </span>
+          )}
           <button
             type="button"
             onClick={onToggleTheme}
@@ -160,7 +217,7 @@ export function Sidebar({
             className="btn-base btn-ghost btn-sm px-1.5"
             aria-label="切换浅色或深色主题"
           >
-            {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
+            {resolvedDark ? <Sun size={13} /> : <Moon size={13} />}
           </button>
         </div>
       </div>

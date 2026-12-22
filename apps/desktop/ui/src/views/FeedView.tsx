@@ -1,254 +1,82 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Bookmark,
-  ExternalLink,
-  FileText,
-  MessageCircle,
-  MessageSquarePlus,
-  Search,
-  Sparkles,
-  ThumbsDown,
-  ThumbsUp,
-  XCircle,
-} from "lucide-react";
-import { isEditableTarget } from "../lib/desktopShell";
-import {
-  getInterests,
-  hydrateItem,
-  listFeed,
-  loadComments,
-  openExternalPath,
-  submitFeedback,
-} from "../lib/ipc";
-import type {
-  FeedbackAction,
-  FeedComment,
-  FeedItem,
-  FeedTabFilter,
-  InterestDirection,
-} from "../lib/types";
-import { MarkdownView } from "../components/MarkdownView";
+import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
+import { Bookmark } from "lucide-react";
+import { formatAge } from "../components/FeedDetailPane";
+import { FeedReader } from "../components/FeedReader";
+import { SearchField } from "../components/SearchField";
+import { useListNavigation } from "../lib/useListNavigation";
+import { getFeedItemDetail, listFeed } from "../lib/ipc";
+import type { FeedFocusRequest, FeedItem, FeedTabFilter, WidgetOpenItemEvent } from "../lib/types";
+
+const BookmarksPanel = lazy(() => import("../components/BookmarksPanel").then((m) => ({ default: m.BookmarksPanel })));
+const RssDirectoryPanel = lazy(() => import("../components/RssDirectoryPanel").then((m) => ({ default: m.RssDirectoryPanel })));
 
 interface FeedViewProps {
+  feedDate: string;
+  focusRequest?: FeedFocusRequest | null;
+  onConsumeFocusRequest?: (seq: number) => void;
   onAskPiWithFeed: (item: FeedItem) => void;
   onNotify: (msg: string) => void;
+  onRefreshStatus?: () => void;
   refreshToken: number;
 }
 
-const FILTER_TABS: Array<{ id: FeedTabFilter; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "unread", label: "未读" },
+const DAILY_FEED_TABS: Array<{
+  id: Exclude<FeedTabFilter, "bookmarks" | "unread" | "direction">;
+  label: string;
+}> = [
+  { id: "recommended", label: "推荐" },
+  { id: "all", label: "全部 RSS" },
   { id: "high_gain", label: "高增量" },
-  { id: "bookmarks", label: "外部收藏" },
-  { id: "direction", label: "按方向" },
+  { id: "active_search", label: "主动搜索" },
 ];
 
-const BOOKMARK_PLATFORM_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "", label: "全部平台" },
-  { value: "twitter", label: "Twitter / X" },
-  { value: "zhihu", label: "知乎" },
-  { value: "weibo", label: "微博" },
-  { value: "reddit", label: "Reddit" },
-];
+const FEED_PAGE_SIZE = 300;
 
-const FEED_PAGE_SIZE = 100;
-
-function formatAge(iso: string | null): string {
-  if (!iso) return "近期";
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso;
-  const hours = Math.max(0, Math.round((Date.now() - ts) / 3600000));
-  if (hours < 1) return "刚刚";
-  if (hours < 24) return `${hours}h`;
-  return `${Math.round(hours / 24)}d`;
+function resolveFocusTab(currentTab: FeedTabFilter, req: WidgetOpenItemEvent): FeedTabFilter {
+  if (req.target_tab === "recommended") {
+    const isRss = req.platform.toLowerCase() === "rss";
+    if (currentTab === "all" && isRss) return "all";
+    if (currentTab === "active_search" && !isRss) return "active_search";
+    return "recommended";
+  }
+  return req.target_tab;
 }
 
-export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewProps) {
-  const [tab, setTab] = useState<FeedTabFilter>("all");
-  const [directionId, setDirectionId] = useState<string>("");
-  const [bookmarkPlatform, setBookmarkPlatform] = useState<string>("");
-  const [directions, setDirections] = useState<InterestDirection[]>([]);
+export const FeedView = memo(function FeedView({
+  feedDate,
+  focusRequest = null,
+  onConsumeFocusRequest,
+  onAskPiWithFeed,
+  onNotify,
+  onRefreshStatus,
+  refreshToken,
+}: FeedViewProps) {
+  const [tab, setTab] = useState<FeedTabFilter>("recommended");
   const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState<number>(FEED_PAGE_SIZE);
-  const [items, setItems] = useState<FeedItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-
-  const [hydrating, setHydrating] = useState(false);
-  const [commentsByItem, setCommentsByItem] = useState<Record<string, FeedComment[]>>({});
-  const [loadingComments, setLoadingComments] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const feedReqSeqRef = useRef(0);
+  const [searchResetKey, setSearchResetKey] = useState(0);
+  const appliedFocusSeqRef = useRef(0);
 
   useEffect(() => {
-    setLimit(FEED_PAGE_SIZE);
-  }, [tab, directionId, bookmarkPlatform, query]);
-
-  const loadFeedList = useCallback(async () => {
-    const seq = ++feedReqSeqRef.current;
-    setLoading(true);
-    try {
-      const list = await listFeed({
-        tab,
-        direction_id: tab === "direction" ? directionId || null : null,
-        platform: tab === "bookmarks" && bookmarkPlatform ? bookmarkPlatform : null,
-        query: query.trim() || null,
-        limit,
-      });
-      if (seq !== feedReqSeqRef.current) return;
-      setItems(list);
-      setSelectedId((prev) => {
-        if (prev && list.some((i) => i.id === prev)) return prev;
-        return list[0]?.id ?? null;
-      });
-    } catch (err) {
-      if (seq === feedReqSeqRef.current) {
-        onNotify(`加载阅读流失败：${String(err)}`);
-      }
-    } finally {
-      if (seq === feedReqSeqRef.current) {
-        setLoading(false);
-      }
+    if (!focusRequest || appliedFocusSeqRef.current === focusRequest.seq) return;
+    appliedFocusSeqRef.current = focusRequest.seq;
+    const nextTab = resolveFocusTab(tab, focusRequest);
+    if (nextTab !== tab) {
+      setTab(nextTab);
     }
-  }, [tab, directionId, bookmarkPlatform, query, limit, onNotify]);
-
-  useEffect(() => {
-    void loadFeedList();
-  }, [loadFeedList, refreshToken]);
-
-  useEffect(() => {
-    let cancelled = false;
-    getInterests()
-      .then((cfg) => {
-        if (cancelled) return;
-        setDirections(cfg.directions);
-        setDirectionId((prev) => prev || cfg.directions[0]?.id || "");
-      })
-      .catch(() => {
-        // non-fatal
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshToken]);
-
-  const selectedIndex = useMemo(
-    () => items.findIndex((i) => i.id === selectedId),
-    [items, selectedId]
-  );
-  const selectedItem = selectedIndex >= 0 ? items[selectedIndex] : null;
-
-  const handleFeedback = useCallback(
-    async (item: FeedItem, action: FeedbackAction) => {
-      if (submitting) return;
-      setSubmitting(true);
-      try {
-        const res = await submitFeedback({ item_id: item.id, action });
-        setItems((prev) =>
-          prev.map((row) =>
-            row.id === item.id ? { ...row, read_state: res.read_state } : row
-          )
-        );
-        const label =
-          action === "agree"
-            ? "已赞同并入队更新个人立场"
-            : action === "disagree"
-              ? "已记录反对立场并保留主题关注"
-              : action === "useless"
-                ? "已标记没用（不写入知识库）"
-                : "已记录阅读";
-        onNotify(label);
-
-        if (action === "useless" && selectedIndex >= 0 && selectedIndex + 1 < items.length) {
-          setSelectedId(items[selectedIndex + 1].id);
-        }
-      } catch (err) {
-        onNotify(`提交反馈失败：${String(err)}`);
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    [submitting, onNotify, selectedIndex, items]
-  );
-
-  const handleHydrate = async (parseArxivPdf: boolean) => {
-    if (!selectedItem || hydrating) return;
-    setHydrating(true);
-    try {
-      const res = await hydrateItem({
-        item_id: selectedItem.id,
-        parse_arxiv_pdf: parseArxivPdf,
-      });
-      setItems((prev) =>
-        prev.map((row) =>
-          row.id === selectedItem.id
-            ? { ...row, raw_text: res.full_text, full_text_fetched: res.full_text_fetched }
-            : row
-        )
-      );
-      onNotify(parseArxivPdf ? "已完成 arXiv PDF 深度解析" : "已完成全文补抓");
-    } catch (err) {
-      onNotify(`正文补全失败：${String(err)}`);
-    } finally {
-      setHydrating(false);
+    if (query) {
+      setQuery("");
+      setSearchResetKey((n) => n + 1);
     }
-  };
+  }, [focusRequest, tab, query]);
 
-  const handleLoadComments = async () => {
-    if (!selectedItem || loadingComments) return;
-    setLoadingComments(true);
-    try {
-      const rows = await loadComments({ item_id: selectedItem.id, limit: 20 });
-      setCommentsByItem((prev) => ({ ...prev, [selectedItem.id]: rows }));
-    } catch (err) {
-      onNotify(`加载评论失败：${String(err)}`);
-    } finally {
-      setLoadingComments(false);
-    }
-  };
-
-  // Feed keyboard navigation & 1/2/3/O/A hotkeys (DK-05, DK-06)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (items.length === 0) return;
-
-      if (e.key === "j" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = Math.min(items.length - 1, Math.max(0, selectedIndex + 1));
-        setSelectedId(items[next].id);
-        return;
-      }
-      if (e.key === "k" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = Math.max(0, selectedIndex - 1);
-        setSelectedId(items[prev].id);
-        return;
-      }
-
-      if (!selectedItem) return;
-      if (e.key === "1") {
-        e.preventDefault();
-        void handleFeedback(selectedItem, "agree");
-      } else if (e.key === "2") {
-        e.preventDefault();
-        void handleFeedback(selectedItem, "disagree");
-      } else if (e.key === "3") {
-        e.preventDefault();
-        void handleFeedback(selectedItem, "useless");
-      } else if (e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        void openExternalPath({ target: selectedItem.canonical_url });
-      } else if (e.key.toLowerCase() === "a") {
-        e.preventDefault();
-        onAskPiWithFeed(selectedItem);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [items, selectedIndex, selectedItem, handleFeedback, onAskPiWithFeed]);
-
-  const activeComments = selectedItem ? commentsByItem[selectedItem.id] : undefined;
+  const desiredTab = focusRequest ? resolveFocusTab(tab, focusRequest) : tab;
+  const childFocusRequest =
+    focusRequest &&
+    tab === desiredTab &&
+    query === "" &&
+    (!focusRequest.feed_date || feedDate === focusRequest.feed_date)
+      ? focusRequest
+      : null;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -263,8 +91,8 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
         }}
       >
         <div className="flex items-center gap-2">
-          <div className="segmented" role="tablist" aria-label="信息流视图切换">
-            {FILTER_TABS.map((t) => (
+          <div className="segmented" role="tablist" aria-label="每日信息流视图切换">
+            {DAILY_FEED_TABS.map((t) => (
               <button
                 key={t.id}
                 type="button"
@@ -278,376 +106,354 @@ export function FeedView({ onAskPiWithFeed, onNotify, refreshToken }: FeedViewPr
             ))}
           </div>
 
-          {tab === "bookmarks" && (
-            <select
-              value={bookmarkPlatform}
-              onChange={(e) => setBookmarkPlatform(e.target.value)}
-              className="input-desktop"
-              aria-label="按平台筛选收藏"
-            >
-              {BOOKMARK_PLATFORM_OPTIONS.map((opt) => (
-                <option key={opt.value || "all"} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          )}
+          <span
+            className="h-4 w-px"
+            style={{ backgroundColor: "var(--border-strong)" }}
+            aria-hidden="true"
+          />
 
-          {tab === "direction" && directions.length > 0 && (
-            <select
-              value={directionId}
-              onChange={(e) => setDirectionId(e.target.value)}
-              className="input-desktop"
-              aria-label="选择关注方向"
-            >
-              {directions.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          )}
+          <button
+            type="button"
+            aria-pressed={tab === "bookmarks"}
+            onClick={() => setTab("bookmarks")}
+            className={`btn-base text-[12px] ${tab === "bookmarks" ? "btn-primary" : "btn-secondary"}`}
+          >
+            <Bookmark size={12} />
+            <span>外部收藏</span>
+          </button>
         </div>
 
-        <div className="relative flex items-center">
-          <Search
-            size={13}
-            className="pointer-events-none absolute left-2.5"
-            style={{ color: "var(--ink-muted)" }}
-          />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="过滤标题或摘要…"
-            spellCheck={false}
-            autoComplete="off"
-            className="input-desktop w-[210px] pl-7"
+        <div className="w-[232px]">
+          <SearchField
+            key={searchResetKey}
+            label={
+              tab === "bookmarks"
+                ? "搜索收藏"
+                : tab === "all"
+                  ? "搜索当日 RSS"
+                  : tab === "active_search"
+                    ? "搜索主动搜索结果"
+                    : "搜索标题、摘要或正文"
+            }
+            onSearch={setQuery}
           />
         </div>
       </div>
 
-      {/* Main split: left compact list + right reader */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Compact feed list */}
-        <div
-          role="listbox"
-          aria-label="今日条目列表"
-          className="scroll-region w-[360px] shrink-0 border-r"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "var(--bg-canvas)",
-          }}
-        >
-          {loading && items.length === 0 ? (
-            <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              正在加载今日阅读流…
-            </div>
-          ) : items.length === 0 ? (
-            <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              当前筛选条件下暂无条目。点击右上角「立即同步」拉取最新内容。
-            </div>
-          ) : (
-            items.map((item) => {
-              const selected = item.id === selectedId;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  onClick={() => setSelectedId(item.id)}
-                  className="list-row block w-full border-b px-3.5 py-2.5 text-left"
+      {/* Main content */}
+      <Suspense fallback={<div role="status" className="p-4">正在打开目录…</div>}>
+        {tab === "bookmarks" ? (
+          <BookmarksPanel
+            query={query}
+            refreshToken={refreshToken}
+            focusRequest={childFocusRequest}
+            onConsumeFocusRequest={onConsumeFocusRequest}
+            onAskPiWithFeed={onAskPiWithFeed}
+            onNotify={onNotify}
+          />
+        ) : tab === "all" ? (
+          <RssDirectoryPanel
+            key={feedDate}
+            feedDate={feedDate}
+            query={query}
+            refreshToken={refreshToken}
+            focusRequest={childFocusRequest}
+            onConsumeFocusRequest={onConsumeFocusRequest}
+            onAskPiWithFeed={onAskPiWithFeed}
+            onNotify={onNotify}
+            onRefreshStatus={onRefreshStatus}
+          />
+        ) : (
+          <DailyList
+            key={JSON.stringify([feedDate, tab, query])}
+            feedDate={feedDate}
+            tab={tab}
+            query={query}
+            focusRequest={childFocusRequest}
+            onConsumeFocusRequest={onConsumeFocusRequest}
+            refreshToken={refreshToken}
+            onAskPiWithFeed={onAskPiWithFeed}
+            onNotify={onNotify}
+            onRefreshStatus={onRefreshStatus}
+          />
+        )}
+      </Suspense>
+    </div>
+  );
+});
+
+interface DailyListProps extends FeedViewProps {
+  tab: FeedTabFilter;
+  query: string;
+}
+
+function DailyList({
+  feedDate,
+  tab,
+  query,
+  focusRequest = null,
+  onConsumeFocusRequest,
+  refreshToken,
+  onAskPiWithFeed,
+  onNotify,
+  onRefreshStatus,
+}: DailyListProps) {
+  const [limit, setLimit] = useState(FEED_PAGE_SIZE);
+  const [items, setItems] = useState<FeedItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [explicitId, setExplicitId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError("");
+    listFeed({
+      tab,
+      date: feedDate,
+      direction_id: null,
+      query: query || null,
+      preview_only: true,
+      limit,
+    })
+      .then((list) => {
+        if (cancelled) return;
+        const hitLimit = list.length >= limit;
+        setItems((prev) => {
+          if (prev.length === 0) return list;
+          if (list.length === 0) return [];
+          const byId = new Map(list.map((item) => [item.id, item]));
+          const merged: FeedItem[] = [];
+          const seen = new Set<string>();
+          for (const existing of prev) {
+            const updated = byId.get(existing.id);
+            if (updated) {
+              merged.push(updated);
+              seen.add(existing.id);
+            } else if (hitLimit) {
+              merged.push(existing);
+              seen.add(existing.id);
+            }
+          }
+          for (const item of list) {
+            if (!seen.has(item.id)) {
+              merged.push(item);
+              seen.add(item.id);
+            }
+          }
+          return merged;
+        });
+        setSelectedId((prev) =>
+          prev && (hitLimit || list.some((i) => i.id === prev)) ? prev : list[0]?.id ?? null
+        );
+      })
+      .catch((err) => { if (!cancelled) setError(String(err)); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [feedDate, tab, query, limit, refreshToken, retry]);
+
+  useEffect(() => {
+    if (!focusRequest || loading) return;
+    const targetId = focusRequest.item_id;
+    const reqSeq = focusRequest.seq;
+    if (items.some((i) => i.id === targetId)) {
+      setExplicitId(targetId);
+      setSelectedId(targetId);
+      onConsumeFocusRequest?.(reqSeq);
+      return;
+    }
+    let cancelled = false;
+    getFeedItemDetail({ item_id: targetId })
+      .then((detail) => {
+        if (cancelled) return;
+        setItems((prev) =>
+          prev.some((i) => i.id === detail.id) ? prev : [detail, ...prev]
+        );
+        setExplicitId(detail.id);
+        setSelectedId(detail.id);
+        onConsumeFocusRequest?.(reqSeq);
+      })
+      .catch(() => {
+        if (!cancelled) onConsumeFocusRequest?.(reqSeq);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [focusRequest, loading, items, onConsumeFocusRequest]);
+
+  const displayItems = items;
+  const select = (id: string) => {
+    setExplicitId(id);
+    setSelectedId(id);
+  };
+  const listRef = useListNavigation(displayItems, selectedId, select);
+  const selected = displayItems.find((item) => item.id === selectedId);
+  const empty = query ? "没有匹配的文章，试试更短的关键词。"
+    : tab === "active_search" ? "暂无主动搜索结果，可在「设置 → 采集进度」执行 6 平台主动搜索。"
+    : tab === "high_gain" ? "当天暂无高增量文章，可切换到推荐或全部 RSS。"
+    : "这一天暂无推荐，试试其他日期或查看全部 RSS。";
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Compact daily feed list */}
+      <div
+        ref={listRef}
+        aria-busy={loading}
+        role="listbox"
+        aria-label="今日条目列表"
+        className="daily-list scroll-region w-[360px] shrink-0 border-r"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--bg-canvas)",
+        }}
+      >
+        {error && (
+          <div role="alert" className="break-all p-3">
+            {error}
+            <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>重试</button>
+          </div>
+        )}
+        {loading && displayItems.length === 0 ? (
+          <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+            正在加载 {feedDate} 阅读流…
+          </div>
+        ) : displayItems.length === 0 ? (
+          <div className="p-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+            {query ? "未找到匹配项" : feedDate + " · 暂无条目"}
+          </div>
+        ) : (
+          displayItems.map((item) => {
+            const selected = item.id === selectedId;
+            const isUnread = item.read_state === "unread";
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => select(item.id)}
+                className="list-row block w-full border-b px-4 py-3 text-left"
+                style={{
+                  borderColor: "var(--border)",
+                  opacity: item.read_state === "useless" ? 0.56 : 1,
+                }}
+              >
+                <div className="mb-1 flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                  <span
+                    className="flex items-center gap-1.5 font-medium"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    {isUnread && (
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: "var(--accent)" }}
+                        aria-label="未读"
+                      />
+                    )}
+                    <span className="uppercase">{item.platform}</span>
+                    {tab === "active_search" ? (
+                      item.is_recommended && (
+                        <span
+                          className="rounded px-1 py-0.5 text-[10px]"
+                          style={{
+                            backgroundColor: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          推荐
+                        </span>
+                      )
+                    ) : (
+                      item.platform !== "rss" &&
+                      !item.is_bookmark && (
+                        <span
+                          className="rounded px-1 py-0.5 text-[10px]"
+                          style={{
+                            backgroundColor: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }}
+                        >
+                          主动搜索
+                        </span>
+                      )
+                    )}
+                    {item.read_state === "read" && (
+                      <span style={{ color: "var(--ink-muted)" }}>已读</span>
+                    )}
+                    {item.read_state === "agreed" && (
+                      <span style={{ color: "var(--success)" }}>已赞同</span>
+                    )}
+                    {item.read_state === "disagreed" && (
+                      <span style={{ color: "var(--warning)" }}>已反对</span>
+                    )}
+                    {item.read_state === "useless" && (
+                      <span style={{ color: "var(--ink-muted)" }}>已没用</span>
+                    )}
+                  </span>
+                  <span style={{ color: "var(--ink-muted)" }}>
+                    综合 {Math.round(item.rank_score * 100)} · 增量 {Math.round(item.jev_info_gain * 100)} ·{" "}
+                    {formatAge(item.published_at)}
+                  </span>
+                </div>
+
+                <div
+                  className="mb-1 line-clamp-2 text-[14px] leading-snug"
                   style={{
-                    borderColor: "var(--border)",
-                    opacity: item.read_state === "useless" ? 0.52 : 1,
+                    fontWeight: isUnread ? 600 : 400,
+                    color: isUnread ? "var(--ink)" : "var(--ink-secondary)",
                   }}
                 >
-                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                    <span className="flex items-center gap-1.5 font-medium" style={{ color: "var(--ink-secondary)" }}>
-                      <span className="uppercase">{item.platform}</span>
-                      {item.is_bookmark && (
-                        <Bookmark size={11} style={{ color: "var(--accent)" }} />
-                      )}
-                      {item.read_state === "agreed" && (
-                        <span style={{ color: "var(--success)" }}>已赞同</span>
-                      )}
-                      {item.read_state === "disagreed" && (
-                        <span style={{ color: "var(--warning)" }}>已反对</span>
-                      )}
-                    </span>
-                    <span style={{ color: "var(--ink-muted)" }}>
-                      增量 {Math.round(item.jev_info_gain * 100)} · {formatAge(item.published_at)}
-                    </span>
-                  </div>
+                  {item.translated_title || item.title}
+                </div>
 
-                  <div
-                    className="mb-1 line-clamp-2 text-[13px] leading-snug"
-                    style={{
-                      fontWeight: item.read_state === "unread" ? 600 : 500,
-                      color: "var(--ink)",
-                    }}
-                  >
-                    {item.title}
-                  </div>
-
+                {item.recommend_reason && (
                   <div
                     className="mb-1 line-clamp-1 text-[12px]"
                     style={{ color: "var(--accent)" }}
                   >
                     {item.recommend_reason}
                   </div>
+                )}
 
+                {item.summary_md && (
                   <div
-                    className="line-clamp-2 text-[12px] leading-relaxed"
+                    className="line-clamp-1 text-[12px] leading-relaxed"
                     style={{ color: "var(--ink-secondary)" }}
                   >
-                    {item.summary_md}
+                    {item.summary_md.replace(/\*\*|`|^#+\s*/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")}
                   </div>
-                </button>
-              );
-            })
-          )}
-          {!loading && items.length >= limit && (
-            <div className="p-3 text-center">
-              <button
-                type="button"
-                onClick={() => setLimit((prev) => prev + FEED_PAGE_SIZE)}
-                className="btn-base btn-secondary btn-sm"
-              >
-                加载更多（当前已展示 {items.length} 条）
+                )}
               </button>
-            </div>
-          )}
-        </div>
-
-        {/* Right detail reader */}
-        <div
-          className="flex min-w-0 flex-1 flex-col overflow-hidden"
-          style={{ backgroundColor: "var(--bg-surface)" }}
-        >
-          {!selectedItem ? (
-            <div className="flex flex-1 items-center justify-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
-              在左侧选择条目以展开精读与反馈（快捷键 J / K）
-            </div>
-          ) : (
-            <>
-              <div className="scroll-region flex-1 px-6 py-5">
-                <article className="mx-auto max-w-[700px]">
-                  <div className="mb-2 flex flex-wrap items-center gap-2 text-[12px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                    <span className="font-medium uppercase" style={{ color: "var(--ink-secondary)" }}>
-                      {selectedItem.platform}
-                    </span>
-                    {selectedItem.author && <span>· {selectedItem.author}</span>}
-                    <span>· {formatAge(selectedItem.published_at)}</span>
-                    <span>· 综合分 {(selectedItem.rank_score * 100).toFixed(0)}</span>
-                    <span>· 信息增量 {(selectedItem.jev_info_gain * 100).toFixed(0)}%</span>
-                    {selectedItem.cluster_sources.length > 1 && (
-                      <span>· 同事件源：{selectedItem.cluster_sources.join(" / ")}</span>
-                    )}
-                  </div>
-
-                  <h2
-                    className="selectable mb-3 font-semibold tracking-tight"
-                    style={{ fontSize: "18px", lineHeight: 1.35, color: "var(--ink)" }}
-                  >
-                    {selectedItem.title}
-                  </h2>
-
-                  <div
-                    className="selectable mb-4 rounded-[6px] border px-3.5 py-2.5 text-[12.5px]"
-                    style={{
-                      backgroundColor: "var(--bg-canvas)",
-                      borderColor: "var(--border)",
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    <span className="font-semibold" style={{ color: "var(--accent)" }}>
-                      推荐理由：
-                    </span>
-                    {selectedItem.recommend_reason}
-                  </div>
-
-                  {/* Summary */}
-                  <section className="mb-5">
-                    <h3 className="mb-1.5 text-[13px] font-semibold">中文精炼摘要</h3>
-                    <MarkdownView markdown={selectedItem.summary_md} />
-                  </section>
-
-                  {/* Methodology notes */}
-                  {selectedItem.methodology_notes.length > 0 && (
-                    <section className="mb-5">
-                      <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold">
-                        <Sparkles size={13} style={{ color: "var(--layer-infer)" }} />
-                        <span>方法论初析</span>
-                      </h3>
-                      <div className="space-y-2">
-                        {selectedItem.methodology_notes.map((note, idx) => (
-                          <div
-                            key={idx}
-                            className="selectable rounded-r-[5px] border-l-[3px] px-3 py-2 text-[13px]"
-                            style={{
-                              borderLeftColor: "var(--layer-infer)",
-                              backgroundColor: "var(--layer-infer-bg)",
-                            }}
-                          >
-                            <span className="font-semibold" style={{ color: "var(--layer-infer)" }}>
-                              {note.method}：
-                            </span>
-                            <span>{note.insight}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* Full text / arXiv PDF hydration */}
-                  <section className="mb-5 border-t pt-4" style={{ borderColor: "var(--border)" }}>
-                    <div className="mb-2 flex items-center justify-between">
-                      <h3 className="text-[13px] font-semibold">
-                        原文内容 {selectedItem.full_text_fetched ? "（已补全）" : "（摘要阶段）"}
-                      </h3>
-                      <div className="flex items-center gap-2">
-                        {selectedItem.is_arxiv && (
-                          <button
-                            type="button"
-                            disabled={hydrating}
-                            onClick={() => void handleHydrate(true)}
-                            className="btn-base btn-secondary btn-sm"
-                          >
-                            <FileText size={12} />
-                            <span>{hydrating ? "解析中…" : "深度解析 PDF"}</span>
-                          </button>
-                        )}
-                        {!selectedItem.full_text_fetched && !selectedItem.is_arxiv && (
-                          <button
-                            type="button"
-                            disabled={hydrating}
-                            onClick={() => void handleHydrate(false)}
-                            className="btn-base btn-secondary btn-sm"
-                          >
-                            <FileText size={12} />
-                            <span>{hydrating ? "抓取中…" : "补抓全文"}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={loadingComments}
-                          onClick={() => void handleLoadComments()}
-                          className="btn-base btn-secondary btn-sm"
-                        >
-                          <MessageCircle size={12} />
-                          <span>{loadingComments ? "加载中…" : "加载评论"}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <MarkdownView markdown={selectedItem.raw_text} />
-                  </section>
-
-                  {/* On-demand comments */}
-                  {activeComments && (
-                    <section className="mb-4 border-t pt-4" style={{ borderColor: "var(--border)" }}>
-                      <h3 className="mb-2 text-[13px] font-semibold">
-                        社区讨论（{activeComments.length} 条）
-                      </h3>
-                      <div className="space-y-2.5">
-                        {activeComments.map((c) => (
-                          <div
-                            key={c.id}
-                            className="selectable border-l-2 pl-3 text-[12.5px]"
-                            style={{ borderColor: "var(--border-strong)" }}
-                          >
-                            <div className="mb-0.5 flex items-center gap-2 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
-                                {c.author}
-                              </span>
-                              {c.score !== null && <span className="tabular-nums">+{c.score}</span>}
-                            </div>
-                            <div style={{ color: "var(--ink)" }}>{c.body}</div>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-                </article>
-              </div>
-
-              {/* Sticky bottom feedback bar */}
-              <div
-                role="toolbar"
-                aria-label="阅读反馈操作栏"
-                className="chrome flex shrink-0 items-center justify-between border-t px-5 py-2"
-                style={{
-                  backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border)",
-                }}
-              >
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => void handleFeedback(selectedItem, "agree")}
-                    className={`btn-base ${selectedItem.read_state === "agreed" ? "btn-primary" : "btn-secondary"}`}
-                  >
-                    <ThumbsUp size={13} />
-                    <span>赞同</span>
-                    <kbd className="kbd-hint">1</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => void handleFeedback(selectedItem, "disagree")}
-                    className="btn-base btn-secondary"
-                    style={
-                      selectedItem.read_state === "disagreed"
-                        ? { borderColor: "var(--warning)", color: "var(--warning)" }
-                        : undefined
-                    }
-                  >
-                    <ThumbsDown size={13} />
-                    <span>反对</span>
-                    <kbd className="kbd-hint">2</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => void handleFeedback(selectedItem, "useless")}
-                    className="btn-base btn-ghost"
-                  >
-                    <XCircle size={13} />
-                    <span>没用</span>
-                    <kbd className="kbd-hint">3</kbd>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void openExternalPath({ target: selectedItem.canonical_url })}
-                    className="btn-base btn-secondary"
-                  >
-                    <ExternalLink size={13} />
-                    <span>打开原文</span>
-                    <kbd className="kbd-hint">O</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onAskPiWithFeed(selectedItem)}
-                    className="btn-base btn-primary"
-                  >
-                    <MessageSquarePlus size={13} />
-                    <span>用 Pi 追问</span>
-                    <kbd className="kbd-hint" style={{ backgroundColor: "rgba(255,255,255,0.2)", borderColor: "transparent", color: "inherit" }}>
-                      A
-                    </kbd>
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
+            );
+          })
+        )}
+        {!loading && displayItems.length >= limit && (
+          <div className="p-3 text-center">
+            <button
+              type="button"
+              onClick={() => setLimit((prev) => prev + FEED_PAGE_SIZE)}
+              className="btn-base btn-secondary btn-sm"
+            >
+              加载更多（当前已展示 {displayItems.length} 条）
+            </button>
+          </div>
+        )}
       </div>
+
+      <FeedReader
+        selection={selected}
+        setRows={setItems}
+        loading={loading}
+        refreshToken={refreshToken}
+        markRead={explicitId === selectedId}
+        onRefreshStatus={onRefreshStatus}
+        onNotify={onNotify}
+        onAskPiWithFeed={onAskPiWithFeed}
+        emptyText={error ? "阅读流加载失败" : empty}
+      />
     </div>
   );
 }

@@ -17,10 +17,21 @@ use crate::jev::JevMode;
 use crate::paths::AppPaths;
 
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
-pub const DEFAULT_LLM_MODEL: &str = "qwen/qwen4-35b-a3b";
+pub const DEFAULT_LLM_BASE_MODEL: &str = "qwen/qwen4-35b-a3b";
+pub const DEFAULT_LLM_MODEL: &str = "qwen/qwen4-35b-a3b:floor";
+pub const DEFAULT_ASR_BASE_MODEL: &str = "cohere/transcribe-2-nano";
+pub const DEFAULT_ASR_MODEL: &str = "cohere/transcribe-2-nano:floor";
 pub const DEFAULT_JEV_MODEL: &str = "cloudflare/clef-flash";
 pub const DEFAULT_TYPESAFE_BASE_URL: &str = "https://api.typesafe.ai";
+pub const CUSTOM_KEYWORDS_DIRECTION_ID: &str = "__custom_keywords__";
+pub const CUSTOM_KEYWORDS_DIRECTION_NAME: &str = "自定义关键词";
 pub const MAX_BOOKMARKS_HARD_CAP: usize = 500;
+pub const DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR: u32 = 15;
+pub const DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS: u32 = 2;
+pub const ALLOWED_SCHEDULE_INTERVAL_MINS: [u32; 8] = [0, 30, 60, 120, 240, 360, 720, 1440];
+pub const DEFAULT_RSS_INTERVAL_MINS: u32 = 60;
+pub const DEFAULT_BOOKMARK_INTERVAL_MINS: u32 = 240;
+pub const DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS: u32 = 720;
 pub const NO_INTERESTS_ERROR: &str =
     "尚未生成关注点，请先选择本地个人文档目录、上传写作内容或抓取社媒收藏，待关注点生成后再开始抓取";
 
@@ -29,8 +40,14 @@ const SECRETS_SALT_LEN: usize = 16;
 const SECRETS_KDF_INFO: &[u8] = b"ideadig-local-secrets-v1";
 const SECRETS_DOMAIN: &[u8] = b"ai.ideadig.desktop.secrets";
 const SECRET_OPENROUTER_TOKEN: &str = "openrouter_token";
+const SECRET_TRANSLATE_API_KEY: &str = "translate_api_key";
+const SECRET_ASR_API_KEY: &str = "asr_api_key";
 const SECRET_JEV_API_KEY: &str = "jev_api_key";
 const SECRET_TYPESAFE_API_KEY: &str = "typesafe_api_key";
+const SECRET_LOCAL_LLM_API_KEY: &str = "local_llm_api_key";
+const SECRET_LOCAL_TRANSLATE_API_KEY: &str = "local_translate_api_key";
+const SECRET_LOCAL_ASR_API_KEY: &str = "local_asr_api_key";
+const SECRET_LOCAL_JEV_API_KEY: &str = "local_jev_api_key";
 
 /// Default 8 thinking methodologies from Spec §2, editable by the user at `config/methodology.md`.
 pub const DEFAULT_METHODOLOGY_MD: &str = r#"# 个人思维方法论（Methodology）
@@ -91,6 +108,10 @@ fn default_llm_model() -> String {
     DEFAULT_LLM_MODEL.to_owned()
 }
 
+fn default_asr_model() -> String {
+    DEFAULT_ASR_MODEL.to_owned()
+}
+
 fn default_max_bookmarks() -> usize {
     MAX_BOOKMARKS_HARD_CAP
 }
@@ -119,6 +140,34 @@ fn default_fetch_timeout_secs() -> u64 {
     60
 }
 
+fn default_active_search_max_per_hour() -> u32 {
+    DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR
+}
+
+fn default_active_search_interval_mins() -> u32 {
+    DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS
+}
+
+fn default_rss_interval_mins() -> u32 {
+    DEFAULT_RSS_INTERVAL_MINS
+}
+
+fn default_bookmark_interval_mins() -> u32 {
+    DEFAULT_BOOKMARK_INTERVAL_MINS
+}
+
+fn default_active_search_schedule_mins() -> u32 {
+    DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS
+}
+
+fn normalize_schedule_interval_mins(value: u32, fallback: u32) -> u32 {
+    if ALLOWED_SCHEDULE_INTERVAL_MINS.contains(&value) {
+        value
+    } else {
+        fallback
+    }
+}
+
 /// Application settings stored in `<data_dir>/config/settings.toml`.
 /// Strictly contains NO API keys or secrets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +182,16 @@ pub struct Settings {
     pub llm_model: String,
     #[serde(default = "default_max_bookmarks")]
     pub max_bookmarks_per_platform: usize,
+    #[serde(default = "default_active_search_max_per_hour")]
+    pub active_search_max_per_hour: u32,
+    #[serde(default = "default_active_search_interval_mins")]
+    pub active_search_interval_mins: u32,
+    #[serde(default = "default_rss_interval_mins")]
+    pub rss_interval_mins: u32,
+    #[serde(default = "default_bookmark_interval_mins")]
+    pub bookmark_interval_mins: u32,
+    #[serde(default = "default_active_search_schedule_mins")]
+    pub active_search_schedule_mins: u32,
     #[serde(default = "default_search_platforms")]
     pub enabled_search_platforms: Vec<String>,
     #[serde(default = "default_bookmark_platforms")]
@@ -145,9 +204,31 @@ pub struct Settings {
     pub python_path: Option<PathBuf>,
     #[serde(default = "default_fetch_timeout_secs")]
     pub fetch_timeout_secs: u64,
-    // Table-serialized field must come last for TOML serialization.
+    #[serde(default = "default_openrouter_base_url")]
+    pub translate_base_url: String,
+    #[serde(default = "default_llm_model")]
+    pub translate_model: String,
+    #[serde(default = "default_openrouter_base_url")]
+    pub asr_base_url: String,
+    #[serde(default = "default_asr_model")]
+    pub asr_model: String,
+    #[serde(default)]
+    pub local_llm_base_url: String,
+    #[serde(default)]
+    pub local_llm_model: String,
+    #[serde(default)]
+    pub local_translate_base_url: String,
+    #[serde(default)]
+    pub local_translate_model: String,
+    #[serde(default)]
+    pub local_asr_base_url: String,
+    #[serde(default)]
+    pub local_asr_model: String,
+    // Table-serialized fields must come last for TOML serialization.
     #[serde(default)]
     pub jev_mode: JevMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_jev_mode: Option<JevMode>,
 }
 
 impl Default for Settings {
@@ -157,8 +238,24 @@ impl Default for Settings {
             daily_time: default_daily_time(),
             llm_base_url: default_openrouter_base_url(),
             llm_model: default_llm_model(),
+            translate_base_url: default_openrouter_base_url(),
+            translate_model: default_llm_model(),
+            asr_base_url: default_openrouter_base_url(),
+            asr_model: default_asr_model(),
+            local_llm_base_url: String::new(),
+            local_llm_model: String::new(),
+            local_translate_base_url: String::new(),
+            local_translate_model: String::new(),
+            local_asr_base_url: String::new(),
+            local_asr_model: String::new(),
             jev_mode: JevMode::default(),
+            local_jev_mode: None,
             max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
+            active_search_max_per_hour: DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
+            active_search_interval_mins: DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS,
+            rss_interval_mins: DEFAULT_RSS_INTERVAL_MINS,
+            bookmark_interval_mins: DEFAULT_BOOKMARK_INTERVAL_MINS,
+            active_search_schedule_mins: DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS,
             enabled_search_platforms: default_search_platforms(),
             enabled_bookmark_platforms: default_bookmark_platforms(),
             corpus_dirs: Vec::new(),
@@ -175,16 +272,129 @@ impl Settings {
         self.max_bookmarks_per_platform = self
             .max_bookmarks_per_platform
             .clamp(1, MAX_BOOKMARKS_HARD_CAP);
+        self.active_search_max_per_hour = self.active_search_max_per_hour.clamp(1, 500);
+        self.active_search_interval_mins = self.active_search_interval_mins.min(60);
+        self.rss_interval_mins =
+            normalize_schedule_interval_mins(self.rss_interval_mins, DEFAULT_RSS_INTERVAL_MINS);
+        self.bookmark_interval_mins = normalize_schedule_interval_mins(
+            self.bookmark_interval_mins,
+            DEFAULT_BOOKMARK_INTERVAL_MINS,
+        );
+        self.active_search_schedule_mins = normalize_schedule_interval_mins(
+            self.active_search_schedule_mins,
+            DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS,
+        );
         if self.llm_base_url.trim().is_empty() {
             self.llm_base_url = DEFAULT_OPENROUTER_BASE_URL.to_owned();
         } else {
             self.llm_base_url = self.llm_base_url.trim().trim_end_matches('/').to_owned();
         }
-        if self.llm_model.trim().is_empty() {
-            self.llm_model = DEFAULT_LLM_MODEL.to_owned();
+        self.llm_model = ensure_openrouter_floor_model(&self.llm_base_url, &self.llm_model);
+        if self.translate_base_url.trim().is_empty() {
+            self.translate_base_url = DEFAULT_OPENROUTER_BASE_URL.to_owned();
+        } else {
+            self.translate_base_url = self
+                .translate_base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned();
         }
+        self.translate_model =
+            ensure_openrouter_floor_model(&self.translate_base_url, &self.translate_model);
+        if self.asr_base_url.trim().is_empty() {
+            self.asr_base_url = DEFAULT_OPENROUTER_BASE_URL.to_owned();
+        } else {
+            self.asr_base_url = self.asr_base_url.trim().trim_end_matches('/').to_owned();
+        }
+        self.asr_model = ensure_openrouter_floor_asr_model(&self.asr_base_url, &self.asr_model);
+
+        self.local_llm_base_url = self
+            .local_llm_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        self.local_llm_model = self.local_llm_model.trim().to_owned();
+        if !self.local_llm_base_url.is_empty() && is_openrouter_origin(&self.local_llm_base_url) {
+            self.local_llm_model =
+                ensure_openrouter_floor_model(&self.local_llm_base_url, &self.local_llm_model);
+        }
+
+        self.local_translate_base_url = self
+            .local_translate_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        self.local_translate_model = self.local_translate_model.trim().to_owned();
+        if !self.local_translate_base_url.is_empty()
+            && is_openrouter_origin(&self.local_translate_base_url)
+        {
+            self.local_translate_model = ensure_openrouter_floor_model(
+                &self.local_translate_base_url,
+                &self.local_translate_model,
+            );
+        }
+
+        self.local_asr_base_url = self
+            .local_asr_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        self.local_asr_model = self.local_asr_model.trim().to_owned();
+        if !self.local_asr_base_url.is_empty() && is_openrouter_origin(&self.local_asr_base_url) {
+            self.local_asr_model =
+                ensure_openrouter_floor_asr_model(&self.local_asr_base_url, &self.local_asr_model);
+        }
+
+        self.local_jev_mode = self.local_jev_mode.take().and_then(|mode| match mode {
+            JevMode::OpenRouterDecisions { base_url, model } => {
+                let b = base_url.trim().trim_end_matches('/').to_owned();
+                let m = model.trim().to_owned();
+                if b.is_empty() || m.is_empty() {
+                    None
+                } else {
+                    Some(JevMode::OpenRouterDecisions {
+                        base_url: b,
+                        model: m,
+                    })
+                }
+            }
+            JevMode::TypeSafeDirect { base_url } => {
+                let b = base_url.trim().trim_end_matches('/').to_owned();
+                if b.is_empty() {
+                    None
+                } else {
+                    Some(JevMode::TypeSafeDirect { base_url: b })
+                }
+            }
+            JevMode::LocalCpu { model_name } => Some(JevMode::LocalCpu { model_name }),
+        });
+
         if self.fetch_timeout_secs == 0 {
             self.fetch_timeout_secs = default_fetch_timeout_secs();
+        }
+    }
+
+    pub fn has_local_llm(&self) -> bool {
+        !self.local_llm_base_url.trim().is_empty() && !self.local_llm_model.trim().is_empty()
+    }
+
+    pub fn has_local_translate(&self) -> bool {
+        !self.local_translate_base_url.trim().is_empty()
+            && !self.local_translate_model.trim().is_empty()
+    }
+
+    pub fn has_local_asr(&self) -> bool {
+        !self.local_asr_base_url.trim().is_empty() && !self.local_asr_model.trim().is_empty()
+    }
+
+    pub fn has_local_jev(&self) -> bool {
+        match &self.local_jev_mode {
+            Some(JevMode::LocalCpu { .. }) => true,
+            Some(JevMode::OpenRouterDecisions { base_url, model }) => {
+                !base_url.trim().is_empty() && !model.trim().is_empty()
+            }
+            Some(JevMode::TypeSafeDirect { base_url }) => !base_url.trim().is_empty(),
+            None => false,
         }
     }
 }
@@ -257,6 +467,8 @@ pub struct WritingSample {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct InterestsConfig {
     #[serde(default)]
+    pub custom_keywords: Vec<InterestNode>,
+    #[serde(default)]
     pub directions: Vec<Direction>,
     #[serde(default)]
     pub pending_candidates: Vec<PendingInterestCandidate>,
@@ -311,29 +523,33 @@ fn default_node_source() -> String {
 }
 
 impl InterestsConfig {
-    /// Returns `true` when at least one interest node exists across all directions.
+    /// Returns `true` when at least one interest node exists across custom keywords or directions.
     pub fn has_interest_nodes(&self) -> bool {
-        self.directions.iter().any(|dir| !dir.nodes.is_empty())
+        !self.custom_keywords.is_empty() || self.directions.iter().any(|dir| !dir.nodes.is_empty())
     }
 
     pub fn all_nodes(&self) -> Vec<&InterestNode> {
-        self.directions
+        self.custom_keywords
             .iter()
-            .flat_map(|dir| dir.nodes.iter())
+            .chain(self.directions.iter().flat_map(|dir| dir.nodes.iter()))
             .collect()
     }
 
     pub fn find_node(&self, node_id: &str) -> Option<&InterestNode> {
-        self.directions
+        self.custom_keywords
             .iter()
-            .flat_map(|dir| dir.nodes.iter())
+            .chain(self.directions.iter().flat_map(|dir| dir.nodes.iter()))
             .find(|node| node.id == node_id)
     }
 
     pub fn find_node_mut(&mut self, node_id: &str) -> Option<&mut InterestNode> {
-        self.directions
+        self.custom_keywords
             .iter_mut()
-            .flat_map(|dir| dir.nodes.iter_mut())
+            .chain(
+                self.directions
+                    .iter_mut()
+                    .flat_map(|dir| dir.nodes.iter_mut()),
+            )
             .find(|node| node.id == node_id)
     }
 
@@ -408,7 +624,12 @@ pub fn save_profile(paths: &AppPaths, profile: &ProfileConfig) -> Result<()> {
     write_file_atomic(&paths.profile_path(), &encoded)
 }
 
-pub fn load_interests(paths: &AppPaths) -> Result<InterestsConfig> {
+fn interests_io_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn load_interests_unlocked(paths: &AppPaths) -> Result<InterestsConfig> {
     let path = paths.interests_path();
     if !path.exists() {
         return Ok(InterestsConfig::default());
@@ -420,9 +641,41 @@ pub fn load_interests(paths: &AppPaths) -> Result<InterestsConfig> {
     Ok(serde_yaml::from_str(&raw)?)
 }
 
-pub fn save_interests(paths: &AppPaths, interests: &InterestsConfig) -> Result<()> {
+fn save_interests_unlocked(paths: &AppPaths, interests: &InterestsConfig) -> Result<()> {
     let encoded = serde_yaml::to_string(interests)?;
     write_file_atomic(&paths.interests_path(), &encoded)
+}
+
+pub fn load_interests(paths: &AppPaths) -> Result<InterestsConfig> {
+    let _guard = interests_io_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    load_interests_unlocked(paths)
+}
+
+pub fn save_interests(paths: &AppPaths, interests: &InterestsConfig) -> Result<()> {
+    let _guard = interests_io_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    save_interests_unlocked(paths, interests)
+}
+
+/// Atomically loads, mutates, and (when `f` returns `(true, out)`) persists `interests.yaml`
+/// under the process-wide `interests.yaml` mutex so concurrent background tracks never
+/// overwrite each other's weight or candidate updates.
+pub fn update_interests<R, F>(paths: &AppPaths, f: F) -> Result<R>
+where
+    F: FnOnce(&mut InterestsConfig) -> (bool, R),
+{
+    let _guard = interests_io_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut cfg = load_interests_unlocked(paths)?;
+    let (changed, out) = f(&mut cfg);
+    if changed {
+        save_interests_unlocked(paths, &cfg)?;
+    }
+    Ok(out)
 }
 
 pub fn load_methodology(paths: &AppPaths) -> Result<String> {
@@ -730,6 +983,30 @@ impl SecretStore {
         self.delete_secret(SECRET_OPENROUTER_TOKEN)
     }
 
+    pub fn get_translate_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_TRANSLATE_API_KEY, "TRANSLATE_API_KEY")
+    }
+
+    pub fn set_translate_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_TRANSLATE_API_KEY, api_key)
+    }
+
+    pub fn delete_translate_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_TRANSLATE_API_KEY)
+    }
+
+    pub fn get_asr_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_ASR_API_KEY, "OPENROUTER_ASR_API_KEY")
+    }
+
+    pub fn set_asr_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_ASR_API_KEY, api_key)
+    }
+
+    pub fn delete_asr_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_ASR_API_KEY)
+    }
+
     pub fn get_jev_api_key(&self) -> Option<String> {
         self.get_secret(SECRET_JEV_API_KEY, "JEV_API_KEY")
     }
@@ -754,6 +1031,54 @@ impl SecretStore {
         self.delete_secret(SECRET_TYPESAFE_API_KEY)
     }
 
+    pub fn get_local_llm_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_LOCAL_LLM_API_KEY, "LOCAL_LLM_API_KEY")
+    }
+
+    pub fn set_local_llm_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_LOCAL_LLM_API_KEY, api_key)
+    }
+
+    pub fn delete_local_llm_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_LOCAL_LLM_API_KEY)
+    }
+
+    pub fn get_local_translate_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_LOCAL_TRANSLATE_API_KEY, "LOCAL_TRANSLATE_API_KEY")
+    }
+
+    pub fn set_local_translate_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_LOCAL_TRANSLATE_API_KEY, api_key)
+    }
+
+    pub fn delete_local_translate_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_LOCAL_TRANSLATE_API_KEY)
+    }
+
+    pub fn get_local_asr_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_LOCAL_ASR_API_KEY, "LOCAL_ASR_API_KEY")
+    }
+
+    pub fn set_local_asr_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_LOCAL_ASR_API_KEY, api_key)
+    }
+
+    pub fn delete_local_asr_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_LOCAL_ASR_API_KEY)
+    }
+
+    pub fn get_local_jev_api_key(&self) -> Option<String> {
+        self.get_secret(SECRET_LOCAL_JEV_API_KEY, "LOCAL_JEV_API_KEY")
+    }
+
+    pub fn set_local_jev_api_key(&self, api_key: &str) -> Result<()> {
+        self.set_secret(SECRET_LOCAL_JEV_API_KEY, api_key)
+    }
+
+    pub fn delete_local_jev_api_key(&self) -> Result<()> {
+        self.delete_secret(SECRET_LOCAL_JEV_API_KEY)
+    }
+
     /// Resolves OpenRouter base URL from configured setting or `OPENROUTER_BASE_URL` env fallback.
     pub fn resolve_openrouter_base_url(configured: Option<&str>) -> String {
         if let Some(url) = configured
@@ -763,5 +1088,326 @@ impl SecretStore {
             return url.to_owned();
         }
         default_openrouter_base_url()
+    }
+}
+
+/// Compares the `(scheme, host, port)` origin of two URLs without falling back to substring checks.
+pub fn same_url_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a.trim()), url::Url::parse(b.trim())) {
+        (Ok(ua), Ok(ub)) => {
+            ua.host_str().is_some()
+                && ua.scheme() == ub.scheme()
+                && ua.host_str() == ub.host_str()
+                && ua.port_or_known_default() == ub.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `raw` parses as an HTTPS/HTTP origin on `openrouter.ai` (default port).
+pub fn is_openrouter_origin(raw: &str) -> bool {
+    same_url_origin(raw, "https://openrouter.ai")
+}
+
+/// Appends `:floor` by default when `base_url` points to OpenRouter (`openrouter.ai`) and `model`
+/// does not already specify a variant suffix (`:...`) or OpenRouter meta-router (`openrouter/auto`).
+pub fn ensure_openrouter_floor_model(base_url: &str, model: &str) -> String {
+    let trimmed = model.trim();
+    if is_openrouter_origin(base_url) {
+        if trimmed.is_empty() {
+            return DEFAULT_LLM_MODEL.to_owned();
+        }
+        if !trimmed.contains(':')
+            && !trimmed.eq_ignore_ascii_case("openrouter/auto")
+            && !trimmed.eq_ignore_ascii_case("auto")
+            && !trimmed.eq_ignore_ascii_case("openrouter/free")
+        {
+            return format!("{trimmed}:floor");
+        }
+        trimmed.to_owned()
+    } else if trimmed.is_empty() {
+        DEFAULT_LLM_BASE_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Appends `:floor` by default for OpenRouter ASR model IDs when `base_url` points to OpenRouter.
+pub fn ensure_openrouter_floor_asr_model(base_url: &str, model: &str) -> String {
+    let trimmed = model.trim();
+    if is_openrouter_origin(base_url) {
+        if trimmed.is_empty() {
+            return DEFAULT_ASR_MODEL.to_owned();
+        }
+        if !trimmed.contains(':') {
+            return format!("{trimmed}:floor");
+        }
+        trimmed.to_owned()
+    } else if trimmed.is_empty() {
+        DEFAULT_ASR_BASE_MODEL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Resolves the effective API key for the translation LLM client without leaking keys across domains.
+/// Returns `(api_key, is_dedicated_key)`.
+pub fn resolve_translate_api_key(
+    settings: &Settings,
+    secrets: &SecretStore,
+) -> Result<(Option<String>, bool)> {
+    if let Some(dedicated) = secrets.get_translate_api_key() {
+        return Ok((Some(dedicated), true));
+    }
+    if same_url_origin(&settings.translate_base_url, &settings.llm_base_url)
+        && let Some(primary) = secrets.get_openrouter_token()
+    {
+        return Ok((Some(primary), false));
+    }
+    Ok((None, false))
+}
+
+/// Resolves the effective API key for OpenRouter ASR without sending keys across origins.
+/// Returns `(api_key, is_dedicated_key)`.
+pub fn resolve_asr_api_key(
+    settings: &Settings,
+    secrets: &SecretStore,
+) -> Result<(Option<String>, bool)> {
+    if let Some(dedicated) = secrets.get_asr_api_key() {
+        return Ok((Some(dedicated), true));
+    }
+    if !is_openrouter_origin(&settings.asr_base_url) {
+        return Ok((None, false));
+    }
+    if same_url_origin(&settings.asr_base_url, &settings.llm_base_url)
+        && let Some(primary) = secrets.get_openrouter_token()
+    {
+        return Ok((Some(primary), false));
+    }
+    if same_url_origin(&settings.asr_base_url, &settings.translate_base_url)
+        && let Some(translate_key) = secrets.get_translate_api_key()
+    {
+        return Ok((Some(translate_key), false));
+    }
+    Ok((None, false))
+}
+
+/// Resolves the effective API key for the local translation endpoint.
+/// Prefers `local_translate_api_key`, otherwise reuses `local_llm_api_key` on the same origin.
+pub fn resolve_local_translate_api_key(
+    settings: &Settings,
+    secrets: &SecretStore,
+) -> Result<(Option<String>, bool)> {
+    if let Some(dedicated) = secrets.get_local_translate_api_key() {
+        return Ok((Some(dedicated), true));
+    }
+    if same_url_origin(&settings.local_translate_base_url, &settings.local_llm_base_url)
+        && let Some(local_llm_key) = secrets.get_local_llm_api_key()
+    {
+        return Ok((Some(local_llm_key), false));
+    }
+    Ok((None, false))
+}
+
+/// Resolves the effective API key for the local ASR endpoint.
+/// Prefers `local_asr_api_key`, otherwise reuses `local_llm_api_key` / `local_translate_api_key`
+/// when sharing the same origin.
+pub fn resolve_local_asr_api_key(
+    settings: &Settings,
+    secrets: &SecretStore,
+) -> Result<(Option<String>, bool)> {
+    if let Some(dedicated) = secrets.get_local_asr_api_key() {
+        return Ok((Some(dedicated), true));
+    }
+    if same_url_origin(&settings.local_asr_base_url, &settings.local_llm_base_url)
+        && let Some(local_llm_key) = secrets.get_local_llm_api_key()
+    {
+        return Ok((Some(local_llm_key), false));
+    }
+    if same_url_origin(
+        &settings.local_asr_base_url,
+        &settings.local_translate_base_url,
+    ) && let Some(local_translate_key) = secrets.get_local_translate_api_key()
+    {
+        return Ok((Some(local_translate_key), false));
+    }
+    Ok((None, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_toml_roundtrip_with_translate_and_asr_before_jev_mode() {
+        let mut settings = Settings {
+            llm_base_url: "http://127.0.0.1:30000/v1/".to_owned(),
+            llm_model: "local-main".to_owned(),
+            translate_base_url: "https://translate.example.com/v1/".to_owned(),
+            translate_model: "qwen/qwen-translate".to_owned(),
+            asr_base_url: "https://openrouter.ai/api/v1/".to_owned(),
+            asr_model: DEFAULT_ASR_MODEL.to_owned(),
+            jev_mode: JevMode::OpenRouterDecisions {
+                base_url: DEFAULT_OPENROUTER_BASE_URL.to_owned(),
+                model: DEFAULT_JEV_MODEL.to_owned(),
+            },
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.llm_base_url, "http://127.0.0.1:30000/v1");
+        assert_eq!(settings.translate_base_url, "https://translate.example.com/v1");
+        assert_eq!(settings.asr_base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(settings.asr_model, DEFAULT_ASR_MODEL);
+
+        let encoded = toml::to_string_pretty(&settings).expect("toml serialize must succeed");
+        let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn test_ensure_openrouter_floor_model_routing() {
+        assert_eq!(
+            ensure_openrouter_floor_model("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct"),
+            "meta-llama/llama-3.3-70b-instruct:floor"
+        );
+        assert_eq!(
+            ensure_openrouter_floor_model("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:floor"),
+            "meta-llama/llama-3.3-70b-instruct:floor"
+        );
+        assert_eq!(
+            ensure_openrouter_floor_model("https://openrouter.ai/api/v1", "deepseek/deepseek-r1:free"),
+            "deepseek/deepseek-r1:free"
+        );
+        assert_eq!(
+            ensure_openrouter_floor_model("https://openrouter.ai/api/v1", "openrouter/auto"),
+            "openrouter/auto"
+        );
+        assert_eq!(
+            ensure_openrouter_floor_model("https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V4-Flash"),
+            "deepseek-ai/DeepSeek-V4-Flash"
+        );
+        assert_eq!(
+            ensure_openrouter_floor_asr_model("https://openrouter.ai/api/v1", "cohere/transcribe-2-nano"),
+            "cohere/transcribe-2-nano:floor"
+        );
+    }
+
+    #[test]
+    fn test_resolve_translate_and_asr_api_keys_no_cross_domain_leak() {
+        let secrets = SecretStore::in_memory();
+        secrets
+            .set_openrouter_token("primary-local-key")
+            .expect("set primary");
+
+        // Primary on local proxy, translate on different domain -> must NOT leak primary key.
+        let mut settings = Settings {
+            llm_base_url: "http://127.0.0.1:30000/v1".to_owned(),
+            translate_base_url: "https://openrouter.ai/api/v1".to_owned(),
+            asr_base_url: "https://openrouter.ai/api/v1".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_translate_api_key(&settings, &secrets).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_asr_api_key(&settings, &secrets).unwrap(),
+            (None, false)
+        );
+
+        // Dedicated translate key on OpenRouter -> ASR can reuse OpenRouter translate key ONLY when ASR is also on OpenRouter.
+        secrets
+            .set_translate_api_key("or-translate-key")
+            .expect("set translate");
+        settings.asr_base_url = "https://thirdparty-asr.example.com/v1?ref=openrouter.ai".to_owned();
+        assert_eq!(
+            resolve_asr_api_key(&settings, &secrets).unwrap(),
+            (None, false)
+        );
+        settings.asr_base_url = "https://openrouter.ai/api/v1".to_owned();
+        assert_eq!(
+            resolve_translate_api_key(&settings, &secrets).unwrap(),
+            (Some("or-translate-key".to_owned()), true)
+        );
+        assert_eq!(
+            resolve_asr_api_key(&settings, &secrets).unwrap(),
+            (Some("or-translate-key".to_owned()), false)
+        );
+
+        // Dedicated ASR key takes priority over fallback.
+        secrets.set_asr_api_key("or-asr-key").expect("set asr");
+        assert_eq!(
+            resolve_asr_api_key(&settings, &secrets).unwrap(),
+            (Some("or-asr-key".to_owned()), true)
+        );
+
+        // Same base URL without dedicated translate key -> reuses primary key.
+        secrets.delete_translate_api_key().expect("delete translate");
+        settings.translate_base_url = settings.llm_base_url.clone();
+        assert_eq!(
+            resolve_translate_api_key(&settings, &secrets).unwrap(),
+            (Some("primary-local-key".to_owned()), false)
+        );
+    }
+
+    #[test]
+    fn test_interests_config_custom_keywords_methods() {
+        let mut cfg = InterestsConfig {
+            custom_keywords: vec![InterestNode {
+                id: "kw_custom_1".to_owned(),
+                name: "端侧推理".to_owned(),
+                description: "本地量化部署".to_owned(),
+                weight: 0.9,
+                source: "user".to_owned(),
+            }],
+            directions: Vec::new(),
+            pending_candidates: Vec::new(),
+        };
+        assert!(cfg.has_interest_nodes());
+        assert_eq!(cfg.all_nodes().len(), 1);
+        assert_eq!(
+            cfg.find_node("kw_custom_1").map(|n| n.name.as_str()),
+            Some("端侧推理")
+        );
+        let adjusted = cfg
+            .adjust_node_weight("kw_custom_1", 0.05)
+            .expect("custom keyword adjusted");
+        assert!((adjusted - 0.95).abs() < 1e-9);
+        assert_eq!(cfg.top_nodes(5).len(), 1);
+        assert_eq!(cfg.top_nodes(5)[0].id, "kw_custom_1");
+
+        // Old YAML without custom_keywords deserializes cleanly to empty vec.
+        let legacy: InterestsConfig =
+            serde_yaml::from_str("directions: []\npending_candidates: []\n").expect("legacy yaml");
+        assert!(legacy.custom_keywords.is_empty());
+        assert!(!legacy.has_interest_nodes());
+    }
+
+    #[test]
+    fn test_legacy_settings_toml_defaults_intervals_to_60_240_720() {
+        let legacy_toml = r#"
+schedule_cron = "0 0 7 * * *"
+daily_time = "07:00"
+"#;
+        let mut settings: Settings = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert_eq!(settings.rss_interval_mins, 60);
+        assert_eq!(settings.bookmark_interval_mins, 240);
+        assert_eq!(settings.active_search_schedule_mins, 720);
+        settings.normalize();
+        assert_eq!(settings.rss_interval_mins, 60);
+        assert_eq!(settings.bookmark_interval_mins, 240);
+        assert_eq!(settings.active_search_schedule_mins, 720);
+
+        let manual_and_invalid = r#"
+rss_interval_mins = 0
+bookmark_interval_mins = 45
+active_search_schedule_mins = 1440
+"#;
+        let mut custom: Settings =
+            toml::from_str(manual_and_invalid).expect("parse custom interval toml");
+        custom.normalize();
+        assert_eq!(custom.rss_interval_mins, 0);
+        assert_eq!(custom.bookmark_interval_mins, 240);
+        assert_eq!(custom.active_search_schedule_mins, 1440);
     }
 }

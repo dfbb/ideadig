@@ -949,7 +949,8 @@ impl WorkerEngine {
                 }
             }
             Ok(Ok(json_out)) => {
-                let env_res: Result<JsExecEnvelope, WebCliError> = serde_json::from_str(&json_out)
+                let sanitized = sanitize_lone_surrogate_json_escapes(&json_out);
+                let env_res: Result<JsExecEnvelope, WebCliError> = serde_json::from_str(&sanitized)
                     .map_err(|e| WebCliError::Other(format!("invalid runner JSON envelope: {e}")));
                 match env_res {
                     Err(e) => Err(e),
@@ -1071,7 +1072,10 @@ impl WorkerEngine {
                     .into(),
                 })
             }
-            Ok(Ok(json_str)) => parse_manifest_entries_json(&json_str),
+            Ok(Ok(json_str)) => {
+                let sanitized = sanitize_lone_surrogate_json_escapes(&json_str);
+                parse_manifest_entries_json(&sanitized)
+            }
             Ok(Err(msg)) => {
                 if msg.contains("interrupted") {
                     let _ = self.recreate().await;
@@ -1081,6 +1085,87 @@ impl WorkerEngine {
                     source: std::io::Error::other(msg).into(),
                 })
             }
+        }
+    }
+}
+
+fn parse_hex4_bytes(b: &[u8]) -> Option<u16> {
+    if b.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &c in &b[..4] {
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u16,
+            b'a'..=b'f' => (c - b'a' + 10) as u16,
+            b'A'..=b'F' => (c - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+/// Replaces unpaired UTF-16 surrogate JSON hex escapes (`\uD800..=\uDBFF` not followed by
+/// `\uDC00..=\uDFFF`, or lone `\uDC00..=\uDFFF`) with `\ufffd` so `serde_json::from_str` never
+/// fails with `unexpected end of hex escape`.
+fn sanitize_lone_surrogate_json_escapes(json: &str) -> std::borrow::Cow<'_, str> {
+    if !json.contains("\\ud") && !json.contains("\\uD") {
+        return std::borrow::Cow::Borrowed(json);
+    }
+    let bytes = json.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied_up_to = 0usize;
+    let mut i = 0usize;
+
+    while i + 6 <= bytes.len() {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'u' {
+            let mut backslashes = 0usize;
+            let mut k = i;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            // Only an unescaped `\` (`backslashes` even before `bytes[i]`) starts a `\uXXXX` escape.
+            if backslashes.is_multiple_of(2) {
+                if let Some(code) = parse_hex4_bytes(&bytes[i + 2..i + 6]) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let valid_pair = i + 12 <= bytes.len()
+                            && bytes[i + 6] == b'\\'
+                            && bytes[i + 7] == b'u'
+                            && parse_hex4_bytes(&bytes[i + 8..i + 12])
+                                .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                        if valid_pair {
+                            i += 12;
+                            continue;
+                        }
+                        let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                        buf.extend_from_slice(&bytes[copied_up_to..i]);
+                        buf.extend_from_slice(b"\\ufffd");
+                        i += 6;
+                        copied_up_to = i;
+                        continue;
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                        buf.extend_from_slice(&bytes[copied_up_to..i]);
+                        buf.extend_from_slice(b"\\ufffd");
+                        i += 6;
+                        copied_up_to = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        None => std::borrow::Cow::Borrowed(json),
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied_up_to..]);
+            std::borrow::Cow::Owned(
+                String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            )
         }
     }
 }
@@ -2197,5 +2282,18 @@ mod tests {
         pool.shutdown();
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[test]
+    fn sanitize_lone_surrogate_escapes_preserves_valid_pairs_and_repairs_orphans() {
+        let raw = r#"{"ok":true,"data":[{"bio":"hi \ud83d there","low":"\ude80!","pair":"\ud83d\ude80","escaped":"\\ud83d"}]}"#;
+        let repaired = sanitize_lone_surrogate_json_escapes(raw);
+        let env: JsExecEnvelope = serde_json::from_str(&repaired).expect("valid runner envelope");
+        assert!(env.ok);
+        let arr = env.data.unwrap();
+        assert_eq!(arr[0]["bio"], "hi \u{fffd} there");
+        assert_eq!(arr[0]["low"], "\u{fffd}!");
+        assert_eq!(arr[0]["pair"], "🚀");
+        assert_eq!(arr[0]["escaped"], "\\ud83d");
     }
 }

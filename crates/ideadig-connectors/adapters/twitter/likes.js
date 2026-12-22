@@ -7,7 +7,6 @@ import {
   describeTwitterApiError,
   extractCard,
   extractMedia,
-  extractQuotedTweet,
   looksLikePrivateTwitterTimeline,
   normalizeTwitterScreenName,
   resolveLoggedInTwitterUser,
@@ -17,6 +16,7 @@ import {
 } from './shared.js';
 import { DEFAULT_MAX_PAGINATION_PAGES, appendJsonlRows, ensureParentDir, loadJsonlArchiveState, removeResumeFile, resolveMaxPages, resolveOptionalFilePath } from './archive.js';
 import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { enrichTweetFields, extractEnrichedQuotedTweet } from './rich-tweet.js';
 
 const LIKES_QUERY_ID = 'CDWHmpZeSdIJ3HGeRbNm0w';
 const USER_BY_SCREEN_NAME_QUERY_ID = 'IGgvgiOx4QZndDHuD3x9TQ';
@@ -60,118 +60,6 @@ const FEATURES = {
   responsive_web_enhance_cards_enabled: false,
 };
 
-function extractEntityUrls(tw) {
-  const legacy = tw?.legacy || {};
-  const noteResult = tw?.note_tweet?.note_tweet_results?.result;
-  const raw = [
-    ...(Array.isArray(noteResult?.entity_set?.urls) ? noteResult.entity_set.urls : []),
-    ...(Array.isArray(legacy?.entities?.urls) ? legacy.entities.urls : []),
-  ];
-  const out = [];
-  const seen = new Set();
-  for (const u of raw) {
-    if (!u || typeof u !== 'object') continue;
-    const url = typeof u.url === 'string' ? u.url.trim() : '';
-    const expanded_url = typeof u.expanded_url === 'string' ? u.expanded_url.trim() : '';
-    const display_url = typeof u.display_url === 'string' ? u.display_url.trim() : '';
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    out.push({ url, expanded_url, display_url });
-  }
-  return out;
-}
-
-function extractMediaEntityUrls(legacy) {
-  const media = legacy?.extended_entities?.media || legacy?.entities?.media || [];
-  if (!Array.isArray(media)) return [];
-  const urls = [];
-  const seen = new Set();
-  for (const m of media) {
-    const u = typeof m?.url === 'string' ? m.url.trim() : '';
-    if (u && !seen.has(u)) {
-      seen.add(u);
-      urls.push(u);
-    }
-  }
-  return urls;
-}
-
-function extractRichtextTags(tw) {
-  const tags = tw?.note_tweet?.note_tweet_results?.result?.richtext?.richtext_tags;
-  if (!Array.isArray(tags)) return [];
-  return tags
-    .filter((t) => t && Number.isInteger(t.from_index) && Number.isInteger(t.to_index) && Array.isArray(t.richtext_types))
-    .map((t) => ({
-      from_index: t.from_index,
-      to_index: t.to_index,
-      richtext_types: t.richtext_types.filter((x) => typeof x === 'string'),
-    }));
-}
-
-function extractInlineMedia(tw) {
-  const noteResult = tw?.note_tweet?.note_tweet_results?.result;
-  const items = noteResult?.media?.inline_media;
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const legacy = tw?.legacy || {};
-  const media = [
-    ...(Array.isArray(legacy?.extended_entities?.media) ? legacy.extended_entities.media : []),
-    ...(Array.isArray(legacy?.entities?.media) ? legacy.entities.media : []),
-    ...(Array.isArray(noteResult?.entity_set?.media) ? noteResult.entity_set.media : []),
-  ];
-  const byId = new Map();
-  for (const m of media) {
-    const id = m?.id_str || (m?.id != null ? String(m.id) : '');
-    if (id && m?.media_url_https && !byId.has(id)) {
-      byId.set(id, {
-        url: m.media_url_https,
-        is_video: m.type === 'video' || m.type === 'animated_gif',
-      });
-    }
-  }
-  return items
-    .filter((im) => im && im.media_id != null)
-    .map((im) => {
-      const media_id = String(im.media_id);
-      const entry = { media_id };
-      if (Number.isInteger(im.index) && im.index >= 0) {
-        entry.index = im.index;
-      }
-      const resolved = byId.get(media_id);
-      if (resolved) {
-        entry.url = resolved.url;
-        if (resolved.is_video) entry.is_video = true;
-      }
-      return entry;
-    });
-}
-
-function extractArticlePreview(tw) {
-  const art = tw?.article?.article_results?.result;
-  if (!art || typeof art !== 'object') return null;
-  const cover = art.cover_media?.media_info?.original_img_url || '';
-  const out = {
-    id: art.rest_id != null ? String(art.rest_id) : '',
-    title: typeof art.title === 'string' ? art.title : '',
-    preview_text: typeof art.preview_text === 'string' ? art.preview_text : '',
-  };
-  if (cover) out.cover_image_url = cover;
-  return out;
-}
-
-function extractEnrichedQuotedTweet(tw) {
-  const qt = extractQuotedTweet(tw);
-  if (!qt) return null;
-  const rawQ = tw?.quoted_status_result?.result ?? tw?.legacy?.quoted_status_result?.result;
-  const qTw = rawQ?.tweet || rawQ;
-  if (qTw && typeof qTw === 'object') {
-    qt.entities_urls = extractEntityUrls(qTw);
-    qt.media_entity_urls = extractMediaEntityUrls(qTw.legacy || {});
-    qt.richtext_tags = extractRichtextTags(qTw);
-    qt.inline_media = extractInlineMedia(qTw);
-  }
-  return qt;
-}
-
 function buildLikesUrl(queryId, userId, count, cursor) {
   const vars = {
     userId,
@@ -197,8 +85,7 @@ function extractLikedTweet(result, seen) {
   const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';
   const displayName = user?.legacy?.name || user?.core?.name || '';
   const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
-  const articlePreview = extractArticlePreview(tw);
-  const out = {
+  return {
     id: tw.rest_id,
     author: screenName,
     name: displayName,
@@ -208,24 +95,37 @@ function extractLikedTweet(result, seen) {
     created_at: legacy.created_at || '',
     url: `https://x.com/${screenName}/status/${tw.rest_id}`,
     ...extractMedia(legacy),
-    entities_urls: extractEntityUrls(tw),
-    media_entity_urls: extractMediaEntityUrls(legacy),
-    richtext_tags: extractRichtextTags(tw),
-    inline_media: extractInlineMedia(tw),
+    ...enrichTweetFields(tw, legacy),
     card: extractCard(tw),
     quoted_tweet: extractEnrichedQuotedTweet(tw),
-    has_article: Boolean(articlePreview),
   };
-  if (articlePreview) {
-    out.article_preview = articlePreview;
-  }
-  return out;
 }
 
-function parseLikes(data, seen) {
+function parseLikes(data, seen, knownSeen = null, earlyState = null) {
   const tweets = [];
   let nextCursor = null;
   let hasTimelineItems = false;
+  const considerResult = (result) => {
+    const tw = result?.tweet || result;
+    const restId = tw?.rest_id ? String(tw.rest_id) : '';
+    if (!restId || seen.has(restId)) return;
+    if (knownSeen && knownSeen.has(restId)) {
+      seen.add(restId);
+      if (earlyState) {
+        earlyState.skippedKnown += 1;
+        earlyState.consecutiveSeen += 1;
+        if (earlyState.consecutiveSeen >= 5) {
+          earlyState.earlyStopped = true;
+        }
+      }
+      return;
+    }
+    const extracted = extractLikedTweet(result, seen);
+    if (extracted) {
+      if (earlyState) earlyState.consecutiveSeen = 0;
+      tweets.push(extracted);
+    }
+  };
   const instructions = data?.data?.user?.result?.timeline_v2?.timeline?.instructions
     || data?.data?.user?.result?.timeline?.timeline?.instructions
     || [];
@@ -241,15 +141,15 @@ function parseLikes(data, seen) {
         nextCursor = content?.value || content?.itemContent?.value || nextCursor;
         continue;
       }
+      if (earlyState?.earlyStopped) continue;
       hasTimelineItems = true;
-      const direct = extractLikedTweet(content?.itemContent?.tweet_results?.result, seen);
-      if (direct) {
-        tweets.push(direct);
+      if (content?.itemContent?.tweet_results?.result) {
+        considerResult(content.itemContent.tweet_results.result);
         continue;
       }
       for (const item of content?.items || []) {
-        const nested = extractLikedTweet(item.item?.itemContent?.tweet_results?.result, seen);
-        if (nested) tweets.push(nested);
+        if (earlyState?.earlyStopped) break;
+        considerResult(item.item?.itemContent?.tweet_results?.result);
       }
     }
   }
@@ -371,14 +271,26 @@ cli({
       'X-Twitter-Auth-Type': 'OAuth2Session',
       'X-Twitter-Active-User': 'yes',
     });
-    const userId = unwrapBrowserResult(await page.evaluate(`async () => {
+    const userMeta = unwrapBrowserResult(await page.evaluate(`async () => {
       const screenName = ${JSON.stringify(username)};
       const url = ${JSON.stringify(buildUserByScreenNameQueryUrl(userByScreenNameQueryId, username))};
       const resp = await fetch(url, { headers: ${headers}, credentials: 'include' });
       if (!resp.ok) return null;
       const d = await resp.json();
-      return d.data?.user?.result?.rest_id || null;
+      const result = d.data?.user?.result;
+      return result ? {
+        id: result.rest_id || null,
+        favouritesCount: Number.isInteger(result.legacy?.favourites_count) ? result.legacy.favourites_count : null,
+      } : null;
     }`));
+    const rawUserResult = userMeta?.data?.user?.result;
+    const userId = typeof userMeta === 'string'
+      ? userMeta
+      : (userMeta?.id || rawUserResult?.rest_id || null);
+    const rawFavCount = userMeta?.favouritesCount ?? rawUserResult?.legacy?.favourites_count;
+    const apiFavouritesTotal = Number.isInteger(rawFavCount) && rawFavCount >= 0
+      ? rawFavCount
+      : null;
     if (!userId) {
       throw new CommandExecutionError(`Could not find user @${username}`);
     }
@@ -406,10 +318,14 @@ cli({
     let lastRawResponse = null;
     let pages = 0;
     let exhausted = false;
+    const knownSeen = !fetchAll && Array.isArray(kwargs.seen_ids)
+      ? new Set(kwargs.seen_ids.map((x) => String(x).trim()).filter(Boolean))
+      : null;
+    const earlyState = { consecutiveSeen: 0, skippedKnown: 0, earlyStopped: false };
     while (pages < maxPages && (fetchAll || allTweets.length < limit)) {
       pages += 1;
       const currentCount = useOutputFile ? outputCount : allTweets.length;
-      const remaining = fetchAll ? 100 : (limit - currentCount + 10);
+      const remaining = fetchAll ? 100 : Math.max(limit - currentCount + 10, knownSeen?.size ? 25 : 0);
       const fetchCount = Math.min(100, remaining);
       const apiUrl = buildLikesUrl(likesQueryId, userId, fetchCount, cursor);
       const data = unwrapBrowserResult(await page.evaluate(`async () => {
@@ -424,7 +340,7 @@ cli({
         }
       }`));
       if (data?.error) {
-        if ((useOutputFile ? outputCount : allTweets.length) === 0)
+        if ((useOutputFile ? outputCount : allTweets.length) === 0 && earlyState.skippedKnown === 0)
           throw new CommandExecutionError(describeTwitterApiError('Likes', data.error));
         break;
       }
@@ -432,17 +348,20 @@ cli({
       const hasInstructions = Array.isArray(data?.data?.user?.result?.timeline_v2?.timeline?.instructions)
         || Array.isArray(data?.data?.user?.result?.timeline?.timeline?.instructions);
       if (!hasInstructions) {
-        if (looksLikePrivateTwitterTimeline(data) && (useOutputFile ? outputCount : allTweets.length) === 0) {
+        if (looksLikePrivateTwitterTimeline(data) && (useOutputFile ? outputCount : allTweets.length) === 0 && earlyState.skippedKnown === 0) {
           throw new EmptyResultError('twitter likes', `No likes returned for @${username} (Likes are private by default on X; only the account owner can view their own likes)`);
         }
         throw new CommandExecutionError('twitter_likes_protocol_error: missing Likes timeline instructions');
       }
-      const { tweets, nextCursor, hasTimelineItems } = parseLikes(data, seen);
+      const { tweets, nextCursor, hasTimelineItems } = parseLikes(data, seen, knownSeen, earlyState);
       if (useOutputFile) {
         appendJsonlRows(outputFile, tweets);
         outputCount += tweets.length;
       } else {
         allTweets.push(...tweets);
+      }
+      if (earlyState.earlyStopped) {
+        break;
       }
       const pageComplete = !nextCursor || (nextCursor === cursor && !hasTimelineItems);
       writeResumeFile(resumeFile, {
@@ -466,6 +385,12 @@ cli({
     }
     const finalCount = useOutputFile ? outputCount : allTweets.length;
     if (finalCount === 0) {
+      if (earlyState.skippedKnown > 0) {
+        const skippedTotal = apiFavouritesTotal !== null
+          ? Math.max(apiFavouritesTotal, earlyState.skippedKnown)
+          : (!earlyState.earlyStopped && exhausted ? earlyState.skippedKnown : null);
+        return skippedTotal !== null ? { items: [], remote_total: skippedTotal } : [];
+      }
       if (looksLikePrivateTwitterTimeline(lastRawResponse)) {
         throw new EmptyResultError('twitter likes', `No likes returned for @${username} (Likes are private by default on X; only the account owner can view their own likes)`);
       }
@@ -490,7 +415,13 @@ cli({
       );
     }
     const trimmed = fetchAll ? allTweets : allTweets.slice(0, limit);
-    return applyTopByEngagement(trimmed, topByEngagement);
+    const ranked = applyTopByEngagement(trimmed, topByEngagement);
+    const remoteTotal = apiFavouritesTotal !== null
+      ? Math.max(apiFavouritesTotal, finalCount + earlyState.skippedKnown)
+      : (!earlyState.earlyStopped && exhausted ? finalCount + earlyState.skippedKnown : null);
+    return remoteTotal !== null
+      ? ranked.map((row) => ({ ...row, remote_total: remoteTotal }))
+      : ranked;
   },
 });
 

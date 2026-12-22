@@ -331,7 +331,52 @@ export async function discoverModule(moduleKey, site, modulePath, sourceFile) {
   }
   unique.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const entries = unique.map((cmd) => toManifestEntry(cmd, modulePath, sourceFile));
-  return JSON.stringify(entries);
+  return jsonSafeStringify(entries);
+}
+
+function sanitizeWellFormedString(str) {
+  if (typeof str.toWellFormed === 'function') {
+    return str.toWellFormed();
+  }
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += str[i] + str[i + 1];
+        i++;
+      } else {
+        out += '\uFFFD';
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += str[i];
+    }
+  }
+  return out;
+}
+
+function jsonSafeStringify(value) {
+  return JSON.stringify(value, (_k, v) => {
+    if (typeof v === 'bigint') return v.toString();
+    if (typeof v === 'string') return sanitizeWellFormedString(v);
+    return v;
+  });
+}
+
+function isDetachedMidCommandError(err) {
+  let cur = err;
+  const seen = new Set();
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.code === 'detached_mid_command') return true;
+    const msg = typeof cur.message === 'string' ? cur.message : '';
+    if (/detached_mid_command|Detached while handling command/i.test(msg)) return true;
+    cur = cur.cause;
+  }
+  return false;
 }
 
 export async function executeCommandJson(specJson) {
@@ -458,102 +503,111 @@ export async function executeCommandJson(specJson) {
     }
 
     const useBrowser = shouldUseBrowserSession(effectiveCmd);
+    const canRetryDetachedRead = useBrowser && effectiveCmd.access === 'read' && !sessionOverride;
 
-    const data = await withBrowserCommand(async () => {
-      setDaemonCommandTimeoutSeconds(timeoutSeconds);
-
-      if (!useBrowser) {
-        if (effectiveCmd.func) return await effectiveCmd.func(kwargs, false);
-        if (effectiveCmd.pipeline) {
-          return await executePipeline(null, effectiveCmd.pipeline, { args: kwargs, debug: false });
-        }
-        throw new CommandExecutionError(`Command ${cmdKey} has no func or pipeline`);
-      }
-
-      const effectiveSiteSession = isPooledSlot
-        ? 'persistent'
-        : (modeSiteSession || effectiveCmd.siteSession || 'ephemeral');
-      const session = sessionOverride || (
-        effectiveSiteSession === 'persistent'
-          ? `site:${site}`
-          : `site:${site}:${globalThis.crypto.randomUUID()}`
-      );
-      const effectiveWindowMode = modeWindowMode || effectiveCmd.defaultWindowMode || 'background';
-      const effectiveKeepTab = effectiveSiteSession === 'persistent' ? true : !!keepTab;
-      const contextId = profileKind === 'required' ? profileContextId : undefined;
-      const preferredContextId = profileKind === 'preferred' ? profileContextId : undefined;
-
-      const needsLease = !!isPooledSlot || (effectiveSiteSession === 'persistent' && effectiveCmd.access === 'write');
-      if (needsLease) {
-        setDaemonRunContext({ runId, command: cmdKey, access: effectiveCmd.access });
-      }
-
-      const page = new Page(
-        session,
-        undefined,
-        contextId,
-        effectiveWindowMode,
-        'adapter',
-        effectiveSiteSession,
-        preferredContextId,
-      );
-
-      let preservePage = false;
-      let runErr;
+    let data;
+    for (let readAttempt = 0; ; readAttempt++) {
       try {
-        if (isPooledSlot) {
-          await activateSlotTab(page);
-        }
-        const preNavUrl = resolvePreNav(effectiveCmd);
-        if (preNavUrl && (await shouldRunPreNav(effectiveCmd, page, effectiveSiteSession, preNavUrl))) {
+        data = await withBrowserCommand(async () => {
+          setDaemonCommandTimeoutSeconds(timeoutSeconds);
+
+          if (!useBrowser) {
+            if (effectiveCmd.func) return await effectiveCmd.func(kwargs, false);
+            if (effectiveCmd.pipeline) {
+              return await executePipeline(null, effectiveCmd.pipeline, { args: kwargs, debug: false });
+            }
+            throw new CommandExecutionError(`Command ${cmdKey} has no func or pipeline`);
+          }
+
+          const effectiveSiteSession = isPooledSlot
+            ? 'persistent'
+            : (modeSiteSession || effectiveCmd.siteSession || 'ephemeral');
+          const session = sessionOverride || (
+            effectiveSiteSession === 'persistent'
+              ? `site:${site}`
+              : `site:${site}:${globalThis.crypto.randomUUID()}`
+          );
+          const effectiveWindowMode = modeWindowMode || effectiveCmd.defaultWindowMode || 'background';
+          const effectiveKeepTab = effectiveSiteSession === 'persistent' ? true : !!keepTab;
+          const contextId = profileKind === 'required' ? profileContextId : undefined;
+          const preferredContextId = profileKind === 'preferred' ? profileContextId : undefined;
+
+          const needsLease = !!isPooledSlot || (effectiveSiteSession === 'persistent' && effectiveCmd.access === 'write');
+          if (needsLease) {
+            setDaemonRunContext({ runId, command: cmdKey, access: effectiveCmd.access });
+          }
+
+          const page = new Page(
+            session,
+            undefined,
+            contextId,
+            effectiveWindowMode,
+            'adapter',
+            effectiveSiteSession,
+            preferredContextId,
+          );
+
+          let preservePage = false;
+          let runErr;
           try {
-            await page.goto(preNavUrl);
+            if (isPooledSlot) {
+              await activateSlotTab(page);
+            }
+            const preNavUrl = resolvePreNav(effectiveCmd);
+            if (preNavUrl && (await shouldRunPreNav(effectiveCmd, page, effectiveSiteSession, preNavUrl))) {
+              try {
+                await page.goto(preNavUrl);
+              } catch (err) {
+                if (err instanceof SessionBusyError) throw err;
+                const wrapped = new CommandExecutionError(
+                  `Pre-navigation to ${preNavUrl} failed: ${getErrorMessage(err)}`,
+                  'Check that the site is reachable and the browser extension is running.',
+                );
+                wrapped.cause = err;
+                throw wrapped;
+              }
+            }
+
+            if (effectiveCmd.func) {
+              return await effectiveCmd.func(page, kwargs, false);
+            }
+            if (effectiveCmd.pipeline) {
+              return await executePipeline(page, effectiveCmd.pipeline, { args: kwargs, debug: false });
+            }
+            throw new CommandExecutionError(`Command ${cmdKey} has no func or pipeline`);
           } catch (err) {
-            if (err instanceof SessionBusyError) throw err;
-            const wrapped = new CommandExecutionError(
-              `Pre-navigation to ${preNavUrl} failed: ${getErrorMessage(err)}`,
-              'Check that the site is reachable and the browser extension is running.',
-            );
-            wrapped.cause = err;
-            throw wrapped;
+            runErr = err;
+            preservePage = err instanceof SessionBusyError || shouldPreservePage(err);
+            throw err;
+          } finally {
+            if (!effectiveKeepTab && !preservePage) {
+              await page.closeWindow?.().catch(() => {});
+            }
+            if (needsLease) {
+              clearDaemonRunContext(runId);
+              if (!isPooledSlot && !isUnknownOutcomeError(runErr)) {
+                await releaseSiteSessionLease({ runId, session, surface: 'adapter' });
+              }
+            }
           }
-        }
-
-        if (effectiveCmd.func) {
-          return await effectiveCmd.func(page, kwargs, false);
-        }
-        if (effectiveCmd.pipeline) {
-          return await executePipeline(page, effectiveCmd.pipeline, { args: kwargs, debug: false });
-        }
-        throw new CommandExecutionError(`Command ${cmdKey} has no func or pipeline`);
+        });
+        break;
       } catch (err) {
-        runErr = err;
-        preservePage = err instanceof SessionBusyError || shouldPreservePage(err);
+        if (canRetryDetachedRead && readAttempt === 0 && isDetachedMidCommandError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
         throw err;
-      } finally {
-        if (!effectiveKeepTab && !preservePage) {
-          await page.closeWindow?.().catch(() => {});
-        }
-        if (needsLease) {
-          clearDaemonRunContext(runId);
-          if (!isPooledSlot && !isUnknownOutcomeError(runErr)) {
-            await releaseSiteSessionLease({ runId, session, surface: 'adapter' });
-          }
-        }
       }
-    });
+    }
 
-    const jsonStr = JSON.stringify(
-      {
-        ok: true,
-        data: data === undefined ? null : data,
-        columns: effectiveCmd.columns ?? null,
-      },
-      (_k, v) => (typeof v === 'bigint' ? v.toString() : v),
-    );
-    return jsonStr;
+    return jsonSafeStringify({
+      ok: true,
+      data: data === undefined ? null : data,
+      columns: effectiveCmd.columns ?? null,
+    });
   } catch (err) {
-    return JSON.stringify(serializeError(err, site, command));
+    return jsonSafeStringify(serializeError(err, site, command));
   }
 }
 

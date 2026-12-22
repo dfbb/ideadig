@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Check, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import { useDeferredValue, useEffect, useEffectEvent, useState } from "react";
+import { Check, Pencil, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
 import {
   acceptInterestCandidate,
   getInterests,
@@ -11,14 +11,18 @@ import {
   saveProfile,
 } from "../lib/ipc";
 import type { InterestsConfig, ProfileConfig, ProfileSuggestion } from "../lib/types";
+import { formatShortcut, isPlatformMod } from "../lib/desktopShell";
 import { MarkdownView } from "../components/MarkdownView";
 
 interface ProfileViewProps {
+  onDirtyChange: (dirty: boolean) => void;
   onNotify: (msg: string) => void;
   refreshToken?: number;
 }
 
 type ProfileTab = "interests" | "profile" | "methodology";
+
+const CUSTOM_KEYWORDS_DIR_ID = "__custom_keywords__";
 
 interface EditingKeywordState {
   dirId: string;
@@ -46,30 +50,45 @@ function renderSuggestionKindLabel(kind: ProfileSuggestion["kind"]): string {
   return SUGGESTION_KIND_LABELS[kind] ?? kind;
 }
 
-export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
+export function ProfileView({
+  onDirtyChange, onNotify, refreshToken = 0,
+}: ProfileViewProps) {
   const [tab, setTab] = useState<ProfileTab>("interests");
   const [interests, setInterests] = useState<InterestsConfig | null>(null);
   const [loadingInterests, setLoadingInterests] = useState(true);
   const [profile, setProfile] = useState<ProfileConfig | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [methodologyMd, setMethodologyMd] = useState("");
+  const methodologyPreview = useDeferredValue(methodologyMd);
   const [methodologyUpdatedAt, setMethodologyUpdatedAt] = useState("");
   const [loadingMethodology, setLoadingMethodology] = useState(true);
+  const [editingMethodology, setEditingMethodology] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [editingKeyword, setEditingKeyword] = useState<EditingKeywordState | null>(null);
   const [editingStance, setEditingStance] = useState<EditingStanceState | null>(null);
 
+  const [interestsDirty, setInterestsDirty] = useState(false);
+  const [profileDirty, setProfileDirty] = useState(false);
+  const [savedMethodology, setSavedMethodology] = useState("");
+  const interestsModified = interestsDirty || !!editingKeyword;
+  const profileModified = profileDirty || !!editingStance;
+  const methodologyModified = savedMethodology !== methodologyMd;
+  const dirty = interestsModified || profileModified || methodologyModified || saving;
+  const canRefresh = useEffectEvent((part: ProfileTab) => {
+    if (part === "interests") return !interests || (!saving && !interestsModified);
+    if (part === "profile") return !profile || (!saving && !profileModified);
+    return !methodologyModified;
+  });
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
+
   // Load each slice independently and asynchronously so the page shell renders immediately.
   useEffect(() => {
     let cancelled = false;
-    setLoadingInterests(true);
-    setLoadingProfile(true);
-    setLoadingMethodology(true);
 
     getInterests()
       .then((intCfg) => {
-        if (!cancelled) setInterests(intCfg);
+        if (!cancelled && canRefresh("interests")) setInterests(intCfg);
       })
       .catch((err) => {
         if (!cancelled) onNotify(`加载兴趣树失败：${String(err)}`);
@@ -80,7 +99,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
 
     getProfile()
       .then((profCfg) => {
-        if (!cancelled) setProfile(profCfg);
+        if (!cancelled && canRefresh("profile")) setProfile(profCfg);
       })
       .catch((err) => {
         if (!cancelled) onNotify(`加载认知画像失败：${String(err)}`);
@@ -91,8 +110,9 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
 
     getMethodology()
       .then((methDoc) => {
-        if (!cancelled) {
+        if (!cancelled && canRefresh("methodology")) {
           setMethodologyMd(methDoc.content_md);
+          setSavedMethodology(methDoc.content_md);
           setMethodologyUpdatedAt(methDoc.updated_at);
         }
       })
@@ -112,6 +132,28 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
     if (!editingKeyword) return base;
     const trimmed = editingKeyword.draft.trim();
     if (!trimmed) return base;
+    if (editingKeyword.dirId === CUSTOM_KEYWORDS_DIR_ID) {
+      const existingCustom = base.custom_keywords ?? [];
+      if (editingKeyword.isNew) {
+        return {
+          ...base,
+          custom_keywords: [
+            ...existingCustom,
+            {
+              id: editingKeyword.nodeId,
+              name: trimmed,
+              origin: "user",
+            },
+          ],
+        };
+      }
+      return {
+        ...base,
+        custom_keywords: existingCustom.map((node) =>
+          node.id === editingKeyword.nodeId ? { ...node, name: trimmed, origin: "user" } : node
+        ),
+      };
+    }
     return {
       ...base,
       directions: base.directions.map((dir) => {
@@ -132,7 +174,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
         return {
           ...dir,
           nodes: dir.nodes.map((node) =>
-            node.id === editingKeyword.nodeId ? { ...node, name: trimmed } : node
+            node.id === editingKeyword.nodeId ? { ...node, name: trimmed, origin: "user" } : node
           ),
         };
       }),
@@ -140,10 +182,12 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
   };
 
   const persistInterests = async (next: InterestsConfig, successMsg: string) => {
+    setInterestsDirty(true);
     setInterests(next);
     setSaving(true);
     try {
       const updated = await saveInterests(next);
+      setInterestsDirty(false);
       setInterests(updated);
       onNotify(successMsg);
     } catch (err) {
@@ -155,6 +199,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
 
   const handleSaveInterests = async () => {
     if (!interests) return;
+    if (editingKeyword && !editingKeyword.draft.trim()) return onNotify("关键词不能为空");
     const next = applyPendingKeywordDraft(interests);
     setEditingKeyword(null);
     await persistInterests(next, "已保存兴趣关键词（interests.yaml）");
@@ -178,29 +223,42 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
       setEditingKeyword(null);
       return;
     }
-    const next: InterestsConfig = {
-      ...interests,
-      directions: interests.directions.map((dir) =>
-        dir.id === editingKeyword.dirId
-          ? { ...dir, nodes: dir.nodes.filter((node) => node.id !== editingKeyword.nodeId) }
-          : dir
-      ),
-    };
+    const next: InterestsConfig =
+      editingKeyword.dirId === CUSTOM_KEYWORDS_DIR_ID
+        ? {
+            ...interests,
+            custom_keywords: (interests.custom_keywords ?? []).filter(
+              (node) => node.id !== editingKeyword.nodeId
+            ),
+          }
+        : {
+            ...interests,
+            directions: interests.directions.map((dir) =>
+              dir.id === editingKeyword.dirId
+                ? { ...dir, nodes: dir.nodes.filter((node) => node.id !== editingKeyword.nodeId) }
+                : dir
+            ),
+          };
     setEditingKeyword(null);
     await persistInterests(next, "已删除关键词");
   };
 
   const handleCandidate = async (candidateId: string, accept: boolean, directionId?: string) => {
+    if (interestsModified || saving) return onNotify("请先保存兴趣树更改，再处理候选兴趣。");
+    setSaving(true);
     try {
       const updated = await acceptInterestCandidate({
         candidate_id: candidateId,
         accept,
         direction_id: directionId ?? null,
       });
+      setInterestsDirty(false);
       setInterests(updated);
       onNotify(accept ? "已采纳新兴趣点至兴趣树" : "已忽略该候选兴趣点");
     } catch (err) {
       onNotify(`处理候选兴趣失败：${String(err)}`);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -230,10 +288,12 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
   };
 
   const persistProfile = async (next: ProfileConfig, successMsg: string) => {
+    setProfileDirty(true);
     setProfile(next);
     setSaving(true);
     try {
       const updated = await saveProfile(next);
+      setProfileDirty(false);
       setProfile(updated);
       onNotify(successMsg);
     } catch (err) {
@@ -245,6 +305,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
 
   const handleSaveProfile = async () => {
     if (!profile) return;
+    if (editingStance && !editingStance.draft.trim()) return onNotify("论点内容不能为空");
     const next = applyPendingStanceDraft(profile);
     setEditingStance(null);
     await persistProfile(next, "已保存个人画像，已触发受影响 Wiki 主张增量对齐");
@@ -282,12 +343,17 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
   };
 
   const handleSuggestion = async (suggestionId: string, accept: boolean) => {
+    if (profileModified || saving) return onNotify("请先保存画像更改，再处理更新建议。");
+    setSaving(true);
     try {
       const updated = await resolveProfileSuggestion({ suggestion_id: suggestionId, accept });
+      setProfileDirty(false);
       setProfile(updated);
       onNotify(accept ? "已采纳画像更新建议" : "已忽略该建议");
     } catch (err) {
       onNotify(`处理画像建议失败：${String(err)}`);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -296,6 +362,8 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
     try {
       const doc = await saveMethodology(methodologyMd);
       setMethodologyUpdatedAt(doc.updated_at);
+      setSavedMethodology(methodologyMd);
+      setEditingMethodology(false);
       onNotify("已保存思维方法论（methodology.md）");
     } catch (err) {
       onNotify(`保存方法论失败：${String(err)}`);
@@ -311,6 +379,15 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
     (tab === "interests" && !interests) ||
     (tab === "profile" && !profile) ||
     (tab === "methodology" && loadingMethodology);
+
+  const editInterests = (next: InterestsConfig) => {
+    setInterestsDirty(true);
+    setInterests(next);
+  };
+  const editProfile = (next: ProfileConfig) => {
+    setProfileDirty(true);
+    setProfile(next);
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col" style={{ backgroundColor: "var(--bg-surface)" }}>
@@ -359,19 +436,23 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={saving || activeTabLoading}
-          onClick={() => {
-            if (tab === "interests") void handleSaveInterests();
-            else if (tab === "profile") void handleSaveProfile();
-            else void handleSaveMethodology();
-          }}
-          className="btn-base btn-primary btn-sm"
-        >
-          <Save size={12} />
-          <span>{saving ? "保存中…" : "保存更改"}</span>
-        </button>
+        {(tab !== "methodology" || editingMethodology) && (
+          <button
+            type="button"
+            data-save
+            title={formatShortcut("Mod+S")}
+            disabled={saving || activeTabLoading}
+            onClick={() => {
+              if (tab === "interests") void handleSaveInterests();
+              else if (tab === "profile") void handleSaveProfile();
+              else void handleSaveMethodology();
+            }}
+            className="btn-base btn-primary btn-sm"
+          >
+            <Save size={12} />
+            <span>{saving ? "保存中…" : "保存更改"}</span>
+          </button>
+        )}
       </div>
 
       {/* Tab 1: Interests */}
@@ -381,7 +462,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
         </div>
       )}
       {tab === "interests" && interests && (
-        <div className="scroll-region flex-1 px-6 py-5">
+        <div inert={saving} className="scroll-region flex-1 px-6 py-5">
           <div className="mx-auto w-full max-w-[1440px] space-y-5">
             {/* Pending discovered interest candidates banner */}
             {interests.pending_candidates.length > 0 && (
@@ -447,7 +528,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
               <button
                 type="button"
                 onClick={() =>
-                  setInterests({
+                  editInterests({
                     ...interests,
                     directions: [
                       ...interests.directions,
@@ -466,6 +547,212 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                 <span>新增方向</span>
               </button>
             </div>
+
+            {/* Pinned non-deletable Custom Keywords section */}
+            <section
+              className="rounded-[6px] border p-4"
+              style={{
+                borderColor: "var(--border-strong)",
+                backgroundColor: "var(--bg-canvas)",
+              }}
+            >
+              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <h3 className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
+                    自定义关键词
+                  </h3>
+                  <span className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
+                    仅用户手动编辑，重新生成关注点时永远保留
+                  </span>
+                </div>
+              </div>
+
+              <div
+                className="grid gap-2"
+                style={{
+                  gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
+                }}
+              >
+                {(interests.custom_keywords ?? []).map((node) => {
+                  const isEditing =
+                    editingKeyword?.dirId === CUSTOM_KEYWORDS_DIR_ID &&
+                    editingKeyword.nodeId === node.id &&
+                    !editingKeyword.isNew;
+
+                  if (isEditing) {
+                    return (
+                      <div
+                        key={node.id}
+                        className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                        style={{
+                          borderColor: "var(--accent)",
+                          backgroundColor: "var(--bg-surface)",
+                        }}
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={editingKeyword.draft}
+                          onChange={(e) =>
+                            setEditingKeyword({
+                              ...editingKeyword,
+                              draft: e.target.value,
+                            })
+                          }
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleCommitKeyword();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingKeyword(null);
+                            }
+                          }}
+                          placeholder="输入关键词…"
+                          className="input-desktop h-[24px] min-w-0 flex-1 px-1.5 text-[12.5px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCommitKeyword();
+                          }}
+                          className="btn-base btn-primary btn-sm shrink-0 px-1.5"
+                          title="保存关键词"
+                          aria-label="保存关键词"
+                        >
+                          <Save size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteKeyword();
+                          }}
+                          className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
+                          style={{ color: "var(--danger)" }}
+                          title="删除关键词"
+                          aria-label="删除关键词"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      onClick={() =>
+                        setEditingKeyword({
+                          dirId: CUSTOM_KEYWORDS_DIR_ID,
+                          nodeId: node.id,
+                          draft: node.name,
+                          isNew: false,
+                        })
+                      }
+                      className="flex min-h-[38px] w-full items-center rounded-[6px] border px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--bg-surface)",
+                        color: "var(--ink)",
+                      }}
+                      title="点击编辑关键词"
+                    >
+                      <span className="line-clamp-2 break-words text-[12.5px] font-medium leading-snug">
+                        {node.name}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {editingKeyword?.dirId === CUSTOM_KEYWORDS_DIR_ID && editingKeyword.isNew ? (
+                  <div
+                    className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                    style={{
+                      borderColor: "var(--accent)",
+                      backgroundColor: "var(--bg-surface)",
+                    }}
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={editingKeyword.draft}
+                      onChange={(e) =>
+                        setEditingKeyword({
+                          ...editingKeyword,
+                          draft: e.target.value,
+                        })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCommitKeyword();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setEditingKeyword(null);
+                        }
+                      }}
+                      placeholder="新自定义关键词…"
+                      className="input-desktop h-[24px] min-w-0 flex-1 px-1.5 text-[12.5px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCommitKeyword();
+                      }}
+                      className="btn-base btn-primary btn-sm shrink-0 px-1.5"
+                      title="保存关键词"
+                      aria-label="保存关键词"
+                    >
+                      <Save size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteKeyword();
+                      }}
+                      className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
+                      style={{ color: "var(--danger)" }}
+                      title="取消删除"
+                      aria-label="取消删除"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingKeyword({
+                        dirId: CUSTOM_KEYWORDS_DIR_ID,
+                        nodeId: `custom-${Date.now()}`,
+                        draft: "",
+                        isNew: true,
+                      })
+                    }
+                    className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-[6px] border border-dashed px-3 py-2 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    style={{
+                      borderColor: "var(--border-strong)",
+                      color: "var(--ink-muted)",
+                      backgroundColor: "transparent",
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>添加关键词</span>
+                  </button>
+                )}
+              </div>
+            </section>
 
             {interests.directions.length === 0 && (
               <div
@@ -497,7 +784,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                         onChange={(e) => {
                           const next = [...interests.directions];
                           next[dIdx] = { ...dir, name: e.target.value };
-                          setInterests({ ...interests, directions: next });
+                          editInterests({ ...interests, directions: next });
                         }}
                         className="input-desktop w-[220px] font-semibold"
                       />
@@ -507,7 +794,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                         onChange={(e) => {
                           const next = [...interests.directions];
                           next[dIdx] = { ...dir, description: e.target.value };
-                          setInterests({ ...interests, directions: next });
+                          editInterests({ ...interests, directions: next });
                         }}
                         placeholder="方向描述…"
                         className="input-desktop flex-1 min-w-[200px]"
@@ -518,7 +805,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                           if (editingKeyword?.dirId === dir.id) {
                             setEditingKeyword(null);
                           }
-                          setInterests({
+                          editInterests({
                             ...interests,
                             directions: interests.directions.filter((_, i) => i !== dIdx),
                           });
@@ -564,6 +851,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                                   })
                                 }
                                 onKeyDown={(e) => {
+                                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                                   if (e.key === "Enter") {
                                     e.preventDefault();
                                     void handleCommitKeyword();
@@ -652,6 +940,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                               })
                             }
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                               if (e.key === "Enter") {
                                 e.preventDefault();
                                 void handleCommitKeyword();
@@ -729,7 +1018,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
         </div>
       )}
       {tab === "profile" && profile && (
-        <div className="scroll-region flex-1 px-6 py-5">
+        <div inert={saving} className="scroll-region flex-1 px-6 py-5">
           <div className="mx-auto w-full max-w-[1440px] space-y-5">
             {/* Pending profile_suggestions banner */}
             {profile.pending_suggestions.filter((s) => s.status === "pending").length > 0 && (
@@ -796,7 +1085,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                 <h2 className="text-[13.5px] font-semibold">核心世界观（Worldview）</h2>
                 <button
                   type="button"
-                  onClick={() => setProfile({ ...profile, worldview: [...profile.worldview, ""] })}
+                  onClick={() => editProfile({ ...profile, worldview: [...profile.worldview, ""] })}
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Plus size={12} />
@@ -812,14 +1101,14 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                       onChange={(e) => {
                         const next = [...profile.worldview];
                         next[i] = e.target.value;
-                        setProfile({ ...profile, worldview: next });
+                        editProfile({ ...profile, worldview: next });
                       }}
                       className="input-desktop flex-1"
                     />
                     <button
                       type="button"
                       onClick={() =>
-                        setProfile({
+                        editProfile({
                           ...profile,
                           worldview: profile.worldview.filter((_, idx) => idx !== i),
                         })
@@ -864,7 +1153,8 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                             })
                           }
                           onKeyDown={(e) => {
-                            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                            if (isPlatformMod(e.nativeEvent) && e.key === "Enter") {
                               e.preventDefault();
                               void handleCommitStance();
                             } else if (e.key === "Escape") {
@@ -953,7 +1243,8 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                         })
                       }
                       onKeyDown={(e) => {
-                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                        if (isPlatformMod(e.nativeEvent) && e.key === "Enter") {
                           e.preventDefault();
                           void handleCommitStance();
                         } else if (e.key === "Escape") {
@@ -1026,7 +1317,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                   rows={5}
                   value={profile.criteria.join("\n")}
                   onChange={(e) =>
-                    setProfile({
+                    editProfile({
                       ...profile,
                       criteria: e.target.value.split("\n"),
                     })
@@ -1040,7 +1331,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                   rows={2}
                   value={profile.writing_style.tone}
                   onChange={(e) =>
-                    setProfile({
+                    editProfile({
                       ...profile,
                       writing_style: { ...profile.writing_style, tone: e.target.value },
                     })
@@ -1052,7 +1343,7 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
                   rows={2}
                   value={profile.writing_style.ppt_guidelines}
                   onChange={(e) =>
-                    setProfile({
+                    editProfile({
                       ...profile,
                       writing_style: { ...profile.writing_style, ppt_guidelines: e.target.value },
                     })
@@ -1066,32 +1357,68 @@ export function ProfileView({ onNotify, refreshToken = 0 }: ProfileViewProps) {
         </div>
       )}
 
-      {/* Tab 3: Split-pane methodology.md editor */}
+      {/* Tab 3: Single-page methodology.md viewer with source edit/save toggle */}
       {tab === "methodology" && loadingMethodology && !methodologyMd && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
           正在加载思维方法论（methodology.md）…
         </div>
       )}
       {tab === "methodology" && (!loadingMethodology || methodologyMd) && (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <div className="flex w-1/2 flex-col border-r" style={{ borderColor: "var(--border)" }}>
-            <div
-              className="flex items-center justify-between border-b px-4 py-1.5 text-[11.5px]"
-              style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
-            >
-              <span>Markdown 编辑区（config/methodology.md）</span>
-              <span className="tabular-nums">更新：{methodologyUpdatedAt.slice(0, 16).replace("T", " ")}</span>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-5 py-2 text-[12px]"
+            style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
+          >
+            <div className="flex items-center gap-2">
+              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
+                Markdown 编辑区（config/methodology.md）
+              </span>
+              <button
+                type="button"
+                disabled={saving}
+                aria-pressed={editingMethodology}
+                onClick={() => setEditingMethodology(true)}
+                className={`btn-base btn-sm ${editingMethodology ? "btn-primary" : "btn-secondary"}`}
+              >
+                <Pencil size={12} />
+                <span>编辑</span>
+              </button>
+              {editingMethodology && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveMethodology()}
+                  className="btn-base btn-primary btn-sm"
+                >
+                  <Save size={12} />
+                  <span>{saving ? "保存中…" : "保存"}</span>
+                </button>
+              )}
             </div>
+            <span className="tabular-nums">
+              更新：{methodologyUpdatedAt.slice(0, 16).replace("T", " ")}
+            </span>
+          </div>
+
+          {editingMethodology ? (
             <textarea
+              autoFocus
+              aria-label="思维方法论 Markdown 编辑区"
               value={methodologyMd}
               onChange={(e) => setMethodologyMd(e.target.value)}
-              className="scroll-region flex-1 resize-none border-0 bg-transparent p-4 font-mono text-[12.5px] leading-relaxed focus-visible:outline-none"
+              className="scroll-region flex-1 resize-none border-0 bg-transparent px-6 py-5 font-mono text-[13px] leading-relaxed focus-visible:outline-offset-[-2px]"
               style={{ color: "var(--ink)" }}
             />
-          </div>
-          <div className="scroll-region w-1/2 p-5" style={{ backgroundColor: "var(--bg-canvas)" }}>
-            <MarkdownView markdown={methodologyMd} />
-          </div>
+          ) : (
+            <div
+              className="scroll-region flex-1 px-6 py-5"
+              style={{ backgroundColor: "var(--bg-canvas)" }}
+            >
+              <div className="mx-auto max-w-[820px]">
+                <MarkdownView markdown={methodologyPreview} className="prose-article" />
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

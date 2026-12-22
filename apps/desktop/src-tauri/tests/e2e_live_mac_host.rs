@@ -194,6 +194,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
             batch_size: 2,
             resume_job_id: None,
             initial_wiki_seed_limit: 1,
+            skip_wiki_seed: false,
         })
         .await
         .expect("ColdStartService::run_cold_start must succeed");
@@ -528,6 +529,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
             session_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
+            fallback_provider: None,
             user_message: "请务必先调用 wiki_search 和 corpus_search 查询我本地知识库与个人文档中的 PPT 写作规范与核心 AI 观点，再给出带引用标记的简明总结。".to_owned(),
             profile_summary: None,
             methodology_names: vec!["第一性原理".to_owned(), "证伪主义".to_owned()],
@@ -587,6 +589,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
                 phase: StudioPptxPhase::Outline,
             },
             provider: provider.clone(),
+            fallback_provider: None,
             user_message: "/skill:pptx 请先检索个人 PPT 写作规范与知识库，为「本地优先 AI 个人知识工作台」设计 4 页逐页大纲。仅输出大纲，不要写盘。".to_owned(),
             profile_summary: None,
             methodology_names: Vec::new(),
@@ -630,6 +633,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
                 phase: StudioPptxPhase::Build,
             },
             provider,
+            fallback_provider: None,
             user_message: format!(
                 "/skill:pptx 用户已确认以下 4 页大纲。请在当前目录编写 build_deck.py（使用 python-pptx 生成恰好 4 页或以上高质量幻灯片保存为 deck.pptx），并务必调用 studio_run_pptx_python 执行 build_deck.py 与校验 deck.pptx：\n\n{outline_text}"
             ),

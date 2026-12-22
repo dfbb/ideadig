@@ -14,6 +14,16 @@ export function timelineLimit(value) {
 }
 
 const CONTINUATION = /^(?:bottom|showmore(?:threads(?:prompt)?)?)$/i;
+const NON_POST_ITEM_TYPES = new Set([
+    'TimelineUser',
+    'TimelinePrompt',
+    'TimelineSpelling',
+    'TimelineMessagePrompt',
+    'TimelineLabel',
+    'TimelineTrend',
+    'TimelineTopic',
+    'TimelineCommunity',
+]);
 
 // Walk timeline containers only. A quoted post or nested card is not a separate feed entry.
 export function timelineEntries(instructions, seen, extract, { skipPinned = false } = {}) {
@@ -44,10 +54,11 @@ export function timelineEntries(instructions, seen, extract, { skipPinned = fals
         }
         const result = item?.tweet_results?.result;
         if (!result) {
-            // Suggestions are legitimate non-post rows. Missing or unreadable
-            // post containers do not establish that a feed has ended.
+            // Non-post rows (suggestions, search relevance prompts, spelling
+            // banners, etc.) are legitimate timeline entries. Missing or
+            // unreadable post containers do not establish that a feed has ended.
             const type = item?.itemType ?? item?.__typename;
-            if (type !== 'TimelineUser' || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
+            if (!NON_POST_ITEM_TYPES.has(type) || item?.tweet_results || /^tweet-/.test(entry?.entryId)) partial = true;
             return;
         }
         const post = result.tweet ?? result;

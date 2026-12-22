@@ -10,12 +10,13 @@ use axum::routing::post;
 use axum::{Json, Router};
 use ideadig_connectors::RawFeedItem;
 use ideadig_core::{
-    AppPaths, DEFAULT_METHODOLOGY_MD, Database, Direction, FeedFilter, InterestNode,
-    InterestsConfig, JevClient, JevInput, JevMode, JevNodeSpec, JobRunRow, LlmClient, NewCorpusDoc,
-    NewFeedItem, ProfileConfig, SecretStore, Settings, SourceRow, StanceItem, StorageDirsConfig,
-    UpsertOutcome, WikiStore, WorldviewItem, WritingSample, WritingStyle, canonicalize_url,
-    dedupe_and_cluster, load_interests, load_methodology, load_profile, load_settings,
-    passes_jev_gate, save_interests, save_methodology, save_profile, save_settings,
+    AppPaths, ClearFetchedResult, DEFAULT_METHODOLOGY_MD, Database, Direction, FeedFilter,
+    InterestNode, InterestsConfig, JevClient, JevInput, JevMode, JevNodeSpec, JobRunRow,
+    LlmClient, NewCorpusDoc, NewFeedItem, NewFeedbackEvent, ProfileConfig, SecretStore, Settings,
+    SourceRow, StanceItem, StorageDirsConfig, UpsertOutcome, WikiStore, WorldviewItem,
+    WritingSample, WritingStyle, canonicalize_url, dedupe_and_cluster, load_interests,
+    load_methodology, load_profile, load_settings, passes_jev_gate, save_interests,
+    save_methodology, save_profile, save_settings,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -386,6 +387,18 @@ fn strip_think_tags_handles_matched_orphan_and_unclosed_blocks() {
         ideadig_core::strip_think_tags("before<think>unclosed reasoning"),
         "before"
     );
+    assert_eq!(
+        ideadig_core::strip_think_tags("<THOUGHT>hidden</THOUGHT>visible"),
+        "visible"
+    );
+    assert_eq!(
+        ideadig_core::strip_think_tags("<seed:think>seed reasoning</seed:think>answer"),
+        "answer"
+    );
+    assert_eq!(
+        ideadig_core::strip_think_tags("orphan prefix</Seed:Think>clean"),
+        "clean"
+    );
 }
 
 #[test]
@@ -559,7 +572,7 @@ fn config_and_methodology_roundtrip_excludes_secrets() {
         loaded_settings.max_bookmarks_per_platform, 500,
         "bookmark limit must clamp to <= 500"
     );
-    assert_eq!(loaded_settings.llm_model, "qwen/qwen4-35b-a3b");
+    assert_eq!(loaded_settings.llm_model, "qwen/qwen4-35b-a3b:floor");
 
     let profile = ProfileConfig {
         worldview: vec![WorldviewItem {
@@ -589,6 +602,7 @@ fn config_and_methodology_roundtrip_excludes_secrets() {
     assert_eq!(load_profile(&paths).expect("load profile"), profile);
 
     let interests = InterestsConfig {
+        custom_keywords: Vec::new(),
         directions: vec![Direction {
             id: "dir_ai".to_owned(),
             name: "AI Engineering".to_owned(),
@@ -1069,6 +1083,8 @@ async fn debug_llm_log_records_requests_and_overwrites_on_restart() {
     assert!(first_log.contains("payload_bytes:"));
     assert!(first_log.contains("FIRST_RUN_MARKER"));
     assert!(first_log.contains("PONG_DEBUG_LOG"));
+    assert!(first_log.contains("elapsed_ms="));
+    assert!(first_log.contains("请求耗时:"));
     assert!(
         !first_log.contains(secret_key),
         "debug LLM log must never leak bearer API keys"
@@ -1542,6 +1558,7 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
     save_interests(
         &paths_ds,
         &InterestsConfig {
+            custom_keywords: Vec::new(),
             directions: vec![Direction {
                 id: "dir_ai".to_owned(),
                 name: "AI 工程".to_owned(),
@@ -1808,7 +1825,7 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
 }
 
 #[test]
-fn storage_dirs_config_persistence_overrides_and_wal_checkpoint() {
+fn storage_dirs_config_persistence_root_derivation_and_wal_checkpoint() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bootstrap_dir = tmp.path().join("bootstrap");
     let default_paths = AppPaths::new(&bootstrap_dir);
@@ -1817,44 +1834,48 @@ fn storage_dirs_config_persistence_overrides_and_wal_checkpoint() {
     assert!(default_paths.media_dir().is_dir());
 
     let custom_root = tmp.path().join("custom_root");
-    let custom_db = tmp.path().join("custom_db");
-    let custom_wiki = tmp.path().join("custom_wiki");
-    let custom_cache = tmp.path().join("custom_cache");
-    let custom_media = tmp.path().join("custom_media");
-    let custom_uploads = tmp.path().join("custom_uploads");
-    let custom_exports = tmp.path().join("custom_exports");
-    let custom_sessions = tmp.path().join("custom_sessions");
-
     let cfg = StorageDirsConfig {
         data_root: Some(custom_root.clone()),
-        db_dir: Some(custom_db.clone()),
-        wiki_dir: Some(custom_wiki.clone()),
-        cache_dir: Some(custom_cache.clone()),
-        media_dir: Some(custom_media.clone()),
-        uploads_dir: Some(custom_uploads.clone()),
-        exports_dir: Some(custom_exports.clone()),
-        sessions_dir: Some(custom_sessions.clone()),
     };
 
     AppPaths::save_storage_config_to(&bootstrap_dir, &cfg).expect("save storage.json");
     let loaded = AppPaths::load_storage_config_from(&bootstrap_dir);
     assert_eq!(loaded, cfg);
 
-    let paths = AppPaths::from_storage_config(&bootstrap_dir, loaded);
-    assert_eq!(paths.root, custom_root);
-    assert_eq!(paths.db_dir(), custom_db);
-    assert_eq!(paths.wiki_dir(), custom_wiki);
-    assert_eq!(paths.cache_dir(), custom_cache);
-    assert_eq!(paths.media_dir(), custom_media);
-    assert_eq!(paths.uploads_dir(), custom_uploads);
-    assert_eq!(paths.exports_dir(), custom_exports);
-    assert_eq!(paths.sessions_dir(), custom_sessions);
+    // Legacy per-subdirectory keys in storage.json must be ignored; every subdirectory follows data_root.
+    let legacy_json = serde_json::json!({
+        "data_root": custom_root,
+        "db_dir": tmp.path().join("ignored_db"),
+        "wiki_dir": tmp.path().join("ignored_wiki"),
+        "media_dir": tmp.path().join("ignored_media"),
+    });
+    std::fs::write(
+        AppPaths::storage_config_path_in(&bootstrap_dir),
+        serde_json::to_string_pretty(&legacy_json).expect("encode legacy json"),
+    )
+    .expect("write legacy storage.json");
+    let loaded_legacy = AppPaths::load_storage_config_from(&bootstrap_dir);
+    assert_eq!(loaded_legacy.data_root, Some(custom_root.clone()));
 
-    paths.ensure_dirs().expect("ensure overridden dirs");
-    assert!(custom_media.is_dir());
-    assert!(custom_db.is_dir());
-    assert!(custom_wiki.is_dir());
-    assert!(custom_cache.join("llm-wiki").is_dir());
+    let paths = AppPaths::from_storage_config(&bootstrap_dir, loaded_legacy);
+    assert_eq!(paths.root, custom_root);
+    assert_eq!(paths.config_dir(), custom_root.join("config"));
+    assert_eq!(paths.db_dir(), custom_root.join("db"));
+    assert_eq!(paths.wiki_dir(), custom_root.join("wiki"));
+    assert_eq!(paths.cache_dir(), custom_root.join("cache"));
+    assert_eq!(paths.media_dir(), custom_root.join("media"));
+    assert_eq!(paths.uploads_dir(), custom_root.join("uploads"));
+    assert_eq!(paths.exports_dir(), custom_root.join("exports"));
+    assert_eq!(paths.sessions_dir(), custom_root.join("sessions"));
+    assert_eq!(paths.skills_dir(), custom_root.join("skills"));
+    assert_eq!(paths.pi_agent_dir(), custom_root.join("pi-agent"));
+    assert_eq!(paths.adapters_dir(), custom_root.join("adapters"));
+
+    paths.ensure_dirs().expect("ensure derived dirs");
+    assert!(custom_root.join("media").is_dir());
+    assert!(custom_root.join("db").is_dir());
+    assert!(custom_root.join("wiki").is_dir());
+    assert!(custom_root.join("cache").join("llm-wiki").is_dir());
 
     let db = Database::open(&paths.db_path()).expect("open db");
     db.upsert_corpus_doc(&NewCorpusDoc {
@@ -1923,44 +1944,30 @@ fn storage_dirs_config_persistence_overrides_and_wal_checkpoint() {
 }
 
 #[test]
-fn wiki_store_rebinds_cleanly_when_wiki_dir_moves_with_same_cache_dir() {
+fn wiki_store_rebinds_cleanly_when_data_root_relocates() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("root");
-    let shared_cache = tmp.path().join("shared_cache");
-    let wiki_a = tmp.path().join("wiki_a");
-    let wiki_b = tmp.path().join("wiki_b");
+    let root_a = tmp.path().join("root_a");
+    let root_b = tmp.path().join("root_b");
 
-    let paths_a = AppPaths::with_overrides(
-        &root,
-        StorageDirsConfig {
-            wiki_dir: Some(wiki_a.clone()),
-            cache_dir: Some(shared_cache.clone()),
-            ..Default::default()
-        },
-    );
+    let paths_a = AppPaths::new(&root_a);
+    paths_a.ensure_dirs().expect("ensure root_a");
     let store_a = WikiStore::open(&paths_a).expect("open wiki A");
     let page_rel = PathBuf::from("concepts/relocation-test.md");
     let page_file = store_a.wiki_root().join(&page_rel);
     std::fs::create_dir_all(page_file.parent().expect("parent")).expect("mkdir concepts");
     std::fs::write(
         &page_file,
-        "---\ntitle: Wiki Relocation Test\ntype: concept\nstatus: active\nconfidence: 0.85\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - ai\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki directory moved cleanly while cache stayed in place.\n",
+        "---\ntitle: Wiki Relocation Test\ntype: concept\nstatus: active\nconfidence: 0.85\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - ai\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki directory moved cleanly with data_root.\n",
     )
     .expect("write page");
     drop(store_a);
 
-    std::fs::rename(&wiki_a, &wiki_b).expect("move wiki_a to wiki_b");
+    // Relocate the entire data_root (carrying both wiki/ and cache/llm-wiki/config.toml).
+    std::fs::rename(&root_a, &root_b).expect("move root_a to root_b");
 
-    let paths_b = AppPaths::with_overrides(
-        &root,
-        StorageDirsConfig {
-            wiki_dir: Some(wiki_b.clone()),
-            cache_dir: Some(shared_cache),
-            ..Default::default()
-        },
-    );
+    let paths_b = AppPaths::new(&root_b);
     let store_b = WikiStore::open(&paths_b).expect("open wiki B after rebinding");
-    let canon_b = std::fs::canonicalize(&wiki_b).expect("canonicalize wiki_b");
+    let canon_b = std::fs::canonicalize(paths_b.wiki_dir()).expect("canonicalize wiki_b");
     let canon_repo = std::fs::canonicalize(store_b.repo_root()).expect("canonicalize repo_root");
     assert_eq!(canon_repo, canon_b);
 
@@ -1968,4 +1975,817 @@ fn wiki_store_rebinds_cleanly_when_wiki_dir_moves_with_same_cache_dir() {
         .read("concepts/relocation-test")
         .expect("read moved wiki page");
     assert_eq!(page.title, "Wiki Relocation Test");
+}
+
+#[test]
+fn db_tracks_rss_skip_until_search_quota_bookmark_totals_and_resets() {
+    let db = Database::open_in_memory().expect("db");
+
+    // 1. Settings defaults & bounds for active search quota + interval.
+    let mut settings = Settings::default();
+    assert_eq!(settings.active_search_max_per_hour, 15);
+    assert_eq!(settings.active_search_interval_mins, 2);
+    settings.active_search_max_per_hour = 0;
+    settings.active_search_interval_mins = 120;
+    settings.normalize();
+    assert_eq!(settings.active_search_max_per_hour, 1);
+    assert_eq!(settings.active_search_interval_mins, 60);
+
+    // 2. RSS skip_until persistence & clearing.
+    db.upsert_source(&SourceRow {
+        id: "rss_down".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"xml_url":"http://127.0.0.1:9/feed.xml"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss source");
+    db.set_source_skip_until("rss_down", Some("2099-01-01T00:00:00Z"))
+        .expect("set skip_until");
+    let skip_map = db.list_source_skip_until("rss").expect("list skip_until");
+    assert_eq!(
+        skip_map.get("rss_down").map(String::as_str),
+        Some("2099-01-01T00:00:00Z")
+    );
+    db.set_source_skip_until("rss_down", None)
+        .expect("clear skip_until");
+    assert!(db.list_source_skip_until("rss").expect("empty").is_empty());
+
+    // 3. Per-platform hourly search usage & cross-hour last_search_at.
+    assert_eq!(
+        db.get_platform_search_usage("twitter", "2026-12-20T10")
+            .expect("empty usage"),
+        (0, None)
+    );
+    assert_eq!(
+        db.record_platform_search("twitter", "2026-12-20T10", "2026-12-20T10:59:00Z")
+            .expect("record 1"),
+        1
+    );
+    assert_eq!(
+        db.record_platform_search("twitter", "2026-12-20T10", "2026-12-20T10:59:30Z")
+            .expect("record 2"),
+        2
+    );
+    assert_eq!(
+        db.get_platform_search_usage("twitter", "2026-12-20T10")
+            .expect("same hour"),
+        (2, Some("2026-12-20T10:59:30Z".to_owned()))
+    );
+    assert_eq!(
+        db.get_platform_search_usage("twitter", "2026-12-20T11")
+            .expect("next hour"),
+        (0, Some("2026-12-20T10:59:30Z".to_owned()))
+    );
+
+    // 4. Bookmark remote totals + clear_social_bookmarks + clear_for_cold_start_reset.
+    db.upsert_feed_item(&NewFeedItem {
+        external_id: "tw_bm_1".to_owned(),
+        canonical_url: "https://x.com/u/status/1".to_owned(),
+        title: "Tweet Bookmark".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "hello".to_owned(),
+        is_bookmark: true,
+        ..Default::default()
+    })
+    .expect("upsert bm");
+    db.upsert_feed_item(&NewFeedItem {
+        external_id: "rss_1".to_owned(),
+        canonical_url: "https://example.com/rss-1".to_owned(),
+        title: "Regular RSS".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "rss body".to_owned(),
+        is_bookmark: false,
+        ..Default::default()
+    })
+    .expect("upsert rss");
+    db.set_bookmark_remote_total("twitter", Some(42))
+        .expect("set remote total");
+    assert_eq!(
+        db.list_bookmark_remote_totals()
+            .expect("totals")
+            .get("twitter")
+            .copied(),
+        Some(42)
+    );
+    assert_eq!(db.clear_social_bookmarks().expect("clear bookmarks"), 1);
+    assert!(db.count_bookmarks_by_platform().expect("counts").is_empty());
+    assert!(db.get_seen_external_ids("twitter", true).expect("seen").is_empty());
+    assert!(db.list_bookmark_remote_totals().expect("cleared totals").is_empty());
+    assert_eq!(
+        db.query_feed(&FeedFilter::default()).expect("query feed").len(),
+        1
+    );
+
+    db.upsert_corpus_doc(&NewCorpusDoc {
+        id: Some("doc_w".to_owned()),
+        path: "/tmp/watched.md".to_owned(),
+        sha256: "h1".to_owned(),
+        format: "markdown".to_owned(),
+        origin: "watched_dir".to_owned(),
+        title: "Watched".to_owned(),
+        extracted_text: "watched body".to_owned(),
+        word_count: 2,
+        ingested_at: None,
+        status: None,
+    })
+    .expect("watched doc");
+    db.upsert_corpus_doc(&NewCorpusDoc {
+        id: Some("doc_u".to_owned()),
+        path: "/tmp/uploaded.md".to_owned(),
+        sha256: "h2".to_owned(),
+        format: "markdown".to_owned(),
+        origin: "uploaded".to_owned(),
+        title: "Uploaded".to_owned(),
+        extracted_text: "uploaded body".to_owned(),
+        word_count: 2,
+        ingested_at: None,
+        status: None,
+    })
+    .expect("uploaded doc");
+    db.upsert_job_run(&JobRunRow {
+        id: "cs_1".to_owned(),
+        job_kind: "cold_start".to_owned(),
+        checkpoint_json: Some("{}".to_owned()),
+        started_at: "2026-12-20T00:00:00Z".to_owned(),
+        finished_at: None,
+        status: "failed".to_owned(),
+        stats_json: None,
+        error_summary: None,
+    })
+    .expect("cold start job");
+    let (cleared_bm, cleared_docs) = db
+        .clear_for_cold_start_reset()
+        .expect("clear for cold start reset");
+    assert_eq!(cleared_bm, 0);
+    assert_eq!(cleared_docs, 1);
+    assert!(db.get_latest_job_run("cold_start").expect("job").is_none());
+    assert_eq!(db.list_corpus_docs(None).expect("remaining docs").len(), 1);
+}
+
+#[test]
+fn bookmark_tree_and_clear_fetched_feed_preserve_bookmarks_and_reset_rss_cache() {
+    let db = Database::open_in_memory().expect("open in-memory db");
+
+    // 1. RSS non-bookmark item with feedback_events + non-bookmark feed_item_sources row.
+    let rss_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss-1".to_owned(),
+            canonical_url: "https://example.org/rss-article".to_owned(),
+            title: "Daily RSS Item".to_owned(),
+            author: Some("RSS Writer".to_owned()),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-20T08:00:00Z".to_owned()),
+            fetched_at: Some("2026-12-20T09:00:00Z".to_owned()),
+            raw_text: "RSS body content".to_owned(),
+            is_bookmark: false,
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss item")
+        .item_id()
+        .to_owned();
+    db.record_feedback(&NewFeedbackEvent {
+        id: None,
+        item_id: rss_id.clone(),
+        action: "agree".to_owned(),
+        matched_node: Some("node_1".to_owned()),
+        author_key: Some("rss:rss writer".to_owned()),
+        created_at: None,
+        wiki_synced: false,
+    })
+    .expect("record rss feedback");
+
+    // 2. Active-search non-bookmark item with an orphan-to-be bookmark alias in feed_item_sources.
+    let search_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw-search-1".to_owned(),
+            canonical_url: "https://x.com/search/status/100".to_owned(),
+            title: "Twitter Search Hit".to_owned(),
+            author: Some("Searcher".to_owned()),
+            platform: "twitter".to_owned(),
+            published_at: Some("2026-12-20T09:30:00Z".to_owned()),
+            fetched_at: Some("2026-12-20T09:35:00Z".to_owned()),
+            raw_text: "Active search hit".to_owned(),
+            is_bookmark: false,
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert search item")
+        .item_id()
+        .to_owned();
+    db.record_feed_item_source("twitter", "tw-bm-orphan", &search_id, true)
+        .expect("record orphan bookmark alias");
+
+    // 3. RSS-then-bookmark merged item (feed_items.platform stays "rss", is_bookmark becomes 1,
+    //    feed_item_sources records ("zhihu", "zh-merged", merged_id, 1)).
+    let merged_url = "https://zhuanlan.zhihu.com/p/999001";
+    db.upsert_feed_item(&NewFeedItem {
+        external_id: "rss-merged-orig".to_owned(),
+        canonical_url: merged_url.to_owned(),
+        title: "System Design Deep Dive".to_owned(),
+        author: Some("ZhihuAuthor".to_owned()),
+        platform: "rss".to_owned(),
+        published_at: Some("2026-12-19T10:00:00Z".to_owned()),
+        fetched_at: Some("2026-12-19T11:00:00Z".to_owned()),
+        raw_text: "Short RSS preview".to_owned(),
+        is_bookmark: false,
+        read_state: Some("unread".to_owned()),
+        ..Default::default()
+    })
+    .expect("insert initial rss row for merge");
+    let merged_outcome = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "zh-merged".to_owned(),
+            canonical_url: merged_url.to_owned(),
+            title: "System Design Deep Dive".to_owned(),
+            author: Some("ZhihuAuthor".to_owned()),
+            platform: "zhihu".to_owned(),
+            published_at: Some("2026-12-19T10:00:00Z".to_owned()),
+            fetched_at: Some("2026-12-19T12:00:00Z".to_owned()),
+            raw_text: "Longer zhihu bookmark body containing unique_token_alpha".to_owned(),
+            is_bookmark: true,
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("merge zhihu bookmark");
+    assert!(matches!(merged_outcome, UpsertOutcome::BookmarkMerged(_)));
+    let merged_id = merged_outcome.item_id().to_owned();
+
+    // 4. Pure Weibo bookmark with non-ISO published_at ("刚刚") and newer fetched_at.
+    let weibo_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "wb-1".to_owned(),
+            canonical_url: "https://weibo.com/123/abc".to_owned(),
+            title: "Weibo Thought".to_owned(),
+            author: Some("WeiboSpecialAuthor".to_owned()),
+            platform: "weibo".to_owned(),
+            published_at: Some("刚刚".to_owned()),
+            fetched_at: Some("2026-12-20T12:00:00Z".to_owned()),
+            raw_text: "Weibo bookmark text".to_owned(),
+            is_bookmark: true,
+            read_state: Some("read".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert weibo bookmark")
+        .item_id()
+        .to_owned();
+
+    // 5. Pure Reddit bookmark marked 'useless' (must be excluded from list_bookmark_tree).
+    let useless_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rd-useless".to_owned(),
+            canonical_url: "https://reddit.com/r/rust/comments/1".to_owned(),
+            title: "Useless Reddit Bookmark".to_owned(),
+            author: Some("Redditor".to_owned()),
+            platform: "reddit".to_owned(),
+            published_at: Some("2026-12-20T11:00:00Z".to_owned()),
+            fetched_at: Some("2026-12-20T11:05:00Z".to_owned()),
+            raw_text: "Not useful".to_owned(),
+            is_bookmark: true,
+            read_state: Some("useless".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert useless reddit bookmark")
+        .item_id()
+        .to_owned();
+
+    // 6. RSS source with non-null cache/sync/error/skip_until + platform_search_usage row.
+    db.upsert_source(&SourceRow {
+        id: "rss_src_1".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"Blog","xml_url":"https://example.org/feed.xml"}"#.to_owned(),
+        cursor: None,
+        etag: Some("\"etag-123\"".to_owned()),
+        last_modified: Some("Fri, 19 Dec 2026 10:00:00 GMT".to_owned()),
+        enabled: true,
+        last_sync_at: Some("2026-12-20T09:00:00Z".to_owned()),
+        last_error: Some("timeout".to_owned()),
+    })
+    .expect("upsert rss source");
+    db.set_source_skip_until("rss_src_1", Some("2026-12-21T09:00:00Z"))
+        .expect("set skip_until");
+    db.record_platform_search("twitter", "2026-12-20T10", "2026-12-20T10:15:00Z")
+        .expect("record platform search usage");
+
+    // Verify list_bookmark_tree(None): excludes non-bookmarks & 'useless', resolves merged platform to "zhihu",
+    // and orders ISO-8601 published_at ahead of non-ISO "刚刚".
+    let tree = db.list_bookmark_tree(None).expect("list_bookmark_tree");
+    assert_eq!(tree.len(), 2);
+    assert_eq!(tree[0].id, merged_id);
+    assert_eq!(tree[0].platform, "zhihu");
+    assert_eq!(tree[1].id, weibo_id);
+    assert_eq!(tree[1].platform, "weibo");
+
+    // Verify list_bookmark_tree(Some(...)) matches raw_text and author.
+    let by_raw_text = db
+        .list_bookmark_tree(Some("unique_token_alpha"))
+        .expect("search raw_text");
+    assert_eq!(by_raw_text.len(), 1);
+    assert_eq!(by_raw_text[0].id, merged_id);
+
+    let by_author = db
+        .list_bookmark_tree(Some("WeiboSpecialAuthor"))
+        .expect("search author");
+    assert_eq!(by_author.len(), 1);
+    assert_eq!(by_author[0].id, weibo_id);
+
+    // Verify clear_fetched_feed_items(): deletes non-bookmarks & their feedback/non-bookmark aliases,
+    // preserves all bookmarks + orphan is_bookmark=1 alias + platform_search_usage, and resets RSS cache.
+    let res = db
+        .clear_fetched_feed_items()
+        .expect("clear_fetched_feed_items");
+    assert_eq!(
+        res,
+        ClearFetchedResult {
+            deleted_items: 2,
+            reset_rss_sources: 1,
+        }
+    );
+
+    assert!(db.get_feed_item(&rss_id).expect("get rss").is_none());
+    assert!(db.get_feed_item(&search_id).expect("get search").is_none());
+    assert!(
+        db.list_feedback_events(None, 20)
+            .expect("list feedback events")
+            .is_empty()
+    );
+    assert!(
+        !db.get_seen_external_ids("rss", false)
+            .expect("seen rss")
+            .contains("rss-1")
+    );
+    assert!(
+        !db.get_seen_external_ids("twitter", false)
+            .expect("seen twitter all")
+            .contains("tw-search-1")
+    );
+
+    assert!(db.get_feed_item(&merged_id).expect("get merged").is_some());
+    assert!(db.get_feed_item(&weibo_id).expect("get weibo").is_some());
+    assert!(
+        db.get_feed_item(&useless_id)
+            .expect("get useless")
+            .is_some()
+    );
+
+    let seen_tw_bm = db
+        .get_seen_external_ids("twitter", true)
+        .expect("seen twitter bookmarks");
+    assert!(
+        seen_tw_bm.contains("tw-bm-orphan"),
+        "orphan is_bookmark=1 dedup alias must survive clear_fetched_feed_items"
+    );
+
+    let rss_sources = db.list_sources(Some("rss")).expect("list rss sources");
+    assert_eq!(rss_sources.len(), 1);
+    assert_eq!(rss_sources[0].etag, None);
+    assert_eq!(rss_sources[0].last_modified, None);
+    assert_eq!(rss_sources[0].last_sync_at, None);
+    assert_eq!(rss_sources[0].last_error, None);
+    assert!(
+        db.list_source_skip_until("rss")
+            .expect("skip_until cleared")
+            .is_empty()
+    );
+
+    let (search_count, _) = db
+        .get_platform_search_usage("twitter", "2026-12-20T10")
+        .expect("platform search usage preserved");
+    assert!(search_count >= 1);
+}
+
+#[test]
+fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
+    use ideadig_core::{
+        AppPaths, Direction, FeedbackAction, FeedbackService, InterestNode, InterestsConfig,
+        save_interests,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    assert!(paths.rss_dir().is_dir(), "rss_dir must be created under data_root");
+
+    save_interests(
+        &paths,
+        &InterestsConfig {
+            custom_keywords: Vec::new(),
+            directions: vec![Direction {
+                id: "dir_1".to_owned(),
+                name: "AI".to_owned(),
+                description: String::new(),
+                weight: 0.8,
+                nodes: vec![InterestNode {
+                    id: "node_1".to_owned(),
+                    name: "Agents".to_owned(),
+                    description: String::new(),
+                    weight: 0.50,
+                    source: "test".to_owned(),
+                }],
+            }],
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save interests");
+
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+    db.upsert_source(&SourceRow {
+        id: "rss_src_a".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"量子位","xml_url":"https://qbitai.com/feed"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("insert rss source");
+
+    // Insert 3 recommended items on 2026-12-20: two unread (0.70, 0.85) and one read (0.95).
+    let id_read_top = db
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "r-95".to_owned(),
+            canonical_url: "https://qbitai.com/1".to_owned(),
+            title: "Read 95".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Body 1".to_owned(),
+            jev_matched_node: Some("node_1".to_owned()),
+            rank_score: 0.95,
+            read_state: Some("read".to_owned()),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-20".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert read 95")
+        .item_id()
+        .to_owned();
+
+    let id_unread_70 = db
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "u-70".to_owned(),
+            canonical_url: "https://qbitai.com/2".to_owned(),
+            title: "Unread 70".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Body 2".to_owned(),
+            jev_matched_node: Some("node_1".to_owned()),
+            rank_score: 0.70,
+            read_state: Some("unread".to_owned()),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-20".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert unread 70")
+        .item_id()
+        .to_owned();
+
+    let id_unread_85 = db
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "u-85".to_owned(),
+            canonical_url: "https://qbitai.com/3".to_owned(),
+            title: "Unread 85".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Body 3".to_owned(),
+            jev_matched_node: Some("node_1".to_owned()),
+            rank_score: 0.85,
+            read_state: Some("unread".to_owned()),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-20".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert unread 85")
+        .item_id()
+        .to_owned();
+
+    // Batch-upsert raw RSS items (including duplicate URL https://qbitai.com/3 and another date).
+    db.upsert_raw_rss_batch(&[
+        NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "u-85".to_owned(),
+            canonical_url: "https://qbitai.com/3".to_owned(),
+            title: "Unread 85".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Body 3".to_owned(),
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-20".to_owned()),
+            ..Default::default()
+        },
+        NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "raw-only-1".to_owned(),
+            canonical_url: "https://qbitai.com/raw-only".to_owned(),
+            title: "Raw Unrecommended RSS".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Raw body".to_owned(),
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-20".to_owned()),
+            ..Default::default()
+        },
+        NewFeedItem {
+            source_id: Some("rss_src_a".to_owned()),
+            external_id: "prev-day-1".to_owned(),
+            canonical_url: "https://qbitai.com/prev-day".to_owned(),
+            title: "Prev Day RSS".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Prev body".to_owned(),
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-19".to_owned()),
+            ..Default::default()
+        },
+    ])
+    .expect("upsert_raw_rss_batch");
+
+    // 1. Recommended query on 2026-12-20: excludes raw-only & other dates, orders unread DESC then read DESC.
+    let rec = db
+        .query_feed(&FeedFilter {
+            is_bookmark: Some(false),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-20".to_owned()),
+            unread_first: true,
+            ..Default::default()
+        })
+        .expect("query recommended");
+    let rec_ids: Vec<String> = rec.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(rec_ids, vec![id_unread_85.clone(), id_unread_70.clone(), id_read_top.clone()]);
+
+    assert_eq!(db.sidebar_counts().unwrap(), (0, 2));
+    let previews = db
+        .query_feed(&FeedFilter {
+            preview_only: true,
+            search_query: Some("Body 3".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].id, id_unread_85);
+    assert!(previews[0].raw_text.is_empty());
+    assert_eq!(db.get_feed_item(&id_unread_85).unwrap().unwrap().raw_text, "Body 3");
+
+    // 2. `全部` RSS directory on 2026-12-20 returns all 4 RSS items with resolved source_title "量子位".
+    let dir_20 = db
+        .list_rss_directory("2026-12-20", None)
+        .expect("list_rss_directory 2026-12-20");
+    assert_eq!(dir_20.len(), 4);
+    assert!(dir_20.iter().all(|e| e.source_title == "量子位"));
+
+    let dir_19 = db
+        .list_rss_directory("2026-12-19", None)
+        .expect("list_rss_directory 2026-12-19");
+    assert_eq!(dir_19.len(), 1);
+    assert_eq!(dir_19[0].title, "Prev Day RSS");
+
+    // 3. Feedback vote switching: Agree (+0.08 -> 0.58) -> Useless (-0.08 - 0.04 -> 0.46) -> Disagree (+0.04 + 0.03 -> 0.53),
+    //    and Read never overwrites an explicit vote.
+    let fb = FeedbackService::new(paths.clone(), Arc::clone(&db), None);
+    let p1 = fb
+        .record_feedback_immediate(&id_unread_85, FeedbackAction::Agree { note: None })
+        .expect("vote agree");
+    assert_eq!(p1.read_state, "agreed");
+    assert!((p1.updated_node_weight.unwrap() - 0.58).abs() < 1e-9);
+
+    // Same vote twice is idempotent
+    let p1_dup = fb
+        .record_feedback_immediate(&id_unread_85, FeedbackAction::Agree { note: None })
+        .expect("vote agree idempotent");
+    assert_eq!(p1_dup.updated_node_weight, None);
+
+    let p2 = fb
+        .record_feedback_immediate(&id_unread_85, FeedbackAction::Useless)
+        .expect("switch to useless");
+    assert_eq!(p2.read_state, "useless");
+    assert!((p2.updated_node_weight.unwrap() - 0.46).abs() < 1e-9);
+
+    let p3 = fb
+        .record_feedback_immediate(&id_unread_85, FeedbackAction::Disagree { note: None })
+        .expect("switch to disagree");
+    assert_eq!(p3.read_state, "disagreed");
+    assert!((p3.updated_node_weight.unwrap() - 0.53).abs() < 1e-9);
+
+    let p_read = fb
+        .record_feedback_immediate(&id_unread_85, FeedbackAction::Read { dwell_secs: None })
+        .expect("read after disagree");
+    assert_eq!(p_read.read_state, "disagreed");
+    assert_eq!(db.sidebar_counts().unwrap(), (0, 1));
+}
+
+#[test]
+fn settings_local_fields_toml_roundtrip_and_legacy_compat() {
+    use ideadig_core::{JevMode, Settings, resolve_local_asr_api_key, resolve_local_translate_api_key, SecretStore};
+
+    // Legacy TOML without any local_* fields deserializes cleanly.
+    let legacy_toml = r#"
+llm_base_url = "https://openrouter.ai/api/v1"
+llm_model = "qwen/qwen4-35b-a3b:floor"
+[jev_mode]
+kind = "local_cpu"
+"#;
+    let mut legacy: Settings = toml::from_str(legacy_toml).expect("parse legacy settings");
+    legacy.normalize();
+    assert!(!legacy.has_local_llm());
+    assert!(!legacy.has_local_translate());
+    assert!(!legacy.has_local_asr());
+    assert!(!legacy.has_local_jev());
+    assert!(legacy.local_llm_base_url.is_empty());
+    assert!(legacy.local_jev_mode.is_none());
+
+    // Roundtrip with local_* and local_jev_mode populated.
+    let mut cfg = Settings {
+        local_llm_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
+        local_llm_model: "qwen3:32b".to_owned(),
+        local_translate_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
+        local_translate_model: "hy-mt:7b".to_owned(),
+        local_asr_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
+        local_asr_model: "whisper-local".to_owned(),
+        local_jev_mode: Some(JevMode::OpenRouterDecisions {
+            base_url: "http://127.0.0.1:11435/v1/".to_owned(),
+            model: "local-jev".to_owned(),
+        }),
+        ..Settings::default()
+    };
+    cfg.normalize();
+    assert!(cfg.has_local_llm());
+    assert!(cfg.has_local_translate());
+    assert!(cfg.has_local_asr());
+    assert!(cfg.has_local_jev());
+    assert_eq!(cfg.local_llm_base_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(
+        cfg.local_jev_mode,
+        Some(JevMode::OpenRouterDecisions {
+            base_url: "http://127.0.0.1:11435/v1".to_owned(),
+            model: "local-jev".to_owned(),
+        })
+    );
+
+    let encoded = toml::to_string_pretty(&cfg).expect("serialize settings with local fields");
+    let decoded: Settings = toml::from_str(&encoded).expect("deserialize roundtrip settings");
+    assert_eq!(decoded, cfg);
+
+    // Local API key origin-safe reuse.
+    let secrets = SecretStore::in_memory();
+    secrets.set_local_llm_api_key("local-shared-key").unwrap();
+    assert_eq!(
+        resolve_local_translate_api_key(&cfg, &secrets).unwrap(),
+        (Some("local-shared-key".to_owned()), false)
+    );
+    assert_eq!(
+        resolve_local_asr_api_key(&cfg, &secrets).unwrap(),
+        (Some("local-shared-key".to_owned()), false)
+    );
+    secrets.set_local_translate_api_key("local-tr-key").unwrap();
+    assert_eq!(
+        resolve_local_translate_api_key(&cfg, &secrets).unwrap(),
+        (Some("local-tr-key".to_owned()), true)
+    );
+}
+
+#[tokio::test]
+async fn llm_client_local_primary_fallback_and_recovery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+    use ideadig_core::{ChatMessage, LlmClient, LocalModelHealthRegistry};
+
+    #[derive(Clone)]
+    struct LocalState {
+        up: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    let local_state = LocalState {
+        up: Arc::new(AtomicBool::new(true)),
+        hits: Arc::new(AtomicUsize::new(0)),
+    };
+    let ext_hits = Arc::new(AtomicUsize::new(0));
+
+    let local_app = Router::new()
+        .route(
+            "/chat/completions",
+            post(
+                |State(st): State<LocalState>, Json(body): Json<serde_json::Value>| async move {
+                    st.hits.fetch_add(1, Ordering::SeqCst);
+                    if !st.up.load(Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({ "error": "local down" })),
+                        );
+                    }
+                    let model = body["model"].as_str().unwrap_or("");
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": format!("LOCAL:{model}") }
+                            }]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(local_state.clone());
+
+    let ext_app = Router::new()
+        .route(
+            "/chat/completions",
+            post(
+                |State(hits): State<Arc<AtomicUsize>>, Json(body): Json<serde_json::Value>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let model = body["model"].as_str().unwrap_or("");
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": format!("EXT:{model}") }
+                            }]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&ext_hits));
+
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let local_srv = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, local_app).await;
+    });
+
+    let ext_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_addr = ext_listener.local_addr().unwrap();
+    let ext_srv = tokio::spawn(async move {
+        let _ = axum::serve(ext_listener, ext_app).await;
+    });
+
+    let registry = LocalModelHealthRegistry::new();
+    let client = LlmClient::new(format!("http://{ext_addr}"), "ext-key", "ext-model")
+        .unwrap()
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "local-key",
+            "local-model",
+            registry.llm.clone(),
+        )
+        .unwrap();
+
+    // 1. Healthy local -> routes to local.
+    let r1 = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("for:{m}"))])
+        .await
+        .expect("local ok");
+    assert_eq!(r1, "LOCAL:local-model");
+    assert!(registry.llm.is_available());
+    assert_eq!(client.model(), "local-model");
+    assert_eq!(client.external_model(), "ext-model");
+    assert_eq!(local_state.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ext_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Local goes down -> marks unhealthy and seamlessly falls back to external.
+    local_state.up.store(false, Ordering::SeqCst);
+    let r2 = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("for:{m}"))])
+        .await
+        .expect("fallback ok");
+    assert_eq!(r2, "EXT:ext-model");
+    assert!(!registry.llm.is_available());
+    assert!(registry.llm.last_error().is_some());
+    assert_eq!(client.model(), "ext-model");
+    assert_eq!(local_state.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(ext_hits.load(Ordering::SeqCst), 1);
+
+    // 3. While marked unavailable, skips local completely.
+    let r3 = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("for:{m}"))])
+        .await
+        .expect("external direct ok");
+    assert_eq!(r3, "EXT:ext-model");
+    assert_eq!(local_state.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(ext_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Local recovers -> mark_available() restores local-first routing.
+    local_state.up.store(true, Ordering::SeqCst);
+    registry.llm.mark_available();
+    assert!(registry.llm.is_available());
+    assert!(registry.llm.last_error().is_none());
+    let r4 = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("for:{m}"))])
+        .await
+        .expect("recovered local ok");
+    assert_eq!(r4, "LOCAL:local-model");
+    assert_eq!(local_state.hits.load(Ordering::SeqCst), 3);
+    assert_eq!(ext_hits.load(Ordering::SeqCst), 2);
+
+    local_srv.abort();
+    ext_srv.abort();
 }

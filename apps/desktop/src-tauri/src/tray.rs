@@ -1,6 +1,8 @@
 //! System tray icon, menu (`打开 IdeaDig` / `立即同步` / `退出`), and hide-to-tray close handler.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 
 use ideadig_core::SyncTrigger;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -38,12 +40,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_OPEN => show_main_window(app),
             MENU_SYNC_NOW => trigger_tray_sync(app),
-            MENU_QUIT => {
-                if let Some(state) = app.try_state::<Arc<AppState>>() {
-                    state.shutdown_background_tasks();
-                }
-                app.exit(0);
-            }
+            MENU_QUIT => app.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -83,32 +80,129 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        #[cfg(target_os = "macos")]
+        {
+            let win_clone = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                use objc2::{class, msg_send};
+                use objc2_app_kit::NSWindow;
+
+                unsafe {
+                    let ns_app: *mut objc2::runtime::AnyObject =
+                        msg_send![class!(NSApplication), sharedApplication];
+                    if !ns_app.is_null() {
+                        let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+                    }
+                    if let Ok(ptr) = win_clone.ns_window()
+                        && !ptr.is_null()
+                    {
+                        let ns_win: &NSWindow = &*(ptr.cast::<NSWindow>());
+                        ns_win.makeKeyAndOrderFront(None);
+                    }
+                }
+            });
+        }
     }
 }
 
-/// Intercepts window close requests to hide to tray when tray mode is enabled.
+#[derive(Default)]
+pub struct ExitGuard {
+    dirty: AtomicBool,
+    confirming: AtomicBool,
+}
+
+impl ExitGuard {
+    pub fn set_dirty(&self, dirty: bool) {
+        self.dirty.store(dirty, Ordering::Relaxed);
+    }
+
+    pub fn confirm_if_needed(&self, app: &AppHandle) -> bool {
+        if !self.dirty.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(window) = app.get_webview_window("main") else {
+            return false;
+        };
+        if !self.confirming.swap(true, Ordering::Relaxed) {
+            show_main_window(app);
+            let handle = app.clone();
+            const DISCARD: &str = "放弃并退出";
+            app.dialog()
+                .message("仍有未保存的输入或正在生成的内容。退出将丢失这些更改。")
+                .parent(&window)
+                .title("退出 IdeaDig？")
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "继续编辑".into(),
+                    DISCARD.into(),
+                ))
+                .show_with_result(move |answer| {
+                    let guard = handle.state::<ExitGuard>();
+                    guard.confirming.store(false, Ordering::Relaxed);
+                    if matches!(answer, MessageDialogResult::Custom(label) if label == DISCARD) {
+                        guard.set_dirty(false);
+                        handle.exit(0);
+                    }
+                });
+        }
+        true
+    }
+}
+
+/// Intercepts window close requests to hide to tray when tray mode is enabled,
+/// guards the desktop widget from accidental `Cmd+W` closes, and persists widget moves.
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == crate::widget::WIDGET_WINDOW_LABEL {
+        match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                let widget_enabled = window
+                    .app_handle()
+                    .try_state::<Arc<AppState>>()
+                    .map(|s| {
+                        s.ui_prefs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .desktop_widget_enabled
+                    })
+                    .unwrap_or(false);
+                if widget_enabled {
+                    api.prevent_close();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                crate::widget::schedule_persist_widget_moved(window);
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if window.label() != "main" {
         return;
     }
-    if let WindowEvent::CloseRequested { api, .. } = event {
-        let tray_enabled = window
-            .app_handle()
-            .try_state::<Arc<AppState>>()
-            .map(|s| {
-                s.ui_prefs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .tray_enabled
-            })
-            .unwrap_or(true);
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let tray_enabled = window
+                .app_handle()
+                .try_state::<Arc<AppState>>()
+                .map(|s| {
+                    s.ui_prefs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .tray_enabled
+                })
+                .unwrap_or(true);
 
-        if tray_enabled {
-            api.prevent_close();
-            let _ = window.hide();
-        } else if let Some(state) = window.app_handle().try_state::<Arc<AppState>>() {
-            state.shutdown_background_tasks();
+            if tray_enabled {
+                api.prevent_close();
+                let _ = window.hide();
+            } else if window.state::<ExitGuard>().confirm_if_needed(window.app_handle()) {
+                api.prevent_close();
+            }
         }
+        WindowEvent::Destroyed => {
+            window.app_handle().exit(0);
+        }
+        _ => {}
     }
 }
 
@@ -119,7 +213,7 @@ fn trigger_tray_sync(app: &AppHandle) {
     let state = Arc::clone(state.inner());
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = state.run_daily_sync_with_events(SyncTrigger::Manual).await {
+        if let Err(err) = state.start_all_collection_tracks_background(SyncTrigger::Manual, false, None) {
             warn!("tray manual sync failed: {err}");
             let _ = app_handle.emit(
                 "job_error",

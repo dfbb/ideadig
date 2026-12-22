@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub const DEFAULT_RSS_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_RSS_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const FULL_TEXT_MIN_CHARS: usize = 300;
+pub const MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS: usize = 15;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RssFetchResult {
@@ -19,15 +21,18 @@ pub struct RssFetchResult {
 #[derive(Clone)]
 pub struct RssConnector {
     client: reqwest::Client,
+    vidcli: vidcli::VidCli,
 }
 
 impl RssConnector {
     pub fn new() -> Result<Self, ConnectorError> {
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_RSS_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(DEFAULT_RSS_TIMEOUT_SECS))
             .user_agent("IdeaDig/0.1 (+https://ideadig.local)")
             .build()?;
-        Ok(Self { client })
+        let vidcli = crate::video::build_default_vidcli(None)?;
+        Ok(Self { client, vidcli })
     }
 
     pub async fn fetch_feed(
@@ -73,7 +78,19 @@ impl RssConnector {
         }
 
         let bytes = resp.bytes().await?;
-        let items = parse_feed_bytes(&bytes, url, "rss")?;
+        let mut items = parse_feed_bytes(&bytes, url, "rss")?;
+        crate::arxiv::enrich_arxiv_items_with_html(
+            &self.client,
+            &mut items,
+            Some(crate::arxiv::MAX_INLINE_RSS_ARXIV_HTML_ITEMS),
+        )
+        .await;
+        crate::video::enrich_youtube_items_with_subtitles(
+            &self.vidcli,
+            &mut items,
+            Some(MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS),
+        )
+        .await;
 
         Ok(RssFetchResult {
             items,
@@ -141,27 +158,59 @@ pub(crate) fn parse_feed_bytes(
             })
             .or_else(|| feed_author.clone());
 
-        let published_at = entry
-            .published
-            .or(entry.updated)
-            .map(|dt| dt.timestamp().to_string());
+        let published_at = entry.published.or(entry.updated).map(|dt| {
+            chrono::DateTime::from_timestamp(dt.timestamp().as_second(), 0)
+                .map(|c| c.to_rfc3339())
+                .unwrap_or_else(|| dt.timestamp().to_string())
+        });
 
-        let raw_content = entry
+        let content_body = entry
             .content
             .as_ref()
             .and_then(|c| c.body.as_deref())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                entry
-                    .summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let summary_body = entry
+            .summary
+            .as_ref()
+            .map(|s| s.content.trim())
+            .filter(|s| !s.is_empty());
+        let media_description = if content_body.is_none() && summary_body.is_none() {
+            entry.media.iter().find_map(|m| {
+                m.description
                     .as_ref()
-                    .map(|s| s.content.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .map(|d| d.content.trim())
+                    .filter(|s| !s.is_empty())
             })
-            .unwrap_or("");
+        } else {
+            None
+        };
 
-        let content = strip_html(raw_content);
-        let needs_full_text = content.chars().count() < FULL_TEXT_MIN_CHARS;
+        let raw_content = match (content_body, summary_body) {
+            (Some(c), Some(s)) => {
+                let c_chars = strip_html(c).chars().count();
+                if c_chars < FULL_TEXT_MIN_CHARS && strip_html(s).chars().count() > c_chars {
+                    s
+                } else {
+                    c
+                }
+            }
+            (Some(c), None) => c,
+            (None, Some(s)) => s,
+            (None, None) => media_description.unwrap_or(""),
+        };
+
+        let plain_content = strip_html(raw_content);
+        let needs_full_text = crate::social::is_youtube_url(&entry_url)
+            || plain_content.chars().count() < FULL_TEXT_MIN_CHARS;
+        let preserve_hard_breaks = !platform.eq_ignore_ascii_case("arxiv");
+        let formatted_content =
+            crate::media::rss_html_to_markdown(raw_content, Some(&entry_url), preserve_hard_breaks);
+        let content = if formatted_content.is_empty() {
+            plain_content
+        } else {
+            formatted_content
+        };
 
         items.push(RawFeedItem {
             external_id,
@@ -196,14 +245,60 @@ pub(crate) fn strip_html(input: &str) -> String {
         }
     }
 
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
-
+    let decoded = crate::media::decode_html_entities(&out);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_youtube_atom_extracts_media_description_and_sets_needs_full_text() {
+        let long_desc = "In this deep-dive talk we walk through pure-Rust audio extraction, MPEG Layer III frame boundaries, and multilingual semantic retrieval across long-form technical videos. ".repeat(3);
+        assert!(long_desc.chars().count() > FULL_TEXT_MIN_CHARS);
+
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns:media="http://search.yahoo.com/mrss/"
+      xmlns="http://www.w3.org/2005/Atom">
+  <title>Systems Channel</title>
+  <entry>
+    <id>yt:video:abc123XYZ00</id>
+    <title>Deep Dive into Rust Audio</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=abc123XYZ00"/>
+    <author><name>Systems Channel</name></author>
+    <published>2026-12-20T10:00:00+00:00</published>
+    <media:group>
+      <media:title>Deep Dive into Rust Audio</media:title>
+      <media:content url="https://www.youtube.com/v/abc123XYZ00?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+      <media:thumbnail url="https://i1.ytimg.com/vi/abc123XYZ00/hqdefault.jpg" width="480" height="360"/>
+      <media:description>{long_desc}</media:description>
+    </media:group>
+  </entry>
+</feed>"#
+        );
+
+        let items = parse_feed_bytes(
+            xml.as_bytes(),
+            "https://www.youtube.com/feeds/videos.xml?channel_id=UC123",
+            "rss",
+        )
+        .expect("parse YouTube Atom feed");
+
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.title, "Deep Dive into Rust Audio");
+        assert_eq!(item.url, "https://www.youtube.com/watch?v=abc123XYZ00");
+        assert!(
+            item.content.contains("pure-Rust audio extraction"),
+            "expected media:description fallback, got: {}",
+            item.content
+        );
+        assert!(
+            item.needs_full_text,
+            "YouTube RSS items must unconditionally set needs_full_text = true until subtitles are fetched"
+        );
+    }
 }

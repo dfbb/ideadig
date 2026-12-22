@@ -588,7 +588,175 @@ fn re_figcaption() -> &'static Regex {
 
 fn re_multi_blank() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n{3,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\n(?:[ \t]*\n){2,}").unwrap())
+}
+
+fn re_malformed_open_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)<\s+(/?(?:img|a|p|div|section|article|br|hr|ul|ol|li|blockquote|pre|code|span|strong|em|b|i|h[1-6]|table|thead|tbody|tr|th|td|figure|figcaption)\b)")
+            .unwrap()
+    })
+}
+
+pub(crate) fn resolve_against_base(raw_url: &str, base_url: Option<&str>) -> Option<String> {
+    let decoded = decode_html_entities(raw_url);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.to_ascii_lowercase().starts_with("javascript:")
+    {
+        return None;
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("//") {
+        return Some(format!("https:{trimmed}"));
+    }
+    if let Some(base) = base_url
+        && let Ok(parsed_base) = Url::parse(base)
+        && let Ok(joined) = parsed_base.join(trimmed)
+        && matches!(joined.scheme(), "http" | "https")
+    {
+        return Some(joined.to_string());
+    }
+    None
+}
+
+/// Converts RSS/Atom entry HTML (or plain text) into clean, readable Markdown.
+/// Preserves paragraphs, `<section>`/`<div>` blocks (common in WeChat2RSS and Twitter RSS),
+/// `<br>` line breaks, headings, lists, blockquotes, fenced code blocks, tables, resolved
+/// links, and lazy-loaded images (`data-original` / `data-actualsrc` / `data-src` / `src`).
+pub fn rss_html_to_markdown(
+    raw_html: &str,
+    base_url: Option<&str>,
+    preserve_single_line_breaks: bool,
+) -> String {
+    let trimmed = raw_html.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let fixed_tags = re_malformed_open_tag().replace_all(trimmed, "<$1");
+
+    if !fixed_tags.contains('<') || !fixed_tags.contains('>') {
+        let decoded = decode_html_entities(&fixed_tags)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        if preserve_single_line_breaks {
+            return format_paragraphs_with_hard_breaks(&decoded);
+        }
+        return re_multi_blank()
+            .replace_all(&decoded, "\n\n")
+            .trim()
+            .to_string();
+    }
+
+    let s = re_noscript().replace_all(&fixed_tags, "");
+    let s = re_script().replace_all(&s, "");
+    let s = re_style().replace_all(&s, "");
+
+    let s = re_html_img()
+        .replace_all(&s, |cap: &Captures| {
+            let attrs = cap.get(1).map_or("", |m| m.as_str());
+            let width = extract_html_attr(attrs, "width").unwrap_or_default();
+            let height = extract_html_attr(attrs, "height").unwrap_or_default();
+            if width == "1" || height == "1" || width == "0" || height == "0" {
+                return String::new();
+            }
+
+            let resolved = ["data-original", "data-actualsrc", "data-src", "src"]
+                .into_iter()
+                .find_map(|attr| {
+                    extract_html_attr(attrs, attr)
+                        .and_then(|u| resolve_against_base(&u, base_url))
+                })
+                .filter(|u| !should_skip_image_url(u));
+
+            let alt = extract_html_attr(attrs, "alt").unwrap_or_default();
+            match resolved {
+                Some(url) => format!(
+                    "<img src=\"{}\" alt=\"{}\">",
+                    escape_html_attr(&url),
+                    escape_html_attr(&alt)
+                ),
+                None => String::new(),
+            }
+        })
+        .into_owned();
+
+    let s = re_figcaption()
+        .replace_all(&s, |cap: &Captures| {
+            let inner = cap.get(1).map_or("", |m| m.as_str()).trim();
+            if inner.is_empty() {
+                String::new()
+            } else {
+                format!("<p><em>{inner}</em></p>")
+            }
+        })
+        .into_owned();
+
+    let s = re_anchor_open()
+        .replace_all(&s, |cap: &Captures| {
+            let full = cap.get(0).map_or("", |m| m.as_str());
+            let attrs = cap.get(1).map_or("", |m| m.as_str());
+            let Some(href) = extract_html_attr(attrs, "href") else {
+                return full.to_string();
+            };
+            if let Some(resolved) = resolve_against_base(&href, base_url) {
+                format!("<a href=\"{}\">", escape_html_attr(&resolved))
+            } else {
+                "<a>".to_string()
+            }
+        })
+        .into_owned();
+
+    let converter = htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec![
+            "head", "script", "style", "noscript", "iframe", "object", "embed", "svg",
+        ])
+        .add_handler(
+            vec!["div", "section", "article"],
+            |handlers: &dyn htmd::element_handler::Handlers, element: &htmd::Element<'_>| {
+                let content = handlers
+                    .walk_children(element.node, element.context)
+                    .content;
+                let inner = content.trim_matches(['\n', '\r']);
+                if inner.trim().is_empty() {
+                    Some(String::new().into())
+                } else {
+                    Some(format!("\n\n{inner}\n\n").into())
+                }
+            },
+        )
+        .build();
+
+    let md = converter.convert(&s).unwrap_or_else(|_| strip_tags_preserve_lines(&s));
+    let normalized = md.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = re_multi_blank().replace_all(&normalized, "\n\n");
+    cleaned.trim().to_string()
+}
+
+fn strip_tags_preserve_lines(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                if in_tag {
+                    in_tag = false;
+                }
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    format_paragraphs_with_hard_breaks(&decode_html_entities(&out))
 }
 
 fn re_html_entity_dec() -> &'static Regex {
@@ -980,26 +1148,152 @@ pub fn zhihu_html_to_markdown(raw_html: &str) -> String {
 
 // ── Typography & Twitter / X Markdown Formatting ─────────────────────────────
 
+fn parse_fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+fn is_closing_fence_marker(trimmed: &str, ch: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    count >= min_len && trimmed[count * ch.len_utf8()..].trim().is_empty()
+}
+
+fn is_thematic_break_line(trimmed: &str) -> bool {
+    let unquoted = trimmed.trim_start_matches('>').trim();
+    if unquoted.len() < 3 {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in unquoted.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') && marker.is_none_or(|m| m == ch) {
+            marker = Some(ch);
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_markdown_list_item_start(trimmed: &str) -> bool {
+    let unquoted = trimmed.trim_start_matches('>').trim_start();
+    if unquoted.starts_with("- ") || unquoted.starts_with("* ") || unquoted.starts_with("+ ") {
+        return true;
+    }
+    let digits = unquoted.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &unquoted[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_hard_break_between(curr: &str, next: &str) -> bool {
+    let c = curr.trim();
+    let n = next.trim();
+    if c.is_empty() || n.is_empty() {
+        return true;
+    }
+    let c_unq = c.trim_start_matches('>').trim();
+    let n_unq = n.trim_start_matches('>').trim();
+    if c_unq.is_empty() || n_unq.is_empty() {
+        return true;
+    }
+    if c_unq.starts_with('#') || n_unq.starts_with('#') {
+        return true;
+    }
+    if c_unq.starts_with('|') || n_unq.starts_with('|') {
+        return true;
+    }
+    if is_thematic_break_line(c) || is_thematic_break_line(n) {
+        return true;
+    }
+    if parse_fence_marker(n_unq).is_some() {
+        return true;
+    }
+    if is_markdown_list_item_start(n) {
+        return true;
+    }
+    false
+}
+
 /// Preserves blank-line paragraphs (`\n\n`) and turns single `\n` line breaks inside
-/// paragraphs into CommonMark hard line breaks (`  \n`).
+/// prose / social-media paragraphs (including emoji bullet lines) into CommonMark hard
+/// line breaks (`  \n`), while leaving fenced code blocks, tables, headings, and list
+/// item boundaries intact.
 pub fn format_paragraphs_with_hard_breaks(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let lines_trimmed: String = normalized
-        .split('\n')
-        .map(|line| line.trim_end_matches([' ', '\t']))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let collapsed = re_multi_blank().replace_all(&lines_trimmed, "\n\n");
-    let trimmed = collapsed.trim();
-    if trimmed.is_empty() {
+    if normalized.trim().is_empty() {
         return String::new();
     }
 
-    trimmed
-        .split("\n\n")
-        .map(|para| para.split('\n').collect::<Vec<_>>().join("  \n"))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    let mut cleaned_lines: Vec<(String, bool)> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut blank_run = 0usize;
+
+    for raw_line in normalized.split('\n') {
+        let trimmed = raw_line.trim();
+        let unquoted = trimmed.trim_start_matches('>').trim();
+        if let Some((fch, flen)) = fence {
+            cleaned_lines.push((raw_line.to_string(), true));
+            if is_closing_fence_marker(unquoted, fch, flen) {
+                fence = None;
+            }
+            continue;
+        }
+
+        if let Some(open) = parse_fence_marker(unquoted) {
+            blank_run = 0;
+            fence = Some(open);
+            cleaned_lines.push((raw_line.trim_end_matches([' ', '\t']).to_string(), true));
+            continue;
+        }
+
+        let rtrimmed = raw_line.trim_end_matches([' ', '\t']);
+        if rtrimmed.trim().is_empty() {
+            blank_run += 1;
+            if blank_run == 1 && !cleaned_lines.is_empty() {
+                cleaned_lines.push((String::new(), false));
+            }
+        } else {
+            blank_run = 0;
+            cleaned_lines.push((rtrimmed.to_string(), false));
+        }
+    }
+
+    while cleaned_lines
+        .last()
+        .is_some_and(|(line, in_fence)| !*in_fence && line.is_empty())
+    {
+        cleaned_lines.pop();
+    }
+
+    let mut out = String::with_capacity(normalized.len() + 32);
+    for idx in 0..cleaned_lines.len() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (ref curr, in_fence) = cleaned_lines[idx];
+        out.push_str(curr);
+        if !in_fence
+            && let Some((next, next_in_fence)) = cleaned_lines.get(idx + 1)
+            && !*next_in_fence
+            && !should_skip_hard_break_between(curr, next)
+        {
+            out.push_str("  ");
+        }
+    }
+    out
 }
 
 /// Applies Twitter `note_tweet` `richtext_tags` (`Bold`, `Italic`) using UTF-16 code-unit
@@ -1030,6 +1324,14 @@ fn emit_styled_segment(out: &mut String, segment: &str, bold: bool, italic: bool
         if core.is_empty() {
             out.push_str(part);
         } else {
+            if leading_len == 0
+                && core.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && out.chars().next_back().is_some_and(|prev| {
+                    matches!(prev, '.' | '!' | '?' | ':' | ';') || prev.is_ascii_alphanumeric()
+                })
+            {
+                out.push(' ');
+            }
             out.push_str(&part[..leading_len]);
             out.push_str(marker);
             out.push_str(core);
@@ -1156,6 +1458,13 @@ fn apply_twitter_richtext_and_inline_media(
             i += 1;
         }
         let segment = String::from_utf16_lossy(&utf16[start..i]);
+        if !b
+            && !it
+            && out.ends_with('*')
+            && segment.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            out.push(' ');
+        }
         emit_styled_segment(&mut out, &segment, b, it);
     }
 
@@ -1394,42 +1703,61 @@ pub fn format_twitter_tweet_markdown(row: &Map<String, Value>) -> String {
     let media_lines = collect_twitter_media_markdown(row, &inlined_urls, inlined_photo_count);
     let mut sections = Vec::new();
 
-    if !body.is_empty() {
+    let article_obj = row.get("article_preview").and_then(Value::as_object);
+    let article_md = row
+        .get("article_markdown")
+        .and_then(Value::as_str)
+        .or_else(|| article_obj.and_then(|a| a.get("markdown")).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    let article_title = row
+        .get("article_title")
+        .and_then(Value::as_str)
+        .or_else(|| article_obj.and_then(|a| a.get("title")).and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+
+    let body_is_article_stub = !article_md.is_empty()
+        && (body.is_empty()
+            || (!body.contains(char::is_whitespace) && body.starts_with("http"))
+            || body.trim() == article_title);
+
+    if !body.is_empty() && !body_is_article_stub {
         sections.push(body.clone());
     }
 
     for media in media_lines {
-        if !body.contains(&media) {
+        if !body.contains(&media) && !article_md.contains(&media) {
             sections.push(media);
         }
     }
 
-    // X Article preview (when bookmark/like carries an embedded X Article)
-    if let Some(article) = row.get("article_preview").and_then(Value::as_object) {
-        let art_title = article
-            .get("title")
+    // X Article full Markdown or preview (when post carries an embedded X Article)
+    if !article_md.is_empty() || article_obj.is_some() {
+        let art_cover = article_obj
+            .and_then(|a| a.get("cover_image_url"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let art_preview = article
-            .get("preview_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let art_cover = article
-            .get("cover_image_url")
+        let art_preview = article_obj
+            .and_then(|a| a.get("preview_text"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
 
         let mut art_parts = Vec::new();
-        if !art_title.is_empty() {
-            art_parts.push(format!("### {art_title}"));
+        if !article_title.is_empty()
+            && article_title != "(Untitled)"
+            && !article_md.starts_with("# ")
+        {
+            art_parts.push(format!("### {article_title}"));
         }
-        if !art_cover.is_empty() {
+        if !art_cover.is_empty() && !article_md.contains(art_cover) {
             art_parts.push(format!("![文章封面]({art_cover})"));
         }
-        if !art_preview.is_empty() {
+        if !article_md.is_empty() {
+            art_parts.push(format_paragraphs_with_hard_breaks(article_md));
+        } else if !art_preview.is_empty() {
             art_parts.push(format_paragraphs_with_hard_breaks(art_preview));
         }
         if !art_parts.is_empty() {

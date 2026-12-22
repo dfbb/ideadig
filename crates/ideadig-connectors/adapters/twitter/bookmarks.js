@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, EmptyResultError } from '@jackwener/opencli/errors';
-import { extractCard, extractMedia, extractQuotedTweet, describeTwitterApiError, resolveTwitterQueryId, unwrapBrowserResult } from './shared.js';
+import { extractCard, extractMedia, describeTwitterApiError, resolveTwitterQueryId, unwrapBrowserResult } from './shared.js';
 import { DEFAULT_MAX_PAGINATION_PAGES, appendJsonlRows, ensureParentDir, loadJsonlArchiveState, removeResumeFile, resolveMaxPages, resolveOptionalFilePath } from './archive.js';
 import { TWITTER_BEARER_TOKEN, applyTopByEngagement } from './utils.js';
+import { enrichTweetFields, extractEnrichedQuotedTweet } from './rich-tweet.js';
 
 const BOOKMARKS_QUERY_ID = 'Fy0QMy4q_aZCpkO0PnyLYw';
 const FEATURES = {
@@ -36,118 +37,6 @@ const FEATURES = {
   responsive_web_enhance_cards_enabled: false,
 };
 
-function extractEntityUrls(tw) {
-  const legacy = tw?.legacy || {};
-  const noteResult = tw?.note_tweet?.note_tweet_results?.result;
-  const raw = [
-    ...(Array.isArray(noteResult?.entity_set?.urls) ? noteResult.entity_set.urls : []),
-    ...(Array.isArray(legacy?.entities?.urls) ? legacy.entities.urls : []),
-  ];
-  const out = [];
-  const seen = new Set();
-  for (const u of raw) {
-    if (!u || typeof u !== 'object') continue;
-    const url = typeof u.url === 'string' ? u.url.trim() : '';
-    const expanded_url = typeof u.expanded_url === 'string' ? u.expanded_url.trim() : '';
-    const display_url = typeof u.display_url === 'string' ? u.display_url.trim() : '';
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    out.push({ url, expanded_url, display_url });
-  }
-  return out;
-}
-
-function extractMediaEntityUrls(legacy) {
-  const media = legacy?.extended_entities?.media || legacy?.entities?.media || [];
-  if (!Array.isArray(media)) return [];
-  const urls = [];
-  const seen = new Set();
-  for (const m of media) {
-    const u = typeof m?.url === 'string' ? m.url.trim() : '';
-    if (u && !seen.has(u)) {
-      seen.add(u);
-      urls.push(u);
-    }
-  }
-  return urls;
-}
-
-function extractRichtextTags(tw) {
-  const tags = tw?.note_tweet?.note_tweet_results?.result?.richtext?.richtext_tags;
-  if (!Array.isArray(tags)) return [];
-  return tags
-    .filter((t) => t && Number.isInteger(t.from_index) && Number.isInteger(t.to_index) && Array.isArray(t.richtext_types))
-    .map((t) => ({
-      from_index: t.from_index,
-      to_index: t.to_index,
-      richtext_types: t.richtext_types.filter((x) => typeof x === 'string'),
-    }));
-}
-
-function extractInlineMedia(tw) {
-  const noteResult = tw?.note_tweet?.note_tweet_results?.result;
-  const items = noteResult?.media?.inline_media;
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const legacy = tw?.legacy || {};
-  const media = [
-    ...(Array.isArray(legacy?.extended_entities?.media) ? legacy.extended_entities.media : []),
-    ...(Array.isArray(legacy?.entities?.media) ? legacy.entities.media : []),
-    ...(Array.isArray(noteResult?.entity_set?.media) ? noteResult.entity_set.media : []),
-  ];
-  const byId = new Map();
-  for (const m of media) {
-    const id = m?.id_str || (m?.id != null ? String(m.id) : '');
-    if (id && m?.media_url_https && !byId.has(id)) {
-      byId.set(id, {
-        url: m.media_url_https,
-        is_video: m.type === 'video' || m.type === 'animated_gif',
-      });
-    }
-  }
-  return items
-    .filter((im) => im && im.media_id != null)
-    .map((im) => {
-      const media_id = String(im.media_id);
-      const entry = { media_id };
-      if (Number.isInteger(im.index) && im.index >= 0) {
-        entry.index = im.index;
-      }
-      const resolved = byId.get(media_id);
-      if (resolved) {
-        entry.url = resolved.url;
-        if (resolved.is_video) entry.is_video = true;
-      }
-      return entry;
-    });
-}
-
-function extractArticlePreview(tw) {
-  const art = tw?.article?.article_results?.result;
-  if (!art || typeof art !== 'object') return null;
-  const cover = art.cover_media?.media_info?.original_img_url || '';
-  const out = {
-    id: art.rest_id != null ? String(art.rest_id) : '',
-    title: typeof art.title === 'string' ? art.title : '',
-    preview_text: typeof art.preview_text === 'string' ? art.preview_text : '',
-  };
-  if (cover) out.cover_image_url = cover;
-  return out;
-}
-
-function extractEnrichedQuotedTweet(tw) {
-  const qt = extractQuotedTweet(tw);
-  if (!qt) return null;
-  const rawQ = tw?.quoted_status_result?.result ?? tw?.legacy?.quoted_status_result?.result;
-  const qTw = rawQ?.tweet || rawQ;
-  if (qTw && typeof qTw === 'object') {
-    qt.entities_urls = extractEntityUrls(qTw);
-    qt.media_entity_urls = extractMediaEntityUrls(qTw.legacy || {});
-    qt.richtext_tags = extractRichtextTags(qTw);
-    qt.inline_media = extractInlineMedia(qTw);
-  }
-  return qt;
-}
-
 function buildBookmarksUrl(count, cursor) {
   const vars = {
     count,
@@ -169,8 +58,7 @@ export function extractBookmarkTweet(result, seen) {
   const screenName = user?.legacy?.screen_name || user?.core?.screen_name || 'unknown';
   const displayName = user?.legacy?.name || user?.core?.name || '';
   const noteText = tw.note_tweet?.note_tweet_results?.result?.text;
-  const articlePreview = extractArticlePreview(tw);
-  const out = {
+  return {
     id: tw.rest_id,
     author: screenName,
     name: displayName,
@@ -181,24 +69,37 @@ export function extractBookmarkTweet(result, seen) {
     created_at: legacy.created_at || '',
     url: `https://x.com/${screenName}/status/${tw.rest_id}`,
     ...extractMedia(legacy),
-    entities_urls: extractEntityUrls(tw),
-    media_entity_urls: extractMediaEntityUrls(legacy),
-    richtext_tags: extractRichtextTags(tw),
-    inline_media: extractInlineMedia(tw),
+    ...enrichTweetFields(tw, legacy),
     card: extractCard(tw),
     quoted_tweet: extractEnrichedQuotedTweet(tw),
-    has_article: Boolean(articlePreview),
   };
-  if (articlePreview) {
-    out.article_preview = articlePreview;
-  }
-  return out;
 }
 
-export function parseBookmarks(data, seen) {
+export function parseBookmarks(data, seen, knownSeen = null, earlyState = null) {
   const tweets = [];
   let nextCursor = null;
   let hasTimelineItems = false;
+  const considerResult = (result) => {
+    const tw = result?.tweet || result;
+    const restId = tw?.rest_id ? String(tw.rest_id) : '';
+    if (!restId || seen.has(restId)) return;
+    if (knownSeen && knownSeen.has(restId)) {
+      seen.add(restId);
+      if (earlyState) {
+        earlyState.skippedKnown += 1;
+        earlyState.consecutiveSeen += 1;
+        if (earlyState.consecutiveSeen >= 5) {
+          earlyState.earlyStopped = true;
+        }
+      }
+      return;
+    }
+    const extracted = extractBookmarkTweet(result, seen);
+    if (extracted) {
+      if (earlyState) earlyState.consecutiveSeen = 0;
+      tweets.push(extracted);
+    }
+  };
   const instructions = data?.data?.bookmark_timeline_v2?.timeline?.instructions
     || data?.data?.bookmark_timeline?.timeline?.instructions
     || [];
@@ -214,15 +115,15 @@ export function parseBookmarks(data, seen) {
         nextCursor = content?.value || content?.itemContent?.value || nextCursor;
         continue;
       }
+      if (earlyState?.earlyStopped) continue;
       hasTimelineItems = true;
-      const direct = extractBookmarkTweet(content?.itemContent?.tweet_results?.result, seen);
-      if (direct) {
-        tweets.push(direct);
+      if (content?.itemContent?.tweet_results?.result) {
+        considerResult(content.itemContent.tweet_results.result);
         continue;
       }
       for (const item of content?.items || []) {
-        const nested = extractBookmarkTweet(item.item?.itemContent?.tweet_results?.result, seen);
-        if (nested) tweets.push(nested);
+        if (earlyState?.earlyStopped) break;
+        considerResult(item.item?.itemContent?.tweet_results?.result);
       }
     }
   }
@@ -353,10 +254,14 @@ cli({
     let cursor = resumed?.cursor || null;
     let pages = 0;
     let exhausted = false;
+    const knownSeen = !fetchAll && Array.isArray(kwargs.seen_ids)
+      ? new Set(kwargs.seen_ids.map((x) => String(x).trim()).filter(Boolean))
+      : null;
+    const earlyState = { consecutiveSeen: 0, skippedKnown: 0, earlyStopped: false };
     while (pages < maxPages && (fetchAll || allTweets.length < limit)) {
       pages += 1;
       const currentCount = useOutputFile ? outputCount : allTweets.length;
-      const remaining = fetchAll ? 100 : (limit - currentCount + 10);
+      const remaining = fetchAll ? 100 : Math.max(limit - currentCount + 10, knownSeen?.size ? 25 : 0);
       const fetchCount = Math.min(100, remaining);
       const apiUrl = buildBookmarksUrl(fetchCount, cursor).replace(BOOKMARKS_QUERY_ID, queryId);
       const data = unwrapBrowserResult(await page.evaluate(`async () => {
@@ -371,7 +276,7 @@ cli({
         }
       }`));
       if (data?.error) {
-        if ((useOutputFile ? outputCount : allTweets.length) === 0)
+        if ((useOutputFile ? outputCount : allTweets.length) === 0 && earlyState.skippedKnown === 0)
           throw new CommandExecutionError(describeTwitterApiError('Bookmarks', data.error));
         break;
       }
@@ -380,12 +285,15 @@ cli({
       if (!hasInstructions) {
         throw new CommandExecutionError('twitter_bookmarks_protocol_error: missing Bookmarks timeline instructions');
       }
-      const { tweets, nextCursor, hasTimelineItems } = parseBookmarks(data, seen);
+      const { tweets, nextCursor, hasTimelineItems } = parseBookmarks(data, seen, knownSeen, earlyState);
       if (useOutputFile) {
         appendJsonlRows(outputFile, tweets);
         outputCount += tweets.length;
       } else {
         allTweets.push(...tweets);
+      }
+      if (earlyState.earlyStopped) {
+        break;
       }
       const pageComplete = !nextCursor || (nextCursor === cursor && !hasTimelineItems);
       writeResumeFile(resumeFile, {
@@ -408,6 +316,11 @@ cli({
     }
     const finalCount = useOutputFile ? outputCount : allTweets.length;
     if (finalCount === 0) {
+      if (earlyState.skippedKnown > 0) {
+        return !earlyState.earlyStopped && exhausted
+          ? { items: [], remote_total: earlyState.skippedKnown }
+          : [];
+      }
       throw new EmptyResultError('twitter bookmarks', 'No bookmarks found for the logged-in account');
     }
     if (exhausted) removeResumeFile(resumeFile);
@@ -428,7 +341,10 @@ cli({
       );
     }
     const trimmed = fetchAll ? allTweets : allTweets.slice(0, limit);
-    return applyTopByEngagement(trimmed, topByEngagement);
+    const ranked = applyTopByEngagement(trimmed, topByEngagement);
+    return !earlyState.earlyStopped && exhausted
+      ? ranked.map((row) => ({ ...row, remote_total: finalCount + earlyState.skippedKnown }))
+      : ranked;
   },
 });
 

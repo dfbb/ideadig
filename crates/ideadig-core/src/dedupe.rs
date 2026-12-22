@@ -86,7 +86,20 @@ fn initial_candidate_score(item: &RawFeedItem) -> f64 {
     (base + content_bonus).clamp(0.0, 100.0)
 }
 
-/// Performs exact canonical-URL deduplication followed by story clustering via
+fn item_url_or_uid_keys(item: &RawFeedItem, canonical: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(6);
+    if !canonical.is_empty() {
+        keys.push(format!("canon:{canonical}"));
+    }
+    keys.extend(ideadig_connectors::active_search_item_keys(
+        &item.platform,
+        &item.external_id,
+        &item.url,
+    ));
+    keys
+}
+
+/// Performs exact canonical-URL and platform-UID deduplication followed by story clustering via
 /// `last30days_core::cluster::cluster_candidates` (`intent = "breaking_news"`,
 /// `cluster_mode = "story"`, candidate scores mapped to `0.0..=100.0`).
 pub fn dedupe_and_cluster(items: &[RawFeedItem]) -> Vec<ClusteredBatch> {
@@ -94,15 +107,16 @@ pub fn dedupe_and_cluster(items: &[RawFeedItem]) -> Vec<ClusteredBatch> {
         return Vec::new();
     }
 
-    // Pass 1: exact canonical-URL deduplication while preserving bookmark signal, richer body,
-    // and every merged source alias `(platform, external_id)`.
+    // Pass 1: exact canonical-URL or platform-UID deduplication (never text title) while preserving
+    // bookmark signal, richer body, and every merged source alias `(platform, external_id)`.
     let mut unique_items: Vec<(String, RawFeedItem, Vec<RawFeedItem>)> =
         Vec::with_capacity(items.len());
-    let mut url_to_idx: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut key_to_idx: HashMap<String, usize> = HashMap::with_capacity(items.len() * 2);
 
     for item in items {
         let canonical = canonicalize_url(&item.url);
-        if let Some(&idx) = url_to_idx.get(&canonical) {
+        let lookup_keys = item_url_or_uid_keys(item, &canonical);
+        if let Some(idx) = lookup_keys.iter().find_map(|k| key_to_idx.get(k).copied()) {
             let (_, existing, merged_aliases) = &mut unique_items[idx];
             if item.is_bookmark {
                 existing.is_bookmark = true;
@@ -117,10 +131,18 @@ pub fn dedupe_and_cluster(items: &[RawFeedItem]) -> Vec<ClusteredBatch> {
             if existing.published_at.is_none() && item.published_at.is_some() {
                 existing.published_at = item.published_at.clone();
             }
+            if existing.external_id.trim().is_empty() && !item.external_id.trim().is_empty() {
+                existing.external_id = item.external_id.clone();
+            }
+            for k in lookup_keys {
+                key_to_idx.entry(k).or_insert(idx);
+            }
             merged_aliases.push(item.clone());
         } else {
             let idx = unique_items.len();
-            url_to_idx.insert(canonical.clone(), idx);
+            for k in lookup_keys {
+                key_to_idx.insert(k, idx);
+            }
             unique_items.push((canonical, item.clone(), Vec::new()));
         }
     }
@@ -202,4 +224,68 @@ pub fn dedupe_and_cluster(items: &[RawFeedItem]) -> Vec<ClusteredBatch> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedupe_pass1_merges_by_uid_or_url_not_by_text_title() {
+        let items = vec![
+            // Same Twitter UID across two different URL variants -> must merge into 1 cluster
+            RawFeedItem {
+                external_id: "2134724723359572396".to_owned(),
+                url: "https://twitter.com/i/web/status/2134724723359572396".to_owned(),
+                title: "Nvidia CUDA software moat".to_owned(),
+                author: None,
+                platform: "twitter".to_owned(),
+                published_at: Some("2026-12-21T10:00:00Z".to_owned()),
+                content: "Short".to_owned(),
+                is_bookmark: false,
+                needs_full_text: true,
+            },
+            RawFeedItem {
+                external_id: "2134724723359572396".to_owned(),
+                url: "https://x.com/nvidia/status/2134724723359572396".to_owned(),
+                title: "Software has been Nvidia's strongest moat against rivals".to_owned(),
+                author: Some("nvidia".to_owned()),
+                platform: "twitter".to_owned(),
+                published_at: Some("2026-12-21T10:00:00Z".to_owned()),
+                content: "Software has been Nvidia's strongest moat against rivals in datacenter GPUs.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            // Two distinct Reddit posts with identical short title ("AI harness") but different URLs/UIDs and distinct topics
+            RawFeedItem {
+                external_id: "1y8ktt5".to_owned(),
+                url: "https://www.reddit.com/r/LocalLLaMA/comments/1y8ktt5/ai_harness".to_owned(),
+                title: "AI harness".to_owned(),
+                author: Some("alice".to_owned()),
+                platform: "reddit".to_owned(),
+                published_at: Some("2026-12-21T11:00:00Z".to_owned()),
+                content: "Benchmarking browser automation sandboxes and MCP tool isolation on macOS.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            RawFeedItem {
+                external_id: "1z99999".to_owned(),
+                url: "https://www.reddit.com/r/QuantumComputing/comments/1z99999/ai_harness".to_owned(),
+                title: "AI harness".to_owned(),
+                author: Some("bob".to_owned()),
+                platform: "reddit".to_owned(),
+                published_at: Some("2026-12-21T12:00:00Z".to_owned()),
+                content: "Superconducting qubit calibration schedules using reinforcement learning controllers.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+        ];
+
+        let clusters = dedupe_and_cluster(&items);
+        assert_eq!(
+            clusters.len(),
+            3,
+            "same tweet UID must merge into 1 cluster while distinct Reddit UIDs with identical title stay separate"
+        );
+    }
 }

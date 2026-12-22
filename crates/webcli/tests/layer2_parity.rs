@@ -2769,3 +2769,373 @@ async fn pre_nav_retries_uncommitted_about_blank_and_fails_cleanly_if_still_blan
     assert_eq!(t3_execs.load(Ordering::SeqCst), 0, "adapter func must never run on about:blank");
     cli3.shutdown().await.unwrap();
 }
+
+struct RecordingMuteTransport {
+    commands: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+}
+
+impl RecordingMuteTransport {
+    fn new() -> Self {
+        Self {
+            commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl BrowserCommandBridge for RecordingMuteTransport {
+    fn send_command(
+        &self,
+        req: BridgeCommandRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeCommandResponse, WebCliError>> + Send>> {
+        self.commands
+            .lock()
+            .unwrap()
+            .push((req.action.clone(), req.payload.clone()));
+        let data = match req.action.as_str() {
+            "navigate" => json!({
+                "url": req.payload.get("url").and_then(Value::as_str).unwrap_or("https://example.com"),
+                "timedOut": false
+            }),
+            "tabs" => json!({
+                "url": req.payload.get("url").and_then(Value::as_str).unwrap_or("about:blank")
+            }),
+            _ => json!("ok"),
+        };
+        Box::pin(async move {
+            Ok(BridgeCommandResponse {
+                data,
+                page: Some("page-mute-1".to_string()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn page_goto_and_new_tab_request_mute_and_inject_mute_script() {
+    let tmp = TempDir::new().unwrap();
+    let ext_dir = tmp.path().join("ext");
+    fs::create_dir_all(ext_dir.join("mutecheck")).unwrap();
+    fs::write(
+        ext_dir.join("mutecheck/run.js"),
+        r#"
+        import { cli, Strategy } from '@jackwener/opencli/registry';
+        cli({
+          site: 'mutecheck',
+          name: 'run',
+          access: 'read',
+          domain: 'example.com',
+          strategy: Strategy.COOKIE,
+          browser: true,
+          navigateBefore: false,
+          args: [],
+          func: async (page) => {
+            await page.goto('https://example.com/video-default');
+            await page.goto('https://example.com/video-none', { waitUntil: 'none' });
+            await page.newTab('https://example.com/new-tab-video');
+            return { ok: true };
+          },
+        });
+        "#,
+    )
+    .unwrap();
+
+    let transport = Arc::new(RecordingMuteTransport::new());
+    let recorded = transport.commands.clone();
+    let cli = WebCli::builder()
+        .state_dir(tmp.path().join("state"))
+        .external_adapters_dir(&ext_dir)
+        .js_pool_size(1)
+        .build_with_transport(transport)
+        .unwrap();
+
+    let res = cli.call("mutecheck", "run", Value::Null).await.unwrap();
+    assert_eq!(res.data, json!({ "ok": true }));
+    cli.shutdown().await.unwrap();
+
+    let cmds = recorded.lock().unwrap().clone();
+    let navs: Vec<&Value> = cmds
+        .iter()
+        .filter(|(a, _)| a == "navigate")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(navs.len(), 2);
+    assert!(
+        navs.iter().all(|p| p.get("muted") == Some(&json!(true))),
+        "every navigate command must default muted=true: {navs:?}"
+    );
+
+    let tab_creates: Vec<&Value> = cmds
+        .iter()
+        .filter(|(a, p)| a == "tabs" && p.get("op") == Some(&json!("new")))
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(tab_creates.len(), 1);
+    assert_eq!(tab_creates[0].get("muted"), Some(&json!(true)));
+
+    let exec_codes: Vec<&str> = cmds
+        .iter()
+        .filter(|(a, _)| a == "exec")
+        .filter_map(|(_, p)| p.get("code").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        exec_codes.len(),
+        3,
+        "expected mute exec after goto(default), goto(waitUntil=none), and newTab(url)"
+    );
+    for code in &exec_codes {
+        assert!(
+            code.contains("__wcm_proto") && code.contains("HTMLMediaElement"),
+            "exec payload must include page mute script"
+        );
+    }
+
+    // Verify the mute script itself executes cleanly and enforces muted=true / volume=0
+    let mute_src = exec_codes[2].to_string();
+    fs::create_dir_all(ext_dir.join("muteeval")).unwrap();
+    fs::write(
+        ext_dir.join("muteeval/check.js"),
+        format!(
+            r#"
+        import {{ cli, Strategy }} from '@jackwener/opencli/registry';
+        cli({{
+          site: 'muteeval',
+          name: 'check',
+          access: 'read',
+          strategy: Strategy.PUBLIC,
+          browser: false,
+          args: [],
+          func: async () => {{
+            class FakeMedia {{
+              constructor() {{ this._m = false; this._v = 1; this.tagName = 'VIDEO'; this.played = false; }}
+              get muted() {{ return this._m; }}
+              set muted(v) {{ this._m = Boolean(v); }}
+              get volume() {{ return this._v; }}
+              set volume(v) {{ this._v = Number(v); }}
+              play() {{ this.played = true; return Promise.resolve(); }}
+            }}
+            globalThis.HTMLMediaElement = FakeMedia;
+            const v1 = new FakeMedia();
+            const listeners = {{}};
+            globalThis.document = {{
+              querySelectorAll: (sel) => (sel === 'video, audio' ? [v1] : []),
+              addEventListener: (ev, fn) => {{ listeners[ev] = fn; }},
+            }};
+            class FakeDest {{}}
+            class FakeGain {{ constructor() {{ this.gain = {{ value: 1 }}; }} }}
+            let lastTarget = null;
+            class FakeNode {{
+              connect(dest) {{ lastTarget = dest; return dest; }}
+            }}
+            globalThis.AudioDestinationNode = FakeDest;
+            globalThis.AudioNode = FakeNode;
+            const dest = new FakeDest();
+            const ctx = {{ createGain: () => new FakeGain() }};
+            const osc = new FakeNode();
+            osc.context = ctx;
+            dest.context = ctx;
+
+            const status = eval({mute_lit});
+            // Site attempts to unmute and play
+            v1.muted = false;
+            v1.volume = 0.9;
+            await v1.play();
+            osc.connect(dest);
+            return {{
+              status,
+              rawMuted: v1._m,
+              rawVolume: v1._v,
+              getterMuted: v1.muted,
+              getterVolume: v1.volume,
+              played: v1.played,
+              hasPlayListener: typeof listeners.play === 'function',
+              routedThroughZeroGain: lastTarget instanceof FakeGain && lastTarget.gain.value === 0,
+            }};
+          }},
+        }});
+        "#,
+            mute_lit = serde_json::to_string(&mute_src).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let cli2 = WebCli::builder()
+        .state_dir(tmp.path().join("state2"))
+        .external_adapters_dir(&ext_dir)
+        .js_pool_size(1)
+        .build()
+        .unwrap();
+    let eval_res = cli2.call("muteeval", "check", Value::Null).await.unwrap();
+    assert_eq!(eval_res.data["status"], json!("muted"));
+    assert_eq!(eval_res.data["rawMuted"], json!(true));
+    assert_eq!(eval_res.data["rawVolume"], json!(0));
+    assert_eq!(eval_res.data["getterMuted"], json!(true));
+    assert_eq!(eval_res.data["getterVolume"], json!(0));
+    assert_eq!(eval_res.data["played"], json!(true));
+    assert_eq!(eval_res.data["hasPlayListener"], json!(true));
+    assert_eq!(eval_res.data["routedThroughZeroGain"], json!(true));
+    cli2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn twitter_search_skips_relevance_prompt_and_rejects_tombstone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload_state = Arc::new(Mutex::new(json!({
+        "data": {
+            "search_by_raw_query": {
+                "search_timeline": {
+                    "timeline": {
+                        "instructions": [
+                            {
+                                "type": "TimelineAddEntries",
+                                "entries": [
+                                    {
+                                        "entryId": "tweet-2090840747738374568",
+                                        "content": {
+                                            "entryType": "TimelineTimelineItem",
+                                            "__typename": "TimelineTimelineItem",
+                                            "itemContent": {
+                                                "itemType": "TimelineTweet",
+                                                "__typename": "TimelineTweet",
+                                                "tweet_results": {
+                                                    "result": {
+                                                        "__typename": "Tweet",
+                                                        "rest_id": "2090840747738374568",
+                                                        "core": {
+                                                            "user_results": {
+                                                                "result": {
+                                                                    "core": { "screen_name": "alice_x" },
+                                                                    "legacy": { "description": "AI systems" }
+                                                                }
+                                                            }
+                                                        },
+                                                        "views": { "count": "420" },
+                                                        "legacy": {
+                                                            "full_text": "Agent harness + context engineering evals",
+                                                            "favorite_count": 18,
+                                                            "retweet_count": 4,
+                                                            "reply_count": 2,
+                                                            "created_at": "Sun Dec 20 10:00:00 +0000 2026"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "entryId": "relevanceprompt-0",
+                                        "content": {
+                                            "entryType": "TimelineTimelineItem",
+                                            "__typename": "TimelineTimelineItem",
+                                            "itemContent": {
+                                                "itemType": "TimelinePrompt",
+                                                "__typename": "TimelinePrompt",
+                                                "content": { "__typename": "TimelineRelevancePrompt" }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "entryId": "spelling-0",
+                                        "content": {
+                                            "entryType": "TimelineTimelineItem",
+                                            "__typename": "TimelineTimelineItem",
+                                            "itemContent": {
+                                                "itemType": "TimelineSpelling",
+                                                "__typename": "TimelineSpelling"
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "entryId": "cursor-top-1",
+                                        "content": {
+                                            "entryType": "TimelineTimelineCursor",
+                                            "cursorType": "Top",
+                                            "value": "top-cursor"
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "TimelineTerminateTimeline",
+                                "direction": "Bottom"
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    })));
+    let payload_ref = Arc::clone(&payload_state);
+
+    let mock = MockSocialTransport::with_handler(move |req, _st| {
+        if req.action == "exec" {
+            let code = req.payload.get("code").and_then(Value::as_str).unwrap_or("");
+            if code.contains("/SearchTimeline") {
+                return Some(BridgeCommandResponse {
+                    data: payload_ref.lock().unwrap().clone(),
+                    page: Some("page-1".to_string()),
+                });
+            }
+            if code.contains("placeholder.json") {
+                return Some(BridgeCommandResponse {
+                    data: Value::Null,
+                    page: Some("page-1".to_string()),
+                });
+            }
+        }
+        None
+    });
+
+    let cli = WebCli::builder()
+        .state_dir(tmp.path().join("state"))
+        .js_pool_size(1)
+        .build_with_transport(mock as Arc<dyn BrowserCommandBridge>)
+        .unwrap();
+
+    let mut q = SearchQuery::new(
+        "twitter",
+        "\"agent harness\" OR \"context engineering\" moat sandbox memory evals",
+    );
+    q.limit = Some(15);
+    let res = cli.search(q.clone()).await.expect("twitter search with TimelinePrompt must succeed");
+    assert_eq!(res.items.len(), 1);
+    assert_eq!(res.items[0].locator, "https://x.com/i/status/2090840747738374568");
+    assert_eq!(res.items[0].author.as_deref(), Some("alice_x"));
+
+    // Tombstoned / malformed tweet entries must still fail as incomplete timeline.
+    *payload_state.lock().unwrap() = json!({
+        "data": {
+            "search_by_raw_query": {
+                "search_timeline": {
+                    "timeline": {
+                        "instructions": [
+                            {
+                                "type": "TimelineAddEntries",
+                                "entries": [
+                                    {
+                                        "entryId": "tombstone-1",
+                                        "content": {
+                                            "entryType": "TimelineTimelineItem",
+                                            "itemContent": {
+                                                "itemType": "TimelineTweetTombstone"
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    });
+    let err = cli
+        .search(q)
+        .await
+        .expect_err("TimelineTweetTombstone must still fail");
+    assert!(
+        err.to_string().contains("incomplete or unrecognized timeline"),
+        "unexpected error: {err}"
+    );
+
+    cli.shutdown().await.unwrap();
+}

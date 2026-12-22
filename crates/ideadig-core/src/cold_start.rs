@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use ideadig_connectors::{RawFeedItem, SocialConnector};
+use ideadig_connectors::{
+    RawFeedItem, SocialConnector, derive_non_url_title_from_markdown, is_bare_url_title,
+};
 use ideadig_ingest::{
     DocFormat, ParsedDocument, detect_missing_sources, parse_file, scan_directory,
 };
@@ -19,12 +21,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{
-    InterestsConfig, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, ensure_default_configs,
-    load_interests, load_profile, save_interests, save_profile,
+    Direction, InterestsConfig, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, ensure_default_configs,
+    load_interests, load_profile, save_profile,
 };
 use crate::daily_sync::SyncProgress;
 use crate::db::{
-    CorpusDocRow, Database, FeedFilter, JobRunRow, NewCorpusDoc, NewFeedItem, NewFeedbackEvent,
+    CorpusDocRow, Database, FeedFilter, FeedItemRow, JobRunRow, NewCorpusDoc, NewFeedItem,
     UpsertOutcome,
 };
 use crate::dedupe::{canonicalize_url, dedupe_and_cluster};
@@ -34,6 +36,7 @@ use crate::paths::AppPaths;
 use crate::prompts::{
     p01_cold_start_doc_map, p02_cold_start_doc_map_merge, p02_cold_start_profile_reduce,
 };
+use crate::translation::{ContentTranslator, is_translatable_source, needs_zh_translation};
 use crate::wiki::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WikiUpdater};
 
 const DEFAULT_MAP_BATCH_SIZE: usize = 4;
@@ -59,6 +62,9 @@ pub struct ColdStartOptions {
     /// Maximum number of personal docs + bookmark clusters to seed into `wiki/` during Step B.
     #[serde(default = "default_initial_wiki_seed_limit")]
     pub initial_wiki_seed_limit: usize,
+    /// When `true` (steady-state 7-day rebuild), skips Step B full Wiki re-seeding.
+    #[serde(default)]
+    pub skip_wiki_seed: bool,
 }
 
 fn default_bookmark_cap() -> usize {
@@ -82,6 +88,7 @@ impl Default for ColdStartOptions {
             batch_size: DEFAULT_MAP_BATCH_SIZE,
             resume_job_id: None,
             initial_wiki_seed_limit: default_initial_wiki_seed_limit(),
+            skip_wiki_seed: false,
         }
     }
 }
@@ -146,6 +153,8 @@ pub struct BookmarkSyncSummary {
     pub total_bookmarks: usize,
     pub per_platform_totals: std::collections::BTreeMap<String, usize>,
     pub bridge_connected: bool,
+    pub synced_item_ids: Vec<String>,
+    pub unauthenticated_platforms: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -155,6 +164,7 @@ pub struct ReconcileCorpusReport {
     pub marked_missing: usize,
     pub newly_ingested: usize,
     pub missing_paths: Vec<PathBuf>,
+    pub newly_ingested_docs: Vec<CorpusDocRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +193,7 @@ pub struct ColdStartService {
     paths: AppPaths,
     db: Arc<Database>,
     llm: LlmClient,
+    translate_llm: LlmClient,
     wiki_updater: Option<WikiUpdater>,
     social: Option<SocialConnector>,
 }
@@ -195,13 +206,21 @@ impl ColdStartService {
         wiki_updater: Option<WikiUpdater>,
         social: Option<SocialConnector>,
     ) -> Self {
+        let translate_llm = llm.clone();
         Self {
             paths,
             db,
             llm,
+            translate_llm,
             wiki_updater,
             social,
         }
+    }
+
+    /// Sets the dedicated translation LLM client used for EN->ZH bookmark translation (`P19`).
+    pub fn with_translate_llm(mut self, translate_llm: LlmClient) -> Self {
+        self.translate_llm = translate_llm;
+        self
     }
 
     /// Incrementally syncs social bookmarks from the Chrome OpenCLI bridge into SQLite
@@ -258,6 +277,7 @@ impl ColdStartService {
             .wait_for_bridge_connected(std::time::Duration::from_secs(3))
             .await;
         summary.bridge_connected = bridge.connected;
+        let mut synced_bookmark_ids: Vec<String> = Vec::new();
         if !bridge.connected {
             let msg = format!(
                 "Chrome OpenCLI 扩展桥未连接（127.0.0.1:{}），跳过社媒收藏抓取",
@@ -267,8 +287,55 @@ impl ColdStartService {
             summary.errors.push(msg.clone());
             emit_progress(&progress, "bookmark_cluster", total_platforms, total_platforms, msg);
         } else {
+            let normalize_bm_platform = |p: &str| -> String {
+                match p.trim().to_ascii_lowercase().as_str() {
+                    "x" => "twitter".to_owned(),
+                    other => other.to_owned(),
+                }
+            };
+            let mut auth_targets_owned: Vec<String> = Vec::new();
+            for p in bookmark_platforms {
+                let norm = normalize_bm_platform(p);
+                if !norm.is_empty() && !auth_targets_owned.contains(&norm) {
+                    auth_targets_owned.push(norm);
+                }
+            }
+            let auth_targets: Vec<&str> = auth_targets_owned.iter().map(String::as_str).collect();
+            let mut unauth_set = std::collections::HashSet::new();
+            if !auth_targets.is_empty() {
+                match social.auth_status(&auth_targets).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            if row.logged_in == Some(false) {
+                                let norm = normalize_bm_platform(&row.site);
+                                if unauth_set.insert(norm.clone()) {
+                                    summary.unauthenticated_platforms.push(norm.clone());
+                                    let msg = format!("{norm} 未登录，跳过收藏抓取");
+                                    warn!("{msg}");
+                                    summary.errors.push(msg);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("bookmark auth_status check failed, continuing anyway: {err}");
+                    }
+                }
+            }
+
             let cap = max_bookmarks_per_platform.clamp(1, MAX_BOOKMARKS_HARD_CAP);
             for (idx, platform) in bookmark_platforms.iter().enumerate() {
+                let norm_plat = normalize_bm_platform(platform);
+                if unauth_set.contains(&norm_plat) {
+                    emit_progress(
+                        &progress,
+                        "bookmark_cluster",
+                        idx + 1,
+                        total_platforms,
+                        format!("{platform} 未登录，跳过收藏抓取（{}/{total_platforms}）", idx + 1),
+                    );
+                    continue;
+                }
                 emit_progress(
                     &progress,
                     "bookmark_cluster",
@@ -281,11 +348,29 @@ impl ColdStartService {
                     ),
                 );
                 let seen = self.db.get_seen_external_ids(platform, true)?;
+                let seen_urls = self.db.get_seen_bookmark_urls(platform)?;
                 match social.sync_bookmarks(platform, cap, &seen).await {
                     Ok(report) => {
-                        let fetched_this = report.items.len();
+                        if let Some(remote_total) = report.remote_total {
+                            let _ = self
+                                .db
+                                .set_bookmark_remote_total(&report.platform, Some(remote_total));
+                        }
+                        if !report.seen_only_ids.is_empty() {
+                            let _ = self
+                                .db
+                                .record_seen_bookmark_ids(&report.platform, &report.seen_only_ids);
+                        }
+                        let mut inserted_this = 0usize;
                         for item in report.items.into_iter().rev() {
                             let canonical = canonicalize_url(&item.url);
+                            if !canonical.is_empty() && seen_urls.contains(&canonical) {
+                                let _ = self.db.record_seen_bookmark_ids(
+                                    &report.platform,
+                                    std::slice::from_ref(&item.external_id),
+                                );
+                                continue;
+                            }
                             let outcome = self.db.upsert_feed_item(&NewFeedItem {
                                 external_id: item.external_id.clone(),
                                 canonical_url: canonical,
@@ -298,25 +383,11 @@ impl ColdStartService {
                                 is_bookmark: true,
                                 ..Default::default()
                             })?;
-                            if let UpsertOutcome::BookmarkMerged(item_id) = outcome
-                                && !self.db.has_feedback_event(&item_id, "external_bookmark")?
-                            {
-                                let author_key = item
-                                    .author
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|a| format!("author:{}:{}", item.platform, a));
-                                self.db.record_feedback(&NewFeedbackEvent {
-                                    id: None,
-                                    item_id,
-                                    action: "external_bookmark".to_owned(),
-                                    matched_node: None,
-                                    author_key,
-                                    created_at: None,
-                                    wiki_synced: false,
-                                })?;
+                            if matches!(outcome, UpsertOutcome::DuplicateSkipped(_)) {
+                                continue;
                             }
+                            synced_bookmark_ids.push(outcome.item_id().to_owned());
+                            inserted_this += 1;
                             summary.fetched_count += 1;
                         }
                         let platform_counts = self.db.count_bookmarks_by_platform()?;
@@ -330,7 +401,7 @@ impl ColdStartService {
                             idx + 1,
                             total_platforms,
                             format!(
-                                "{platform} 收藏抓取完成：新增 {fetched_this} 条，库中累计 {platform_total} 条（{}/{}）",
+                                "{platform} 收藏抓取完成：新增 {inserted_this} 条，库中累计 {platform_total} 条（{}/{}）",
                                 idx + 1,
                                 total_platforms
                             ),
@@ -353,8 +424,105 @@ impl ColdStartService {
                     }
                 }
             }
+
+            // Hydrate truncated new bookmarks before P19 translation and Wiki ingestion.
+            for id in &synced_bookmark_ids {
+                if let Ok(Some(row)) = self.db.get_feed_item(id)
+                    && !row.full_text_fetched
+                    && !row.canonical_url.trim().is_empty()
+                {
+                    match social
+                        .hydrate_full_text(&row.canonical_url, &row.platform)
+                        .await
+                    {
+                        Ok(full_text) if !full_text.trim().is_empty() => {
+                            let persist_res = if is_bare_url_title(&row.title)
+                                && let Some(resolved_title) =
+                                    derive_non_url_title_from_markdown(&full_text)
+                            {
+                                self.db.update_feed_item_title_and_full_text(
+                                    &row.id,
+                                    &resolved_title,
+                                    &full_text,
+                                )
+                            } else {
+                                self.db.update_feed_item_full_text(&row.id, &full_text)
+                            };
+                            if let Err(err) = persist_res {
+                                warn!(id = %row.id, "failed to persist hydrated bookmark text: {err}");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                id = %row.id,
+                                platform = %row.platform,
+                                "failed to hydrate truncated bookmark full text: {err}"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
+        // Auto-translate newly synced or still-untranslated English Twitter / YouTube / arXiv bookmarks.
+        let mut seen_translate_ids = std::collections::HashSet::new();
+        let mut bookmarks_to_translate: Vec<FeedItemRow> = Vec::new();
+        for id in &synced_bookmark_ids {
+            if seen_translate_ids.insert(id.clone())
+                && let Ok(Some(row)) = self.db.get_feed_item(id)
+                && row.translated_text.is_none()
+                && is_translatable_source(&row.platform, &row.canonical_url).is_some()
+                && needs_zh_translation(&row.title, &row.raw_text)
+            {
+                bookmarks_to_translate.push(row);
+            }
+        }
+        if let Ok(existing_bms) = self.db.query_feed(&FeedFilter {
+            is_bookmark: Some(true),
+            exclude_useless: true,
+            limit: Some(MAX_BOOKMARKS_HARD_CAP),
+            ..Default::default()
+        }) {
+            for row in existing_bms {
+                if row.translated_text.is_none()
+                    && is_translatable_source(&row.platform, &row.canonical_url).is_some()
+                    && needs_zh_translation(&row.title, &row.raw_text)
+                    && seen_translate_ids.insert(row.id.clone())
+                {
+                    bookmarks_to_translate.push(row);
+                }
+            }
+        }
+        if !bookmarks_to_translate.is_empty() {
+            let total = bookmarks_to_translate.len();
+            emit_progress(
+                &progress,
+                "bookmark_cluster",
+                0,
+                total,
+                format!("正在翻译英文收藏 (0/{total})…"),
+            );
+            let translator = ContentTranslator::new(self.translate_llm.clone());
+            let progress_ref = &progress;
+            let translated = translator
+                .translate_feed_rows(&self.db, &bookmarks_to_translate, |done, total, _| {
+                    emit_progress(
+                        progress_ref,
+                        "bookmark_cluster",
+                        done,
+                        total,
+                        format!("正在翻译英文收藏 ({done}/{total})…"),
+                    );
+                })
+                .await;
+            info!(
+                translated,
+                total, "bookmark EN->ZH translation completed"
+            );
+        }
+
+        summary.synced_item_ids = synced_bookmark_ids;
         summary.per_platform_totals = self.db.count_bookmarks_by_platform()?;
         summary.total_bookmarks = summary.per_platform_totals.values().sum();
         Ok(summary)
@@ -373,6 +541,18 @@ impl ColdStartService {
         &self,
         opts: ColdStartOptions,
         progress: Option<mpsc::Sender<SyncProgress>>,
+    ) -> Result<ColdStartResult> {
+        self.run_cold_start_with_progress_and_bookmark_report(opts, progress, None)
+            .await
+    }
+
+    /// Runs cold start / interest generation while optionally capturing the internal bookmark
+    /// sync summary (Chrome bridge connectivity & unauthenticated platforms) even if a later stage fails.
+    pub async fn run_cold_start_with_progress_and_bookmark_report(
+        &self,
+        opts: ColdStartOptions,
+        progress: Option<mpsc::Sender<SyncProgress>>,
+        bookmark_report_out: Option<&std::sync::Mutex<Option<BookmarkSyncSummary>>>,
     ) -> Result<ColdStartResult> {
         self.paths.ensure_dirs()?;
         let started_at = Utc::now().to_rfc3339();
@@ -414,8 +594,32 @@ impl ColdStartService {
                 let error_count = report.errors.len();
                 for parsed in report.parsed {
                     existing_hashes.insert(parsed.path.clone(), parsed.sha256.clone());
-                    self.upsert_parsed_doc(&parsed, "watched_dir")?;
+                    let doc_id = self.upsert_parsed_doc(&parsed, "watched_dir")?;
                     docs_ingested += 1;
+                    if opts.skip_wiki_seed
+                        && let Some(updater) = &self.wiki_updater
+                        && let Ok(Some(row)) = self.db.get_corpus_doc(&doc_id)
+                    {
+                        let _ = updater
+                            .enqueue(WikiEvolveJob {
+                                trigger_kind: WikiTriggerKind::PersonalDoc,
+                                source: WikiSourcePayload {
+                                    source_id: row.id.clone(),
+                                    kind: "personal_doc".to_owned(),
+                                    title: row.title.clone(),
+                                    locator: format!("corpus://{}", row.id),
+                                    author: None,
+                                    content: row
+                                        .extracted_text
+                                        .chars()
+                                        .take(DOC_MAP_MAX_CHARS)
+                                        .collect(),
+                                    user_note: None,
+                                },
+                                hint_query: Some(row.title),
+                            })
+                            .await;
+                    }
                 }
                 let err_suffix = if error_count > 0 {
                     format!("，解析失败 {error_count} 个")
@@ -448,6 +652,9 @@ impl ColdStartService {
                         )
                         .await?;
                     bookmarks_ingested += bm_summary.fetched_count;
+                    if let Some(slot) = bookmark_report_out {
+                        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(bm_summary);
+                    }
                 }
 
                 // Cluster persisted bookmarks (including both newly-fetched and previously-synced items)
@@ -801,14 +1008,15 @@ impl ColdStartService {
                             &serde_json::to_string(&docs_payload)?,
                         );
                         let llm = self.llm.clone();
-                        join_set.spawn(async move {
+                        let prio = crate::llm::current_llm_priority();
+                        join_set.spawn(crate::llm::with_llm_priority(prio, async move {
                             let (permit, res) = LlmClient::run_with_permit(permit, async move {
                                 llm.chat_json::<P01DocMapOutput>(&prompt.system, &prompt.user)
                                     .await
                             })
                             .await;
                             (idx, permit, res)
-                        });
+                        }));
                     }
                 }
             }
@@ -1022,7 +1230,8 @@ impl ColdStartService {
                                     &serde_json::to_string(&chunks[chunk_idx])?,
                                 );
                                 let llm = self.llm.clone();
-                                join_set.spawn(async move {
+                                let prio = crate::llm::current_llm_priority();
+                                join_set.spawn(crate::llm::with_llm_priority(prio, async move {
                                     let (permit, res) =
                                         LlmClient::run_with_permit(permit, async move {
                                             llm.chat_json::<P01DocMapOutput>(
@@ -1033,7 +1242,7 @@ impl ColdStartService {
                                         })
                                         .await;
                                     (chunk_idx, permit, res)
-                                });
+                                }));
                             }
                         }
                     }
@@ -1082,11 +1291,40 @@ impl ColdStartService {
                 }
             };
 
-            let existing_interests = load_interests(&self.paths).unwrap_or_default();
-            let merged_interests = merge_preserved_interests(&existing_interests, reduced.interests);
-            let dirs_cnt = merged_interests.directions.len();
-            let nodes_cnt = merged_interests.all_nodes().len();
-            save_interests(&self.paths, &merged_interests)?;
+            let generated_interests = reduced.interests;
+            let skip_wiki_seed = opts.skip_wiki_seed;
+            let update_outcome =
+                crate::config::update_interests(&self.paths, |existing_interests| {
+                    let merged =
+                        merge_preserved_interests(existing_interests, generated_interests);
+                    if skip_wiki_seed
+                        && existing_interests.has_interest_nodes()
+                        && !merged.has_interest_nodes()
+                    {
+                        return (
+                            false,
+                            Err("P02 增量重算未返回任何有效关注点，已保留既有关注点配置"),
+                        );
+                    }
+                    let counts = (merged.directions.len(), merged.all_nodes().len());
+                    *existing_interests = merged;
+                    (true, Ok(counts))
+                })?;
+            let (dirs_cnt, nodes_cnt) = match update_outcome {
+                Ok(counts) => counts,
+                Err(msg) => {
+                    let err = CoreError::Llm(msg.to_owned());
+                    self.save_job_state(
+                        &job_id,
+                        &started_at,
+                        "failed",
+                        &checkpoint,
+                        None,
+                        Some(err.to_string()),
+                    )?;
+                    return Err(err);
+                }
+            };
 
             let existing_profile = load_profile(&self.paths).unwrap_or_default();
             let existing_profile_empty = existing_profile.worldview.is_empty()
@@ -1131,6 +1369,10 @@ impl ColdStartService {
         }
 
         // ---- Step B: Initial Wiki population ----
+        if opts.skip_wiki_seed && !checkpoint.step_b_done {
+            checkpoint.step_b_done = true;
+            self.save_job_state(&job_id, &started_at, "running", &checkpoint, None, None)?;
+        }
         if !checkpoint.step_b_done {
             if let Some(updater) = &self.wiki_updater {
                 let seed_limit = opts.initial_wiki_seed_limit.max(1);
@@ -1419,6 +1661,7 @@ impl ColdStartService {
 
         let mut existing_hashes = self.db.corpus_hash_map()?;
         let mut newly_ingested = 0usize;
+        let mut newly_ingested_docs = Vec::new();
         for dir in watched_dirs {
             if !dir.exists() {
                 continue;
@@ -1427,7 +1670,10 @@ impl ColdStartService {
                 .map_err(|e| CoreError::Internal(format!("reconcile scan failed: {e}")))?;
             for parsed in report.parsed {
                 existing_hashes.insert(parsed.path.clone(), parsed.sha256.clone());
-                self.upsert_parsed_doc(&parsed, "watched_dir")?;
+                let doc_id = self.upsert_parsed_doc(&parsed, "watched_dir")?;
+                if let Ok(Some(row)) = self.db.get_corpus_doc(&doc_id) {
+                    newly_ingested_docs.push(row);
+                }
                 newly_ingested += 1;
             }
         }
@@ -1436,6 +1682,7 @@ impl ColdStartService {
             marked_missing,
             newly_ingested,
             missing_paths,
+            newly_ingested_docs,
         })
     }
 
@@ -1464,7 +1711,10 @@ impl ColdStartService {
             if run.status == "completed" {
                 break;
             }
-            if !matches!(run.status.as_str(), "running" | "interrupted" | "failed") {
+            if !matches!(
+                run.status.as_str(),
+                "running" | "interrupted" | "failed" | "cancelled"
+            ) {
                 continue;
             }
             let score = run
@@ -1545,56 +1795,117 @@ impl ColdStartService {
     }
 }
 
-fn merge_preserved_interests(
+pub fn merge_preserved_interests(
     existing: &InterestsConfig,
     mut generated: InterestsConfig,
 ) -> InterestsConfig {
-    let mut seen_ids: std::collections::HashSet<String> = generated
-        .all_nodes()
-        .into_iter()
-        .map(|n| n.id.clone())
-        .collect();
-    let mut seen_names: std::collections::HashSet<String> = generated
-        .all_nodes()
-        .into_iter()
-        .map(|n| n.name.trim().to_ascii_lowercase())
+    generated.custom_keywords = existing.custom_keywords.clone();
+
+    let mut preserved_names: std::collections::HashSet<String> = generated
+        .custom_keywords
+        .iter()
+        .map(|n| n.name.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
 
+    let mut to_preserve: Vec<(String, crate::config::InterestNode)> = Vec::new();
     for dir in &existing.directions {
-        let preserved_nodes: Vec<_> = dir
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.source.as_str(), "user" | "discovered" | "accepted_candidate"))
-            .filter(|n| {
-                !seen_ids.contains(&n.id)
-                    && !seen_names.contains(&n.name.trim().to_ascii_lowercase())
-            })
-            .cloned()
-            .collect();
-        if preserved_nodes.is_empty() {
-            continue;
-        }
-        for node in &preserved_nodes {
-            seen_ids.insert(node.id.clone());
-            seen_names.insert(node.name.trim().to_ascii_lowercase());
-        }
-        if let Some(target_dir) = generated.directions.iter_mut().find(|d| d.id == dir.id) {
-            target_dir.nodes.extend(preserved_nodes);
-        } else {
-            let mut copy = dir.clone();
-            copy.nodes = preserved_nodes;
-            generated.directions.push(copy);
+        for node in &dir.nodes {
+            if matches!(
+                node.source.as_str(),
+                "user" | "discovered" | "accepted_candidate"
+            ) {
+                to_preserve.push((dir.name.clone(), node.clone()));
+            }
         }
     }
 
+    for (old_dir_name, preserved) in to_preserve {
+        let norm_name = preserved.name.trim().to_lowercase();
+        if norm_name.is_empty() || !preserved_names.insert(norm_name.clone()) {
+            continue;
+        }
+
+        let old_dir_norm = old_dir_name.trim().to_lowercase();
+        let target_idx = generated
+            .directions
+            .iter()
+            .position(|d| d.name.trim().to_lowercase() == old_dir_norm);
+
+        for (idx, d) in generated.directions.iter_mut().enumerate() {
+            if Some(idx) != target_idx {
+                d.nodes.retain(|n| {
+                    !(n.source == "seed"
+                        && (n.id == preserved.id || n.name.trim().to_lowercase() == norm_name))
+                });
+            }
+        }
+
+        let dup_elsewhere = generated.directions.iter().enumerate().any(|(idx, d)| {
+            Some(idx) != target_idx
+                && d.nodes
+                    .iter()
+                    .any(|n| n.id == preserved.id || n.name.trim().to_lowercase() == norm_name)
+        });
+        if dup_elsewhere {
+            continue;
+        }
+
+        let dir_idx = match target_idx {
+            Some(idx) => idx,
+            None => {
+                if let Some(other_idx) = generated
+                    .directions
+                    .iter()
+                    .position(|d| d.name.trim() == "其他")
+                {
+                    other_idx
+                } else {
+                    generated.directions.push(Direction {
+                        id: "dir_other".to_owned(),
+                        name: "其他".to_owned(),
+                        description: "原分类变更后保留的关键词".to_owned(),
+                        weight: 0.75,
+                        nodes: Vec::new(),
+                    });
+                    generated.directions.len() - 1
+                }
+            }
+        };
+
+        if let Some(existing_in_target) = generated.directions[dir_idx]
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == preserved.id || n.name.trim().to_lowercase() == norm_name)
+        {
+            existing_in_target.id = preserved.id;
+            existing_in_target.name = preserved.name;
+            existing_in_target.weight = preserved.weight;
+            existing_in_target.source = preserved.source;
+            if !preserved.description.trim().is_empty() {
+                existing_in_target.description = preserved.description;
+            }
+            continue;
+        }
+
+        generated.directions[dir_idx].nodes.push(preserved);
+    }
+
+    generated.directions.retain(|d| !d.nodes.is_empty());
+
+    let active_names: std::collections::HashSet<String> = generated
+        .all_nodes()
+        .into_iter()
+        .map(|n| n.name.trim().to_lowercase())
+        .collect();
     let mut seen_candidates: std::collections::HashSet<String> = generated
         .pending_candidates
         .iter()
-        .map(|c| c.name.trim().to_ascii_lowercase())
+        .map(|c| c.name.trim().to_lowercase())
         .collect();
     for cand in &existing.pending_candidates {
-        let key = cand.name.trim().to_ascii_lowercase();
-        if !seen_names.contains(&key) && seen_candidates.insert(key) {
+        let key = cand.name.trim().to_lowercase();
+        if !active_names.contains(&key) && seen_candidates.insert(key) {
             generated.pending_candidates.push(cand.clone());
         }
     }
@@ -1713,7 +2024,7 @@ fn doc_format_str(format: DocFormat) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Direction, InterestNode};
+    use crate::config::InterestNode;
 
     #[test]
     fn merge_preserved_interests_keeps_discovered_user_and_accepted_nodes() {
@@ -1725,6 +2036,7 @@ mod tests {
             source: source.to_owned(),
         };
         let existing = InterestsConfig {
+            custom_keywords: Vec::new(),
             directions: vec![Direction {
                 id: "dir_ai".to_owned(),
                 name: "AI".to_owned(),
@@ -1740,6 +2052,7 @@ mod tests {
             pending_candidates: Vec::new(),
         };
         let generated = InterestsConfig {
+            custom_keywords: Vec::new(),
             directions: vec![Direction {
                 id: "dir_ai".to_owned(),
                 name: "AI".to_owned(),
@@ -1757,6 +2070,111 @@ mod tests {
         assert!(ids.contains(&"n_disc"));
         assert!(ids.contains(&"n_acc"));
         assert!(!ids.contains(&"n_seed"));
+    }
+
+    #[test]
+    fn test_merge_preserved_interests_custom_and_orphan_to_other() {
+        let mk_node = |id: &str, name: &str, weight: f64, source: &str| InterestNode {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            weight,
+            source: source.to_owned(),
+        };
+        let existing = InterestsConfig {
+            custom_keywords: vec![mk_node("kw_pinned", "端侧音频推理", 0.95, "user")],
+            directions: vec![
+                Direction {
+                    id: "dir_old_ai".to_owned(),
+                    name: "AI 基础设施".to_owned(),
+                    description: String::new(),
+                    weight: 0.9,
+                    nodes: vec![
+                        mk_node("n_user_kv", "KV Cache 压缩", 0.92, "user"),
+                        mk_node("n_user_only", "纯 Rust ASR", 0.88, "user"),
+                        mk_node("n_old_seed", "废弃种子词", 0.7, "seed"),
+                    ],
+                },
+                Direction {
+                    id: "dir_vanished".to_owned(),
+                    name: "已消失的旧分类".to_owned(),
+                    description: String::new(),
+                    weight: 0.8,
+                    nodes: vec![
+                        mk_node("n_orphan_user", "用户保留的孤儿词", 0.91, "user"),
+                        mk_node("n_orphan_seed", "孤儿种子词", 0.6, "seed"),
+                    ],
+                },
+            ],
+            pending_candidates: Vec::new(),
+        };
+
+        let generated = InterestsConfig {
+            custom_keywords: Vec::new(),
+            directions: vec![
+                Direction {
+                    id: "dir_new_ai_id".to_owned(),
+                    name: " ai 基础设施 ".to_owned(),
+                    description: "new desc".to_owned(),
+                    weight: 0.9,
+                    nodes: vec![
+                        mk_node("n_gen_kv", "kv cache 压缩", 0.65, "seed"),
+                        mk_node("n_gen_fresh", "新生成主题", 0.8, "seed"),
+                    ],
+                },
+                Direction {
+                    id: "dir_colliding_seed_only".to_owned(),
+                    name: "临时生成分类".to_owned(),
+                    description: String::new(),
+                    weight: 0.7,
+                    nodes: vec![mk_node("n_dup_seed", "用户保留的孤儿词", 0.55, "seed")],
+                },
+            ],
+            pending_candidates: Vec::new(),
+        };
+
+        let merged = merge_preserved_interests(&existing, generated);
+
+        // 1. custom_keywords stay 100% untouched.
+        assert_eq!(merged.custom_keywords.len(), 1);
+        assert_eq!(merged.custom_keywords[0].id, "kw_pinned");
+
+        // 2. Existing category matched by normalized name upgrades matching seed node in-place
+        //    and appends remaining user nodes while dropping old seed nodes.
+        let ai_dir = merged
+            .directions
+            .iter()
+            .find(|d| d.id == "dir_new_ai_id")
+            .expect("ai dir");
+        let kv_node = ai_dir
+            .nodes
+            .iter()
+            .find(|n| n.id == "n_user_kv")
+            .expect("upgraded kv node");
+        assert_eq!(kv_node.source, "user");
+        assert_eq!(kv_node.name, "KV Cache 压缩");
+        assert!((kv_node.weight - 0.92).abs() < 1e-6);
+        assert!(ai_dir.nodes.iter().any(|n| n.id == "n_user_only"));
+        assert!(ai_dir.nodes.iter().any(|n| n.id == "n_gen_fresh"));
+        assert!(!ai_dir.nodes.iter().any(|n| n.id == "n_old_seed"));
+
+        // 3. Disappeared category's user nodes move into `其他` (`dir_other`).
+        let other_dir = merged
+            .directions
+            .iter()
+            .find(|d| d.name == "其他")
+            .expect("dir_other created");
+        assert_eq!(other_dir.id, "dir_other");
+        assert_eq!(other_dir.nodes.len(), 1);
+        assert_eq!(other_dir.nodes[0].id, "n_orphan_user");
+        assert_eq!(other_dir.nodes[0].source, "user");
+        assert!(
+            !merged
+                .directions
+                .iter()
+                .any(|d| d.id == "dir_colliding_seed_only")
+        );
+        assert!(!merged.all_nodes().iter().any(|n| n.id == "n_orphan_seed"));
     }
 
     #[test]

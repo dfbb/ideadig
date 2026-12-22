@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   BookMarked,
@@ -88,7 +88,7 @@ interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
-  thinking?: string;
+  streamingText?: string;
   tools: ChatToolCall[];
   citations: ChatCitation[];
   proposalSummary?: string;
@@ -96,6 +96,7 @@ interface ChatMessage {
 }
 
 interface ChatViewProps {
+  onDirtyChange: (dirty: boolean) => void;
   seedReference?: PiReferenceContext | null;
   seedPrompt?: string | null;
   onConsumeSeed: () => void;
@@ -105,6 +106,7 @@ interface ChatViewProps {
 }
 
 export function ChatView({
+  onDirtyChange,
   seedReference,
   seedPrompt,
   onConsumeSeed,
@@ -115,18 +117,10 @@ export function ChatView({
   const [sessions, setSessions] = useState<PiSessionSummary[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({
-    "sess-default": [
-      {
-        id: "m-init",
-        role: "assistant",
-        content:
-          "已连接本地内嵌 Pi Agent 与个人知识库索引。输入 `/` 可调用内置或自定义 Skills（如 `/skill:contradiction-audit`），输入 `@` 可精准挂载 Wiki 页面或个人历史文档。",
-        tools: [],
-        citations: [],
-      },
-    ],
-  });
+  const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
+  const [historyError, setHistoryError] = useState("");
+  const [retryHistory, setRetryHistory] = useState(0);
+  const needsHistory = !!activeSessionId && !messagesBySession[activeSessionId];
 
   const [skills, setSkills] = useState<PiSkillSummary[]>([]);
   const [input, setInput] = useState("");
@@ -138,52 +132,37 @@ export function ChatView({
   const [slashOpen, setSlashOpen] = useState(false);
   const [atOpen, setAtOpen] = useState(false);
   const [atQuery, setAtQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [optionIndex, setOptionIndex] = useState(0);
   const [atWikiHits, setAtWikiHits] = useState<WikiSearchHit[]>([]);
   const [atCorpusHits, setAtCorpusHits] = useState<CorpusHit[]>([]);
 
-  const endRef = useRef<HTMLDivElement | null>(null);
-  const activeSessionRef = useRef<string | null>(activeSessionId);
-  activeSessionRef.current = activeSessionId;
+  const dirty = streaming || !!input || references.length > 0;
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
 
-  const hydrateSessionHistory = useCallback((session: PiSessionSummary) => {
-    const history = session.messages;
-    if (!history || history.length === 0) return;
-    setMessagesBySession((prev) => {
-      if ((prev[session.session_id]?.length ?? 0) > 0) return prev;
-      return {
-        ...prev,
-        [session.session_id]: history.map((m) => {
-          const role = m.role === "user" ? "user" : "assistant";
-          if (role === "assistant") {
-            const parsed = splitThinkContent(m.content);
-            return {
-              id: m.id,
-              role,
-              content: parsed.content,
-              thinking: parsed.thinking || undefined,
-              tools: [],
-              citations: [],
-            };
-          }
-          return {
-            id: m.id,
-            role,
-            content: m.content,
-            tools: [],
-            citations: [],
-          };
-        }),
-      };
-    });
-  }, []);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const followOutput = useRef(true);
 
-  const handleSelectSession = useCallback(
-    (session: PiSessionSummary) => {
-      setActiveSessionId(session.session_id);
-      hydrateSessionHistory(session);
-    },
-    [hydrateSessionHistory]
-  );
+  useEffect(() => {
+    if (!activeSessionId || !needsHistory) return;
+    let cancelled = false;
+    setHistoryError("");
+    piListSessions(activeSessionId)
+      .then(([session]) => {
+        if (cancelled) return;
+        const history: ChatMessage[] = (session?.messages ?? []).map((m) => ({
+          id: m.id,
+          role: m.role === "user" ? "user" : "assistant",
+          content: m.role === "user" ? m.content : splitThinkContent(m.content).content,
+          tools: [],
+          citations: [],
+        }));
+        setMessagesBySession((prev) => prev[activeSessionId] ? prev : { ...prev, [activeSessionId]: history });
+      })
+      .catch((err) => { if (!cancelled) setHistoryError(String(err)); });
+    return () => { cancelled = true; };
+  }, [activeSessionId, needsHistory, retryHistory]);
 
   // Load skills and historical sessions independently so the chat shell renders immediately.
   useEffect(() => {
@@ -202,9 +181,7 @@ export function ChatView({
       .then((sessList) => {
         if (cancelled) return;
         setSessions(sessList);
-        if (!activeSessionRef.current && sessList[0]) {
-          handleSelectSession(sessList[0]);
-        }
+        if (sessList[0]) setActiveSessionId((id) => id ?? sessList[0].session_id);
       })
       .catch((err) => {
         if (!cancelled) onNotify(`加载历史对话失败：${String(err)}`);
@@ -216,7 +193,7 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [handleSelectSession, onNotify]);
+  }, [onNotify]);
 
   // Accept cross-view seed (e.g. from Feed "用 Pi 追问" or Wiki "就本页向 Pi 发问")
   useEffect(() => {
@@ -229,15 +206,16 @@ export function ChatView({
       );
     }
     if (seedPrompt) {
-      setInput(seedPrompt);
+      setInput((current) => current || seedPrompt);
     }
     onConsumeSeed();
   }, [seedReference, seedPrompt, onConsumeSeed]);
 
   // Subscribe to streaming pi_chat_event
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    onPiChatEvent((ev: PiChatEvent) => {
+    const subscription = onPiChatEvent((ev: PiChatEvent) => {
+      if (ev.kind === "thinking") return;
+      if (ev.kind === "done" || ev.kind === "error") setStreaming(false);
       setMessagesBySession((prev) => {
         const list = [...(prev[ev.session_id] ?? [])];
         let idx = list.findIndex((m) => m.id === ev.turn_id);
@@ -254,14 +232,8 @@ export function ChatView({
         const msg = { ...list[idx], tools: [...list[idx].tools], citations: [...list[idx].citations] };
 
         if (ev.kind === "delta" && ev.text) {
-          const combined = msg.content + ev.text;
-          const parsed = splitThinkContent(combined);
-          if (parsed.thinking) {
-            msg.thinking = msg.thinking ? `${msg.thinking}\n${parsed.thinking}` : parsed.thinking;
-          }
-          msg.content = parsed.content;
-        } else if (ev.kind === "thinking" && ev.text) {
-          msg.thinking = (msg.thinking ?? "") + ev.text;
+          msg.streamingText = (msg.streamingText ?? msg.content) + ev.text;
+          msg.content = splitThinkContent(msg.streamingText).content;
         } else if (ev.kind === "tool_start" && ev.tool_name) {
           msg.tools.push({ name: ev.tool_name, args: ev.tool_args ?? "{}", done: false });
         } else if (ev.kind === "tool_end" && ev.tool_name) {
@@ -278,75 +250,74 @@ export function ChatView({
           msg.proposalSummary = ev.proposal_summary;
         } else if (ev.kind === "error" && ev.error) {
           msg.content += `\n\n> 错误：${ev.error}`;
-          setStreaming(false);
+          delete msg.streamingText;
         } else if (ev.kind === "done") {
-          if (ev.text && ev.text.trim()) {
-            const parsed = splitThinkContent(ev.text);
-            msg.content = parsed.content;
-          } else if (msg.content) {
-            const parsed = splitThinkContent(msg.content);
-            msg.content = parsed.content;
-          }
-          setStreaming(false);
+          if (ev.text?.trim()) msg.content = splitThinkContent(ev.text).content;
+          delete msg.streamingText;
         }
 
         list[idx] = msg;
         return { ...prev, [ev.session_id]: list };
       });
-    }).then((fn) => {
-      unlisten = fn;
     });
     return () => {
-      unlisten?.();
+      void subscription.then((stop) => stop());
     };
   }, []);
 
   // @ reference picker query
   useEffect(() => {
     if (!atOpen) return;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
       Promise.all([
         wikiSearch({ query: atQuery, limit: 6 }),
         corpusSearch({ query: atQuery, limit: 6 }),
       ])
         .then(([wHits, cHits]) => {
+          if (cancelled) return;
           setAtWikiHits(wHits);
           setAtCorpusHits(cHits);
         })
-        .catch(() => {
-          // ignore
-        });
+        .catch((err) => { if (!cancelled) onNotify(`检索引用失败：${String(err)}`); })
+        .finally(() => { if (!cancelled) setSearching(false); });
     }, 120);
-    return () => window.clearTimeout(timer);
-  }, [atOpen, atQuery]);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [atOpen, atQuery, onNotify]);
 
   const currentMessages = activeSessionId ? messagesBySession[activeSessionId] ?? [] : [];
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [currentMessages.length, streaming]);
+    const panel = messagesRef.current;
+    if (!panel?.firstElementChild) return;
+    followOutput.current = true;
+    const observer = new ResizeObserver(() => {
+      if (followOutput.current) panel.scrollTop = panel.scrollHeight;
+    });
+    observer.observe(panel.firstElementChild);
+    return () => observer.disconnect();
+  }, [activeSessionId]);
 
   const handleInputChange = (val: string) => {
     setInput(val);
-    const trimmed = val.trimStart();
-    if (trimmed.startsWith("/") && !trimmed.includes(" ")) {
-      setSlashOpen(true);
-      setAtOpen(false);
-    } else {
-      setSlashOpen(false);
-    }
-    const atMatch = val.match(/@([^\s@]*)$/);
-    if (atMatch) {
-      setAtOpen(true);
+    setOptionIndex(0);
+    const atMatch = val.match(/(?:^|[^a-zA-Z0-9_.+-])@([^\s@]*)$/);
+    setSlashOpen(!atMatch && /^\/\S*$/.test(val.trimStart()));
+    setAtOpen(!!atMatch);
+    if (atMatch && (!atOpen || atQuery !== atMatch[1])) {
+      setSearching(true);
+      setAtWikiHits([]);
+      setAtCorpusHits([]);
       setAtQuery(atMatch[1]);
-    } else {
-      setAtOpen(false);
     }
   };
 
   const handlePickSkill = (skill: PiSkillSummary) => {
-    setInput(`/skill:${skill.name} `);
+    const question = slashOpen ? "" : input.replace(/^\s*\/skill:\S+\s*/, "");
+    setInput(`/skill:${skill.name} ${question}`);
     setSlashOpen(false);
+    setAtOpen(false);
+    composer.current?.focus();
   };
 
   const handlePickReference = (ref: PiReferenceContext) => {
@@ -355,11 +326,13 @@ export function ChatView({
     );
     setInput((prev) => prev.replace(/@([^\s@]*)$/, ""));
     setAtOpen(false);
+    composer.current?.focus();
   };
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text || streaming) return;
+    if (!text || streaming || loadingSessions || needsHistory) return;
+    followOutput.current = true;
     setStreaming(true);
     setSlashOpen(false);
     setAtOpen(false);
@@ -375,34 +348,30 @@ export function ChatView({
 
       const sid = res.session_id;
       setActiveSessionId(sid);
-      setMessagesBySession((prev) => ({
-        ...prev,
-        [sid]: [
-          ...(prev[sid] ?? []),
-          {
-            id: `u-${Date.now()}`,
-            role: "user",
-            content: text,
-            tools: [],
-            citations: [],
-          },
-          {
-            id: res.turn_id,
-            role: "assistant",
-            content: "",
-            tools: [],
-            citations: [],
-          },
-        ],
-      }));
+      setReferences((prev) => prev.filter((r) => !references.includes(r)));
+      setMessagesBySession((prev) => {
+        const messages = prev[sid] ?? [];
+        // 极快的回复可能先于命令返回到达，沿用已经开始显示的消息。
+        const reply: ChatMessage = messages.find((m) => m.id === res.turn_id) ?? {
+          id: res.turn_id, role: "assistant", content: "", tools: [], citations: [],
+        };
+        return {
+          ...prev,
+          [sid]: [
+            ...messages.filter((m) => m.id !== res.turn_id),
+            { id: `u-${res.turn_id}`, role: "user", content: text, tools: [], citations: [] },
+            reply,
+          ],
+        };
+      });
 
-      const freshSessions = await piListSessions();
-      setSessions(freshSessions);
+      void piListSessions().then(setSessions).catch(() => onNotify("刷新会话列表失败"));
     } catch (err) {
       setStreaming(false);
+      setInput((draft) => draft ? `${text}\n${draft}` : text);
       onNotify(`发送消息失败：${String(err)}`);
     }
-  }, [input, streaming, activeSessionId, references, onNotify]);
+  }, [input, streaming, loadingSessions, needsHistory, activeSessionId, references, onNotify]);
 
   const handleAbort = async () => {
     if (!activeSessionId) return;
@@ -437,21 +406,39 @@ export function ChatView({
   };
 
   const activeSession = sessions.find((s) => s.session_id === activeSessionId) ?? null;
-  const allSessionCitations = currentMessages.flatMap((m) => m.citations);
-  const uniqueCitations = Array.from(
-    new Map(allSessionCitations.map((c) => [c.code, c])).values()
-  );
+  const uniqueCitations = useMemo(() => {
+    const citations = currentMessages.flatMap((m) => m.citations);
+    return Array.from(new Map(citations.map((c) => [c.code, c])).values());
+  }, [currentMessages]);
 
-  const filteredSkills = skills.filter((s) => {
-    const q = input.trim().replace(/^\/(skill:)?/, "").toLowerCase();
-    return !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q);
-  });
+  const options = useMemo(() => {
+    if (slashOpen) {
+      const q = input.trim().replace(/^\/(skill:)?/, "").toLowerCase();
+      return skills.filter((s) => !q || s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+        .map((skill) => ({ title: `/skill:${skill.name}`, hint: skill.description, skill }));
+    }
+    if (!atOpen) return [];
+    return [
+      ...atWikiHits.map((hit) => ({ ...hit, kind: "wiki" as const, hint: "知识库" })),
+      ...atCorpusHits.map((hit) => ({ ...hit, kind: "corpus" as const, hint: hit.format.toUpperCase() })),
+    ];
+  }, [slashOpen, input, skills, atOpen, atWikiHits, atCorpusHits]);
+  const pickerOpen = slashOpen || atOpen;
+  const selectOption = (index: number) => {
+    const opt = options[index];
+    if (!opt) return;
+    if ("skill" in opt) handlePickSkill(opt.skill);
+    else handlePickReference({ id: opt.id, title: opt.title, kind: opt.kind });
+  };
+  useEffect(() => {
+    if (pickerOpen) document.getElementById(`chat-option-${optionIndex}`)?.scrollIntoView({ block: "nearest" });
+  }, [pickerOpen, optionIndex]);
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Left session list */}
       <div
-        className="flex w-[220px] shrink-0 flex-col border-r"
+        className="flex w-[clamp(184px,16vw,220px)] shrink-0 flex-col border-r"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
@@ -460,9 +447,10 @@ export function ChatView({
         <div className="border-b p-2.5" style={{ borderColor: "var(--border)" }}>
           <button
             type="button"
+            disabled={streaming || loadingSessions}
             onClick={() => {
               setActiveSessionId(null);
-              setReferences([]);
+              composer.current?.focus();
             }}
             className="btn-base btn-secondary w-full justify-start"
           >
@@ -481,7 +469,8 @@ export function ChatView({
                 key={s.session_id}
                 type="button"
                 aria-selected={s.session_id === activeSessionId}
-                onClick={() => handleSelectSession(s)}
+                disabled={streaming}
+                onClick={() => setActiveSessionId(s.session_id)}
                 className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
               >
                 <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
@@ -502,11 +491,47 @@ export function ChatView({
         className="flex min-w-0 flex-1 flex-col overflow-hidden"
         style={{ backgroundColor: "var(--bg-surface)" }}
       >
-        <div className="scroll-region flex-1 px-6 py-4">
+        <div
+          ref={messagesRef}
+          className="scroll-region flex-1 px-6 py-4"
+          onScroll={(e) => {
+            const panel = e.currentTarget;
+            followOutput.current = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 48;
+          }}
+        >
           <div className="mx-auto max-w-[740px] space-y-4">
-            {currentMessages.length === 0 && (
-              <div className="py-10 text-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
-                输入问题、键入 <code className="font-mono">/</code> 选择 Skill，或键入 <code className="font-mono">@</code> 挂载知识库与个人文档。
+            {needsHistory && historyError ? (
+              <div className="space-y-3 py-10 text-center">
+                <p role="alert">无法读取这段对话，{historyError}</p>
+                <button type="button" className="btn-base btn-secondary" onClick={() => setRetryHistory((n) => n + 1)}>
+                  重试
+                </button>
+              </div>
+            ) : loadingSessions || needsHistory ? (
+              <p role="status" className="py-10 text-center">正在加载历史对话…</p>
+            ) : currentMessages.length === 0 && (
+              <div className="mx-auto max-w-[420px] py-[12vh] text-center">
+                <Sparkles size={25} className="mx-auto mb-4 text-[var(--accent)]" />
+                <h2 className="mb-2 text-[18px] font-semibold">想深入了解什么？</h2>
+                <p className="mb-5 text-[13px] text-[var(--ink-secondary)]">
+                  输入问题，或从知识库和个人文档中选择一份参考资料。
+                </p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button type="button" className="btn-base btn-secondary" onClick={() => {
+                    handleInputChange(`${input}${input && !input.endsWith(" ") ? " " : ""}@`);
+                    composer.current?.focus();
+                  }}>
+                    <AtSign size={13} />引用资料
+                  </button>
+                  {!input && skills.length > 0 && (
+                    <button type="button" className="btn-base btn-secondary" onClick={() => {
+                      handleInputChange("/");
+                      composer.current?.focus();
+                    }}>
+                      <Terminal size={13} />选择技能
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -575,7 +600,7 @@ export function ChatView({
                 {msg.content ? (
                   <MarkdownView
                     markdown={msg.content}
-                    onSelectWikiId={(wikiId) => onJumpToWiki(wikiId)}
+                    onSelectWikiId={onJumpToWiki}
                   />
                 ) : (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
@@ -635,7 +660,6 @@ export function ChatView({
                 )}
               </div>
             ))}
-            <div ref={endRef} />
           </div>
         </div>
 
@@ -647,74 +671,37 @@ export function ChatView({
             backgroundColor: "var(--bg-canvas)",
           }}
         >
-          {/* Slash Skill autocomplete */}
-          {slashOpen && filteredSkills.length > 0 && (
+          {pickerOpen && (
             <div
+              id="chat-options"
               role="listbox"
-              className="absolute bottom-full left-5 right-5 z-20 mb-1 max-h-[200px] overflow-auto rounded-[6px] border p-1 shadow-md"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-strong)",
-              }}
+              aria-label={slashOpen ? "选择技能" : "选择参考资料"}
+              className="absolute bottom-full left-5 right-5 z-20 mb-1 max-h-[220px] overflow-auto rounded-[6px] border p-1 shadow-md"
+              style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
             >
-              {filteredSkills.map((sk) => (
+              {options.length === 0 && (
+                <p role="status" className="px-2 py-1.5 text-[12px] text-[var(--ink-muted)]">
+                  {slashOpen ? "没有匹配的技能" : searching ? "正在检索…" :
+                    atQuery ? "没有匹配的资料" : "输入关键词检索知识库或个人文档"}
+                  <span className="float-right">Esc 关闭</span>
+                </p>
+              )}
+              {options.map((opt, i) => (
                 <button
-                  key={sk.name}
+                  key={"skill" in opt ? opt.skill.name : `${opt.kind}-${opt.id}`}
+                  id={`chat-option-${i}`}
                   type="button"
-                  onClick={() => handlePickSkill(sk)}
-                  className="list-row flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-left"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={i === optionIndex}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => selectOption(i)}
+                  className="list-row flex w-full items-center justify-between gap-3 rounded-[4px] px-2.5 py-1.5 text-left text-[12px]"
                 >
-                  <span className="font-mono text-[12px] font-semibold" style={{ color: "var(--accent)" }}>
-                    /skill:{sk.name}
+                  <span className={slashOpen ? "max-w-[65%] shrink-0 truncate font-mono font-semibold text-[var(--accent)]" : "truncate"}>
+                    {opt.title}
                   </span>
-                  <span className="ml-3 truncate text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                    {sk.description}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* @ Wiki & Corpus picker */}
-          {atOpen && (
-            <div
-              role="listbox"
-              className="absolute bottom-full left-5 right-5 z-20 mb-1 max-h-[220px] overflow-auto rounded-[6px] border p-1.5 shadow-md"
-              style={{
-                backgroundColor: "var(--bg-surface)",
-                borderColor: "var(--border-strong)",
-              }}
-            >
-              <div className="px-2 py-1 text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
-                引用 Wiki 页面
-              </div>
-              {atWikiHits.map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => handlePickReference({ kind: "wiki", id: w.id, title: w.title })}
-                  className="list-row flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[12px]"
-                >
-                  <span className="truncate">{w.title}</span>
-                  <span className="font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                    W:{w.id}
-                  </span>
-                </button>
-              ))}
-              <div className="mt-1 px-2 py-1 text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
-                引用个人历史语料
-              </div>
-              {atCorpusHits.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => handlePickReference({ kind: "corpus", id: c.id, title: c.title })}
-                  className="list-row flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[12px]"
-                >
-                  <span className="truncate">{c.title}</span>
-                  <span className="font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                    {c.format.toUpperCase()}
-                  </span>
+                  <span className="truncate text-[var(--ink-secondary)]" title={opt.hint}>{opt.hint}</span>
                 </button>
               ))}
             </div>
@@ -751,15 +738,35 @@ export function ChatView({
 
           <div className="flex items-end gap-2">
             <textarea
+              ref={composer}
+              aria-label="知识对话输入框"
+              aria-autocomplete="list"
+              aria-controls={pickerOpen ? "chat-options" : undefined}
+              aria-activedescendant={options[optionIndex] ? `chat-option-${optionIndex}` : undefined}
               value={input}
+              onBlur={() => { setSlashOpen(false); setAtOpen(false); }}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                if (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+                if (pickerOpen) {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSlashOpen(false);
+                    setAtOpen(false);
+                  } else if (e.key === "Enter" || (e.key === "Tab" && options.length)) {
+                    e.preventDefault();
+                    selectOption(optionIndex);
+                  } else if (options.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                    e.preventDefault();
+                    const step = e.key === "ArrowDown" ? 1 : -1;
+                    setOptionIndex((i) => (i + step + options.length) % options.length);
+                  }
+                  return;
+                }
+                if (e.key === "Enter" && !e.repeat) {
                   e.preventDefault();
                   void handleSend();
-                } else if (e.key === "Escape") {
-                  setSlashOpen(false);
-                  setAtOpen(false);
                 }
               }}
               rows={2}
@@ -775,7 +782,7 @@ export function ChatView({
             ) : (
               <button
                 type="button"
-                disabled={!input.trim()}
+                disabled={!input.trim() || loadingSessions || needsHistory}
                 onClick={() => void handleSend()}
                 className="btn-base btn-primary"
               >
@@ -789,7 +796,7 @@ export function ChatView({
 
       {/* Right context summary panel */}
       <div
-        className="scroll-region hidden w-[240px] shrink-0 border-l p-3 lg:block"
+        className="scroll-region hidden w-[clamp(206px,18vw,240px)] shrink-0 border-l p-3 lg:block"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
@@ -825,7 +832,8 @@ export function ChatView({
             <button
               key={sk.name}
               type="button"
-              onClick={() => setInput(`/skill:${sk.name} `)}
+              onClick={() => handlePickSkill(sk)}
+              title={sk.description}
               className="list-row block w-full rounded-[4px] px-2 py-1 text-left text-[12px]"
             >
               <div className="font-mono font-medium" style={{ color: "var(--ink)" }}>

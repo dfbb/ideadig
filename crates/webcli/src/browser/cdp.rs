@@ -3,7 +3,7 @@ use crate::error::{BrowserConnectKind, WebCliError};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +12,21 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
+const MUTE_SDK_MODULE_SOURCE: &str = include_str!("../../assets/sdk/browser/mute.js");
+
+/// Extracts the self-executing page-mute script directly from `assets/sdk/browser/mute.js`
+/// so Direct CDP pre-navigation injection and Extension `exec` share one source of truth.
+pub(crate) fn page_mute_init_js() -> &'static str {
+    let start = MUTE_SDK_MODULE_SOURCE
+        .find('`')
+        .expect("mute.js must contain opening template backtick")
+        + 1;
+    let end = MUTE_SDK_MODULE_SOURCE
+        .rfind('`')
+        .expect("mute.js must contain closing template backtick");
+    assert!(end > start, "mute.js template body must be non-empty");
+    &MUTE_SDK_MODULE_SOURCE[start..end]
+}
 
 #[derive(Debug, Clone)]
 struct CapturedNetworkEntry {
@@ -35,6 +50,7 @@ struct CdpState {
 pub struct DirectCdpTransport {
     endpoint: String,
     next_id: AtomicU64,
+    mute_script_installed: AtomicBool,
     out_tx: mpsc::UnboundedSender<Message>,
     state: Arc<Mutex<CdpState>>,
     reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -130,6 +146,7 @@ impl DirectCdpTransport {
         Ok(Arc::new(Self {
             endpoint: endpoint.to_string(),
             next_id: AtomicU64::new(1),
+            mute_script_installed: AtomicBool::new(false),
             out_tx,
             state,
             reader_task: Mutex::new(Some(task)),
@@ -213,6 +230,22 @@ impl DirectCdpTransport {
                     .and_then(Value::as_str)
                     .ok_or_else(|| WebCliError::Argument("navigate requires 'url'".to_string()))?;
                 let _ = self.call("Page.enable", json!({}), timeout).await;
+                if cmd.muted.unwrap_or(true)
+                    && self
+                        .mute_script_installed
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    && self
+                        .call(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            json!({ "source": page_mute_init_js() }),
+                            timeout,
+                        )
+                        .await
+                        .is_err()
+                {
+                    self.mute_script_installed.store(false, Ordering::SeqCst);
+                }
                 let res = self.call("Page.navigate", json!({ "url": url }), timeout).await?;
                 json!({ "url": url, "frameId": res.get("frameId") })
             }

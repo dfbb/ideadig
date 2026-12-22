@@ -288,6 +288,15 @@ impl WikiStore {
         })
     }
 
+    pub fn page_count(&self) -> Result<u32> {
+        self.engine
+            .with_state(|state| {
+                let space = state.space(&self.wiki_name)?;
+                Ok(space.index_manager.searcher()?.num_docs() as u32)
+            })
+            .map_err(|e| CoreError::Wiki(format!("wiki count failed: {e}")))
+    }
+
     /// Lists indexed Wiki pages, optionally filtered by page type.
     pub fn list(
         &self,
@@ -580,6 +589,9 @@ enum WriterCommand {
         after: Box<ProfileConfig>,
         reply: oneshot::Sender<Result<Option<WikiCommitReport>>>,
     },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// Single serialized asynchronous writer for `wiki/`. All Wiki mutations flow through
@@ -587,6 +599,23 @@ enum WriterCommand {
 #[derive(Clone)]
 pub struct WikiUpdater {
     tx: mpsc::Sender<WriterCommand>,
+    abort_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+struct WikiWorkerDoneGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for WikiWorkerDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+async fn wait_wiki_aborted(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
 }
 
 impl WikiUpdater {
@@ -598,25 +627,93 @@ impl WikiUpdater {
         llm: LlmClient,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<WriterCommand>(64);
+        let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
+            let _done_guard = WikiWorkerDoneGuard(done_tx);
+            loop {
+                let cmd = tokio::select! {
+                    biased;
+                    _ = wait_wiki_aborted(&mut abort_rx) => break,
+                    maybe_cmd = rx.recv() => match maybe_cmd {
+                        Some(c) => c,
+                        None => break,
+                    },
+                };
                 match cmd {
-                    WriterCommand::Evolve { job, reply } => {
-                        let res = process_evolve(&store, &db, &paths, &llm, job).await;
+                    WriterCommand::Evolve { job, mut reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let res = tokio::select! {
+                            biased;
+                            _ = wait_wiki_aborted(&mut abort_rx) => break,
+                            _ = reply.closed() => continue,
+                            res = crate::llm::with_llm_priority(
+                                crate::llm::LlmPriority::WikiUpdater,
+                                process_evolve(&store, &db, &paths, &llm, job),
+                            ) => res,
+                        };
                         let _ = reply.send(res);
                     }
                     WriterCommand::Reconcile {
                         before,
                         after,
-                        reply,
+                        mut reply,
                     } => {
-                        let res = process_reconcile(&store, &llm, &before, &after).await;
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let res = tokio::select! {
+                            biased;
+                            _ = wait_wiki_aborted(&mut abort_rx) => break,
+                            _ = reply.closed() => continue,
+                            res = crate::llm::with_llm_priority(
+                                crate::llm::LlmPriority::WikiUpdater,
+                                process_reconcile(&store, &llm, &before, &after),
+                            ) => res,
+                        };
                         let _ = reply.send(res);
+                    }
+                    WriterCommand::Shutdown { reply } => {
+                        let _ = reply.send(());
+                        break;
                     }
                 }
             }
+            drop(rx);
+            drop(store);
         });
-        Self { tx }
+        Self {
+            tx,
+            abort_tx,
+            done_rx,
+        }
+    }
+
+    /// Drains queued commands and exits the background worker task so its `Arc<WikiStore>` drops.
+    pub async fn shutdown(&self) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WriterCommand::Shutdown { reply: reply_tx })
+            .await
+            .is_ok()
+        {
+            let _ = reply_rx.await;
+        }
+    }
+
+    /// Immediately cancels any in-flight LLM evolution/reconcile call, drops all queued
+    /// commands without draining them, and waits for the worker task to release `Arc<WikiStore>`.
+    pub async fn abort_and_shutdown(&self) {
+        let _ = self.abort_tx.send(true);
+        let mut done_rx = self.done_rx.clone();
+        while !*done_rx.borrow_and_update() {
+            if done_rx.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     /// Enqueues an incremental Wiki evolution job and awaits its atomic commit report.
@@ -1718,5 +1815,106 @@ fn compute_profile_diff(before: &ProfileConfig, after: &ProfileConfig) -> Profil
         removed_stances,
         worldview_changes,
         criteria_changes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_wiki_updater_shutdown_drains_and_exits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let llm = LlmClient::new("http://127.0.0.1:9", "", "test-model").expect("llm");
+
+        let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm);
+        assert_eq!(Arc::strong_count(&store), 2);
+
+        updater.shutdown().await;
+        for _ in 0..20 {
+            if Arc::strong_count(&store) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&store),
+            1,
+            "worker task must exit and drop Arc<WikiStore> after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wiki_updater_abort_and_shutdown_cancels_inflight_and_queued_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Accept connections and hold them open for 30s without responding to simulate
+        // slow/backlogged P07 LLM calls from `daily_high_gain_read`.
+        let _stalled_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(held);
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let llm = LlmClient::new(format!("http://{addr}/v1"), "sk-test", "test-model")
+            .expect("llm");
+
+        let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm);
+        assert_eq!(Arc::strong_count(&store), 2);
+
+        let mut waiters = Vec::new();
+        for idx in 0..5 {
+            let u = updater.clone();
+            waiters.push(tokio::spawn(async move {
+                u.enqueue(WikiEvolveJob {
+                    trigger_kind: WikiTriggerKind::DailyHighGainRead,
+                    source: WikiSourcePayload {
+                        source_id: format!("item_{idx}"),
+                        kind: "feed_item".to_owned(),
+                        title: format!("Stalled Article {idx}"),
+                        locator: format!("https://example.com/{idx}"),
+                        author: None,
+                        content: "Long article body".to_owned(),
+                        user_note: None,
+                    },
+                    hint_query: None,
+                })
+                .await
+            }));
+        }
+
+        // Let the first request enter `process_evolve` -> `llm.chat_json`.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let started = std::time::Instant::now();
+        updater.abort_and_shutdown().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "abort_and_shutdown must cancel in-flight + queued LLM calls immediately, took {elapsed:?}"
+        );
+        assert_eq!(
+            Arc::strong_count(&store),
+            1,
+            "worker task must immediately release Arc<WikiStore> on abort_and_shutdown"
+        );
+        for h in waiters {
+            assert!(h.await.expect("join").is_err());
+        }
     }
 }

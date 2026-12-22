@@ -1,28 +1,44 @@
-import { useCallback, useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { emit, listen } from "@tauri-apps/api/event";
+import { AlertTriangle, X } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { Modal } from "./components/Modal";
 import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
 import {
   applyTheme,
+  applyUiTypography,
   initDesktopShell,
   isPlatformMod,
+  isTauriRuntime,
+  toggleThemePreference,
   type ThemePreference,
 } from "./lib/desktopShell";
 import {
+  dismissChromeDisconnectDialog,
   getAppStatus,
-  getSettings,
+  getUiAppearance,
+  themePreference,
+  getTodayLocalDate,
+  onActiveSearchProgress,
+  onBookmarkSyncProgress,
+  onChromeDisconnectPrompt,
+  onFeedTitlesTranslated,
   onInterestGeneration,
   onJobError,
   onPiApprovalRequest,
   onSyncProgress,
+  onUiPrefsUpdated,
+  onWidgetOpenFeedItem,
   onWikiEvolved,
   piRespondApproval,
-  saveSettings,
+  syncSocialBookmarks,
+  triggerActiveSearch,
   triggerDailySync,
 } from "./lib/ipc";
 import type {
   AppStatus,
+  FeedFocusRequest,
   FeedItem,
   InterestGenerationEvent,
   PiApprovalRequestEvent,
@@ -33,12 +49,17 @@ import type {
   ViewId,
   WikiPageDetail,
 } from "./lib/types";
-import { ChatView } from "./views/ChatView";
 import { FeedView } from "./views/FeedView";
-import { ProfileView } from "./views/ProfileView";
-import { SettingsView } from "./views/SettingsView";
-import { StudioView } from "./views/StudioView";
-import { WikiView } from "./views/WikiView";
+
+const ChatView = lazy(() => import("./views/ChatView").then((m) => ({ default: m.ChatView })));
+
+const WikiView = lazy(() => import("./views/WikiView").then((m) => ({ default: m.WikiView })));
+
+const StudioView = lazy(() => import("./views/StudioView").then((m) => ({ default: m.StudioView })));
+
+const ProfileView = lazy(() => import("./views/ProfileView").then((m) => ({ default: m.ProfileView })));
+
+const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
 
 interface ToastItem {
   id: number;
@@ -50,28 +71,48 @@ const VIEW_BY_INDEX: ViewId[] = ["feed", "wiki", "chat", "studio", "profile", "s
 
 export function App() {
   const [activeView, setActiveView] = useState<ViewId>("feed");
+  const [wikiDirty, setWikiDirty] = useState(false);
+  const [chatDirty, setChatDirty] = useState(false);
+  const [studioDirty, setStudioDirty] = useState(false);
+  const [profileDirty, setProfileDirty] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const dirty = wikiDirty || chatDirty || studioDirty || profileDirty || settingsDirty;
+  useEffect(() => {
+    if (isTauriRuntime()) void emit("draft-state", dirty);
+  }, [dirty]);
+
+  const [feedDate, setFeedDate] = useState<string>(() => getTodayLocalDate());
   const [theme, setTheme] = useState<ThemePreference>("light");
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [activeSearchRunning, setActiveSearchRunning] = useState(false);
+  const [bookmarkSyncRunning, setBookmarkSyncRunning] = useState(false);
   const [liveProgress, setLiveProgress] = useState<SyncProgressEvent | null>(null);
+  const [liveActiveSearchProgress, setLiveActiveSearchProgress] =
+    useState<SyncProgressEvent | null>(null);
+  const [liveBookmarkProgress, setLiveBookmarkProgress] =
+    useState<SyncProgressEvent | null>(null);
   const [liveInterestProgress, setLiveInterestProgress] = useState<InterestGenerationEvent | null>(
     null
   );
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [settingsSectionSeed, setSettingsSectionSeed] = useState<
-    "sources" | "progress" | "chrome" | "corpus" | "models" | "schedule" | null
+    "sources" | "progress" | "corpus" | "models" | "appearance" | "schedule" | null
   >(null);
   const [refreshToken, setRefreshToken] = useState(0);
 
   // Cross-view handoff seeds
+  const [feedFocusRequest, setFeedFocusRequest] = useState<FeedFocusRequest | null>(null);
+  const feedFocusSeqRef = useRef(0);
   const [wikiJumpId, setWikiJumpId] = useState<string | null>(null);
   const [chatSeedRef, setChatSeedRef] = useState<PiReferenceContext | null>(null);
   const [chatSeedPrompt, setChatSeedPrompt] = useState<string | null>(null);
   const [studioSeedTopic, setStudioSeedTopic] = useState<string | null>(null);
   const [studioSeedWikiIds, setStudioSeedWikiIds] = useState<string[]>([]);
 
-  // Approval modal & selectable toast notifications
+  // Approval modal, Chrome disconnect reminder modal & selectable toast notifications
   const [approvalReq, setApprovalReq] = useState<PiApprovalRequestEvent | null>(null);
+  const [showChromeDisconnectModal, setShowChromeDisconnectModal] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const notify = useCallback((message: string, isError = false) => {
@@ -82,11 +123,37 @@ export function App() {
     }, 4500);
   }, []);
 
+  const statusRequest = useRef(0);
   const refreshStatus = useCallback(() => {
+    const request = ++statusRequest.current;
     getAppStatus()
       .then((st) => {
-        setStatus(st);
+        if (request !== statusRequest.current) return;
+        setStatus((prev) => {
+          const sameValue = (a: unknown, b: unknown) =>
+            a === b ||
+            (Array.isArray(a) &&
+              Array.isArray(b) &&
+              a.length === b.length &&
+              a.every((v, i) => v === b[i]));
+          if (
+            prev &&
+            (Object.keys(st) as (keyof AppStatus)[]).every((key) =>
+              sameValue(st[key], prev[key])
+            )
+          ) {
+            return prev;
+          }
+          return st;
+        });
         setSyncing(st.syncing);
+        setActiveSearchRunning(st.active_search_running);
+        setBookmarkSyncRunning(st.bookmark_sync_running);
+        if (st.chrome_bridge_connected) {
+          setShowChromeDisconnectModal(false);
+        } else if (st.pending_chrome_disconnect_dialog && !document.hidden) {
+          setShowChromeDisconnectModal(true);
+        }
       })
       .catch(() => {
         // non-fatal
@@ -99,20 +166,53 @@ export function App() {
         ? { ...prev, chrome_bridge_connected: connected }
         : prev
     );
+    if (connected) {
+      setShowChromeDisconnectModal(false);
+    }
   }, []);
 
-  // Desktop shell initialization + theme load
+  useEffect(() => {
+    if (status?.chrome_bridge_connected || (status && !status.pending_chrome_disconnect_dialog)) {
+      setShowChromeDisconnectModal(false);
+    } else if (status?.pending_chrome_disconnect_dialog && !document.hidden) {
+      setShowChromeDisconnectModal(true);
+    }
+  }, [status?.chrome_bridge_connected, status?.pending_chrome_disconnect_dialog]);
+
+  // Desktop shell initialization + appearance load & live cross-window sync
   useEffect(() => {
     const cleanupShell = initDesktopShell();
     refreshStatus();
-    getSettings()
-      .then((cfg) => {
-        setTheme(cfg.theme);
-        applyTheme(cfg.theme);
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const register = (stop: () => void) => {
+      if (disposed) stop();
+      else unlisteners.push(stop);
+    };
+    getUiAppearance()
+      .then((prefs) => {
+        if (disposed) return;
+        setTheme(prefs.theme);
+        applyTheme(prefs.theme);
+        applyUiTypography(prefs.ui_font_family, prefs.ui_font_size);
       })
-      .catch(() => applyTheme("light"));
-    return cleanupShell;
-  }, [refreshStatus]);
+      .catch((err) => { if (!disposed) notify(`读取外观失败：${String(err)}`, true); });
+    onUiPrefsUpdated((prefs) => {
+      if (disposed) return;
+      setTheme(prefs.theme);
+      applyTheme(prefs.theme);
+      applyUiTypography(prefs.ui_font_family, prefs.ui_font_size);
+    }).then(register);
+    const menu = isTauriRuntime() ? listen("open-settings", () => {
+      if (!document.querySelector('[aria-modal="true"]')) setActiveView("settings");
+    }) : null;
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+      void menu?.then((stop) => stop());
+      cleanupShell();
+    };
+  }, [refreshStatus, notify]);
 
   // Keep sidebar Chrome bridge & vault status in sync after extension connects or window regains focus.
   useEffect(() => {
@@ -132,19 +232,37 @@ export function App() {
     };
   }, [refreshStatus, status?.chrome_bridge_connected]);
 
-  const handleThemeChange = useCallback((next: ThemePreference) => {
+  const themeSaving = useRef(false);
+  const handleThemeChange = useCallback(async (next: ThemePreference) => {
+    if (themeSaving.current || next === theme) return;
+    themeSaving.current = true;
     setTheme(next);
     applyTheme(next);
-  }, []);
+    try {
+      await themePreference(next);
+    } catch (err) {
+      applyTheme(theme);
+      setTheme(theme);
+      notify(`保存外观失败：${String(err)}`, true);
+    } finally {
+      themeSaving.current = false;
+    }
+  }, [theme, notify]);
 
   const handleStorageDirectorySwitched = useCallback(
     (nextStatus: AppStatus, nextSettings: SettingsConfig, message?: string) => {
+      ++statusRequest.current;
       setStatus(nextStatus);
       setSyncing(nextStatus.syncing);
+      setActiveSearchRunning(nextStatus.active_search_running);
+      setBookmarkSyncRunning(nextStatus.bookmark_sync_running);
       setLiveProgress(null);
+      setLiveActiveSearchProgress(null);
+      setLiveBookmarkProgress(null);
       setLiveInterestProgress(null);
       setTheme(nextSettings.theme);
       applyTheme(nextSettings.theme);
+      applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size);
       setRefreshToken((n) => n + 1);
       notify(message || `存储目录已切换，当前数据主目录：${nextStatus.data_dir}`);
     },
@@ -152,20 +270,23 @@ export function App() {
   );
 
   const handleToggleTheme = useCallback(() => {
-    const next: ThemePreference = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    applyTheme(next);
-    getSettings()
-      .then((s) => saveSettings({ ...s, theme: next }))
-      .catch(() => {
-        // non-fatal
-      });
-  }, [theme]);
+    const next = toggleThemePreference(
+      theme,
+      document.documentElement.classList.contains("dark")
+    );
+    void handleThemeChange(next);
+  }, [theme, handleThemeChange]);
 
   // Global keyboard shortcuts: Mod+1..6 view switching, Mod+, Settings (DK-01, DK-04)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isPlatformMod(e)) return;
+      if (!isPlatformMod(e) || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229 || e.defaultPrevented ||
+          document.querySelector('[aria-modal="true"]')) return;
+      if (e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        document.querySelector<HTMLButtonElement>("main > div:not([hidden]) [data-save]")?.click();
+        return;
+      }
       if (e.key === ",") {
         e.preventDefault();
         setActiveView("settings");
@@ -184,12 +305,22 @@ export function App() {
   // Global Tauri events
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
+    let disposed = false;
+    const register = (stop: () => void) => {
+      if (disposed) stop();
+      else unlisteners.push(stop);
+    };
 
     onSyncProgress((ev) => {
       setLiveProgress(ev);
-      const isTerminal = ev.stage === "同步完成" || ev.stage === "done";
+      const isTerminal =
+        ev.stage === "同步完成" ||
+        ev.stage === "done" ||
+        ev.stage === "failed" ||
+        ev.stage === "cancelled";
       setSyncing(!isTerminal);
       const isWarn =
+        ev.stage === "cancelled" ||
         ev.detail.includes("失败") ||
         ev.detail.includes("降级") ||
         ev.detail.includes("未连接");
@@ -204,35 +335,137 @@ export function App() {
           detail: ev.detail,
           completed: ev.completed,
           total: ev.total,
-          level: isWarn ? "warn" : "info",
+          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
           jev_degraded: ev.jev_degraded,
         },
       ]);
       if (isTerminal) {
+        if (ev.stage !== "failed") {
+          notify(ev.detail);
+        }
+        setRefreshToken((n) => n + 1);
+        refreshStatus();
+      } else if (ev.stage === "translate" && ev.total > 0 && ev.completed >= ev.total) {
+        setRefreshToken((n) => n + 1);
+      }
+    }).then(register);
+
+    onActiveSearchProgress((ev) => {
+      setLiveActiveSearchProgress(ev);
+      const isTerminal =
+        ev.stage === "同步完成" ||
+        ev.stage === "done" ||
+        ev.stage === "failed" ||
+        ev.stage === "cancelled";
+      setActiveSearchRunning(!isTerminal);
+      const isWarn =
+        ev.stage === "cancelled" ||
+        ev.detail.includes("失败") ||
+        ev.detail.includes("降级") ||
+        ev.detail.includes("未连接") ||
+        ev.detail.includes("上限");
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `srch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: ev.job_id,
+          category: "active_search",
+          stage: ev.stage,
+          detail: ev.detail,
+          completed: ev.completed,
+          total: ev.total,
+          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
+          jev_degraded: ev.jev_degraded,
+        },
+      ]);
+      if (isTerminal) {
+        if (ev.stage !== "failed") {
+          notify(ev.detail);
+        }
+        setRefreshToken((n) => n + 1);
+        refreshStatus();
+      } else if (ev.stage === "translate" && ev.total > 0 && ev.completed >= ev.total) {
+        setRefreshToken((n) => n + 1);
+      }
+    }).then(register);
+
+    onFeedTitlesTranslated(() => {
+      setRefreshToken((n) => n + 1);
+    }).then(register);
+
+    onWidgetOpenFeedItem((ev) => {
+      const seq = ++feedFocusSeqRef.current;
+      if (ev.feed_date) {
+        setFeedDate(ev.feed_date);
+      }
+      setFeedFocusRequest({ ...ev, seq });
+      setActiveView("feed");
+    }).then(register);
+
+    onBookmarkSyncProgress((ev) => {
+      setLiveBookmarkProgress(ev);
+      const isTerminal = ev.stage === "同步完成" || ev.stage === "done" || ev.stage === "failed";
+      setBookmarkSyncRunning(!isTerminal);
+      const isWarn =
+        ev.detail.includes("跳过") ||
+        ev.detail.includes("失败") ||
+        ev.detail.includes("未连接");
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: ev.job_id,
+          category: "bookmark_sync",
+          stage: ev.stage,
+          detail: ev.detail,
+          completed: ev.completed,
+          total: ev.total,
+          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
+          jev_degraded: false,
+        },
+      ]);
+      if (isTerminal) {
+        if (ev.stage !== "failed") {
+          notify(ev.detail);
+        }
         setRefreshToken((n) => n + 1);
         refreshStatus();
       }
-    }).then((fn) => unlisteners.push(fn));
+    }).then(register);
 
     onWikiEvolved((ev) => {
       setRefreshToken((n) => n + 1);
       refreshStatus();
       notify(`知识库已更新：${ev.summary} (${ev.commit_oid.slice(0, 7)})`);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(register);
 
     onPiApprovalRequest((req) => {
       setApprovalReq(req);
-    }).then((fn) => unlisteners.push(fn));
+    }).then(register);
+
+    onChromeDisconnectPrompt(() => {
+      refreshStatus();
+    }).then(register);
 
     onJobError((err) => {
       notify(`后台任务失败 [${err.job_kind}]：${err.message}`, true);
+      const category: SyncLogEntry["category"] =
+        err.job_kind === "cold_start"
+          ? "interest_gen"
+          : err.job_kind === "active_search"
+            ? "active_search"
+            : err.job_kind === "bookmark_sync"
+              ? "bookmark_sync"
+              : "daily_sync";
       setSyncLogs((prev) => [
         ...prev.slice(-399),
         {
           id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
           job_id: err.job_id,
-          category: err.job_kind === "cold_start" ? "interest_gen" : "daily_sync",
+          category,
           stage: err.job_kind,
           detail: err.message,
           completed: 0,
@@ -241,8 +474,15 @@ export function App() {
           jev_degraded: false,
         },
       ]);
-      setSyncing(false);
-    }).then((fn) => unlisteners.push(fn));
+      if (err.job_kind === "active_search") {
+        setActiveSearchRunning(false);
+      } else if (err.job_kind === "bookmark_sync") {
+        setBookmarkSyncRunning(false);
+      } else if (err.job_kind === "daily_sync") {
+        setSyncing(false);
+      }
+      refreshStatus();
+    }).then(register);
 
     onInterestGeneration((ev) => {
       setLiveInterestProgress(ev);
@@ -254,7 +494,7 @@ export function App() {
               interest_gen_running:
                 ev.kind === "started" || ev.kind === "queued"
                   ? true
-                  : ev.kind === "completed" || ev.kind === "failed"
+                  : ev.kind === "completed" || ev.kind === "failed" || ev.kind === "cancelled"
                     ? false
                     : prev.interest_gen_running || ev.stage !== "bookmark_cluster",
               interest_gen_queued: ev.queued_count,
@@ -266,6 +506,7 @@ export function App() {
           : prev
       );
       const isWarn =
+        ev.kind === "cancelled" ||
         ev.detail.includes("跳过") ||
         ev.detail.includes("未连接") ||
         ev.detail.includes("失败") ||
@@ -292,18 +533,22 @@ export function App() {
       } else if (ev.kind === "failed") {
         refreshStatus();
         notify(`关注点生成失败：${ev.error ?? ev.detail}`, true);
+      } else if (ev.kind === "cancelled") {
+        setRefreshToken((n) => n + 1);
+        refreshStatus();
+        notify(ev.detail || "已手动中断冷启动/关注点生成");
       } else if (ev.kind === "started" || ev.kind === "queued") {
         notify(ev.detail);
       }
-    }).then((fn) => unlisteners.push(fn));
+    }).then(register);
 
     return () => {
+      disposed = true;
       for (const fn of unlisteners) fn();
     };
   }, [notify, refreshStatus]);
 
-  const handleTriggerSync = async () => {
-    if (syncing) return;
+  const checkInterestsReadyForSync = (): boolean => {
     if (status && !status.interests_ready) {
       if (status.interest_gen_running) {
         notify("正在生成关注点，请等待关注点生成就绪后再开始抓取", true);
@@ -313,20 +558,60 @@ export function App() {
           true
         );
       }
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const handleTriggerSync = async () => {
+    if (!checkInterestsReadyForSync()) return;
+    try {
+      await triggerDailySync({ force: true });
+      refreshStatus();
+      notify("已在后台独立线程并行启动采集任务（RSS / 主动搜索 / 社媒收藏）");
+    } catch (err) {
+      notify(`启动同步失败：${String(err)}`, true);
+    }
+  };
+
+  const handleTriggerRssSync = async () => {
+    if (syncing) return;
+    if (!checkInterestsReadyForSync()) return;
     setSyncing(true);
     try {
-      const res = await triggerDailySync({ force: true });
-      setSyncing(false);
-      setRefreshToken((n) => n + 1);
+      await triggerDailySync({ force: true, rss_only: true });
       refreshStatus();
-      notify(
-        `同步完成：拉取 ${res.fetched_total} 条，聚类 ${res.clustered_total} 条，入流 ${res.passed_jev} 条`
-      );
+      notify("已在独立线程启动 RSS 采集与推荐");
     } catch (err) {
       setSyncing(false);
-      notify(`每日同步失败：${String(err)}`, true);
+      notify(`启动 RSS 采集失败：${String(err)}`, true);
+    }
+  };
+
+  const handleTriggerActiveSearch = async () => {
+    if (activeSearchRunning) return;
+    if (!checkInterestsReadyForSync()) return;
+    setActiveSearchRunning(true);
+    try {
+      const res = await triggerActiveSearch();
+      refreshStatus();
+      notify(res.message);
+    } catch (err) {
+      setActiveSearchRunning(false);
+      notify(`启动主动搜索失败：${String(err)}`, true);
+    }
+  };
+
+  const handleTriggerBookmarkSync = async (resetExisting = false) => {
+    if (bookmarkSyncRunning) return;
+    setBookmarkSyncRunning(true);
+    try {
+      const res = await syncSocialBookmarks(resetExisting ? { reset_existing: true } : undefined);
+      refreshStatus();
+      notify(res.message);
+    } catch (err) {
+      setBookmarkSyncRunning(false);
+      notify(`抓取社媒收藏失败：${String(err)}`, true);
     }
   };
 
@@ -348,10 +633,15 @@ export function App() {
   }, []);
 
   const handleTransferToStudio = useCallback((topic: string, wikiIds: string[]) => {
+    if (studioDirty) {
+      notify("创作台还有未完成的内容，请先处理当前选题。");
+      setActiveView("studio");
+      return;
+    }
     setStudioSeedTopic(topic);
     setStudioSeedWikiIds(wikiIds);
     setActiveView("studio");
-  }, []);
+  }, [studioDirty, notify]);
 
   const handleRespondApproval = async (requestId: string, approved: boolean) => {
     setApprovalReq(null);
@@ -362,23 +652,51 @@ export function App() {
     }
   };
 
+  const handleDismissChromeDisconnectModal = useCallback(
+    async (openSettings: boolean) => {
+      setShowChromeDisconnectModal(false);
+      try {
+        await dismissChromeDisconnectDialog();
+      } catch {
+        // non-fatal
+      }
+      if (openSettings) {
+        setSettingsSectionSeed("sources");
+        setActiveView("settings");
+      }
+      refreshStatus();
+    },
+    [refreshStatus]
+  );
+
   return (
     <div className="flex h-full w-full overflow-hidden">
       <Sidebar
         activeView={activeView}
+        drafts={{ wiki: wikiDirty, chat: chatDirty, studio: studioDirty, profile: profileDirty, settings: settingsDirty }}
         onSelectView={setActiveView}
         status={status}
         theme={theme}
         onToggleTheme={handleToggleTheme}
+        onOpenChromeDiagnostics={() => {
+          setSettingsSectionSeed("sources");
+          setActiveView("settings");
+        }}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <SyncStatusPill
           activeView={activeView}
+          feedDate={feedDate}
+          onChangeFeedDate={setFeedDate}
           status={status}
           liveProgress={liveProgress}
+          liveActiveSearchProgress={liveActiveSearchProgress}
+          liveBookmarkProgress={liveBookmarkProgress}
           liveInterestProgress={liveInterestProgress}
           syncing={syncing}
+          activeSearchRunning={activeSearchRunning}
+          bookmarkSyncRunning={bookmarkSyncRunning}
           onTriggerSync={() => void handleTriggerSync()}
           onOpenSyncProgress={() => {
             setSettingsSectionSeed("progress");
@@ -391,70 +709,113 @@ export function App() {
         />
 
         <main className="relative min-h-0 flex-1 overflow-hidden">
-          {activeView === "feed" && (
+          <Activity mode={activeView === "feed" ? "visible" : "hidden"}>
             <FeedView
+              feedDate={feedDate}
+              focusRequest={feedFocusRequest}
+              onConsumeFocusRequest={(seq) =>
+                setFeedFocusRequest((prev) => (prev?.seq === seq ? null : prev))
+              }
               onAskPiWithFeed={handleAskPiWithFeed}
               onNotify={notify}
+              onRefreshStatus={refreshStatus}
               refreshToken={refreshToken}
             />
-          )}
-          {activeView === "wiki" && (
-            <WikiView
-              initialPageId={wikiJumpId}
-              onAskPiWithWiki={handleAskPiWithWiki}
-              onNotify={notify}
-              refreshToken={refreshToken}
-            />
-          )}
-          {activeView === "chat" && (
-            <ChatView
-              seedReference={chatSeedRef}
-              seedPrompt={chatSeedPrompt}
-              onConsumeSeed={() => {
-                setChatSeedRef(null);
-                setChatSeedPrompt(null);
-              }}
-              onJumpToWiki={handleJumpToWiki}
-              onTransferToStudio={handleTransferToStudio}
-              onNotify={notify}
-            />
-          )}
-          {activeView === "studio" && (
-            <StudioView
-              seedTopic={studioSeedTopic}
-              seedWikiIds={studioSeedWikiIds}
-              onConsumeSeed={() => {
-                setStudioSeedTopic(null);
-                setStudioSeedWikiIds([]);
-              }}
-              onNotify={notify}
-            />
-          )}
-          {activeView === "profile" && (
-            <ProfileView onNotify={notify} refreshToken={refreshToken} />
-          )}
-          {activeView === "settings" && (
-            <SettingsView
-              onThemeChange={handleThemeChange}
-              onBridgeStatusChange={handleBridgeStatusChange}
-              onSettingsSaved={refreshStatus}
-              onStorageDirectorySwitched={handleStorageDirectorySwitched}
-              onNotify={notify}
-              status={status}
-              syncing={syncing}
-              liveProgress={liveProgress}
-              liveInterestProgress={liveInterestProgress}
-              syncLogs={syncLogs}
-              onClearSyncLogs={() => setSyncLogs([])}
-              onTriggerSync={() => void handleTriggerSync()}
-              initialSection={settingsSectionSeed}
-              onConsumeInitialSection={() => setSettingsSectionSeed(null)}
-            />
-          )}
+          </Activity>
+          <Suspense fallback={<div role="status" className="p-5">正在打开…</div>}>
+            {(activeView === "wiki" || wikiDirty) && (
+              <Activity mode={activeView === "wiki" ? "visible" : "hidden"}>
+                <WikiView
+                  onDirtyChange={setWikiDirty}
+                  initialPageId={wikiJumpId}
+                  onAskPiWithWiki={handleAskPiWithWiki}
+                  onNotify={notify}
+                  refreshToken={refreshToken}
+                />
+              </Activity>
+            )}
+            {(activeView === "chat" || chatDirty) && (
+              <div hidden={activeView !== "chat"} className="h-full">
+                <ChatView
+                  onDirtyChange={setChatDirty}
+                  seedReference={chatSeedRef}
+                  seedPrompt={chatSeedPrompt}
+                  onConsumeSeed={() => {
+                    setChatSeedRef(null);
+                    setChatSeedPrompt(null);
+                  }}
+                  onJumpToWiki={handleJumpToWiki}
+                  onTransferToStudio={handleTransferToStudio}
+                  onNotify={notify}
+                />
+              </div>
+            )}
+            {(activeView === "studio" || studioDirty) && (
+              <div hidden={activeView !== "studio"} className="h-full">
+                <StudioView
+                  onDirtyChange={setStudioDirty}
+                  seedTopic={studioSeedTopic}
+                  seedWikiIds={studioSeedWikiIds}
+                  onConsumeSeed={() => {
+                    setStudioSeedTopic(null);
+                    setStudioSeedWikiIds([]);
+                  }}
+                  onNotify={notify}
+                />
+              </div>
+            )}
+            {(activeView === "profile" || profileDirty) && (
+              <div hidden={activeView !== "profile"} className="h-full">
+                <ProfileView
+                  onDirtyChange={setProfileDirty}
+                  onNotify={notify}
+                  refreshToken={refreshToken}
+                />
+              </div>
+            )}
+            {(activeView === "settings" || settingsDirty) && (
+              <div hidden={activeView !== "settings"} className="h-full">
+                <SettingsView
+                  onDirtyChange={setSettingsDirty}
+                  theme={theme}
+                  hasOtherDrafts={wikiDirty || chatDirty || studioDirty || profileDirty}
+                  onBridgeStatusChange={handleBridgeStatusChange}
+                  onSettingsSaved={refreshStatus}
+                  onFetchedFeedCleared={() => {
+                    refreshStatus();
+                    setRefreshToken((n) => n + 1);
+                  }}
+                  onProfileWikiCleared={() => {
+                    setLiveInterestProgress(null);
+                    refreshStatus();
+                    setRefreshToken((n) => n + 1);
+                  }}
+                  onStorageDirectorySwitched={handleStorageDirectorySwitched}
+                  onNotify={notify}
+                  status={status}
+                  syncing={syncing}
+                  activeSearchRunning={activeSearchRunning}
+                  bookmarkSyncRunning={bookmarkSyncRunning}
+                  liveProgress={liveProgress}
+                  liveActiveSearchProgress={liveActiveSearchProgress}
+                  liveBookmarkProgress={liveBookmarkProgress}
+                  liveInterestProgress={liveInterestProgress}
+                  syncLogs={syncLogs}
+                  refreshToken={refreshToken}
+                  onClearSyncLogs={() => setSyncLogs([])}
+                  onTriggerRssSync={() => void handleTriggerRssSync()}
+                  onTriggerActiveSearch={() => void handleTriggerActiveSearch()}
+                  onTriggerBookmarkSync={(reset) => handleTriggerBookmarkSync(reset)}
+                  initialSection={settingsSectionSeed}
+                  onConsumeInitialSection={() => setSettingsSectionSeed(null)}
+                />
+              </div>
+            )}
+          </Suspense>
 
           {/* Selectable toast status / error notifications (DN-04) */}
           {toasts.length > 0 && (
-            <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex max-w-[400px] flex-col gap-1.5">
+            <div className="pointer-events-none fixed bottom-14 right-4 z-40 flex max-w-[400px] flex-col gap-1.5">
               {toasts.map((t) => (
                 <div
                   key={t.id}
@@ -483,6 +844,49 @@ export function App() {
       </div>
 
       <ApprovalModal request={approvalReq} onRespond={(id, ok) => void handleRespondApproval(id, ok)} />
+
+      {showChromeDisconnectModal && (
+        <Modal
+          labelledBy="chrome-disconnect-modal-title"
+          onDismiss={() => void handleDismissChromeDisconnectModal(false)}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-[8px] border p-4 shadow-lg"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+            }}
+          >
+            <div className="mb-2 flex items-center gap-2">
+              <AlertTriangle size={16} style={{ color: "var(--danger)" }} />
+              <h2 id="chrome-disconnect-modal-title" className="text-[14px] font-semibold">
+                Chrome 扩展桥（19825）未连接
+              </h2>
+            </div>
+
+            <p className="mb-4 text-[13px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+              自动任务已优先执行无需浏览器的信息源（HN / arXiv），社媒主动搜索与外部收藏抓取已跳过并顺延至下一周期。请确认 Chrome 已打开并启用 OpenCLI Browser Bridge 扩展。
+            </p>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void handleDismissChromeDisconnectModal(false)}
+                className="btn-base btn-secondary"
+              >
+                今日不再提醒
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDismissChromeDisconnectModal(true)}
+                className="btn-base btn-primary"
+              >
+                前往采集配置解决
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

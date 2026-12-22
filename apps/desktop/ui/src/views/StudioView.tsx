@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   ExternalLink,
@@ -25,9 +25,11 @@ import type {
   StudioEvent,
   StudioProject,
 } from "../lib/types";
+import { Modal } from "../components/Modal";
 import { MarkdownView } from "../components/MarkdownView";
 
 interface StudioViewProps {
+  onDirtyChange: (dirty: boolean) => void;
   seedTopic?: string | null;
   seedWikiIds?: string[];
   onConsumeSeed: () => void;
@@ -46,11 +48,12 @@ function readSavedDraft(projectId: string): string | null {
   }
 }
 
-function writeSavedDraft(projectId: string, content: string): void {
+function writeSavedDraft(projectId: string, content: string): boolean {
   try {
     localStorage.setItem(draftStorageKey(projectId), content);
+    return true;
   } catch {
-    // ignore storage errors
+    return false;
   }
 }
 
@@ -63,6 +66,7 @@ function clearSavedDraft(projectId: string): void {
 }
 
 export function StudioView({
+  onDirtyChange,
   seedTopic,
   seedWikiIds,
   onConsumeSeed,
@@ -70,8 +74,11 @@ export function StudioView({
 }: StudioViewProps) {
   const [projects, setProjects] = useState<StudioProject[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(true);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [mode, setMode] = useState<StudioMode>("doc");
+  const [docProjectId, setDocProjectId] = useState<string | null>(null);
+  const [pptProjectId, setPptProjectId] = useState<string | null>(null);
+  const activeProjectId = mode === "doc" ? docProjectId : pptProjectId;
+  const [pendingAction, setPendingAction] = useState<{ message: string; run: () => void } | null>(null);
 
   // Document mode state
   const [docTopic, setDocTopic] = useState("");
@@ -79,6 +86,10 @@ export function StudioView({
   const [docSourceIds, setDocSourceIds] = useState<string[]>([]);
   const [blueprint, setBlueprint] = useState<DocumentBlueprint | null>(null);
   const [draftMd, setDraftMd] = useState("");
+  const draftPreview = useDeferredValue(draftMd);
+  const [draftSaved, setDraftSaved] = useState<boolean | null>(null);
+  const [creatingBlueprint, setCreatingBlueprint] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [restoredDraft, setRestoredDraft] = useState(false);
   const [docStreaming, setDocStreaming] = useState(false);
   const [exportPath, setExportPath] = useState<string | null>(null);
@@ -94,7 +105,20 @@ export function StudioView({
   const [pptRevision, setPptRevision] = useState("");
   const [pptBusy, setPptBusy] = useState(false);
 
-  const isBusy = docStreaming || pptBusy;
+  const isBusy = creatingBlueprint || docStreaming || pptBusy || exporting;
+  const docProject = projects.find((p) => p.id === docProjectId);
+  const pptProject = projects.find((p) => p.id === pptProjectId);
+  const blueprintChanged = useMemo(() =>
+    JSON.stringify(blueprint) !== JSON.stringify(docProject?.blueprint ?? null), [blueprint, docProject]);
+  const outlineChanged = useMemo(() =>
+    JSON.stringify(pptOutline) !== JSON.stringify(pptProject?.pptx_outline ?? []), [pptOutline, pptProject]);
+  const docDirty = draftSaved === false || blueprintChanged || docTopic !== (docProject?.topic ?? "") ||
+    docKind !== (docProject?.output_kind ?? "article");
+  const pptDirty = !!pptRevision || outlineChanged || pptTopic !== (pptProject?.topic ?? "") ||
+    (!pptProject && (pptAudience !== "管理与技术决策者" || pptSlidesCount !== 8));
+  const dirty = isBusy || docDirty || pptDirty;
+  const hasDraft = !!draftMd || restoredDraft || draftSaved !== null;
+  useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   const isBusyRef = useRef(isBusy);
   isBusyRef.current = isBusy;
   const initializedRef = useRef(false);
@@ -107,25 +131,41 @@ export function StudioView({
     null,
   );
   const draftStartedRef = useRef(false);
+  const activeIds = useRef<string[]>([]);
+  activeIds.current = [docProjectId, pptProjectId].filter((id): id is string => !!id);
+  const requestId = useRef(0);
+  const refreshProjects = useCallback(async (extraId: string) => {
+    const request = ++requestId.current;
+    const list = await studioListProjects([...activeIds.current, extraId]);
+    if (request !== requestId.current) return;
+    setProjects(list);
+    return list.find((p) => p.id === extraId);
+  }, []);
 
   const selectProject = useCallback((p: StudioProject) => {
     if (isBusyRef.current) return;
-    setActiveProjectId(p.id);
     activeProjectIdRef.current = p.id;
     if (p.output_kind === "ppt") {
+      setPptProjectId(p.id);
+      setPptLogs([]);
+      setPptRevision("");
+      setPptAudience("管理与技术决策者");
+      setPptSlidesCount(p.pptx_outline.length || 8);
       setMode("ppt");
       setPptTopic(p.topic);
       setPptOutline(p.pptx_outline);
       setPptPath(p.pptx_path);
       setPptSummaries(p.pptx_slide_summaries);
-      setRestoredDraft(false);
     } else {
+      setDocProjectId(p.id);
+      setDocSourceIds([]);
+      setDraftSaved(null);
       setMode("doc");
       setDocTopic(p.topic);
       setDocKind(p.output_kind);
       setBlueprint(p.blueprint);
       const saved = readSavedDraft(p.id);
-      if (saved && saved.trim().length > 0 && saved !== p.draft_md) {
+      if (saved !== null && saved !== p.draft_md) {
         setDraftMd(saved);
         setRestoredDraft(true);
       } else {
@@ -165,7 +205,8 @@ export function StudioView({
     if (!seedTopic) return;
     initializedRef.current = true;
     setMode("doc");
-    setActiveProjectId(null);
+    setDocProjectId(null);
+    setDraftSaved(null);
     activeProjectIdRef.current = null;
     setDocTopic(seedTopic);
     setDocSourceIds(seedWikiIds ?? []);
@@ -177,8 +218,7 @@ export function StudioView({
   }, [seedTopic, seedWikiIds, onConsumeSeed]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    onStudioEvent((ev: StudioEvent) => {
+    const subscription = onStudioEvent((ev: StudioEvent) => {
       const targetId = streamingProjectIdRef.current ?? activeProjectIdRef.current;
       if (targetId === null || ev.project_id !== targetId) {
         return;
@@ -193,12 +233,13 @@ export function StudioView({
         }
       } else if (ev.kind === "doc_done") {
         clearSavedDraft(ev.project_id);
+        setDraftSaved(null);
         setRestoredDraft(false);
         previousDraftRef.current = null;
         draftStartedRef.current = false;
         streamingProjectIdRef.current = null;
         setDocStreaming(false);
-        void studioListProjects().then(setProjects).catch(() => {});
+        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
         onNotify("文稿已流式生成完成");
       } else if (ev.kind === "pptx_log" && ev.text) {
         setPptLogs((prev) => [...prev, ev.text!]);
@@ -206,14 +247,14 @@ export function StudioView({
         streamingProjectIdRef.current = null;
         setPptOutline(ev.outline);
         setPptBusy(false);
-        void studioListProjects().then(setProjects).catch(() => {});
+        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
         onNotify(`已生成 ${ev.outline.length} 页演示大纲，请核对后触发沙盒构建`);
       } else if (ev.kind === "pptx_done") {
         streamingProjectIdRef.current = null;
         setPptPath(ev.pptx_path ?? null);
         setPptSummaries(ev.slide_summaries ?? []);
         setPptBusy(false);
-        void studioListProjects().then(setProjects).catch(() => {});
+        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
         onNotify("PPTX 已在隔离沙盒中生成完成");
       } else if (ev.kind === "error") {
         const prior = previousDraftRef.current;
@@ -221,9 +262,11 @@ export function StudioView({
         previousDraftRef.current = null;
         draftStartedRef.current = false;
         if (prior && prior.projectId === ev.project_id) {
-          setDraftMd((cur) => (!hadStarted || !cur.trim() ? prior.draft : cur));
-          if (!hadStarted) {
+          if (prior.draft || !hadStarted) {
+            setDraftMd(prior.draft);
             setRestoredDraft(prior.restored);
+          } else {
+            setDraftSaved(false);
           }
         }
         streamingProjectIdRef.current = null;
@@ -231,13 +274,11 @@ export function StudioView({
         setPptBusy(false);
         onNotify(`创作台错误：${ev.error ?? "未知错误"}`);
       }
-    }).then((fn) => {
-      unlisten = fn;
     });
     return () => {
-      unlisten?.();
+      void subscription.then((stop) => stop());
     };
-  }, [onNotify]);
+  }, [onNotify, refreshProjects]);
 
   const handleSwitchMode = (nextMode: StudioMode) => {
     if (nextMode === mode) return;
@@ -245,33 +286,58 @@ export function StudioView({
       onNotify("当前正在生成内容，请等待完成后再切换模式");
       return;
     }
-    const activeProj = projects.find((p) => p.id === activeProjectId);
-    const mismatched =
-      activeProj != null &&
-      ((nextMode === "ppt" && activeProj.output_kind !== "ppt") ||
-        (nextMode === "doc" && activeProj.output_kind === "ppt"));
-    if (mismatched) {
-      setActiveProjectId(null);
-      activeProjectIdRef.current = null;
-      if (nextMode === "ppt") {
+    setMode(nextMode);
+  };
+
+  const changeProject = (target: StudioMode, project?: StudioProject) => {
+    if (isBusy) return;
+    if (project && project.id === (target === "doc" ? docProjectId : pptProjectId)) {
+      setMode(target);
+      return;
+    }
+    const run = () => {
+      if (project) {
+        setLoadingProjects(true);
+        void refreshProjects(project.id)
+          .then((updated) => {
+            if (updated) selectProject(updated);
+            else onNotify("项目已移除，请选择其他项目");
+          })
+          .catch((err) => onNotify(`读取项目失败：${String(err)}`))
+          .finally(() => setLoadingProjects(false));
+        return;
+      }
+      if (target === "doc") {
+        setDocProjectId(null);
+        setDocTopic("");
+        setDocKind("article");
+        setDocSourceIds([]);
+        setBlueprint(null);
+        setDraftMd("");
+        setRestoredDraft(false);
+        setDraftSaved(null);
+        setExportPath(null);
+      } else {
+        setPptProjectId(null);
+        setPptTopic("");
+        setPptAudience("管理与技术决策者");
+        setPptSlidesCount(8);
         setPptOutline([]);
         setPptPath(null);
         setPptSummaries([]);
         setPptLogs([]);
         setPptRevision("");
-      } else {
-        setBlueprint(null);
-        setDraftMd("");
-        setRestoredDraft(false);
-        setExportPath(null);
       }
-    }
-    setMode(nextMode);
+    };
+    if (target === "doc" ? docDirty : pptDirty) {
+      setPendingAction({ message: `切换项目会放弃当前${target === "doc" ? "文档" : "演示"}未保存的更改。`, run });
+    } else run();
   };
 
   // Document workflow handlers
   const handleCreateBlueprint = async () => {
     if (!docTopic.trim() || isBusy) return;
+    setCreatingBlueprint(true);
     try {
       const proj = await studioCreateDocBlueprint({
         topic: docTopic.trim(),
@@ -279,7 +345,9 @@ export function StudioView({
         source_wiki_ids: docSourceIds,
       });
       setProjects((prev) => [proj, ...prev.filter((p) => p.id !== proj.id)]);
-      setActiveProjectId(proj.id);
+      setDocProjectId(proj.id);
+      setDocTopic(proj.topic);
+      setDraftSaved(null);
       activeProjectIdRef.current = proj.id;
       setBlueprint(proj.blueprint);
       setDraftMd("");
@@ -288,6 +356,8 @@ export function StudioView({
       onNotify("已生成可编辑蓝图与证据汇编");
     } catch (err) {
       onNotify(`生成蓝图失败：${String(err)}`);
+    } finally {
+      setCreatingBlueprint(false);
     }
   };
 
@@ -302,7 +372,14 @@ export function StudioView({
     streamingProjectIdRef.current = activeProjectId;
     setDocStreaming(true);
     try {
-      await studioGenerateDocDraft({ project_id: activeProjectId, blueprint });
+      const clean = {
+        ...blueprint,
+        sections: blueprint.sections.map((section) => ({
+          ...section, key_points: section.key_points.map((p) => p.trim()).filter(Boolean),
+        })),
+      };
+      await studioGenerateDocDraft({ project_id: activeProjectId, blueprint: clean });
+      setBlueprint(clean);
     } catch (err) {
       const prior = previousDraftRef.current;
       const hadStarted = draftStartedRef.current;
@@ -319,7 +396,8 @@ export function StudioView({
   };
 
   const handleExportDoc = async (format: "md" | "docx") => {
-    if (!activeProjectId || !draftMd.trim()) return;
+    if (!activeProjectId || !draftMd.trim() || isBusy) return;
+    setExporting(true);
     try {
       const res = await studioExportDoc({
         project_id: activeProjectId,
@@ -327,23 +405,23 @@ export function StudioView({
         draft_md: draftMd,
       });
       clearSavedDraft(activeProjectId);
+      setDraftSaved(null);
       setRestoredDraft(false);
       setExportPath(res.output_path);
-      void studioListProjects().then(setProjects).catch(() => {});
+      void refreshProjects(activeProjectId).catch(() => onNotify("刷新项目列表失败"));
       onNotify(`已导出 ${format.toUpperCase()} 至 ${res.output_path}`);
     } catch (err) {
       onNotify(`导出失败：${String(err)}`);
+    } finally {
+      setExporting(false);
     }
   };
 
   // PPTX workflow handlers (Step 1 Outline -> Step 2 Build -> Step 3 Revise)
   const handlePptOutline = async () => {
     if (!pptTopic.trim() || isBusy) return;
-    const activeProj = projects.find((p) => p.id === activeProjectId);
-    const reuseProjectId =
-      activeProj && activeProj.output_kind === "ppt" ? activeProj.id : null;
     const targetProjectId =
-      reuseProjectId ??
+      pptProjectId ??
       `ppt_${
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID().replace(/-/g, "")
@@ -362,10 +440,9 @@ export function StudioView({
         skill_name: "pptx",
       });
       streamingProjectIdRef.current = res.project_id;
-      setActiveProjectId(res.project_id);
+      setPptProjectId(res.project_id);
       activeProjectIdRef.current = res.project_id;
-      const list = await studioListProjects();
-      setProjects(list);
+      await refreshProjects(res.project_id);
     } catch (err) {
       streamingProjectIdRef.current = null;
       setPptBusy(false);
@@ -423,7 +500,7 @@ export function StudioView({
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Left project history */}
       <div
-        className="flex w-[220px] shrink-0 flex-col border-r"
+        className="flex w-[clamp(184px,16vw,220px)] shrink-0 flex-col border-r"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
@@ -432,22 +509,8 @@ export function StudioView({
         <div className="border-b p-2.5" style={{ borderColor: "var(--border)" }}>
           <button
             type="button"
-            disabled={isBusy}
-            onClick={() => {
-              if (isBusy) return;
-              setActiveProjectId(null);
-              activeProjectIdRef.current = null;
-              setDocTopic("");
-              setBlueprint(null);
-              setDraftMd("");
-              setRestoredDraft(false);
-              setExportPath(null);
-              setPptTopic("");
-              setPptOutline([]);
-              setPptPath(null);
-              setPptSummaries([]);
-              setPptLogs([]);
-            }}
+            disabled={isBusy || loadingProjects}
+            onClick={() => changeProject(mode)}
             className="btn-base btn-secondary w-full justify-start"
           >
             <Plus size={13} />
@@ -461,13 +524,17 @@ export function StudioView({
               正在加载创作项目…
             </div>
           ) : (
-            projects.map((p) => (
+            projects.length === 0 ? (
+              <p className="px-2 py-3 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                生成蓝图或演示大纲后，项目会保存在这里。
+              </p>
+            ) : projects.map((p) => (
               <button
                 key={p.id}
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || loadingProjects}
                 aria-selected={p.id === activeProjectId}
-                onClick={() => selectProject(p)}
+                onClick={() => changeProject(p.output_kind === "ppt" ? "ppt" : "doc", p)}
                 className="list-row flex w-full flex-col rounded-[5px] px-2.5 py-2 text-left"
               >
                 <span className="truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
@@ -486,6 +553,8 @@ export function StudioView({
       {/* Main workspace */}
       <div
         className="flex min-w-0 flex-1 flex-col overflow-hidden"
+        inert={loadingProjects}
+        aria-busy={loadingProjects}
         style={{ backgroundColor: "var(--bg-surface)" }}
       >
         {/* Top segmented mode switcher */}
@@ -493,7 +562,7 @@ export function StudioView({
           className="chrome flex shrink-0 items-center justify-between border-b px-5 py-2"
           style={{ borderColor: "var(--border)" }}
         >
-          <div className="segmented" role="tablist">
+          <div className="segmented" role="tablist" aria-label="创作模式">
             <button
               type="button"
               role="tab"
@@ -502,7 +571,7 @@ export function StudioView({
               className="segmented-item"
             >
               <FileText size={12} />
-              <span>文档模式（MD / DOCX）</span>
+              <span>文档模式</span>{docDirty && <span aria-label="有未保存的文档" className="size-1.5 rounded-full bg-[var(--accent)]" />}
             </button>
             <button
               type="button"
@@ -512,7 +581,7 @@ export function StudioView({
               className="segmented-item"
             >
               <Presentation size={12} />
-              <span>PPT 模式（Pi + /skill:pptx）</span>
+              <span>PPT 模式</span>{pptDirty && <span aria-label="有未保存的演示" className="size-1.5 rounded-full bg-[var(--accent)]" />}
             </button>
           </div>
 
@@ -520,6 +589,7 @@ export function StudioView({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                disabled={isBusy || !draftMd.trim()}
                 onClick={() => void handleExportDoc("md")}
                 className="btn-base btn-secondary btn-sm"
               >
@@ -528,6 +598,7 @@ export function StudioView({
               </button>
               <button
                 type="button"
+                disabled={isBusy || !draftMd.trim()}
                 onClick={() => void handleExportDoc("docx")}
                 className="btn-base btn-primary btn-sm"
               >
@@ -542,15 +613,27 @@ export function StudioView({
         {mode === "doc" && (
           <div className="scroll-region flex-1 px-6 py-5">
             <div className="mx-auto max-w-[880px] space-y-5">
+              {!blueprint && !hasDraft && (
+                <div className="pt-[12vh] text-center">
+                  <FileText size={26} className="mx-auto mb-4 text-[var(--accent)]" />
+                  <h2 className="mb-2 text-[19px] font-semibold">从一个选题开始写作</h2>
+                  <p className="text-[13px] text-[var(--ink-secondary)]">
+                    先整理观点和证据，确认蓝图后生成文稿。支持导出 Markdown 和 Word。
+                  </p>
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
+                  aria-label="写作选题"
+                  disabled={isBusy || loadingProjects}
                   value={docTopic}
                   onChange={(e) => setDocTopic(e.target.value)}
                   placeholder="输入文章、分析报告或演讲稿选题…"
                   className="input-desktop min-w-[260px] flex-1"
                 />
                 <select
+                  disabled={isBusy || loadingProjects}
                   value={docKind}
                   onChange={(e) => setDocKind(e.target.value as "article" | "report" | "speech")}
                   className="input-desktop"
@@ -562,11 +645,15 @@ export function StudioView({
                 </select>
                 <button
                   type="button"
-                  disabled={!docTopic.trim()}
-                  onClick={() => void handleCreateBlueprint()}
+                  disabled={loadingProjects || isBusy || !docTopic.trim()}
+                  onClick={() => {
+                    if (blueprintChanged || draftSaved === false) {
+                      setPendingAction({ message: "生成新蓝图会替换当前未保存的内容。", run: handleCreateBlueprint });
+                    } else void handleCreateBlueprint();
+                  }}
                   className="btn-base btn-primary"
                 >
-                  生成蓝图与证据汇编
+                  {creatingBlueprint ? "正在生成蓝图…" : "生成蓝图与证据"}
                 </button>
               </div>
 
@@ -579,15 +666,18 @@ export function StudioView({
                   }}
                 >
                   <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-[13px] font-semibold">可微调蓝图（Blueprint）</h3>
+                    <h3 className="text-[13px] font-semibold">写作蓝图</h3>
                     <button
                       type="button"
-                      disabled={docStreaming}
-                      onClick={() => void handleGenerateDraft()}
+                      disabled={isBusy}
+                      onClick={() => {
+                        if (hasDraft) setPendingAction({ message: "重新生成会替换当前文稿，包括本地编辑。", run: handleGenerateDraft });
+                        else void handleGenerateDraft();
+                      }}
                       className="btn-base btn-primary btn-sm"
                     >
                       <Play size={12} />
-                      <span>{docStreaming ? "正在流式成稿…" : "确认蓝图并生成成稿"}</span>
+                      <span>{docStreaming ? "正在生成文稿…" : "确认蓝图并生成文稿"}</span>
                     </button>
                   </div>
 
@@ -595,13 +685,14 @@ export function StudioView({
                     核心论点
                     <input
                       type="text"
+                      readOnly={isBusy}
                       value={blueprint.thesis}
                       onChange={(e) => setBlueprint({ ...blueprint, thesis: e.target.value })}
                       className="input-desktop mt-1 w-full"
                     />
                   </label>
 
-                  <div className="mt-3 space-y-2.5">
+                  <div inert={isBusy} className="mt-3 space-y-2.5">
                     {blueprint.sections.map((sec, idx) => (
                       <div
                         key={sec.id}
@@ -614,6 +705,7 @@ export function StudioView({
                         <div className="mb-1.5 flex items-center gap-2">
                           <input
                             type="text"
+                            aria-label={`第 ${idx + 1} 节标题`}
                             value={sec.heading}
                             onChange={(e) => {
                               const next = [...blueprint.sections];
@@ -638,12 +730,13 @@ export function StudioView({
                         </div>
                         <input
                           type="text"
+                          aria-label={`第 ${idx + 1} 节要点`}
                           value={sec.key_points.join("；")}
                           onChange={(e) => {
                             const next = [...blueprint.sections];
                             next[idx] = {
                               ...sec,
-                              key_points: e.target.value.split("；").map((s) => s.trim()).filter(Boolean),
+                              key_points: e.target.value.split("；"),
                             };
                             setBlueprint({ ...blueprint, sections: next });
                           }}
@@ -656,11 +749,13 @@ export function StudioView({
                 </section>
               )}
 
-              {draftMd && (
+              {hasDraft && (
                 <section className="space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <h3 className="text-[13px] font-semibold">成稿编辑与实时预览</h3>
+                      {draftSaved === false && <span role="alert" className="text-[var(--danger)]">草稿尚未保存，请及时导出</span>}
+                      {draftSaved && <span className="text-[11px] text-[var(--ink-muted)]">草稿已保存到本机</span>}
                       {restoredDraft && (
                         <span className="text-[11px]" style={{ color: "var(--accent)" }}>
                           已从本地草稿恢复
@@ -680,13 +775,15 @@ export function StudioView({
                   </div>
                   <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                     <textarea
+                      aria-label="文稿 Markdown 编辑区"
+                      readOnly={isBusy}
                       value={draftMd}
                       onChange={(e) => {
                         const val = e.target.value;
                         setDraftMd(val);
                         setRestoredDraft(false);
                         if (activeProjectId) {
-                          writeSavedDraft(activeProjectId, val);
+                          setDraftSaved(writeSavedDraft(activeProjectId, val));
                         }
                       }}
                       rows={18}
@@ -696,7 +793,7 @@ export function StudioView({
                       className="scroll-region max-h-[460px] rounded-[6px] border p-4"
                       style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
                     >
-                      <MarkdownView markdown={draftMd} />
+                      <MarkdownView markdown={draftPreview} />
                     </div>
                   </div>
                 </section>
@@ -709,7 +806,15 @@ export function StudioView({
         {mode === "ppt" && (
           <div className="scroll-region flex-1 px-6 py-5">
             <div className="mx-auto max-w-[880px] space-y-5">
-              {/* Step 1: Outline parameters */}
+              {!pptOutline.length && !pptLogs.length && !pptPath && (
+                <div className="pt-[12vh] text-center">
+                  <Presentation size={26} className="mx-auto mb-4 text-[var(--accent)]" />
+                  <h2 className="mb-2 text-[19px] font-semibold">准备一场演示</h2>
+                  <p className="text-[13px] text-[var(--ink-secondary)]">
+                    确定主题、听众和页数。先审阅逐页大纲，再生成可编辑的 PowerPoint 文件。
+                  </p>
+                </div>
+              )}
               <div
                 className="rounded-[6px] border p-4"
                 style={{
@@ -719,12 +824,14 @@ export function StudioView({
               >
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="text-[13px] font-semibold">
-                    Step 1：启动 /skill:pptx 生成逐页大纲（只读阶段，先审大纲再进沙盒）
+                    演示主题、听众与页数
                   </h3>
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
                   <input
                     type="text"
+                    aria-label="演示主题"
+                    disabled={isBusy || loadingProjects}
                     value={pptTopic}
                     onChange={(e) => setPptTopic(e.target.value)}
                     placeholder="演示主题…"
@@ -732,6 +839,8 @@ export function StudioView({
                   />
                   <input
                     type="text"
+                    aria-label="目标听众"
+                    disabled={isBusy || loadingProjects}
                     value={pptAudience}
                     onChange={(e) => setPptAudience(e.target.value)}
                     placeholder="目标受众"
@@ -742,6 +851,7 @@ export function StudioView({
                       type="number"
                       min={3}
                       max={30}
+                      disabled={isBusy || loadingProjects}
                       value={pptSlidesCount}
                       onChange={(e) => setPptSlidesCount(Number(e.target.value) || 8)}
                       className="input-desktop w-[70px] tabular-nums"
@@ -749,8 +859,11 @@ export function StudioView({
                     />
                     <button
                       type="button"
-                      disabled={pptBusy || !pptTopic.trim()}
-                      onClick={() => void handlePptOutline()}
+                      disabled={loadingProjects || isBusy || !pptTopic.trim() || !Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30}
+                      onClick={() => {
+                        if (outlineChanged) setPendingAction({ message: "重新生成大纲会替换已编辑的页面。", run: handlePptOutline });
+                        else void handlePptOutline();
+                      }}
                       className="btn-base btn-primary flex-1"
                     >
                       生成大纲
@@ -799,7 +912,7 @@ export function StudioView({
                     </div>
                   </div>
 
-                  <div className="space-y-2">
+                  <div inert={pptBusy} className="space-y-2">
                     {pptOutline.map((slide, idx) => (
                       <div
                         key={idx}
@@ -815,6 +928,7 @@ export function StudioView({
                           </span>
                           <input
                             type="text"
+                            aria-label={`第 ${slide.index} 页标题`}
                             value={slide.title}
                             onChange={(e) => {
                               const next = [...pptOutline];
@@ -937,9 +1051,12 @@ export function StudioView({
                   <div className="flex items-center gap-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
                     <input
                       type="text"
+                      aria-label="演示修改指令"
+                      readOnly={pptBusy}
                       value={pptRevision}
                       onChange={(e) => setPptRevision(e.target.value)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                         if (e.key === "Enter") {
                           e.preventDefault();
                           void handlePptRevise();
@@ -964,6 +1081,23 @@ export function StudioView({
           </div>
         )}
       </div>
+      {pendingAction && (
+        <Modal labelledBy="studio-confirm-title" onDismiss={() => setPendingAction(null)}>
+          <div className="w-full max-w-[380px] rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-lg">
+            <h2 id="studio-confirm-title" className="mb-2 text-[15px] font-semibold">要替换当前内容吗？</h2>
+            <p className="mb-5 text-[var(--ink-secondary)]">{pendingAction.message}</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-base btn-secondary" onClick={() => setPendingAction(null)}>
+                继续编辑
+              </button>
+              <button type="button" className="btn-base btn-secondary text-[var(--danger)]"
+                onClick={() => { setPendingAction(null); pendingAction.run(); }}>
+                确认替换
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

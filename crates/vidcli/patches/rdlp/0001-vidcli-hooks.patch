@@ -1,0 +1,782 @@
+diff --git a/src/client.rs b/src/client.rs
+index 53bcb0b..9ed8f36 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -14,6 +14,16 @@ use std::time::Duration;
+ pub const CHROME_UA: &str =
+     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+ 
++/// Cloneable, debuggable wrapper around an embedded [`crate::js::JsRunner`].
++#[derive(Clone)]
++pub struct JsRunnerHandle(pub Arc<dyn crate::js::JsRunner>);
++
++impl std::fmt::Debug for JsRunnerHandle {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("JsRunnerHandle(..)")
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Options {
+     pub user_agent: String,
+@@ -40,6 +50,10 @@ pub struct Options {
+     pub ffmpeg_path: Option<PathBuf>,
+     /// deno / node / bun, for YouTube JS challenges.
+     pub js_runtime: Option<PathBuf>,
++    /// Optional in-process JavaScript runner (bypasses external deno/node/bun).
++    pub js_runner: Option<JsRunnerHandle>,
++    /// Optional static DNS overrides (`host -> SocketAddr`), useful for offline tests.
++    pub host_overrides: Vec<(String, std::net::SocketAddr)>,
+ }
+ 
+ impl Default for Options {
+@@ -59,6 +73,8 @@ impl Default for Options {
+             ytdlp_path: None,
+             ffmpeg_path: None,
+             js_runtime: None,
++            js_runner: None,
++            host_overrides: Vec::new(),
+         }
+     }
+ }
+@@ -101,6 +117,9 @@ impl Client {
+         if let Some(p) = &opts.proxy {
+             b = b.proxy(reqwest::Proxy::all(proxy_url(p))?);
+         }
++        for (host, addr) in &opts.host_overrides {
++            b = b.resolve(host, *addr);
++        }
+         Ok(Self { http: b.build()?, jar, opts: Arc::new(opts) })
+     }
+ 
+diff --git a/src/download.rs b/src/download.rs
+index d1661ee..2914878 100644
+--- a/src/download.rs
++++ b/src/download.rs
+@@ -218,12 +218,22 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+     PathBuf::from(s)
+ }
+ 
++struct ReporterGuard(Arc<Reporter>);
++
++impl Drop for ReporterGuard {
++    fn drop(&mut self) {
++        if let Some(h) = self.0.handle.lock().unwrap().take() {
++            h.abort();
++        }
++    }
++}
++
+ /// Download a single format to `path`. Returns true when the result is
+ /// MPEG-TS that should be remuxed into the target container.
+ pub async fn download_format(client: &Client, f: &Format, path: &Path, opts: &DownloadOptions) -> Result<bool> {
+-    let rep = Reporter::start(f.format_id.clone(), 1, opts.progress.clone());
+-    let r = fetch_format(client, f, path, &rep.tracker(0), opts).await;
+-    rep.finish().await;
++    let rep = ReporterGuard(Reporter::start(f.format_id.clone(), 1, opts.progress.clone()));
++    let r = fetch_format(client, f, path, &rep.0.tracker(0), opts).await;
++    rep.0.finish().await;
+     r
+ }
+ 
+@@ -998,4 +1008,40 @@ mod tests {
+         assert_eq!(super::parse_content_range_total("bytes 0-99/12345"), Some(12345));
+         assert_eq!(super::parse_content_range_total("bytes 0-99/*"), None);
+     }
++
++    #[tokio::test]
++    async fn vidcli_download_cancel_stops_reporter() {
++        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
++        let sentinel = Arc::new(());
++        let weak = Arc::downgrade(&sentinel);
++        let hits = Arc::new(AtomicUsize::new(0));
++        let hits_cb = hits.clone();
++        let opts = super::DownloadOptions {
++            progress: Some(Arc::new(move |_| {
++                let _keep = &sentinel;
++                hits_cb.fetch_add(1, Ordering::SeqCst);
++            })),
++            ..Default::default()
++        };
++        let client = crate::Client::new(crate::Options { quiet: true, ..Default::default() }).unwrap();
++        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
++        let fmt = crate::info::Format {
++            format_id: "blocked".into(),
++            url: "http://127.0.0.1:1/unused".into(),
++            available_at: Some(now + 3600),
++            ..Default::default()
++        };
++        let res = tokio::time::timeout(
++            std::time::Duration::from_millis(50),
++            super::download_format(&client, &fmt, std::path::Path::new("unused.bin"), &opts),
++        )
++        .await;
++        assert!(res.is_err(), "expected timeout cancellation");
++        drop(opts);
++        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
++        assert_eq!(weak.strong_count(), 0, "aborted reporter must release callback state");
++        let count_after_cancel = hits.load(Ordering::SeqCst);
++        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
++        assert_eq!(hits.load(Ordering::SeqCst), count_after_cancel, "aborted reporter must not tick again");
++    }
+ }
+diff --git a/src/extractor/tiktok.rs b/src/extractor/tiktok.rs
+index 06b73f3..419cfb9 100644
+--- a/src/extractor/tiktok.rs
++++ b/src/extractor/tiktok.rs
+@@ -480,6 +480,134 @@ fn sub_ext(format: Option<&str>) -> (usize, Option<&'static str>) {
+ // ---------------------------------------------------------------------------
+ // Douyin
+ 
++const DOUYIN_HOST: &str = "https://www.douyin.com/";
++const DOUYIN_AID: &str = "6383";
++const DOUYIN_SEC_SALT: &str = "A96D855A08C0A9707F8BEF0D9A527E4E";
++const UIFID_COOKIE_NAMES: &[&str] = &["uifid", "uifid_temp", "uifidtemp", "UIFID", "UIFID_TEMP", "UIFIDTEMP"];
++
++async fn ensure_douyin_cookies(c: &Client) {
++    if c.cookie(DOUYIN_HOST, "passport_csrf_token").is_none() {
++        static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++        let nanos = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_nanos())
++            .unwrap_or(0);
++        let seq = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let csrf = md5_hex(format!("{nanos}:{seq}").as_bytes());
++        c.set_cookie(DOUYIN_HOST, &format!("passport_csrf_token={csrf}; Domain=.douyin.com; Path=/"));
++    }
++    if c.cookie(DOUYIN_HOST, "ttwid").is_none() {
++        let _ = c
++            .post("https://www.douyin.com/ttwid/register")
++            .header("Content-Type", "application/json")
++            .body(r#"{"aid":6383,"service":"www.douyin.com"}"#)
++            .send()
++            .await;
++    }
++}
++
++fn cookie_uifid(c: &Client) -> Option<String> {
++    UIFID_COOKIE_NAMES.iter().find_map(|name| c.cookie(DOUYIN_HOST, name)).filter(|v| !v.is_empty())
++}
++
++async fn fetch_uifid_header(c: &Client) -> Option<String> {
++    let resp = c.get(DOUYIN_HOST).send().await.ok()?;
++    resp.headers()
++        .get("x-tt-trace-host")?
++        .to_str()
++        .ok()
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .map(str::to_string)
++}
++
++fn douyin_signed_detail_url(video_id: &str, uifid: &str, timestamp: u64) -> String {
++    let ts = timestamp.to_string();
++    let encoded_query = url::form_urlencoded::Serializer::new(String::new())
++        .append_pair("aweme_id", video_id)
++        .append_pair("aid", DOUYIN_AID)
++        .append_pair("uifid", uifid)
++        .append_pair("timestamp", &ts)
++        .finish();
++    let sig = md5_hex(format!("{uifid}_{ts}_{DOUYIN_SEC_SALT}_{encoded_query}").as_bytes());
++    format!("https://www.douyin.com/aweme/v1/web/aweme/detail/?{encoded_query}&x-secsdk-web-signature={sig}")
++}
++
++async fn fetch_douyin_detail(c: &Client, id: &str, uifid: &str) -> Option<Value> {
++    let ts = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    let detail_url = douyin_signed_detail_url(id, uifid, ts);
++    match c.json::<Value>(c.get(&detail_url).header("Referer", DOUYIN_HOST)).await {
++        Ok(v) => v.get("aweme_detail").filter(|d| d.is_object()).cloned(),
++        Err(e) => {
++            c.debug(&format!("[{DY}] web detail JSON: {e}"));
++            None
++        }
++    }
++}
++
++/// Minimal RFC 1321 MD5 hex digest for Douyin's `x-secsdk-web-signature` (avoids adding crate deps to rdlp).
++fn md5_hex(input: &[u8]) -> String {
++    const S: [u32; 64] = [
++        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14,
++        20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6,
++        10, 15, 21,
++    ];
++    const K: [u32; 64] = [
++        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8,
++        0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
++        0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87,
++        0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
++        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039,
++        0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
++        0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
++        0xeb86d391,
++    ];
++    let bit_len = (input.len() as u64).wrapping_mul(8);
++    let mut msg = input.to_vec();
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bit_len.to_le_bytes());
++
++    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
++    for chunk in msg.chunks_exact(64) {
++        let mut m = [0u32; 16];
++        for (i, w) in chunk.chunks_exact(4).enumerate() {
++            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
++        }
++        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
++        for i in 0..64 {
++            let (f, g) = match i {
++                0..=15 => ((b & c) | (!b & d), i),
++                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
++                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
++                _ => (c ^ (b | !d), (7 * i) % 16),
++            };
++            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
++            a = d;
++            d = c;
++            c = b;
++            b = b.wrapping_add(f.rotate_left(S[i]));
++        }
++        a0 = a0.wrapping_add(a);
++        b0 = b0.wrapping_add(b);
++        c0 = c0.wrapping_add(c);
++        d0 = d0.wrapping_add(d);
++    }
++    let mut out = String::with_capacity(32);
++    for word in [a0, b0, c0, d0] {
++        for byte in word.to_le_bytes() {
++            use std::fmt::Write;
++            let _ = write!(&mut out, "{byte:02x}");
++        }
++    }
++    out
++}
++
+ async fn extract_douyin(c: &Client, url: &str) -> Result<Extracted> {
+     let m = crate::extractor::match_url(&DOUYIN, url);
+     let id = match m.and_then(|m| m.name("id").or_else(|| m.name("id2")).map(|x| x.as_str().to_string())) {
+@@ -490,22 +618,18 @@ async fn extract_douyin(c: &Client, url: &str) -> Result<Extracted> {
+             crate::utils::search(r"/(?:video|note)/(\d+)", resp.url().as_str()).or_extract(DY, "video id from short link")?
+         }
+     };
+-    let resp = c
+-        .json::<Value>(
+-            c.get("https://www.douyin.com/aweme/v1/web/aweme/detail/")
+-                .query(&[("aweme_id", id.as_str())])
+-                .header("Referer", "https://www.douyin.com/"),
+-        )
+-        .await;
+-    let detail = match resp {
+-        Ok(v) => v.get("aweme_detail").filter(|d| d.is_object()).cloned(),
+-        Err(e) => {
+-            c.debug(&format!("[{DY}] web detail JSON: {e}"));
+-            None
+-        }
++    ensure_douyin_cookies(c).await;
++    let from_cookie = cookie_uifid(c);
++    let mut detail = match from_cookie.as_deref() {
++        Some(uifid) => fetch_douyin_detail(c, &id, uifid).await,
++        None => None,
+     };
+-    // Like yt-dlp: without fresh cookies the API answers 403 ("Uifid Not Found");
+-    // generating them needs Douyin's obfuscated JS VM (__ac_signature, a_bogus).
++    if detail.is_none()
++        && let Some(header_uifid) = fetch_uifid_header(c).await
++        && from_cookie.as_deref() != Some(header_uifid.as_str())
++    {
++        detail = fetch_douyin_detail(c, &id, &header_uifid).await;
++    }
+     let detail = detail.ok_or_else(|| {
+         Error::login(
+             DY,
+@@ -513,7 +637,7 @@ async fn extract_douyin(c: &Client, url: &str) -> Result<Extracted> {
+         )
+     })?;
+     let mut info = parse_aweme_app(&detail, "https://www.douyin.com/user/").or_extract(DY, "aweme detail")?;
+-    info.http_headers.insert("Referer".into(), "https://www.douyin.com/".into());
++    info.http_headers.insert("Referer".into(), DOUYIN_HOST.into());
+     Ok(Extracted::Video(info))
+ }
+ 
+@@ -951,4 +1075,24 @@ mod tests {
+         assert_eq!(info.formats[3].tbr, Some(1500.0));
+         assert_eq!(info.thumbnails[0].preference, Some(-1));
+     }
++
++    #[test]
++    fn vidcli_douyin_secsdk_signature() {
++        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
++        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
++        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
++
++        let url = douyin_signed_detail_url("6961737553342991651", "abc+123/456=", 1_700_000_000);
++        assert_eq!(
++            url,
++            "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=6961737553342991651&aid=6383&uifid=abc%2B123%2F456%3D&timestamp=1700000000&x-secsdk-web-signature=86ae9e775831cc7420ca994d4e8d2663"
++        );
++
++        let c = Client::new(crate::Options { quiet: true, ..Default::default() }).unwrap();
++        assert!(cookie_uifid(&c).is_none());
++        c.set_cookie(DOUYIN_HOST, "UIFID=upper123; Domain=.douyin.com; Path=/");
++        assert_eq!(cookie_uifid(&c).as_deref(), Some("upper123"));
++        c.set_cookie(DOUYIN_HOST, "uifid=lower456; Domain=.douyin.com; Path=/");
++        assert_eq!(cookie_uifid(&c).as_deref(), Some("lower456"));
++    }
+ }
+diff --git a/src/extractor/twitter.rs b/src/extractor/twitter.rs
+index 6aaa928..623ac7c 100644
+--- a/src/extractor/twitter.rs
++++ b/src/extractor/twitter.rs
+@@ -8,10 +8,11 @@
+ 
+ use crate::client::Client;
+ use crate::error::{Error, OrExtract, Result};
+-use crate::info::{Extracted, Format, Headers, Info, Playlist, Thumbnail};
++use crate::info::{Extracted, Format, Headers, Info, Playlist, Subtitle, Thumbnail};
+ use crate::utils::{Pick, unified_timestamp};
+ use regex_lite::Regex;
+ use serde_json::{Value, json};
++use std::collections::BTreeMap;
+ use std::sync::LazyLock;
+ 
+ const KEY: &str = "Twitter";
+@@ -175,13 +176,39 @@ fn syndication_to_legacy(mut s: Value, twid: &str) -> Value {
+ 
+ // -------------------------------------------------------------------- GraphQL
+ 
++fn oauth2_ct0(c: &Client) -> Option<String> {
++    c.cookie(GRAPHQL_ENDPOINT, "auth_token")?;
++    c.cookie(GRAPHQL_ENDPOINT, "ct0")
++}
++
++fn apply_graphql_auth(
++    req: reqwest::RequestBuilder,
++    auth: &str,
++    ct0: Option<&str>,
++    guest: Option<&str>,
++) -> reqwest::RequestBuilder {
++    let req = req.header("Authorization", auth);
++    if let Some(ct0) = ct0 {
++        req.header("x-csrf-token", ct0)
++            .header("x-twitter-auth-type", "OAuth2Session")
++            .header("x-twitter-active-user", "yes")
++    } else {
++        req.header("x-guest-token", guest.unwrap_or(""))
++    }
++}
++
+ async fn graphql(c: &Client, twid: &str) -> Result<Value> {
+     let auth = format!("Bearer {AUTH}");
+-    c.debug("POST api.x.com guest/activate.json");
+-    let gt: Value = c
+-        .json(c.post("https://api.x.com/1.1/guest/activate.json").header("Authorization", &auth).body(""))
+-        .await?;
+-    let guest = gt.str_at("/guest_token").ok_or_else(|| Error::extract(KEY, "could not retrieve guest token"))?;
++    let ct0 = oauth2_ct0(c);
++    let guest = if ct0.is_none() {
++        c.debug("POST api.x.com guest/activate.json");
++        let gt: Value = c
++            .json(c.post("https://api.x.com/1.1/guest/activate.json").header("Authorization", &auth).body(""))
++            .await?;
++        Some(gt.str_at("/guest_token").ok_or_else(|| Error::extract(KEY, "could not retrieve guest token"))?)
++    } else {
++        None
++    };
+     let variables = json!({"tweetId": twid, "withCommunity": false, "includePromotedContent": false, "withVoice": false});
+     let mut features = serde_json::Map::new();
+     for k in [
+@@ -213,17 +240,15 @@ async fn graphql(c: &Client, twid: &str) -> Result<Value> {
+     }
+     let (variables, features) = (variables.to_string(), Value::Object(features).to_string());
+     c.debug(&format!("GET GraphQL TweetResultByRestId {twid}"));
+-    let resp = c
++    let req = c
+         .get(GRAPHQL_ENDPOINT)
+         .query(&[
+             ("variables", variables.as_str()),
+             ("features", features.as_str()),
+             ("fieldToggles", r#"{"withArticleRichContentState":false}"#),
+-        ])
+-        .header("Authorization", &auth)
+-        .header("x-guest-token", guest)
+-        .send()
+-        .await?;
++        ]);
++    let req = apply_graphql_auth(req, &auth, ct0.as_deref(), guest.as_deref());
++    let resp = req.send().await?;
+     let status = resp.status().as_u16();
+     if !resp.status().is_success() && ![400, 401, 403, 404].contains(&status) {
+         return Err(Error::Status { status, url: resp.url().to_string() });
+@@ -399,10 +424,10 @@ async fn media_to_info(c: &Client, twid: &str, base: &Info, media: &Value) -> In
+     let hls = futures_util::future::join_all(
+         variants.iter().filter_map(|v| v.str_at("/url")).filter(|u| u.contains(".m3u8")).map(|u| async move {
+             match c.get_text(&u).await {
+-                Ok(text) => hls_formats(&text, &u),
++                Ok(text) => (hls_formats(&text, &u), hls_subtitles(&text, &u)),
+                 Err(e) => {
+                     c.debug(&format!("[{KEY}] HLS {u}: {e}"));
+-                    Vec::new()
++                    (Vec::new(), BTreeMap::new())
+                 }
+             }
+         }),
+@@ -413,7 +438,12 @@ async fn media_to_info(c: &Client, twid: &str, base: &Info, media: &Value) -> In
+             info.formats.push(http_format(v, u));
+         }
+     }
+-    info.formats.extend(hls.into_iter().flatten());
++    for (fmts, subs) in hls {
++        info.formats.extend(fmts);
++        for (lang, list) in subs {
++            info.subtitles.entry(lang).or_default().extend(list);
++        }
++    }
+ 
+     if let Some(media_url) = media.str_at("/media_url_https").or_else(|| media.str_at("/media_url")) {
+         let thumb = |name: &str, size: Option<&Value>| Thumbnail {
+@@ -480,6 +510,28 @@ fn hls_formats(text: &str, manifest_url: &str) -> Vec<Format> {
+     formats
+ }
+ 
++fn hls_subtitles(text: &str, manifest_url: &str) -> BTreeMap<String, Vec<Subtitle>> {
++    let mut out: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
++    for line in text.lines() {
++        if let Some(r) = line.trim().strip_prefix("#EXT-X-MEDIA:") {
++            let a = crate::hls::parse_attrs(r);
++            let get = |k: &str| a.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
++            if get("TYPE") == Some("SUBTITLES")
++                && let Some(uri) = get("URI").filter(|u| !u.is_empty())
++            {
++                let lang = get("LANGUAGE").filter(|l| !l.is_empty()).unwrap_or("und").to_string();
++                let name = get("NAME").filter(|n| !n.is_empty()).map(str::to_string);
++                out.entry(lang).or_default().push(Subtitle {
++                    url: crate::utils::urljoin(manifest_url, uri),
++                    ext: Some("m3u8".into()),
++                    name,
++                });
++            }
++        }
++    }
++    out
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -538,4 +590,32 @@ mod tests {
+         assert_eq!(s.u64_at("/view_count"), Some(5));
+         assert_eq!(s.str_at("/user/name").as_deref(), Some("N"));
+     }
++
++    #[test]
++    fn vidcli_twitter_oauth2_and_hls_subtitles() {
++        let c = Client::new(crate::Options { quiet: true, ..Default::default() }).unwrap();
++        assert!(oauth2_ct0(&c).is_none());
++        let guest_req = apply_graphql_auth(c.get(GRAPHQL_ENDPOINT), "Bearer B", None, Some("guest99")).build().unwrap();
++        assert_eq!(guest_req.headers().get("x-guest-token").and_then(|v| v.to_str().ok()), Some("guest99"));
++        assert!(!guest_req.headers().contains_key("x-csrf-token"));
++        assert!(!guest_req.headers().contains_key("x-twitter-auth-type"));
++
++        c.set_cookie("https://x.com", "auth_token=tok; Domain=.x.com; Path=/");
++        assert!(oauth2_ct0(&c).is_none());
++        c.set_cookie("https://x.com", "ct0=csrf123; Domain=.x.com; Path=/");
++        let ct0 = oauth2_ct0(&c);
++        assert_eq!(ct0.as_deref(), Some("csrf123"));
++        let auth_req = apply_graphql_auth(c.get(GRAPHQL_ENDPOINT), "Bearer B", ct0.as_deref(), None).build().unwrap();
++        assert_eq!(auth_req.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()), Some("csrf123"));
++        assert_eq!(auth_req.headers().get("x-twitter-auth-type").and_then(|v| v.to_str().ok()), Some("OAuth2Session"));
++        assert_eq!(auth_req.headers().get("x-twitter-active-user").and_then(|v| v.to_str().ok()), Some("yes"));
++        assert!(!auth_req.headers().contains_key("x-guest-token"));
++
++        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",URI=\"/sub/en.m3u8\"\n";
++        let subs = hls_subtitles(master, "https://video.twimg.com/a/pl.m3u8");
++        assert_eq!(subs.keys().collect::<Vec<_>>(), ["en"]);
++        assert_eq!(subs["en"][0].url, "https://video.twimg.com/sub/en.m3u8");
++        assert_eq!(subs["en"][0].ext.as_deref(), Some("m3u8"));
++        assert_eq!(subs["en"][0].name.as_deref(), Some("English"));
++    }
+ }
+diff --git a/src/extractor/xiaohongshu.rs b/src/extractor/xiaohongshu.rs
+index 9177580..770d11c 100644
+--- a/src/extractor/xiaohongshu.rs
++++ b/src/extractor/xiaohongshu.rs
+@@ -15,6 +15,8 @@ use serde_json::Value;
+ use std::sync::LazyLock;
+ 
+ const KEY: &str = "XiaoHongShu";
++const MOBILE_UA: &str =
++    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+ 
+ crate::extractor!(
+     IE,
+@@ -26,33 +28,79 @@ crate::extractor!(
+ static ID_RE: LazyLock<Regex> =
+     LazyLock::new(|| Regex::new(r"(?:xiaohongshu|rednote)\.com/(?:explore|discovery/item)/([\da-f]+)").unwrap());
+ 
+-async fn extract(c: &Client, url: &str) -> Result<Extracted> {
+-    c.debug(&format!("GET {url}"));
+-    let resp = c.send(c.get(url)).await?;
++fn is_blocked_url(url: &str) -> bool {
++    url.contains("/404") || url.contains("/login") || url.contains("/website-login/")
++}
++
++fn extract_note_from_state<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
++    if let Some(note) = state
++        .pointer(&format!("/note/noteDetailMap/{id}/note"))
++        .filter(|n| n.as_object().is_some_and(|o| !o.is_empty()))
++    {
++        return Some(note);
++    }
++    state
++        .pointer("/noteData/data/noteData")
++        .filter(|n| n.as_object().is_some_and(|o| !o.is_empty()))
++        .filter(|n| n.str_at("/noteId").is_none_or(|nid| nid.is_empty() || nid == id))
++}
++
++async fn fetch_xhs_page(c: &Client, url: &str, mobile: bool) -> Result<(String, String)> {
++    let mut req = c.get(url);
++    if mobile {
++        req = req
++            .header("User-Agent", MOBILE_UA)
++            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
++    }
++    let resp = c.send(req).await?;
+     let final_url = resp.url().to_string();
+     let webpage = resp.text().await?;
+-    if final_url.contains("/404") || final_url.contains("/login") {
+-        let msg = crate::utils::query_param(&final_url, "error_msg").unwrap_or_default();
++    Ok((final_url, webpage))
++}
++
++fn parse_xhs_page(url: &str, final_url: &str, webpage: &str) -> Result<(String, Value)> {
++    if is_blocked_url(final_url) {
++        let msg = crate::utils::query_param(final_url, "error_msg").unwrap_or_default();
+         return Err(Error::login(
+             KEY,
+             format!(
+                 "note not viewable anonymously ({}{msg}); use a share link with a fresh xsec_token, or cookies",
+-                if final_url.contains("/login") { "redirected to login " } else { "site returned 404 " }
++                if final_url.contains("/404") { "site returned 404 " } else { "redirected to login " }
+             ),
+         ));
+     }
+     let id = crate::extractor::match_url(&IE, url)
+         .and_then(|m| m.name("id").map(|x| x.as_str().to_string()))
+-        .or_else(|| ID_RE.captures(&final_url).map(|m| m[1].to_string()))
++        .or_else(|| ID_RE.captures(final_url).map(|m| m[1].to_string()))
+         .ok_or_else(|| Error::extract(KEY, format!("unable to extract note id from {final_url}")))?;
+ 
+-    let state = initial_state(&webpage).ok_or_else(|| Error::extract(KEY, "unable to extract initial state"))?;
+-    let note = state
+-        .pointer(&format!("/note/noteDetailMap/{id}/note"))
+-        .filter(|n| n.as_object().is_some_and(|o| !o.is_empty()))
++    let state = initial_state(webpage).ok_or_else(|| Error::extract(KEY, "unable to extract initial state"))?;
++    let note = extract_note_from_state(&state, &id)
+         .ok_or_else(|| Error::login(KEY, "note data missing (deleted, or xsec_token missing/expired)"))?;
++    Ok((id, note.clone()))
++}
++
++async fn extract(c: &Client, url: &str) -> Result<Extracted> {
++    c.debug(&format!("GET {url}"));
++    let (final_url, mut webpage) = fetch_xhs_page(c, url, false).await?;
++    let (id, note) = match parse_xhs_page(url, &final_url, &webpage) {
++        Ok(ok) => ok,
++        Err(first_err) => {
++            c.debug(&format!("[{KEY}] desktop page failed ({first_err}); retrying with mobile UA"));
++            match fetch_xhs_page(c, url, true).await {
++                Ok((mob_url, mob_html)) => match parse_xhs_page(url, &mob_url, &mob_html) {
++                    Ok(ok) => {
++                        webpage = mob_html;
++                        ok
++                    }
++                    Err(_) => return Err(first_err),
++                },
++                Err(_) => return Err(first_err),
++            }
++        }
++    };
+ 
+-    let mut info = note_to_info(note, &id);
++    let mut info = note_to_info(&note, &id);
+     if info.title.is_empty() {
+         info.title = og_search(&webpage, "og:title")
+             .unwrap_or_else(|| title_from_text(info.description.as_deref().unwrap_or(""), &format!("xiaohongshu video #{id}")));
+@@ -82,7 +130,7 @@ async fn extract(c: &Client, url: &str) -> Result<Extracted> {
+         }
+     }
+     if info.formats.is_empty() {
+-        return Err(Error::extract(KEY, "no video formats found (image-only note?)"));
++        return Err(Error::FormatNotAvailable("no video formats found (image-only note?)".into()));
+     }
+     Ok(Extracted::Video(info))
+ }
+@@ -212,4 +260,17 @@ mod tests {
+         let m = crate::extractor::match_url(&IE, "https://www.rednote.com/explore/6411cf99000000001300b6d9?xsec_token=x").unwrap();
+         assert_eq!(&m["id"], "6411cf99000000001300b6d9");
+     }
++
++    #[test]
++    fn vidcli_parse_mobile_note_data() {
++        let html = r##"<script>window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{"noteId":"abc1","title":"","desc":"demo","time":1700000000000,"video":{"media":{"stream":{"h265":[{"masterUrl":"http://v/h265.mp4","audioCodec":"aac","videoCodec":"hevc","size":1845731,"duration":12367,"qualityType":"HD"}]}}}}}}}</script>"##;
++        let state = initial_state(html).unwrap();
++        assert!(extract_note_from_state(&state, "wrong").is_none());
++        let note = extract_note_from_state(&state, "abc1").expect("mobile noteData");
++        let info = note_to_info(note, "abc1");
++        assert_eq!(info.formats.len(), 1);
++        assert_eq!(info.formats[0].format_id, "h265-HD");
++        assert_eq!(info.formats[0].acodec.as_deref(), Some("aac"));
++        assert!(is_blocked_url("https://www.xiaohongshu.com/website-login/captcha?x=1"));
++    }
+ }
+diff --git a/src/extractor/youtube/mod.rs b/src/extractor/youtube/mod.rs
+index 647ccad..c202b8a 100644
+--- a/src/extractor/youtube/mod.rs
++++ b/src/extractor/youtube/mod.rs
+@@ -574,17 +574,19 @@ fn thumbnails(prs: &[&Value], og_image: Option<String>, id: &str, is_live: bool)
+ 
+ const SUB_FORMATS: &[&str] = &["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"];
+ 
+-/// Manual subtitle tracks (automatic captions are not part of [`Info`]).
+-fn subtitles(pr: &Value) -> BTreeMap<String, Vec<Subtitle>> {
+-    let mut out: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
++/// Manual and auto-generated (`kind == "asr"`) subtitle tracks.
++fn subtitles(pr: &Value) -> (BTreeMap<String, Vec<Subtitle>>, BTreeMap<String, Vec<Subtitle>>) {
++    let mut manual: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
++    let mut auto: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
+     for t in pr.arr_at("/captions/playerCaptionsTracklistRenderer/captionTracks") {
+-        if t["kind"] == "asr" {
+-            continue;
+-        }
++        let is_asr = t["kind"] == "asr";
+         let Some(base) = t.str_at("/baseUrl") else { continue };
+         let lang = t
+             .str_at("/vssId")
+-            .map(|v| v.trim_start_matches('.').replace('.', "-"))
++            .map(|v| {
++                let norm = v.trim_start_matches('.').replace('.', "-");
++                if is_asr { norm.strip_prefix("a-").unwrap_or(&norm).to_string() } else { norm }
++            })
+             .filter(|s| !s.is_empty())
+             .or_else(|| t.str_at("/languageCode"));
+         let Some(lang) = lang else { continue };
+@@ -592,13 +594,32 @@ fn subtitles(pr: &Value) -> BTreeMap<String, Vec<Subtitle>> {
+         let Ok(mut u) = url::Url::parse(&crate::utils::urljoin("https://www.youtube.com", &base)) else { continue };
+         let pairs: Vec<(String, String)> =
+             u.query_pairs().filter(|(k, _)| k != "fmt" && k != "xosf").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+-        let entry = out.entry(lang).or_default();
++        let target = if is_asr { &mut auto } else { &mut manual };
++        let entry = target.entry(lang).or_default();
+         for fmt in SUB_FORMATS {
+             u.query_pairs_mut().clear().extend_pairs(&pairs).append_pair("fmt", fmt);
+             entry.push(Subtitle { url: u.to_string(), ext: Some((*fmt).into()), name: name.clone() });
+         }
+     }
+-    out
++    (manual, auto)
++}
++
++fn collect_subtitles(all: &[&Value]) -> (BTreeMap<String, Vec<Subtitle>>, BTreeMap<String, Vec<Subtitle>>) {
++    let mut manual = BTreeMap::new();
++    let mut auto = BTreeMap::new();
++    for pr in all {
++        let (m, a) = subtitles(pr);
++        if manual.is_empty() && !m.is_empty() {
++            manual = m;
++        }
++        if auto.is_empty() && !a.is_empty() {
++            auto = a;
++        }
++        if !manual.is_empty() && !auto.is_empty() {
++            break;
++        }
++    }
++    (manual, auto)
+ }
+ 
+ /// Language of the translatable auto-generated caption track (`a.en` -> `en`).
+@@ -831,7 +852,7 @@ async fn extract(c: &Client, url: &str) -> Result<Extracted> {
+         .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+         .unwrap_or_default();
+     let (thumbs, thumbnail) = thumbnails(&all, page.og_image.clone(), &id, is_live);
+-    let subs = prs.iter().map(|(p, _)| subtitles(p)).find(|s| !s.is_empty()).unwrap_or_default();
++    let (subs, auto_subs) = collect_subtitles(&all);
+     // the translatable auto-generated track is in the original audio language
+     if let Some(lang) = prs.iter().find_map(|(p, _)| asr_language(p)) {
+         for f in formats.iter_mut().filter(|f| f.has_audio() && f.language.is_none()) {
+@@ -863,6 +884,7 @@ async fn extract(c: &Client, url: &str) -> Result<Extracted> {
+         is_live: Some(is_live),
+         webpage_url: Some(format!("https://www.youtube.com/watch?v={id}")),
+         subtitles: subs,
++        automatic_captions: auto_subs,
+         formats,
+         id,
+         ..Default::default()
+@@ -1014,10 +1036,23 @@ mod tests {
+             {"baseUrl": "https://www.youtube.com/api/timedtext?v=x&lang=en&kind=asr", "vssId": "a.en", "kind": "asr", "isTranslatable": true}
+         ]}}});
+         assert_eq!(asr_language(&pr).as_deref(), Some("en"));
+-        let s = subtitles(&pr);
++        let (s, auto) = subtitles(&pr);
+         assert_eq!(s.keys().collect::<Vec<_>>(), ["de-DE"]);
+         assert_eq!(s["de-DE"].len(), 7);
+         assert_eq!(s["de-DE"][6].url, "https://www.youtube.com/api/timedtext?v=x&lang=de&fmt=vtt");
+         assert_eq!(s["de-DE"][0].name.as_deref(), Some("German"));
++        assert_eq!(auto.keys().collect::<Vec<_>>(), ["en"]);
++        assert_eq!(auto["en"].len(), 7);
++    }
++
++    #[test]
++    fn vidcli_youtube_asr_only_aggregation() {
++        let empty = json!({});
++        let asr_only = json!({"captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
++            {"baseUrl": "https://www.youtube.com/api/timedtext?v=x&lang=zh-Hans&kind=asr", "vssId": "a.zh-Hans", "kind": "asr"}
++        ]}}});
++        let (manual, auto) = collect_subtitles(&[&empty, &asr_only]);
++        assert!(manual.is_empty());
++        assert_eq!(auto.keys().collect::<Vec<_>>(), ["zh-Hans"]);
+     }
+ }
+diff --git a/src/info.rs b/src/info.rs
+index cfd724e..52f3977 100644
+--- a/src/info.rs
++++ b/src/info.rs
+@@ -150,6 +150,8 @@ pub struct Info {
+     pub extractor: Option<String>,
+     pub extractor_key: Option<String>,
+     pub subtitles: BTreeMap<String, Vec<Subtitle>>,
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub automatic_captions: BTreeMap<String, Vec<Subtitle>>,
+     /// Headers needed for every format of this item (merged into each format).
+     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+     pub http_headers: Headers,
+diff --git a/src/js.rs b/src/js.rs
+index 33b36f1..5f37394 100644
+--- a/src/js.rs
++++ b/src/js.rs
+@@ -2,11 +2,22 @@
+ 
+ use crate::client::Client;
+ use crate::error::{Error, Result};
++use std::future::Future;
++use std::pin::Pin;
+ use std::process::Stdio;
+ use tokio::io::AsyncWriteExt;
+ 
++pub type JsFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
++
++pub trait JsRunner: Send + Sync {
++    fn run<'a>(&'a self, code: &'a str) -> JsFuture<'a>;
++}
++
+ /// Run `code` (read from stdin) and return its stdout.
+ pub async fn run(client: &Client, code: &str) -> Result<String> {
++    if let Some(runner) = &client.options().js_runner {
++        return runner.0.run(code).await;
++    }
+     let rt = client.js_runtime().ok_or_else(|| Error::Other("no JavaScript runtime found (install deno, node or bun)".into()))?;
+     let name = rt.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+     let mut cmd = tokio::process::Command::new(&rt);

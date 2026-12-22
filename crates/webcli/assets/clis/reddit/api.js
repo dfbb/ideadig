@@ -99,16 +99,35 @@ export function unwrapEvaluateResult(payload) {
 /** Fetch one Reddit JSON endpoint from the current page and return its body,
  * or throw the typed error for the failure. */
 export async function fetchRedditJson(page, path, label = path.split('?')[0]) {
-    const result = unwrapEvaluateResult(await page.evaluate(`(async () => {
+    let raw;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            raw = await page.evaluate(`(async () => {
       const redditFetchJson = ${redditFetchJson.toString()};
       try {
         return await redditFetchJson(${JSON.stringify(path)});
       } catch {
         return { ok: false, failure: { reason: 'exception' } };
       }
-    })()`).catch(error => {
-        throw pageReadError(error, 'Reddit listing unavailable.', 'Check the browser connection.');
-    }));
+    })()`);
+            break;
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            const isRetryableDetach = attempt === 0 && (
+                error?.code === 'detached_mid_command'
+                || error?.cause?.code === 'detached_mid_command'
+                || /detached|target closed|execution context was destroyed/i.test(msg)
+            );
+            if (isRetryableDetach) {
+                page.setActivePage?.(undefined);
+                await new Promise(resolve => setTimeout(resolve, 800));
+                await page.goto('https://www.reddit.com').catch(() => {});
+                continue;
+            }
+            throw pageReadError(error, 'Reddit listing unavailable.', 'Check the browser connection.');
+        }
+    }
+    const result = unwrapEvaluateResult(raw);
     if (!result || result.ok !== true) throwRedditFetchFailure(result?.failure, label);
     return result.data;
 }

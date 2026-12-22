@@ -1,11 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { isTauriRuntime } from "./desktopShell";
+import { computeWidgetMinSize, isTauriRuntime } from "./desktopShell";
 import type {
   AcceptInterestCandidateRequest,
   ApiConnectivityResult,
   AppStatus,
+  BackgroundTaskStartResult,
+  BookmarkTreeEntry,
+  BookmarkTreeRequest,
+  CancelCollectionTaskRequest,
+  CancelCollectionTaskResult,
   ChromeBridgeDiagnostics,
+  ClearFetchedActiveSearchResult,
+  ClearFetchedFeedResult,
+  ClearGeneratedProfileResult,
   ColdStartResult,
   CorpusHit,
   CorpusSearchRequest,
@@ -17,6 +25,8 @@ import type {
   FeedFilterRequest,
   FeedItem,
   GenerateDocDraftRequest,
+  GetFeedItemDetailRequest,
+  GuiFeedReadStateEvent,
   HydrateItemRequest,
   HydrateItemResult,
   ImportOpmlRequest,
@@ -27,8 +37,10 @@ import type {
   JobRunRecord,
   LoadCommentsRequest,
   MethodologyDoc,
+  MoveDesktopWidgetRequest,
   OpenExternalPathRequest,
   PickDirectoryRequest,
+  ResizeDesktopWidgetRequest,
   PiAbortSessionRequest,
   PiApprovalRequestEvent,
   PiChatEvent,
@@ -41,6 +53,8 @@ import type {
   PiSkillSummary,
   ProfileConfig,
   ResolveProfileSuggestionRequest,
+  RssDirectoryEntry,
+  RssDirectoryRequest,
   RunColdStartRequest,
   SettingsConfig,
   StartPptxRequest,
@@ -50,16 +64,23 @@ import type {
   StudioProject,
   SubmitFeedbackRequest,
   SubmitFeedbackResult,
+  SyncBookmarksRequest,
   SyncBookmarksResult,
   SyncProgressEvent,
   TestApiConnectivityRequest,
+  TranslateItemRequest,
+  TranslateItemResult,
+  TriggerActiveSearchRequest,
   TriggerDailySyncRequest,
   TriggerPlatformLoginRequest,
   TriggerPlatformLoginResult,
+  UiAppearanceUpdateRequest,
+  UiPrefsConfig,
   UpdateStorageDirectoryRequest,
   UpdateStorageDirectoryResult,
   UploadPersonalDocRequest,
   UploadPersonalDocResult,
+  WidgetOpenItemEvent,
   WikiCommitEntry,
   WikiEvolvedEvent,
   WikiGraph,
@@ -78,12 +99,20 @@ import type {
 
 type EventMap = {
   sync_progress: SyncProgressEvent;
+  active_search_progress: SyncProgressEvent;
+  bookmark_sync_progress: SyncProgressEvent;
   wiki_evolved: WikiEvolvedEvent;
   pi_chat_event: PiChatEvent;
   pi_approval_request: PiApprovalRequestEvent;
   studio_event: StudioEvent;
   job_error: JobErrorEvent;
   interest_generation_event: InterestGenerationEvent;
+  ui_prefs_updated: UiPrefsConfig;
+  rss_feed_cleared: null;
+  widget_item_read: string;
+  gui_feed_read_state: GuiFeedReadStateEvent;
+  widget_open_feed_item: WidgetOpenItemEvent;
+  feed_titles_translated: number;
 };
 
 type EventName = keyof EventMap;
@@ -98,7 +127,7 @@ function emitLocalEvent<K extends EventName>(event: K, payload: EventMap[K]): vo
   }
 }
 
-const previewFeed: FeedItem[] = [
+let previewFeed: FeedItem[] = [
   {
     id: "feed-1",
     source_id: "src-arxiv",
@@ -113,6 +142,10 @@ const previewFeed: FeedItem[] = [
     fetched_at: "2026-12-19T07:02:00Z",
     raw_text:
       "We evaluate long-horizon personal knowledge graphs updated by LLM agents over 180 days. Separating observational facts, third-party claims, user stances, and model inferences reduces stance drift by 64% and halves citation hallucination.",
+    translated_title: "长周期个人知识库 Agent 中的认知边界分离",
+    translated_text:
+      "我们对由 LLM Agent 在 180 天内持续更新的长周期个人知识图谱进行了评估。将客观事实、第三方观点、用户立场与模型推论分区存储后，立场漂移降低了 64%，引用幻觉减半。",
+    can_translate: true,
     full_text_fetched: false,
     summary_md:
       "论文对连续 180 天演化的个人知识库 Agent 进行对照实验，验证将客观事实、外部观点、个人立场与 AI 推论分区存储后，立场漂移下降 64%，出处幻觉减半。",
@@ -152,6 +185,9 @@ const previewFeed: FeedItem[] = [
     fetched_at: "2026-12-19T07:03:00Z",
     raw_text:
       "Heavy writers and researchers are moving back to local SQLite and plain Markdown repositories. Fast offline search, Git auditability, and predictable latency beat cloud-only wrappers.",
+    translated_title: null,
+    translated_text: null,
+    can_translate: false,
     full_text_fetched: true,
     summary_md:
       "深度知识工作者正回流至本地 SQLite 与纯 Markdown 仓库，离线检索速度、Git 可审计性与可预测延迟成为核心胜负手。",
@@ -187,6 +223,10 @@ const previewFeed: FeedItem[] = [
     fetched_at: "2026-12-19T07:05:00Z",
     raw_text:
       "Using a single multi-question decision pass (noul/choice/score) replaces four sequential LLM prompts while outputting calibrated probabilities suitable for ranking pipelines.",
+    translated_title: "结构化决策模型（JEV）将每日信息流筛选成本降低 14 倍",
+    translated_text:
+      "使用单次多问结构化决策模型替代四轮串联 LLM 提示词，在大幅降低成本的同时输出可直接用于排序流水线的校准概率。",
+    can_translate: true,
     full_text_fetched: true,
     summary_md:
       "用单次多问结构化决策模型替代多轮串联 Prompt 初筛，可在降低 14 倍成本的同时输出可直接参与排序的校准概率。",
@@ -361,6 +401,7 @@ const previewWikiPages: Record<string, WikiPageDetail> = {
 };
 
 let previewInterests: InterestsConfig = {
+  custom_keywords: [],
   directions: [
     {
       id: "dir-ai-workbench",
@@ -498,100 +539,160 @@ let previewSettings: SettingsConfig = {
     { platform: "reddit", enabled: true },
   ],
   max_bookmarks_per_platform: 500,
+  active_search_max_per_hour: 15,
+  active_search_interval_mins: 2,
+  bookmark_platform_stats: [
+    { platform: "twitter", fetched_count: 18, remote_total: 42 },
+    { platform: "zhihu", fetched_count: 14, remote_total: 36 },
+    { platform: "weibo", fetched_count: 10, remote_total: 25 },
+    { platform: "reddit", fetched_count: 0, remote_total: null },
+  ],
   corpus_dirs: ["/Users/dfbb/Sites/apps/ideadig/tests/data/personal"],
   skill_dirs: ["<data_dir>/skills"],
   llm_base_url: "https://openrouter.ai/api/v1",
-  llm_model: "qwen/qwen4-35b-a3b",
+  llm_model: "qwen/qwen4-35b-a3b:floor",
   llm_api_key_configured: true,
+  translate_base_url: "https://openrouter.ai/api/v1",
+  translate_model: "qwen/qwen4-35b-a3b:floor",
+  translate_api_key_configured: false,
+  asr_base_url: "https://openrouter.ai/api/v1",
+  asr_model: "cohere/transcribe-2-nano:floor",
+  asr_api_key_configured: false,
   jev_mode: "local_cpu",
   jev_base_url: "https://openrouter.ai/api/v1",
   jev_model: "blink-multilingual-64M-int8",
   jev_api_key_configured: false,
+  local_llm_base_url: "",
+  local_llm_model: "",
+  local_llm_api_key_configured: false,
+  local_llm_available: true,
+  local_llm_last_error: null,
+  local_translate_base_url: "",
+  local_translate_model: "",
+  local_translate_api_key_configured: false,
+  local_translate_available: true,
+  local_translate_last_error: null,
+  local_asr_base_url: "",
+  local_asr_model: "",
+  local_asr_api_key_configured: false,
+  local_asr_available: true,
+  local_asr_last_error: null,
+  local_jev_enabled: false,
+  local_jev_mode: "openrouter_decisions",
+  local_jev_base_url: "",
+  local_jev_model: "",
+  local_jev_api_key_configured: false,
+  local_jev_available: true,
+  local_jev_last_error: null,
   schedule_cron: "0 7 * * *",
   schedule_time_label: "每日 07:00",
+  rss_interval_mins: 60,
+  bookmark_interval_mins: 240,
+  active_search_schedule_mins: 720,
   tray_enabled: true,
   catch_up_on_start: true,
   theme: "light",
+  desktop_widget_enabled: false,
+  ui_font_family: "",
+  ui_font_size: 13,
+  widget_font_family: "",
+  widget_font_size: 14,
+  widget_feed_mode: "all",
+  widget_page_interval_secs: 8,
 };
+
+let previewWidgetBounds: {
+  x: number | null;
+  y: number | null;
+  width: number;
+  height: number;
+} = {
+  x: null,
+  y: null,
+  width: 360,
+  height: 438,
+};
+
+function currentPreviewUiPrefs(): UiPrefsConfig {
+  return {
+    theme: previewSettings.theme,
+    tray_enabled: previewSettings.tray_enabled,
+    desktop_widget_enabled: previewSettings.desktop_widget_enabled,
+    widget_x: previewWidgetBounds.x,
+    widget_y: previewWidgetBounds.y,
+    widget_width: previewWidgetBounds.width,
+    widget_height: previewWidgetBounds.height,
+    ui_font_family: previewSettings.ui_font_family,
+    ui_font_size: previewSettings.ui_font_size,
+    widget_font_family: previewSettings.widget_font_family,
+    widget_font_size: previewSettings.widget_font_size,
+    widget_feed_mode: previewSettings.widget_feed_mode,
+    widget_page_interval_secs: previewSettings.widget_page_interval_secs,
+  };
+}
 
 const PREVIEW_DATA_ROOT_DEFAULT = "~/Library/Application Support/IdeaDig";
 
+function buildPreviewSubdirectories(root: string) {
+  return [
+    {
+      name: "config",
+      label: "配置与画像",
+      description: "settings / profile / interests / methodology / 加密密钥",
+      path: `${root}/config`,
+    },
+    {
+      name: "db",
+      label: "数据库（SQLite）",
+      description: "ideadig.db（信息流、个人语料索引、反馈记录、任务历史与向量缓存）",
+      path: `${root}/db`,
+    },
+    {
+      name: "wiki",
+      label: "LLM Wiki 知识库",
+      description: "Git 管理的 Markdown Wiki 页面与 Schema 定义",
+      path: `${root}/wiki`,
+    },
+    {
+      name: "cache",
+      label: "缓存与索引",
+      description: "Wiki 全文检索索引、arXiv PDF 缓存与社媒 WebCLI 状态",
+      path: `${root}/cache`,
+    },
+    {
+      name: "media",
+      label: "社媒图片媒体",
+      description: "微博、知乎、Twitter/X 本地化缓存的 MD5 命名图片资源",
+      path: `${root}/media`,
+    },
+    {
+      name: "uploads",
+      label: "个人上传文档",
+      description: "手动上传的 Markdown / PDF / DOCX / TXT 等个人写作文档",
+      path: `${root}/uploads`,
+    },
+    {
+      name: "exports",
+      label: "创作导出",
+      description: "文稿工作室导出的 Markdown / DOCX / PPTX 成果与项目元数据",
+      path: `${root}/exports`,
+    },
+    {
+      name: "sessions",
+      label: "Pi Agent 会话",
+      description: "对话与文稿工作室的 Pi Agent 会话索引与运行记录",
+      path: `${root}/sessions`,
+    },
+  ];
+}
+
 let previewStorageDirs: StorageDirectoriesStatus = {
-  bootstrap_config_path: `${PREVIEW_DATA_ROOT_DEFAULT}/bootstrap.toml`,
-  entries: [
-    {
-      kind: "data_root",
-      label: "数据主目录",
-      description: "应用默认根数据目录（未单独覆盖的子目录将自动跟随主目录）",
-      current_path: PREVIEW_DATA_ROOT_DEFAULT,
-      default_path: PREVIEW_DATA_ROOT_DEFAULT,
-      is_custom: false,
-      requires_restart: true,
-    },
-    {
-      kind: "db",
-      label: "数据库目录",
-      description: "SQLite 元数据、阅读流、收藏索引与任务日志",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/db`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/db`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "wiki",
-      label: "Wiki 知识库目录",
-      description: "四层认知隔离 Markdown 知识库与内置 Git 版本仓库",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/wiki`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/wiki`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "cache",
-      label: "缓存目录",
-      description: "RSS 条件请求缓存、抓取临时文件与本地索引缓存",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/cache`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/cache`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "media",
-      label: "社媒图片目录",
-      description: "微博、知乎、Twitter 等社媒收藏本地化 MD5 媒体图片",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/media`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/media`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "uploads",
-      label: "上传文档目录",
-      description: "手动上传的个人写作、演讲稿与 PDF/Word 参考资料",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/uploads`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/uploads`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "exports",
-      label: "导出产物目录",
-      description: "创作台生成的文章、报告与 PPTX 演示文稿输出目录",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/exports`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/exports`,
-      is_custom: false,
-      requires_restart: false,
-    },
-    {
-      kind: "sessions",
-      label: "会话目录",
-      description: "Pi Agent 对话历史、工作区上下文与工具执行记录",
-      current_path: `${PREVIEW_DATA_ROOT_DEFAULT}/sessions`,
-      default_path: `${PREVIEW_DATA_ROOT_DEFAULT}/sessions`,
-      is_custom: false,
-      requires_restart: true,
-    },
-  ],
+  bootstrap_config_path: `${PREVIEW_DATA_ROOT_DEFAULT}/storage.json`,
+  current_path: PREVIEW_DATA_ROOT_DEFAULT,
+  default_path: PREVIEW_DATA_ROOT_DEFAULT,
+  is_custom: false,
+  requires_restart: true,
+  subdirectories: buildPreviewSubdirectories(PREVIEW_DATA_ROOT_DEFAULT),
 };
 
 const previewProjects: StudioProject[] = [
@@ -688,21 +789,27 @@ export function getAppStatus(): Promise<AppStatus> {
     interest_gen_running: false,
     interest_gen_queued: 0,
     interest_gen_stage: null,
-    data_dir:
-      previewStorageDirs.entries.find((e) => e.kind === "data_root")?.current_path ??
-      PREVIEW_DATA_ROOT_DEFAULT,
+    data_dir: previewStorageDirs.current_path,
     corpus_count: 67,
     wiki_page_count: Object.keys(previewWikiPages).length,
-    unread_feed_count: previewFeed.filter((i) => i.read_state === "unread").length,
+    unread_feed_count: previewFeed.filter((i) => !i.is_bookmark && i.read_state === "unread").length,
     syncing: false,
     sync_stage: null,
     sync_progress_pct: null,
+    active_search_running: false,
+    active_search_stage: null,
+    active_search_progress_pct: null,
+    bookmark_sync_running: false,
+    bookmark_sync_stage: null,
+    bookmark_sync_progress_pct: null,
     jev_mode: previewSettings.jev_mode,
     jev_model: previewSettings.jev_model,
     jev_degraded: false,
     next_scheduled_sync: "明日 07:00",
     last_sync_at: "2026-12-19T07:06:00Z",
     chrome_bridge_connected: true,
+    chrome_unauthenticated_platforms: [],
+    pending_chrome_disconnect_dialog: false,
   }));
 }
 
@@ -762,23 +869,46 @@ export function triggerDailySync(req: TriggerDailySyncRequest): Promise<DailySyn
 export function listFeed(filter: FeedFilterRequest): Promise<FeedItem[]> {
   return callCommand("list_feed", { filter }, () => {
     let items = [...previewFeed];
-    if (filter.tab === "unread") items = items.filter((i) => i.read_state === "unread");
-    else if (filter.tab === "high_gain") items = items.filter((i) => i.jev_info_gain >= 0.75);
-    else if (filter.tab === "bookmarks") items = items.filter((i) => i.is_bookmark);
-    else if (filter.tab === "direction" && filter.direction_id) {
-      items = items.filter((i) => i.jev_matched_direction === filter.direction_id);
+    if (filter.tab === "bookmarks") {
+      items = items.filter((i) => i.is_bookmark);
+    } else {
+      items = items.filter((i) => !i.is_bookmark);
+      if (filter.tab === "unread") items = items.filter((i) => i.read_state === "unread");
+      else if (filter.tab === "high_gain") items = items.filter((i) => i.jev_info_gain >= 0.75);
+      else if (filter.tab === "direction" && filter.direction_id) {
+        items = items.filter((i) => i.jev_matched_direction === filter.direction_id);
+      } else if (filter.tab === "active_search") {
+        items = items.filter((i) => i.platform.toLowerCase() !== "rss");
+      } else if (filter.tab === "recommended") {
+        items.sort((a, b) => {
+          const aUnread = a.read_state === "unread" ? 0 : 1;
+          const bUnread = b.read_state === "unread" ? 0 : 1;
+          if (aUnread !== bUnread) return aUnread - bUnread;
+          return b.rank_score - a.rank_score;
+        });
+      }
     }
-    if (filter.platform && filter.platform.trim()) {
+    if (filter.active_search_only) {
+      items = items.filter((i) => i.platform.toLowerCase() !== "rss");
+    } else if (filter.platform && filter.platform.trim()) {
       const target = filter.platform.trim().toLowerCase();
       items = items.filter((i) => i.platform.toLowerCase() === target);
     }
     if (filter.query && filter.query.trim()) {
       const q = filter.query.toLowerCase();
       items = items.filter(
-        (i) => i.title.toLowerCase().includes(q) || i.summary_md.toLowerCase().includes(q)
+        (i) =>
+          i.title.toLowerCase().includes(q) ||
+          (i.translated_title?.toLowerCase().includes(q) ?? false) ||
+          i.summary_md.toLowerCase().includes(q) ||
+          i.raw_text.toLowerCase().includes(q) ||
+          (i.translated_text?.toLowerCase().includes(q) ?? false)
       );
     }
-    return items;
+    const start = filter.offset ?? 0;
+    return items.slice(start, start + (filter.limit ?? 100)).map((item) => filter.preview_only
+      ? { ...item, raw_text: "", translated_text: null, summary_md: item.summary_md.slice(0, 180), methodology_notes: [] }
+      : item);
   });
 }
 
@@ -797,6 +927,7 @@ export function submitFeedback(req: SubmitFeedbackRequest): Promise<SubmitFeedba
     if (item) {
       item.read_state = nextState;
     }
+    emitLocalEvent("gui_feed_read_state", { item_id: req.item_id, read_state: nextState });
     return {
       item_id: req.item_id,
       read_state: nextState,
@@ -823,6 +954,30 @@ export function hydrateItem(req: HydrateItemRequest): Promise<HydrateItemResult>
       full_text: full,
       full_text_fetched: true,
       char_count: full.length,
+      translated_title: item?.translated_title ?? null,
+      translated_text: item?.translated_text ?? null,
+      can_translate: Boolean(item?.can_translate),
+    };
+  });
+}
+
+export function translateItem(req: TranslateItemRequest): Promise<TranslateItemResult> {
+  return callCommand("translate_item", { req }, () => {
+    const item = previewFeed.find((i) => i.id === req.item_id);
+    if (!item) {
+      throw new Error("未找到对应条目");
+    }
+    const translatedTitle = item.translated_title ?? `${item.title}（中文译文）`;
+    const translatedText = item.translated_text ?? `【中文译文预览】\n\n${item.raw_text}`;
+    item.translated_title = translatedTitle;
+    item.translated_text = translatedText;
+    item.full_text_fetched = true;
+    return {
+      item_id: item.id,
+      translated_title: translatedTitle,
+      translated_text: translatedText,
+      full_text: item.raw_text,
+      full_text_fetched: item.full_text_fetched,
     };
   });
 }
@@ -853,6 +1008,7 @@ export function wikiList(req?: WikiListRequest): Promise<WikiPageSummary[]> {
     return Object.values(previewWikiPages)
       .filter((p) => (!req?.page_type || p.page_type === req.page_type))
       .filter((p) => (!req?.direction || p.directions.includes(req.direction)))
+      .slice(0, req?.limit ?? 500)
       .map((p) => ({
         id: p.id,
         path: p.path,
@@ -1059,8 +1215,9 @@ export function piListSkills(): Promise<PiSkillSummary[]> {
 }
 
 // 18. pi_list_sessions
-export function piListSessions(): Promise<PiSessionSummary[]> {
-  return callCommand("pi_list_sessions", undefined, () => [...previewSessions]);
+export function piListSessions(sessionId?: string): Promise<PiSessionSummary[]> {
+  return callCommand("pi_list_sessions", { preview_only: !sessionId, session_id: sessionId ?? null },
+    () => previewSessions.filter((s) => !sessionId || s.session_id === sessionId));
 }
 
 // 19. pi_confirm_evolution
@@ -1077,8 +1234,11 @@ export function piRespondApproval(req: PiRespondApprovalRequest): Promise<void> 
 }
 
 // 21. studio_list_projects
-export function studioListProjects(): Promise<StudioProject[]> {
-  return callCommand("studio_list_projects", undefined, () => [...previewProjects]);
+export function studioListProjects(detailIds: string[] = []): Promise<StudioProject[]> {
+  return callCommand("studio_list_projects", { detail_ids: detailIds }, () => previewProjects.map((p, i) =>
+    detailIds.includes(p.id) || (!detailIds.length && i === 0) ? p : {
+      ...p, blueprint: null, draft_md: "", pptx_outline: [], pptx_slide_summaries: [],
+    }));
 }
 
 // 22. studio_create_doc_blueprint
@@ -1316,6 +1476,133 @@ export function saveMethodology(contentMd: string): Promise<MethodologyDoc> {
   });
 }
 
+export function themePreference(theme?: SettingsConfig["theme"]): Promise<SettingsConfig["theme"]> {
+  return callCommand("theme_preference", { theme: theme ?? null }, () => {
+    if (theme) {
+      previewSettings.theme = theme;
+      emitLocalEvent("ui_prefs_updated", currentPreviewUiPrefs());
+    }
+    return previewSettings.theme;
+  });
+}
+
+export function getUiAppearance(): Promise<UiPrefsConfig> {
+  return callCommand("get_ui_appearance", undefined, () => currentPreviewUiPrefs());
+}
+
+export function updateUiAppearance(req: UiAppearanceUpdateRequest): Promise<UiPrefsConfig> {
+  return callCommand("update_ui_appearance", { req }, () => {
+    if (req.theme !== undefined) previewSettings.theme = req.theme;
+    if (req.tray_enabled !== undefined) previewSettings.tray_enabled = req.tray_enabled;
+    if (req.desktop_widget_enabled !== undefined) {
+      previewSettings.desktop_widget_enabled = req.desktop_widget_enabled;
+    }
+    if (req.ui_font_family !== undefined) previewSettings.ui_font_family = req.ui_font_family;
+    if (req.ui_font_size !== undefined) {
+      previewSettings.ui_font_size = Math.min(18, Math.max(11, req.ui_font_size));
+    }
+    if (req.widget_font_family !== undefined) {
+      previewSettings.widget_font_family = req.widget_font_family;
+    }
+    if (req.widget_font_size !== undefined) {
+      previewSettings.widget_font_size = Math.min(24, Math.max(11, req.widget_font_size));
+    }
+    if (req.widget_feed_mode !== undefined) {
+      previewSettings.widget_feed_mode =
+        req.widget_feed_mode === "recommended" ? "recommended" : "all";
+    }
+    if (req.widget_page_interval_secs !== undefined) {
+      previewSettings.widget_page_interval_secs = Math.min(
+        300,
+        Math.max(2, Math.round(req.widget_page_interval_secs))
+      );
+    }
+    if (req.reset_widget_bounds) {
+      previewWidgetBounds = { x: null, y: null, width: 360, height: 438 };
+    }
+    const { minWidth, minHeight } = computeWidgetMinSize(previewSettings.widget_font_size);
+    previewWidgetBounds.width = Math.max(minWidth, previewWidgetBounds.width);
+    previewWidgetBounds.height = Math.max(minHeight, previewWidgetBounds.height);
+    const snapshot = currentPreviewUiPrefs();
+    emitLocalEvent("ui_prefs_updated", snapshot);
+    return snapshot;
+  });
+}
+
+export function resizeDesktopWidget(req: ResizeDesktopWidgetRequest): Promise<UiPrefsConfig> {
+  return callCommand("resize_desktop_widget", { req }, () => {
+    const { minWidth, minHeight } = computeWidgetMinSize(previewSettings.widget_font_size);
+    previewWidgetBounds.width = Math.max(minWidth, req.width);
+    previewWidgetBounds.height = Math.max(minHeight, req.height);
+    return currentPreviewUiPrefs();
+  });
+}
+
+let previewDragAnchor: { seq: number; x: number; y: number } | null = null;
+
+export function moveDesktopWidget(req: MoveDesktopWidgetRequest): Promise<UiPrefsConfig> {
+  return callCommand("move_desktop_widget", { req }, () => {
+    if (!previewDragAnchor || previewDragAnchor.seq !== req.drag_seq) {
+      previewDragAnchor = {
+        seq: req.drag_seq,
+        x: previewWidgetBounds.x ?? 40,
+        y: previewWidgetBounds.y ?? 48,
+      };
+    }
+    const nx = previewDragAnchor.x + req.dx;
+    const ny = previewDragAnchor.y + req.dy;
+    if (req.persist) {
+      previewWidgetBounds.x = nx;
+      previewWidgetBounds.y = ny;
+      previewDragAnchor = null;
+    }
+    return currentPreviewUiPrefs();
+  });
+}
+
+export function markFeedItemReadQuiet(itemId: string): Promise<boolean> {
+  return callCommand("mark_feed_item_read_quiet", { item_id: itemId }, () => {
+    const item = previewFeed.find((i) => i.id === itemId);
+    if (!item || item.read_state !== "unread") return false;
+    item.read_state = "read";
+    emitLocalEvent("widget_item_read", itemId);
+    return true;
+  });
+}
+
+export function markWidgetItemClicked(itemId: string): Promise<boolean> {
+  return callCommand("mark_feed_item_read_quiet", { item_id: itemId, widget_only: true }, () => {
+    const item = previewFeed.find((i) => i.id === itemId);
+    if (!item || item.widget_clicked) return false;
+    item.widget_clicked = true;
+    return true;
+  });
+}
+
+export function openWidgetItemInMain(itemId: string): Promise<WidgetOpenItemEvent> {
+  return callCommand("open_widget_item_in_main", { item_id: itemId }, () => {
+    const item = previewFeed.find((i) => i.id === itemId);
+    if (!item) {
+      throw new Error("未找到对应条目");
+    }
+    item.widget_clicked = true;
+    const ev: WidgetOpenItemEvent = {
+      item_id: item.id,
+      feed_date: item.feed_date || getTodayLocalDate(),
+      target_tab: item.is_bookmark
+        ? "bookmarks"
+        : item.is_recommended !== false
+          ? "recommended"
+          : item.platform.toLowerCase() === "rss"
+            ? "all"
+            : "active_search",
+      platform: item.platform,
+    };
+    emitLocalEvent("widget_open_feed_item", ev);
+    return ev;
+  });
+}
+
 // 34. get_settings
 export function getSettings(): Promise<SettingsConfig> {
   return callCommand("get_settings", undefined, () => structuredClone(previewSettings));
@@ -1328,11 +1615,29 @@ export function saveSettings(settings: SettingsConfig): Promise<SettingsConfig> 
     max_bookmarks_per_platform: Math.max(1, Math.min(500, settings.max_bookmarks_per_platform)),
   };
   return callCommand("save_settings", { settings: clamped }, () => {
+    const prevAppearance = {
+      theme: previewSettings.theme,
+      tray_enabled: previewSettings.tray_enabled,
+      desktop_widget_enabled: previewSettings.desktop_widget_enabled,
+      ui_font_family: previewSettings.ui_font_family,
+      ui_font_size: previewSettings.ui_font_size,
+      widget_font_family: previewSettings.widget_font_family,
+      widget_font_size: previewSettings.widget_font_size,
+      widget_feed_mode: previewSettings.widget_feed_mode,
+      widget_page_interval_secs: previewSettings.widget_page_interval_secs,
+    };
     previewSettings = {
       ...structuredClone(clamped),
+      ...prevAppearance,
       llm_api_key_configured: clamped.llm_api_key_configured || Boolean(clamped.llm_api_key_input),
+      translate_api_key_configured:
+        clamped.translate_api_key_configured || Boolean(clamped.translate_api_key_input),
+      asr_api_key_configured:
+        clamped.asr_api_key_configured || Boolean(clamped.asr_api_key_input),
       jev_api_key_configured: clamped.jev_api_key_configured || Boolean(clamped.jev_api_key_input),
       llm_api_key_input: undefined,
+      translate_api_key_input: undefined,
+      asr_api_key_input: undefined,
       jev_api_key_input: undefined,
     };
     return structuredClone(previewSettings);
@@ -1368,18 +1673,64 @@ export function importOpml(req: ImportOpmlRequest): Promise<ImportOpmlResult> {
 export function testApiConnectivity(
   req?: TestApiConnectivityRequest
 ): Promise<ApiConnectivityResult> {
-  return callCommand("test_api_connectivity", { req: req ?? null }, () => ({
-    llm_ok: true,
-    llm_latency_ms: 420,
-    llm_message: `${req?.llm_model?.trim() || previewSettings.llm_model} 响应正常`,
-    jev_ok: true,
-    jev_latency_ms: req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu") ? 14 : 195,
-    jev_message:
-      req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu")
-        ? "本地 CPU 排序引擎就绪：blink-multilingual-64M-int8（256维，跨语言语义校验 0.56）"
-        : `${req?.jev_model?.trim() || previewSettings.jev_model} /decisions 返回有效校准分`,
-    jev_degraded: false,
-  }));
+  return callCommand("test_api_connectivity", { req: req ?? null }, () => {
+    if (req?.target_tier === "local") {
+      const llmConfigured = Boolean(req.llm_base_url?.trim() && req.llm_model?.trim());
+      const translateConfigured = Boolean(
+        req.translate_base_url?.trim() && req.translate_model?.trim()
+      );
+      const asrConfigured = Boolean(req.asr_base_url?.trim() && req.asr_model?.trim());
+      const isLocalCpuJev = req.jev_mode === "local_cpu";
+      const jevConfigured =
+        isLocalCpuJev || Boolean(req.jev_base_url?.trim() && req.jev_model?.trim());
+      return {
+        llm_ok: true,
+        llm_latency_ms: llmConfigured ? 65 : null,
+        llm_message: llmConfigured
+          ? `本地 ${req.llm_model?.trim()} 响应正常`
+          : "未配置（自动使用外部模型）",
+        translate_ok: true,
+        translate_latency_ms: translateConfigured ? 52 : null,
+        translate_message: translateConfigured
+          ? `本地 ${req.translate_model?.trim()} 响应正常`
+          : "未配置（自动使用外部模型）",
+        asr_ok: true,
+        asr_latency_ms: asrConfigured ? 48 : null,
+        asr_message: asrConfigured
+          ? `本地 ${req.asr_model?.trim()} 响应正常`
+          : "未配置（自动使用外部模型）",
+        jev_ok: true,
+        jev_latency_ms: isLocalCpuJev ? 14 : jevConfigured ? 60 : null,
+        jev_message: isLocalCpuJev
+          ? "本地 CPU 排序引擎就绪：blink-multilingual-64M-int8（256维，跨语言语义校验 0.56）"
+          : jevConfigured
+            ? `本地 ${req.jev_model?.trim()} /decisions 返回有效校准分`
+            : "未配置（自动使用外部模型）",
+        jev_degraded: false,
+      };
+    }
+    return {
+      llm_ok: true,
+      llm_latency_ms: 420,
+      llm_message: `${req?.llm_model?.trim() || previewSettings.llm_model} 响应正常`,
+      translate_ok: true,
+      translate_latency_ms: 360,
+      translate_message: `${req?.translate_model?.trim() || previewSettings.translate_model} 响应正常`,
+      asr_ok: true,
+      asr_latency_ms: 280,
+      asr_message: `${req?.asr_model?.trim() || previewSettings.asr_model} OpenRouter ASR 鉴权正常`,
+      jev_ok: true,
+      jev_latency_ms:
+        req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu")
+          ? 14
+          : 195,
+      jev_message:
+        req?.jev_mode === "local_cpu" || (!req?.jev_mode && previewSettings.jev_mode === "local_cpu")
+          ? "本地 CPU 排序引擎就绪：blink-multilingual-64M-int8（256维，跨语言语义校验 0.56）"
+          : `${req?.jev_model?.trim() || previewSettings.jev_model} /decisions 返回有效校准分`,
+      jev_degraded: false,
+    };
+  });
 }
 
 // 38. check_chrome_bridge
@@ -1447,14 +1798,16 @@ export function pickDirectory(req?: PickDirectoryRequest): Promise<string | null
 }
 
 // 43. sync_social_bookmarks
-export function syncSocialBookmarks(): Promise<SyncBookmarksResult> {
-  return callCommand("sync_social_bookmarks", undefined, () => ({
+export function syncSocialBookmarks(req?: SyncBookmarksRequest): Promise<SyncBookmarksResult> {
+  return callCommand("sync_social_bookmarks", { req: req ?? null }, () => ({
     fetched_count: 12,
     total_bookmarks: 42,
     bridge_connected: true,
     interest_gen_enqueued: true,
     interest_gen_queued_behind_active: false,
-    message: "已抓取 12 条新收藏（累计 42 条），已自动启动关注点生成",
+    message: req?.reset_existing
+      ? "已清空旧收藏并重新抓取 12 条收藏（累计 42 条），已自动启动关注点生成"
+      : "已抓取 12 条新收藏（累计 42 条），已自动启动关注点生成",
   }));
 }
 
@@ -1470,40 +1823,29 @@ export function updateStorageDirectory(
   req: UpdateStorageDirectoryRequest
 ): Promise<UpdateStorageDirectoryResult> {
   return callCommand("update_storage_directory", { req }, async () => {
-    const entry = previewStorageDirs.entries.find((e) => e.kind === req.kind);
-    if (!entry) {
-      throw new Error(`Unknown storage directory kind: ${req.kind}`);
-    }
     const trimmed = req.new_path?.trim() || null;
-    const nextPath = trimmed ?? entry.default_path;
-    const isCustom = Boolean(trimmed && trimmed !== entry.default_path);
-    entry.current_path = nextPath;
-    entry.is_custom = isCustom;
-
-    if (req.kind === "data_root") {
-      for (const child of previewStorageDirs.entries) {
-        if (child.kind === "data_root") continue;
-        const nextDefault = `${nextPath}/${child.kind}`;
-        child.default_path = nextDefault;
-        if (!child.is_custom) {
-          child.current_path = nextDefault;
-        }
-      }
-    }
+    const nextPath = trimmed ?? previewStorageDirs.default_path;
+    const isCustom = Boolean(trimmed && trimmed !== previewStorageDirs.default_path);
+    previewStorageDirs = {
+      ...previewStorageDirs,
+      current_path: nextPath,
+      is_custom: isCustom,
+      subdirectories: buildPreviewSubdirectories(nextPath),
+    };
 
     const movedItemsCount = req.move_existing_contents ? 12 : 0;
     const appStatus = await getAppStatus();
-    const restarting = Boolean(entry.requires_restart && req.restart_if_needed);
+    const restarting = Boolean(previewStorageDirs.requires_restart && req.restart_if_needed);
     return {
       directories: structuredClone(previewStorageDirs),
       app_status: appStatus,
       settings: structuredClone(previewSettings),
       moved_items_count: movedItemsCount,
-      requires_restart: entry.requires_restart,
+      requires_restart: previewStorageDirs.requires_restart,
       restarting,
       message: req.move_existing_contents
-        ? `已将「${entry.label}」切换至 ${nextPath}（已迁移 ${movedItemsCount} 项内容）`
-        : `已将「${entry.label}」切换至 ${nextPath}（未移动原目录内容）`,
+        ? `已将数据主目录切换至 ${nextPath}（已迁移 ${movedItemsCount} 项内容），所有子目录已自动跟随`
+        : `已将数据主目录切换至 ${nextPath}（未移动原目录内容），所有子目录已自动跟随`,
     };
   });
 }
@@ -1515,8 +1857,235 @@ export function restartApp(): Promise<void> {
   });
 }
 
+// 47. list_bookmark_tree
+export function listBookmarkTree(req?: BookmarkTreeRequest): Promise<BookmarkTreeEntry[]> {
+  return callCommand("list_bookmark_tree", { req: req ?? {} }, () => {
+    const q = req?.query?.trim().toLowerCase() ?? "";
+    return previewFeed
+      .filter((i) => i.is_bookmark && i.read_state !== "useless")
+      .filter((i) => {
+        if (!q) return true;
+        return (
+          i.title.toLowerCase().includes(q) ||
+          (i.translated_title?.toLowerCase().includes(q) ?? false) ||
+          i.summary_md.toLowerCase().includes(q) ||
+          i.raw_text.toLowerCase().includes(q) ||
+          (i.author?.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .map((i) => ({
+        id: i.id,
+        platform: i.platform,
+        title: i.title,
+        translated_title: i.translated_title,
+        author: i.author,
+        published_at: i.published_at,
+        fetched_at: i.fetched_at,
+        read_state: i.read_state,
+      }));
+  });
+}
+
+// 48. get_feed_item_detail
+export function getFeedItemDetail(req: GetFeedItemDetailRequest): Promise<FeedItem> {
+  return callCommand("get_feed_item_detail", { req }, () => {
+    const found = previewFeed.find((i) => i.id === req.item_id);
+    if (!found) {
+      throw new Error("未找到对应条目");
+    }
+    return { ...found };
+  });
+}
+
+// 49. clear_fetched_feed (clears RSS only)
+export function clearFetchedFeed(): Promise<ClearFetchedFeedResult> {
+  return callCommand("clear_fetched_feed", {}, () => {
+    const before = previewFeed.length;
+    previewFeed = previewFeed.filter((i) => i.is_bookmark || i.platform !== "rss");
+    const deleted_items = before - previewFeed.length;
+    previewSettings = {
+      ...previewSettings,
+      rss_feeds: previewSettings.rss_feeds.map((f) => ({
+        ...f,
+        last_sync_at: null,
+        last_error: null,
+      })),
+    };
+    emitLocalEvent("rss_feed_cleared", null);
+    return {
+      deleted_items,
+      reset_rss_sources: previewSettings.rss_feeds.length,
+    };
+  });
+}
+
+// 52. clear_fetched_active_search (clears active search only)
+export function clearFetchedActiveSearch(): Promise<ClearFetchedActiveSearchResult> {
+  return callCommand("clear_fetched_active_search", {}, () => {
+    const before = previewFeed.length;
+    previewFeed = previewFeed.filter((i) => i.is_bookmark || i.platform === "rss");
+    const deleted_items = before - previewFeed.length;
+    return { deleted_items };
+  });
+}
+
+export function cancelCollectionTask(
+  req: CancelCollectionTaskRequest
+): Promise<CancelCollectionTaskResult> {
+  return callCommand("cancel_collection_task", { req }, () => {
+    if (req.task === "cold_start") {
+      emitLocalEvent("interest_generation_event", {
+        kind: "cancelled",
+        stage: "cancelled",
+        detail: "已手动中断冷启动/关注点生成",
+        completed: 0,
+        total: 0,
+        queued_count: 0,
+        directions_count: previewInterests.directions.length,
+        nodes_count:
+          previewInterests.custom_keywords.length +
+          previewInterests.directions.reduce((sum, d) => sum + d.nodes.length, 0),
+        interests_ready:
+          previewInterests.custom_keywords.length > 0 ||
+          previewInterests.directions.some((d) => d.nodes.length > 0),
+      });
+    } else if (req.task === "rss_sync") {
+      emitLocalEvent("sync_progress", {
+        job_id: `cancel-${Date.now()}`,
+        stage: "cancelled",
+        detail: "已手动中断 RSS 采集",
+        completed: 0,
+        total: 0,
+        jev_degraded: false,
+      });
+    } else {
+      emitLocalEvent("active_search_progress", {
+        job_id: `cancel-${Date.now()}`,
+        stage: "cancelled",
+        detail: "已手动中断 6 平台主动搜索",
+        completed: 0,
+        total: 0,
+        jev_degraded: false,
+      });
+    }
+    return {
+      task: req.task,
+      cancelled: true,
+      message: "已发送中断信号",
+    };
+  });
+}
+
+export function clearGeneratedProfileAndWiki(): Promise<ClearGeneratedProfileResult> {
+  return callCommand("clear_generated_profile_and_wiki", undefined, () => {
+    const preserved = previewInterests.custom_keywords.length;
+    previewInterests = {
+      custom_keywords: previewInterests.custom_keywords,
+      directions: [],
+      pending_candidates: [],
+    };
+    previewProfile = {
+      worldview: [],
+      stances: [],
+      criteria: [],
+      writing_style: { tone: "", structure_preferences: [], ppt_guidelines: "", excerpts: [] },
+      pending_suggestions: [],
+    };
+    return {
+      cleared_watched_docs: 0,
+      preserved_custom_keywords: preserved,
+    };
+  });
+}
+
+// 51. list_rss_directory_tree
+export function listRssDirectoryTree(req: RssDirectoryRequest): Promise<RssDirectoryEntry[]> {
+  return callCommand("list_rss_directory_tree", { req }, () => {
+    const q = req.query?.trim().toLowerCase() ?? "";
+    return previewFeed
+      .filter((i) => !i.is_bookmark && i.platform === "rss")
+      .filter((i) => {
+        if (!q) return true;
+        return (
+          i.title.toLowerCase().includes(q) ||
+          (i.translated_title?.toLowerCase().includes(q) ?? false) ||
+          i.raw_text.toLowerCase().includes(q) ||
+          (i.author?.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .map((i) => ({
+        id: i.id,
+        source_id: i.source_id,
+        source_title: i.author ?? "RSS 订阅",
+        source_category: null,
+        feed_date: req.date,
+        title: i.title,
+        translated_title: i.translated_title,
+        author: i.author,
+        url: i.canonical_url,
+        published_at: i.published_at,
+        fetched_at: i.fetched_at,
+        read_state: i.read_state,
+        is_recommended: i.is_recommended ?? true,
+        widget_clicked: Boolean(i.widget_clicked),
+      }));
+  });
+}
+
+export function formatLocalDate(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function getTodayLocalDate(): string {
+  return formatLocalDate(new Date());
+}
+
+export function shiftLocalDate(ymd: string, deltaDays: number): string {
+  const parts = ymd.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
+    return getTodayLocalDate();
+  }
+  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+  dt.setDate(dt.getDate() + deltaDays);
+  return formatLocalDate(dt);
+}
+
+// 50. trigger_active_search
+export function triggerActiveSearch(
+  req?: TriggerActiveSearchRequest
+): Promise<BackgroundTaskStartResult> {
+  return callCommand("trigger_active_search", { req: req ?? {} }, async () => {
+    const jobId = `job-search-${Date.now()}`;
+    emitLocalEvent("active_search_progress", {
+      job_id: jobId,
+      stage: "active_search",
+      detail: "已启动独立线程执行 6 平台主动搜索…",
+      completed: 1,
+      total: 2,
+      jev_degraded: false,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    emitLocalEvent("active_search_progress", {
+      job_id: jobId,
+      stage: "同步完成",
+      detail: "6 平台主动搜索完成：获取 12 条，入流 3 条",
+      completed: 1,
+      total: 1,
+      jev_degraded: false,
+    });
+    return {
+      job_id: jobId,
+      started: true,
+      message: "已启动独立线程执行 6 平台主动搜索",
+    };
+  });
+}
+
 // ---------------------------------------------------------------------------
-// 6 Frozen Tauri Events
+// Tauri Events
 // ---------------------------------------------------------------------------
 
 async function subscribeEvent<K extends EventName>(
@@ -1539,6 +2108,10 @@ async function subscribeEvent<K extends EventName>(
 }
 
 export const onSyncProgress = (h: (e: SyncProgressEvent) => void) => subscribeEvent("sync_progress", h);
+export const onActiveSearchProgress = (h: (e: SyncProgressEvent) => void) =>
+  subscribeEvent("active_search_progress", h);
+export const onBookmarkSyncProgress = (h: (e: SyncProgressEvent) => void) =>
+  subscribeEvent("bookmark_sync_progress", h);
 export const onWikiEvolved = (h: (e: WikiEvolvedEvent) => void) => subscribeEvent("wiki_evolved", h);
 export const onPiChatEvent = (h: (e: PiChatEvent) => void) => subscribeEvent("pi_chat_event", h);
 export const onPiApprovalRequest = (h: (e: PiApprovalRequestEvent) => void) => subscribeEvent("pi_approval_request", h);
@@ -1546,3 +2119,35 @@ export const onStudioEvent = (h: (e: StudioEvent) => void) => subscribeEvent("st
 export const onJobError = (h: (e: JobErrorEvent) => void) => subscribeEvent("job_error", h);
 export const onInterestGeneration = (h: (e: InterestGenerationEvent) => void) =>
   subscribeEvent("interest_generation_event", h);
+export const onUiPrefsUpdated = (h: (e: UiPrefsConfig) => void) =>
+  subscribeEvent("ui_prefs_updated", h);
+export const onRssFeedCleared = (h: () => void) =>
+  subscribeEvent("rss_feed_cleared", () => h());
+export const onWidgetItemRead = (h: (itemId: string) => void) =>
+  subscribeEvent("widget_item_read", h);
+export const onGuiFeedReadState = (h: (ev: GuiFeedReadStateEvent) => void) =>
+  subscribeEvent("gui_feed_read_state", h);
+export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>
+  subscribeEvent("widget_open_feed_item", h);
+export const onFeedTitlesTranslated = (h: () => void) =>
+  subscribeEvent("feed_titles_translated", () => h());
+
+export async function dismissChromeDisconnectDialog(): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke("dismiss_chrome_disconnect_dialog");
+  }
+}
+
+export function onChromeDisconnectPrompt(handler: () => void): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen("chrome_disconnect_prompt", () => handler());
+  }
+  return Promise.resolve(() => {});
+}
+
+export async function onLocalModelHealthChanged(cb: () => void): Promise<() => void> {
+  if (isTauriRuntime()) {
+    return listen("local_model_health_changed", () => cb());
+  }
+  return () => {};
+}

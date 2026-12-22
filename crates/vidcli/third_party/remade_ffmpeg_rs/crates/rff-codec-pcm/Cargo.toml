@@ -1,0 +1,17 @@
+[package]
+name = "rff-codec-pcm"
+description = "Remade FFmpeg (Rust): linear PCM audio codec (s16le / f32le), plus G.711 A-law/µ-law and MS/IMA ADPCM decoders."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+readme = "README.md"
+keywords = ["pcm", "audio", "codec", "wav", "uncompressed"]
+categories = ["multimedia", "multimedia::audio"]
+
+[dependencies]
+rff-core.workspace = true
+rff-codec.workspace = true

@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ideadig_agent::{
     AgentError, CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams,
-    SocialReadParams, SocialSearchParams, StudioCreateBlueprintParams, WikiGraphParams,
-    WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
+    SocialReadParams, SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope,
+    WikiGraphParams, WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams,
 };
 use ideadig_connectors::SocialConnector;
@@ -206,8 +206,89 @@ fn normalize_read_state_filter(raw: &str) -> String {
     }
 }
 
+struct CoreTurnPermitState {
+    active_tools: usize,
+    closed: bool,
+    permit: Option<ideadig_core::LlmConcurrencyPermit>,
+}
+
+struct CoreTurnPermitScope {
+    want_local_gpu: bool,
+    state: Mutex<CoreTurnPermitState>,
+}
+
+impl CoreTurnPermitScope {
+    async fn acquire_one(want_local_gpu: bool) -> ideadig_core::LlmConcurrencyPermit {
+        if want_local_gpu {
+            ideadig_core::with_llm_priority(
+                ideadig_core::LlmPriority::Foreground,
+                ideadig_core::LocalGpuPriorityLimiter::global().acquire(),
+            )
+            .await
+        } else {
+            ideadig_core::LlmConcurrencyLimiter::global()
+                .acquire()
+                .await
+        }
+    }
+}
+
+#[async_trait]
+impl TurnPermitScope for CoreTurnPermitScope {
+    fn enter_tool(&self) {
+        let dropped = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.active_tools = st.active_tools.saturating_add(1);
+            st.permit.take()
+        };
+        drop(dropped);
+    }
+
+    fn leave_tool_sync(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.active_tools = st.active_tools.saturating_sub(1);
+        st.active_tools == 0 && !st.closed && st.permit.is_none()
+    }
+
+    async fn ensure_acquired(&self) {
+        {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.closed || st.active_tools > 0 || st.permit.is_some() {
+                return;
+            }
+        }
+        let permit = Self::acquire_one(self.want_local_gpu).await;
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.closed && st.active_tools == 0 && st.permit.is_none() {
+            st.permit = Some(permit);
+        }
+    }
+
+    fn close(&self) {
+        let dropped = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.closed = true;
+            st.permit.take()
+        };
+        drop(dropped);
+    }
+}
+
 #[async_trait]
 impl IdeaDigToolBackend for CoreToolBackend {
+    async fn acquire_turn_permit(&self, base_url: &str) -> Arc<dyn TurnPermitScope> {
+        let want_local_gpu = ideadig_core::is_loopback_url(base_url);
+        let permit = CoreTurnPermitScope::acquire_one(want_local_gpu).await;
+        Arc::new(CoreTurnPermitScope {
+            want_local_gpu,
+            state: Mutex::new(CoreTurnPermitState {
+                active_tools: 0,
+                closed: false,
+                permit: Some(permit),
+            }),
+        })
+    }
+
     async fn wiki_search(&self, req: WikiSearchParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(10).clamp(1, 50);
         let wiki_store = self.wiki_store();
@@ -590,15 +671,17 @@ impl IdeaDigToolBackend for CoreToolBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
 
-        match doc_studio
-            .generate_blueprint(BlueprintRequest {
+        match ideadig_core::with_llm_priority(
+            ideadig_core::LlmPriority::Foreground,
+            doc_studio.generate_blueprint(BlueprintRequest {
                 topic: req.topic.clone(),
                 output_kind: req.output_kind.clone(),
                 target_audience: req.target_audience.clone(),
                 target_length_words: None,
                 extra_instructions: extra,
-            })
-            .await
+            }),
+        )
+        .await
         {
             Ok((project, blueprint)) => Ok(json!({
                 "status": "created",

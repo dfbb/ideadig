@@ -1,0 +1,69 @@
+[package]
+name = "rff-cli"
+description = "Remade FFmpeg (Rust): the ffmpeg & ffprobe command-line front-ends."
+version = "0.4.42"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+readme = "README.md"
+keywords = ["ffmpeg", "ffprobe", "transcode", "cli", "video"]
+categories = ["command-line-utilities", "multimedia"]
+
+# Default binary names. `cargo install rff-cli` must not silently shadow a real
+# FFmpeg on the user's PATH, so the drop-in `ffmpeg`/`ffprobe` names are opt-in
+# via the `drop-in-names` feature below. Same source files either way.
+# (See the README "Trademark" note: the product is remade_ffmpeg_rs; the
+# FFmpeg-compatible executable names are for command-line compatibility only.)
+[[bin]]
+name = "rff"
+path = "src/bin/rff.rs"
+
+[[bin]]
+name = "rffprobe"
+path = "src/bin/rffprobe.rs"
+
+[[bin]]
+name = "ffmpeg"
+path = "src/bin/ffmpeg.rs"
+required-features = ["drop-in-names"]
+
+[[bin]]
+name = "ffprobe"
+path = "src/bin/ffprobe.rs"
+required-features = ["drop-in-names"]
+
+[dependencies]
+# The facade's default features, spelled out (the workspace entry is
+# `default-features = false`) so that `av1-asm` below is reachable with
+# `--no-default-features`. `h264-asm` is portable Rust SIMD: no NASM.
+rff = { workspace = true, features = ["h264-asm"] }
+rff-core.workspace = true
+rusty_alloc-api.workspace = true
+
+[features]
+default = ["av1-asm"]
+# AV1/AVIF hand-written assembly (dav1d/rav1e). Needs NASM on x86-64. No NASM?
+#   cargo install rff-cli --no-default-features
+# builds without it; AVIF encode/decode then run the slower Rust fallback
+# (same output). (issue #172)
+av1-asm = ["rff/av1-asm"]
+# Additionally install the drop-in `ffmpeg` and `ffprobe` executables, so
+# existing scripts and muscle memory just work:
+#   cargo install rff-cli --features drop-in-names
+# Off by default: these names shadow a real FFmpeg install, which must be the
+# user's explicit choice, not a side effect of `cargo install`.
+drop-in-names = []
+# Pass-through to the engine's TEMPORARY C/FFI H.264 (Cisco openh264). Build the
+# `rff`/`rffprobe` binaries with `--features h264-openh264` to get H.264 now;
+# off by default so the standard binaries stay 100% Rust.
+h264-openh264 = ["rff/h264-openh264"]
+# Pass-through to enable `https://` streaming input (rustls, pure Rust). Build
+# `rff`/`rffprobe` with `--features https`. Off by default.
+https = ["rff/https"]
+
+# The default `av1-asm` feature needs NASM, which docs.rs does not have.
+[package.metadata.docs.rs]
+no-default-features = true

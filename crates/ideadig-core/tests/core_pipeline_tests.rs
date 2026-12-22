@@ -73,10 +73,10 @@ async fn spawn_router(app: Router) -> String {
 
 #[test]
 fn ranking_formula_and_mmr_diversity() {
-    let input = RankInput {
+    let today_input = RankInput {
         jev_relevant: 0.8,
         node_weight: 0.9,
-        age_hours: 36.0,
+        age_hours: 0.0,
         platform: "rss".to_owned(),
         is_long_form: false,
         jev_info_gain: 0.8,
@@ -85,33 +85,34 @@ fn ranking_formula_and_mmr_diversity() {
     };
 
     let expected_r = 0.8 * 0.9;
-    let expected_t = (-1.0_f64).exp(); // 36h / 36h
     let expected_g = 0.7 * 0.8 + 0.3 * (1.0 - 0.2);
     let expected_f = 0.5;
-    let expected = 0.35 * expected_r + 0.20 * expected_t + 0.25 * expected_g + 0.20 * expected_f;
+    let expected_today = (0.35 * expected_r + 0.25 * expected_g + 0.20 * expected_f) / 0.80;
 
-    let actual = compute_rank_score(&input);
+    let actual_today = compute_rank_score(&today_input);
     assert!(
-        (actual - expected).abs() < 1e-9,
-        "expected {expected}, got {actual}"
+        (actual_today - expected_today).abs() < 1e-9,
+        "expected {expected_today}, got {actual_today}"
     );
 
-    // arXiv / long-form uses tau = 96h, so at 48h age it decays significantly slower than default 36h.
-    let rss_48h = compute_rank_score(&RankInput {
-        age_hours: 48.0,
-        platform: "rss".to_owned(),
-        is_long_form: false,
-        ..input.clone()
-    });
-    let arxiv_48h = compute_rank_score(&RankInput {
-        age_hours: 48.0,
-        platform: "arxiv".to_owned(),
-        is_long_form: false,
-        ..input
+    // 7 days old -> demoted by 50% (0.50x of today's score).
+    let seven_days = compute_rank_score(&RankInput {
+        age_hours: 7.0 * 24.0,
+        ..today_input.clone()
     });
     assert!(
-        arxiv_48h > rss_48h,
-        "arXiv 96h decay ({arxiv_48h}) should beat RSS 36h decay ({rss_48h})"
+        (seven_days - expected_today * 0.50).abs() < 1e-9,
+        "7-day-old score ({seven_days}) must be 50% of today ({expected_today})"
+    );
+
+    // 1 month (30 days) old -> demoted to 20% (0.20x of today's score).
+    let one_month = compute_rank_score(&RankInput {
+        age_hours: 30.0 * 24.0,
+        ..today_input
+    });
+    assert!(
+        (one_month - expected_today * 0.20).abs() < 1e-9,
+        "30-day-old score ({one_month}) must be 20% of today ({expected_today})"
     );
 
     // MMR should demote near-duplicate cluster member out of #2 slot in favor of a distinct topic.
@@ -162,6 +163,7 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
     ensure_default_configs(&paths).expect("ensure configs");
 
     let interests = InterestsConfig {
+        custom_keywords: Vec::new(),
         directions: vec![Direction {
             id: "dir_ai".to_owned(),
             name: "AI Infra".to_owned(),
@@ -1554,6 +1556,7 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
     save_interests(
         &paths,
         &InterestsConfig {
+            custom_keywords: Vec::new(),
             directions: vec![Direction {
                 id: "dir_ai".to_owned(),
                 name: "AI Infra".to_owned(),
@@ -1833,6 +1836,7 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
     let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
 
     let interests = InterestsConfig {
+        custom_keywords: Vec::new(),
         directions: vec![
             Direction {
                 id: "dir_ai".to_owned(),
@@ -1985,15 +1989,27 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
 
     let feed = db
         .query_feed(&FeedFilter {
+            is_recommended: Some(true),
             limit: Some(10),
             ..Default::default()
         })
-        .expect("query feed");
+        .expect("query recommended feed");
     assert_eq!(feed.len(), 2);
     let urls: Vec<&str> = feed.iter().map(|f| f.canonical_url.as_str()).collect();
     assert!(urls.contains(&"https://example.com/zh-ai-1"));
     assert!(urls.contains(&"https://example.com/en-global-1"));
     assert!(!urls.contains(&"https://example.com/zh-cook-1"));
+
+    // All 3 fetched RSS items (including non-recommended cooking article) must be archived in `全部` RSS directory.
+    let today_local = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let all_rss_today = db
+        .list_rss_directory(&today_local, None)
+        .expect("list_rss_directory today");
+    assert_eq!(all_rss_today.len(), 3, "all 3 fetched RSS items must be saved under today's RSS directory");
+    assert!(
+        tmp.path().join("data").join("rss").join(&today_local).is_dir(),
+        "on-disk <data_root>/rss/<YYYY-MM-DD> directory must be created"
+    );
 
     // Verify embeddings were cached in SQLite text_embeddings for nodes and persisted feed items.
     let mut keys: Vec<String> = vec!["node:node_infer".to_owned(), "node:node_tier".to_owned()];
@@ -2106,5 +2122,129 @@ async fn cold_start_preserves_existing_profile_edits() {
     assert_eq!(
         after_profile, edited_profile,
         "non-empty existing profile.yaml must be preserved untouched across cold-start re-runs"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_rss_host_sets_24h_cooldown_and_skips_next_sync() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("ensure_default_configs");
+
+    let mut interests = InterestsConfig::default();
+    interests.directions.push(Direction {
+        id: "dir_ai".to_owned(),
+        name: "AI".to_owned(),
+        description: "AI systems".to_owned(),
+        weight: 0.9,
+        nodes: vec![InterestNode {
+            id: "node_ai".to_owned(),
+            name: "Local Agents".to_owned(),
+            description: "Local AI agents".to_owned(),
+            weight: 0.9,
+            source: "user".to_owned(),
+        }],
+    });
+    save_interests(&paths, &interests).expect("save_interests");
+
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let dead_port = closed_listener.local_addr().expect("addr").port();
+    drop(closed_listener);
+
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+    db.upsert_source(&SourceRow {
+        id: "rss_unreachable".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "Dead Host Feed",
+            "xml_url": format!("http://127.0.0.1:{dead_port}/rss.xml")
+        })
+        .to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert dead rss");
+
+    let llm = LlmClient::new("http://127.0.0.1:1/v1", "tok", "mock").expect("llm");
+    let jev = JevClient::new(
+        JevMode::LocalCpu {
+            model_name: ideadig_core::BUNDLED_MODEL_NAME.to_owned(),
+        },
+        None,
+    )
+    .expect("jev");
+
+    let daily_sync = DailySyncService::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        jev,
+        RssConnector::new().expect("rss"),
+        None,
+        None,
+        None,
+    );
+
+    // 1. First sync hits TCP connect refused -> sets skip_until ~24h ahead.
+    let stats1 = daily_sync
+        .run_daily_sync_with_options(
+            SyncTrigger::Manual,
+            SyncOptions {
+                force: false,
+                platforms: Some(vec!["rss".to_owned()]),
+            },
+            None,
+        )
+        .await
+        .expect("sync 1");
+    assert_eq!(stats1.errors.len(), 1);
+    assert!(stats1.errors[0].contains("1 天内不再抓取"));
+    let skip_map = db.list_source_skip_until("rss").expect("skip map");
+    let until_str = skip_map
+        .get("rss_unreachable")
+        .expect("skip_until must be set on host connect failure");
+    let until_dt = chrono::DateTime::parse_from_rfc3339(until_str)
+        .expect("valid rfc3339")
+        .with_timezone(&Utc);
+    let remaining_hours = (until_dt - Utc::now()).num_hours();
+    assert!(
+        (23..=24).contains(&remaining_hours),
+        "expected ~24h cooldown, got {remaining_hours}h"
+    );
+
+    // 2. Second sync within 24h skips the dead host without attempting connection or adding errors.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let stats2 = daily_sync
+        .run_daily_sync_with_options(
+            SyncTrigger::Manual,
+            SyncOptions {
+                force: true,
+                platforms: Some(vec!["rss".to_owned()]),
+            },
+            Some(tx),
+        )
+        .await
+        .expect("sync 2");
+    assert!(
+        stats2.errors.is_empty(),
+        "second sync within 24h must skip dead RSS host; errors={:?}",
+        stats2.errors
+    );
+    let mut saw_skip_msg = false;
+    while let Ok(p) = rx.try_recv() {
+        if p.message.contains("已跳过 1 个 24 小时内无法连接主机的 RSS 订阅源") {
+            saw_skip_msg = true;
+        }
+    }
+    assert!(
+        saw_skip_msg,
+        "progress log must report skipped unreachable RSS source"
     );
 }

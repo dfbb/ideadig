@@ -31,6 +31,9 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 regex = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
 [dev-dependencies]
 axum = "0.8"
 tempfile = { workspace = true }

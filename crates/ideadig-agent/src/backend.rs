@@ -1,8 +1,39 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::AgentError;
+
+/// Scoped concurrency/GPU-priority permit held during a Pi Agent provider request
+/// and temporarily released while executing local tools or waiting on user approval
+/// (preventing self-deadlock when a tool such as `studio_create_blueprint` invokes `LlmClient`
+/// while the active pool limit is `1`).
+#[async_trait]
+pub trait TurnPermitScope: Send + Sync {
+    /// Marks entry into a tool/approval execution and immediately drops any currently held permit.
+    fn enter_tool(&self);
+    /// Marks completion of a tool/approval execution and returns `true` when all in-flight tools
+    /// have finished and the turn is still open so the permit should be re-acquired.
+    fn leave_tool_sync(&self) -> bool;
+    /// Re-acquires the turn permit if `active_tools == 0` and the turn has not closed.
+    async fn ensure_acquired(&self);
+    /// Closes the turn scope permanently and drops any held permit.
+    fn close(&self);
+}
+
+struct NoopTurnPermitScope;
+
+#[async_trait]
+impl TurnPermitScope for NoopTurnPermitScope {
+    fn enter_tool(&self) {}
+    fn leave_tool_sync(&self) -> bool {
+        false
+    }
+    async fn ensure_acquired(&self) {}
+    fn close(&self) {}
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiSearchParams {
@@ -136,4 +167,10 @@ pub trait IdeaDigToolBackend: Send + Sync {
         &self,
         req: StudioCreateBlueprintParams,
     ) -> Result<Value, AgentError>;
+
+    /// Acquires a scoped concurrency/GPU-priority permit for a foreground Pi Agent turn
+    /// against `base_url` (suspended during tool execution and closed when the turn finishes).
+    async fn acquire_turn_permit(&self, _base_url: &str) -> Arc<dyn TurnPermitScope> {
+        Arc::new(NoopTurnPermitScope)
+    }
 }

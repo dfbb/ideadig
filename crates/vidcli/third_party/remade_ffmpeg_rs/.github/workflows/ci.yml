@@ -1,0 +1,150 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# `rff-ui` (the Dioxus front-end) is excluded from build-requiring jobs: it
+# needs a system webview toolchain and pulls MPL deps, and is never part of the
+# core or the published binaries — the same scoping as `default-members` and
+# `deny.toml`. The default build also needs `nasm` for the `av1-asm` path
+# (dav1d/rav1e assembly); the `no-nasm` job covers the build without it.
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      # `--no-fail-fast`: without it cargo stops at the first test binary that
+      # fails, so ONE broken crate hides every other crate's results. That is
+      # not hypothetical — a `rusty_av2d` overflow panic in `av2f_still` was
+      # masking the whole suite after it, `rff-io` included (issue #14).
+      - run: cargo test --workspace --exclude rff-ui --locked --no-fail-fast
+
+  clippy:
+    name: clippy (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      # Not yet `-D warnings`: ~350 pre-existing lints, ~220 of them intentional
+      # excessive-precision in codec constant tables. Surfaced here; tightening
+      # to a hard gate is a tracked follow-up cleanup.
+      - run: cargo clippy --workspace --exclude rff-ui --all-targets
+
+  # rusty_nvenc encodes natively on Windows x86-64 (its own loader, nvcuda.dll).
+  # The runner has no GPU: the hardware tests are `#[ignore]`d and skip, as on
+  # Linux CI; what runs is the build of every target (examples included),
+  # clippy as a hard gate, the ABI/config/loader unit tests, and the loader's
+  # no-driver and planted-DLL tests against the real Windows loader.
+  nvenc-windows:
+    name: rusty_nvenc (windows x86-64, no GPU)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rusty_nvenc --all-targets --features fault-injection --locked -- -D warnings
+      - run: cargo test -p rusty_nvenc --features fault-injection --locked --no-fail-fast
+
+  # `cargo install rff-cli --no-default-features` must build on a machine with
+  # no NASM (issue #172). No setup-nasm step here on purpose: the job fails if
+  # anything in that graph still reaches for the assembler, and it fails before
+  # building if `nasm-rs` is in the dependency tree at all.
+  no-nasm:
+    name: rff-cli without NASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: nasm-rs must not be in the --no-default-features tree
+        run: |
+          cargo tree -p rff-cli --no-default-features --locked -e normal,build --prefix none > tree.txt
+          if grep -q '^nasm-rs ' tree.txt; then
+            cargo tree -p rff-cli --no-default-features --locked -i nasm-rs
+            echo "::error::nasm-rs is in the rff-cli --no-default-features dependency tree"
+            exit 1
+          fi
+      - name: NASM must be absent from the runner
+        run: |
+          if command -v nasm; then sudo rm -f "$(command -v nasm)"; fi
+          ! command -v nasm
+      - run: cargo build -p rff-cli --release --no-default-features --locked
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # The decoder's defining property — bit-exact vs the official libvpx vectors —
+  # is otherwise only checkable by hand (the gate is `#[ignore]` because the
+  # vectors are large + external). Fetch a cached subset and run it on every PR
+  # so a change that moves one output pixel turns CI red.
+  conformance:
+    name: vp9 conformance (bit-exact)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache VP9 test vectors
+        id: vectors
+        uses: actions/cache@v6
+        with:
+          path: vp9-vectors
+          # Re-fetch only when the vector list changes.
+          key: vp9-vectors-${{ hashFiles('scripts/fetch-vp9-vectors.sh') }}
+      - name: Fetch vectors (on cache miss)
+        if: steps.vectors.outputs.cache-hit != 'true'
+        run: bash scripts/fetch-vp9-vectors.sh "$GITHUB_WORKSPACE/vp9-vectors"
+      - name: Decode every vector, assert per-frame I420 MD5 is bit-exact
+        env:
+          VP9_VECTORS_DIR: ${{ github.workspace }}/vp9-vectors
+        run: cargo test -p remade-ffmpeg --test vp9_conformance --release --locked -- --ignored --nocapture
+
+  # Untrusted-input robustness: mutated/truncated/random byte streams (seeded
+  # from a real coded frame) must surface as `Err`, never panic. Deterministic
+  # seed, so a failure is reproducible from the printed seed. No external data.
+  fuzz:
+    name: vp9 decode fuzz (robustness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 50k malformed streams must never panic
+        env:
+          VP9_FUZZ_ITERS: "50000"
+        run: cargo test -p rff-codec-vp9 --release --locked fuzz_robustness -- --ignored --nocapture

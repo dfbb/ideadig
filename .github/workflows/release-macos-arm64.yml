@@ -1,0 +1,169 @@
+name: Release macOS (ARM64)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag to publish (e.g. v0.1.0); leave blank for build-only artifact'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-macos-arm64:
+    name: Build & Release macOS ARM64 (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner and version consistency
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "error: expected arm64 macOS runner, got $ARCH" >&2
+            exit 1
+          fi
+
+          VERSION="$(python3 - <<'PY'
+          import json, re, pathlib
+
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text())["version"]
+          ui_ver = json.loads(pathlib.Path("apps/desktop/ui/package.json").read_text())["version"]
+          cargo_toml = pathlib.Path("apps/desktop/src-tauri/Cargo.toml").read_text()
+          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          assert m, "version not found in apps/desktop/src-tauri/Cargo.toml"
+          cargo_ver = m.group(1)
+
+          assert tauri_ver == ui_ver == cargo_ver, (
+              f"version mismatch: tauri.conf.json={tauri_ver}, package.json={ui_ver}, Cargo.toml={cargo_ver}"
+          )
+          print(tauri_ver)
+          PY
+          )"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [ "$TAG" != "v${VERSION}" ]; then
+              echo "error: git tag ($TAG) does not match app version (v${VERSION})" >&2
+              exit 1
+            fi
+          else
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Building IdeaDig v${VERSION} for aarch64-apple-darwin (tag=${TAG:-none})"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/ui/pnpm-lock.yaml
+
+      - name: Setup Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Install tauri-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli
+
+      - name: Cache embedded local ranker model
+        uses: actions/cache@v4
+        with:
+          path: data/blink-multilingual-64M-int8
+          key: local-model-blink-64m-${{ hashFiles('scripts/fetch-local-model.sh') }}
+
+      - name: Fetch embedded local ranker model
+        run: bash scripts/fetch-local-model.sh
+
+      - name: Install and build frontend
+        run: |
+          pnpm --dir apps/desktop/ui install --frozen-lockfile
+          pnpm --dir apps/desktop/ui build
+
+      - name: Build macOS ARM64 bundle (unsigned)
+        env:
+          CI: 'true'
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo tauri build --ci --target aarch64-apple-darwin --bundles dmg,app --no-sign
+
+      - name: Package ARM64 release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          BUNDLE_DIR="target/aarch64-apple-darwin/release/bundle"
+          OUT_DIR="release-assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          DMG_SRC="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
+          if [ -z "$DMG_SRC" ] || [ ! -f "$DMG_SRC" ]; then
+            echo "error: built .dmg not found under $BUNDLE_DIR/dmg" >&2
+            exit 1
+          fi
+          cp "$DMG_SRC" "$OUT_DIR/IdeaDig_${VERSION}_aarch64.dmg"
+
+          APP_DIR="$BUNDLE_DIR/macos/IdeaDig.app"
+          if [ ! -d "$APP_DIR" ]; then
+            echo "error: built IdeaDig.app not found at $APP_DIR" >&2
+            exit 1
+          fi
+          tar -C "$BUNDLE_DIR/macos" -czf "$OUT_DIR/IdeaDig_${VERSION}_aarch64.app.tar.gz" IdeaDig.app
+
+          (cd "$OUT_DIR" && shasum -a 256 IdeaDig_* > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release via gh
+        if: steps.meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "IdeaDig ${TAG} (macOS ARM64)" \
+              --generate-notes
+          fi
+
+      - name: Upload workflow build artifact (dispatch without tag)
+        if: github.event_name == 'workflow_dispatch' && steps.meta.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: IdeaDig-${{ steps.meta.outputs.version }}-macos-arm64
+          path: release-assets/*
+          retention-days: 14

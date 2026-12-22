@@ -212,6 +212,12 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "get_methodology",
         "save_methodology",
         "get_settings",
+        "theme_preference",
+        "get_ui_appearance",
+        "update_ui_appearance",
+        "resize_desktop_widget",
+        "move_desktop_widget",
+        "mark_feed_item_read_quiet",
         "save_settings",
         "import_opml",
         "test_api_connectivity",
@@ -224,6 +230,16 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "get_storage_directories",
         "update_storage_directory",
         "restart_app",
+        "list_bookmark_tree",
+        "get_feed_item_detail",
+        "clear_fetched_feed",
+        "clear_fetched_active_search",
+        "trigger_active_search",
+        "list_rss_directory_tree",
+        "translate_item",
+        "cancel_collection_task",
+        "clear_generated_profile_and_wiki",
+        "dismiss_chrome_disconnect_dialog",
     ] {
         assert!(
             content.contains(&format!("\"{cmd}\"")),
@@ -447,6 +463,8 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
             bookmark_platforms: Vec::new(),
             max_bookmarks_per_platform: 500,
             resume_incomplete: false,
+            auto_chain_collection: false,
+            skip_wiki_seed: false,
         })
         .await
     });
@@ -471,6 +489,8 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
         bookmark_platforms: Vec::new(),
         max_bookmarks_per_platform: 500,
         resume_incomplete: false,
+        auto_chain_collection: false,
+        skip_wiki_seed: false,
     });
     assert!(queued, "second trigger during active run must be queued");
     assert!(state.interest_gen_runtime().queued_count >= 1);
@@ -538,6 +558,12 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         .set_openrouter_token("saved-llm-secret")
         .expect("set saved llm key");
     secrets
+        .set_translate_api_key("saved-translate-secret")
+        .expect("set saved translate key");
+    secrets
+        .set_asr_api_key("saved-asr-secret")
+        .expect("set saved asr key");
+    secrets
         .set_jev_api_key("saved-jev-secret")
         .expect("set saved jev key");
 
@@ -545,6 +571,10 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     let mut saved = load_settings(&paths).expect("load_settings");
     saved.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
     saved.llm_model = "saved-llm-model".to_owned();
+    saved.translate_base_url = "http://127.0.0.1:1/v1".to_owned();
+    saved.translate_model = "saved-translate-model".to_owned();
+    saved.asr_base_url = "http://127.0.0.1:1/v1".to_owned();
+    saved.asr_model = "saved-asr-model".to_owned();
     saved.jev_mode = JevMode::OpenRouterDecisions {
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "saved-jev-model".to_owned(),
@@ -624,6 +654,8 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
 
                 let resp_body = if path.ends_with("/decisions") {
                     r#"{"answers":{"is_relevant":{"noul":0.85},"info_gain":{"score":3},"novel_topic_signal":{"noul":0.4},"matched_node":{"choice":"node_probe"}}}"#
+                } else if path.ends_with("/models") {
+                    r#"{"data":[{"id":"cohere/transcribe-2-nano"}]}"#
                 } else {
                     r#"{"choices":[{"message":{"content":"OK"}}]}"#
                 };
@@ -643,9 +675,16 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     let res1 = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some(mock_base.clone()),
             llm_model: Some("draft-llm-model".to_owned()),
             llm_api_key_input: Some("draft-llm-key".to_owned()),
+            translate_base_url: Some(mock_base.clone()),
+            translate_model: Some("draft-translate-model".to_owned()),
+            translate_api_key_input: Some("draft-translate-key".to_owned()),
+            asr_base_url: Some(mock_base.clone()),
+            asr_model: Some("draft-asr-model".to_owned()),
+            asr_api_key_input: Some("draft-asr-key".to_owned()),
             jev_mode: Some(JevProviderMode::OpenrouterDecisions),
             jev_base_url: Some(mock_base.clone()),
             jev_model: Some("draft-jev-model".to_owned()),
@@ -661,15 +700,33 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         "expected draft model in message, got: {}",
         res1.llm_message
     );
+    assert!(
+        res1.translate_ok,
+        "expected translate_ok, got: {}",
+        res1.translate_message
+    );
+    assert!(
+        res1.translate_message.contains("draft-translate-model"),
+        "expected draft translate model in message, got: {}",
+        res1.translate_message
+    );
+    assert!(res1.asr_ok, "expected asr_ok, got: {}", res1.asr_message);
     assert!(res1.jev_ok, "expected jev_ok, got: {}", res1.jev_message);
 
     // 2. Cross-origin draft URL override with blank API keys must NOT leak saved secrets.
     let res2 = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some(mock_base.clone()),
             llm_model: Some("draft-llm-2".to_owned()),
             llm_api_key_input: Some("   ".to_owned()),
+            translate_base_url: Some(mock_base.clone()),
+            translate_model: Some("draft-translate-2".to_owned()),
+            translate_api_key_input: Some("   ".to_owned()),
+            asr_base_url: Some(mock_base.clone()),
+            asr_model: Some("draft-asr-2".to_owned()),
+            asr_api_key_input: Some("   ".to_owned()),
             jev_mode: Some(JevProviderMode::OpenrouterDecisions),
             jev_base_url: Some(mock_base),
             jev_model: Some("draft-jev-2".to_owned()),
@@ -679,50 +736,82 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     .await
     .expect("run_api_connectivity_test cross-origin blank key");
     assert!(res2.llm_ok, "expected llm_ok without leaked key: {}", res2.llm_message);
+    assert!(
+        res2.translate_ok,
+        "expected translate_ok without leaked key: {}",
+        res2.translate_message
+    );
+    assert!(
+        !res2.asr_ok,
+        "expected asr_ok == false when cross-origin ASR has no key: {}",
+        res2.asr_message
+    );
     assert!(res2.jev_ok, "expected jev_ok without leaked key: {}", res2.jev_message);
 
     let recorded = seen.lock().expect("lock seen").clone();
-    assert_eq!(recorded.len(), 4, "expected 4 mock requests: {recorded:?}");
-    assert_eq!(
-        recorded[0],
+    assert_eq!(recorded.len(), 7, "expected 7 mock requests: {recorded:?}");
+    for expected in [
         (
             "/v1/chat/completions".to_owned(),
             Some("Bearer draft-llm-key".to_owned()),
-            Some("draft-llm-model".to_owned())
-        )
-    );
-    assert_eq!(
-        recorded[1],
+            Some("draft-llm-model".to_owned()),
+        ),
+        (
+            "/v1/chat/completions".to_owned(),
+            Some("Bearer draft-translate-key".to_owned()),
+            Some("draft-translate-model".to_owned()),
+        ),
+        (
+            "/v1/models".to_owned(),
+            Some("Bearer draft-asr-key".to_owned()),
+            None,
+        ),
         (
             "/v1/decisions".to_owned(),
             Some("Bearer draft-jev-key".to_owned()),
-            Some("draft-jev-model".to_owned())
-        )
-    );
-    assert_eq!(
-        recorded[2],
+            Some("draft-jev-model".to_owned()),
+        ),
         (
             "/v1/chat/completions".to_owned(),
             None,
-            Some("draft-llm-2".to_owned())
-        )
-    );
-    assert_eq!(
-        recorded[3],
+            Some("draft-llm-2".to_owned()),
+        ),
+        (
+            "/v1/chat/completions".to_owned(),
+            None,
+            Some("draft-translate-2".to_owned()),
+        ),
         (
             "/v1/decisions".to_owned(),
             None,
-            Some("draft-jev-2".to_owned())
-        )
-    );
+            Some("draft-jev-2".to_owned()),
+        ),
+    ] {
+        assert!(
+            recorded.contains(&expected),
+            "missing expected request {expected:?} in {recorded:?}"
+        );
+    }
 
     // 3. Saved config and secrets must remain untouched.
     let after = load_settings(&paths).expect("reload settings");
     assert_eq!(after.llm_base_url, "http://127.0.0.1:1/v1");
     assert_eq!(after.llm_model, "saved-llm-model");
+    assert_eq!(after.translate_base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(after.translate_model, "saved-translate-model");
+    assert_eq!(after.asr_base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(after.asr_model, "saved-asr-model");
     assert_eq!(
         state.secrets().get_openrouter_token().as_deref(),
         Some("saved-llm-secret")
+    );
+    assert_eq!(
+        state.secrets().get_translate_api_key().as_deref(),
+        Some("saved-translate-secret")
+    );
+    assert_eq!(
+        state.secrets().get_asr_api_key().as_deref(),
+        Some("saved-asr-secret")
     );
     assert_eq!(
         state.secrets().get_jev_api_key().as_deref(),
@@ -830,9 +919,16 @@ async fn connectivity_test_local_cpu_loads_bundled_model() {
     let res = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some("http://127.0.0.1:9".to_owned()),
             llm_model: Some("unused".to_owned()),
             llm_api_key_input: None,
+            translate_base_url: Some("http://127.0.0.1:9".to_owned()),
+            translate_model: Some("unused".to_owned()),
+            translate_api_key_input: None,
+            asr_base_url: Some("http://127.0.0.1:9".to_owned()),
+            asr_model: None,
+            asr_api_key_input: None,
             jev_mode: Some(JevProviderMode::LocalCpu),
             jev_base_url: None,
             jev_model: None,
@@ -925,6 +1021,8 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
                     let resp_body = if path.ends_with("/decisions") || path.ends_with("/systemone")
                     {
                         r#"{"answers":{"is_relevant":{"noul":0.85},"info_gain":{"score":3},"novel_topic_signal":{"noul":0.4},"matched_node":{"choice":"node_probe"}}}"#
+                    } else if path.ends_with("/models") {
+                        r#"{"data":[{"id":"cohere/transcribe-2-nano"}]}"#
                     } else {
                         r#"{"choices":[{"message":{"content":"OK"}}]}"#
                     };
@@ -952,6 +1050,12 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
         .set_openrouter_token("saved-llm-secret")
         .expect("set llm key");
     secrets
+        .set_translate_api_key("saved-translate-secret")
+        .expect("set translate key");
+    secrets
+        .set_asr_api_key("saved-asr-secret")
+        .expect("set asr key");
+    secrets
         .set_jev_api_key("saved-jev-secret")
         .expect("set jev key");
     secrets
@@ -960,6 +1064,8 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
 
     let mut cfg = load_settings(&paths).expect("load_settings");
     cfg.llm_base_url = format!("http://127.0.0.1:{saved_port}/v1");
+    cfg.translate_base_url = format!("http://127.0.0.1:{saved_port}/v1");
+    cfg.asr_base_url = format!("http://127.0.0.1:{saved_port}/v1");
     cfg.jev_mode = JevMode::OpenRouterDecisions {
         base_url: format!("http://127.0.0.1:{saved_port}/v1"),
         model: "saved-jev-model".to_owned(),
@@ -975,9 +1081,16 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     let res_same = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some(same_origin_override.clone()),
             llm_model: Some("draft-llm".to_owned()),
             llm_api_key_input: Some("  ".to_owned()),
+            translate_base_url: Some(same_origin_override.clone()),
+            translate_model: Some("draft-translate".to_owned()),
+            translate_api_key_input: Some("  ".to_owned()),
+            asr_base_url: Some(same_origin_override.clone()),
+            asr_model: Some("draft-asr".to_owned()),
+            asr_api_key_input: None,
             jev_mode: Some(JevProviderMode::OpenrouterDecisions),
             jev_base_url: Some(same_origin_override),
             jev_model: Some("draft-jev".to_owned()),
@@ -987,6 +1100,12 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     .await
     .expect("same-origin connectivity test");
     assert!(res_same.llm_ok, "expected llm_ok: {}", res_same.llm_message);
+    assert!(
+        res_same.translate_ok,
+        "expected translate_ok: {}",
+        res_same.translate_message
+    );
+    assert!(res_same.asr_ok, "expected asr_ok: {}", res_same.asr_message);
     assert!(res_same.jev_ok, "expected jev_ok: {}", res_same.jev_message);
 
     // 2. Cross-origin base_url override with empty keys must NOT send saved secrets.
@@ -994,9 +1113,16 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     let res_cross = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some(cross_origin_override.clone()),
             llm_model: Some("draft-llm".to_owned()),
             llm_api_key_input: Some(String::new()),
+            translate_base_url: Some(cross_origin_override.clone()),
+            translate_model: Some("draft-translate".to_owned()),
+            translate_api_key_input: Some(String::new()),
+            asr_base_url: Some(cross_origin_override.clone()),
+            asr_model: Some("draft-asr".to_owned()),
+            asr_api_key_input: Some(String::new()),
             jev_mode: Some(JevProviderMode::OpenrouterDecisions),
             jev_base_url: Some(cross_origin_override),
             jev_model: Some("draft-jev".to_owned()),
@@ -1006,6 +1132,15 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     .await
     .expect("cross-origin connectivity test");
     assert!(res_cross.llm_ok, "expected llm_ok: {}", res_cross.llm_message);
+    assert!(
+        res_cross.translate_ok,
+        "expected translate_ok: {}",
+        res_cross.translate_message
+    );
+    assert!(
+        !res_cross.asr_ok,
+        "cross-origin ASR without key must not leak saved key"
+    );
     assert!(res_cross.jev_ok, "expected jev_ok: {}", res_cross.jev_message);
 
     // 3. Switching JEV provider mode (OpenRouter -> TypeSafeDirect) with empty key must NOT send
@@ -1013,9 +1148,16 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     let _ = run_api_connectivity_test(
         &state,
         Some(TestApiConnectivityRequest {
+            target_tier: None,
             llm_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
             llm_model: None,
             llm_api_key_input: None,
+            translate_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
+            translate_model: None,
+            translate_api_key_input: None,
+            asr_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
+            asr_model: None,
+            asr_api_key_input: None,
             jev_mode: Some(JevProviderMode::TypesafeDirect),
             jev_base_url: Some(format!("http://127.0.0.1:{saved_port}")),
             jev_model: None,
@@ -1026,33 +1168,54 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     .expect("provider switch connectivity test");
 
     let saved_reqs = saved_seen.lock().expect("lock saved_seen").clone();
-    assert_eq!(
-        saved_reqs,
-        vec![
-            (
-                "/v2/chat/completions".to_owned(),
-                Some("Bearer saved-llm-secret".to_owned()),
-            ),
-            (
-                "/v2/decisions".to_owned(),
-                Some("Bearer saved-jev-secret".to_owned()),
-            ),
-            (
-                "/v1/chat/completions".to_owned(),
-                Some("Bearer saved-llm-secret".to_owned()),
-            ),
-            ("/v1/systemone".to_owned(), None),
-        ]
-    );
+    assert_eq!(saved_reqs.len(), 8, "expected 8 saved_reqs: {saved_reqs:?}");
+    for expected in [
+        (
+            "/v2/chat/completions".to_owned(),
+            Some("Bearer saved-llm-secret".to_owned()),
+        ),
+        (
+            "/v2/chat/completions".to_owned(),
+            Some("Bearer saved-translate-secret".to_owned()),
+        ),
+        (
+            "/v2/models".to_owned(),
+            Some("Bearer saved-asr-secret".to_owned()),
+        ),
+        (
+            "/v2/decisions".to_owned(),
+            Some("Bearer saved-jev-secret".to_owned()),
+        ),
+        (
+            "/v1/chat/completions".to_owned(),
+            Some("Bearer saved-llm-secret".to_owned()),
+        ),
+        (
+            "/v1/chat/completions".to_owned(),
+            Some("Bearer saved-translate-secret".to_owned()),
+        ),
+        (
+            "/v1/models".to_owned(),
+            Some("Bearer saved-asr-secret".to_owned()),
+        ),
+        ("/v1/systemone".to_owned(), None),
+    ] {
+        assert!(
+            saved_reqs.contains(&expected),
+            "missing expected saved request {expected:?} in {saved_reqs:?}"
+        );
+    }
 
     let other_reqs = other_seen.lock().expect("lock other_seen").clone();
+    assert_eq!(other_reqs.len(), 3, "expected 3 other_reqs: {other_reqs:?}");
     assert_eq!(
-        other_reqs,
-        vec![
-            ("/v1/chat/completions".to_owned(), None),
-            ("/v1/decisions".to_owned(), None),
-        ]
+        other_reqs
+            .iter()
+            .filter(|r| *r == &("/v1/chat/completions".to_owned(), None))
+            .count(),
+        2
     );
+    assert!(other_reqs.contains(&("/v1/decisions".to_owned(), None)));
 
     saved_server.abort();
     other_server.abort();
@@ -1145,7 +1308,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
     use std::sync::Arc;
     use ideadig_core::{StudioProjectRow, load_settings, save_settings};
     use ideadig_desktop_lib::commands::{
-        StorageDirectoryKind, UpdateStorageDirectoryRequest, apply_storage_directory_update,
+        UpdateStorageDirectoryRequest, apply_storage_directory_update,
     };
     use ideadig_desktop_lib::state::StudioPptxMeta;
 
@@ -1178,7 +1341,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
             format: "markdown".to_owned(),
             origin: "watched_dir".to_owned(),
             title: "存储目录迁移测试笔记".to_owned(),
-            extracted_text: "测试数据库目录切换后语料与信息流完整保留。".to_owned(),
+            extracted_text: "测试主目录切换后语料、信息流与全部子目录完整保留。".to_owned(),
             word_count: 20,
             ingested_at: None,
             status: Some("active".to_owned()),
@@ -1198,6 +1361,25 @@ async fn storage_directory_switch_migration_and_live_reload() {
             ..Default::default()
         })
         .expect("upsert feed item");
+
+    let initial_uploaded_file = state.paths().uploads_dir().join("uploaded-note.md");
+    fs::create_dir_all(state.paths().uploads_dir()).expect("mkdir initial uploads dir");
+    fs::write(&initial_uploaded_file, b"# Uploaded Note\nbody").expect("write uploaded doc");
+    state
+        .db()
+        .upsert_corpus_doc(&NewCorpusDoc {
+            id: Some("doc_uploaded_move_1".to_owned()),
+            path: initial_uploaded_file.display().to_string(),
+            sha256: "upload123".to_owned(),
+            format: "markdown".to_owned(),
+            origin: "uploaded".to_owned(),
+            title: "已上传个人笔记".to_owned(),
+            extracted_text: "上传的文档路径在主目录迁移后必须同步重定向。".to_owned(),
+            word_count: 16,
+            ingested_at: None,
+            status: Some("active".to_owned()),
+        })
+        .expect("upsert uploaded corpus doc");
 
     let initial_pptx_dir = state.paths().exports_dir().join("studio-ppt_move_1");
     fs::create_dir_all(&initial_pptx_dir).expect("mkdir initial pptx dir");
@@ -1238,7 +1420,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
     fs::create_dir_all(wiki_page_path.parent().expect("parent")).expect("mkdir wiki concepts");
     fs::write(
         &wiki_page_path,
-        "---\ntitle: Storage Switch Wiki\ntype: concept\nstatus: active\nconfidence: 0.8\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - engineering\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki page survives directory relocation.\n",
+        "---\ntitle: Storage Switch Wiki\ntype: concept\nstatus: active\nconfidence: 0.8\nupdated_at: \"2026-01-01T00:00:00Z\"\ndirections:\n  - engineering\nmethodologies_applied:\n  - 第一性原理\nsources: []\nlinks: []\n---\n\n## 客观事实（Fact）\n\nWiki page survives root directory relocation.\n",
     )
     .expect("write wiki page");
 
@@ -1251,8 +1433,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
             &state,
             Some(&bootstrap_dir),
             UpdateStorageDirectoryRequest {
-                kind: StorageDirectoryKind::Media,
-                new_path: Some(tmp.path().join("blocked_media").display().to_string()),
+                new_path: Some(tmp.path().join("blocked_root").display().to_string()),
                 move_existing_contents: true,
                 restart_if_needed: false,
             },
@@ -1264,17 +1445,19 @@ async fn storage_directory_switch_migration_and_live_reload() {
         );
     }
 
-    // 0b. Reject migration into a target directory containing conflicting data without overwriting.
-    let conflict_media = tmp.path().join("conflict_media");
-    fs::create_dir_all(&conflict_media).expect("mkdir conflict_media");
-    fs::write(conflict_media.join(media_name), b"precious-target-bytes")
-        .expect("write conflicting target file");
+    // 0b. Reject migration into a target root containing conflicting media or DB/WAL files.
+    let conflict_root = tmp.path().join("conflict_root");
+    fs::create_dir_all(conflict_root.join("media")).expect("mkdir conflict media");
+    fs::write(
+        conflict_root.join("media").join(media_name),
+        b"precious-target-bytes",
+    )
+    .expect("write conflicting target media file");
     let conflict_err = apply_storage_directory_update(
         &state,
         Some(&bootstrap_dir),
         UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Media,
-            new_path: Some(conflict_media.display().to_string()),
+            new_path: Some(conflict_root.display().to_string()),
             move_existing_contents: true,
             restart_if_needed: false,
         },
@@ -1285,7 +1468,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
         "migration must reject conflicting target files"
     );
     assert_eq!(
-        fs::read(conflict_media.join(media_name)).expect("target file untouched"),
+        fs::read(conflict_root.join("media").join(media_name)).expect("target file untouched"),
         b"precious-target-bytes"
     );
     assert_eq!(
@@ -1293,16 +1476,18 @@ async fn storage_directory_switch_migration_and_live_reload() {
         b"fake-jpeg-bytes"
     );
 
-    let conflict_db = tmp.path().join("conflict_db");
-    fs::create_dir_all(&conflict_db).expect("mkdir conflict_db");
-    fs::write(conflict_db.join("ideadig.db-wal"), b"existing-wal")
-        .expect("write existing target wal");
+    let conflict_db_root = tmp.path().join("conflict_db_root");
+    fs::create_dir_all(conflict_db_root.join("db")).expect("mkdir conflict db");
+    fs::write(
+        conflict_db_root.join("db").join("ideadig.db-wal"),
+        b"existing-wal",
+    )
+    .expect("write existing target wal");
     let db_conflict_err = apply_storage_directory_update(
         &state,
         Some(&bootstrap_dir),
         UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Db,
-            new_path: Some(conflict_db.display().to_string()),
+            new_path: Some(conflict_db_root.display().to_string()),
             move_existing_contents: true,
             restart_if_needed: false,
         },
@@ -1310,45 +1495,21 @@ async fn storage_directory_switch_migration_and_live_reload() {
     .await;
     assert!(
         db_conflict_err.is_err(),
-        "DB migration must reject target dir containing existing DB/WAL files"
+        "migration must reject target root containing existing DB/WAL files"
     );
     assert_eq!(
-        fs::read(conflict_db.join("ideadig.db-wal")).expect("existing wal preserved"),
+        fs::read(conflict_db_root.join("db").join("ideadig.db-wal"))
+            .expect("existing wal preserved"),
         b"existing-wal"
     );
 
-    // 1. Move media_dir with move_existing_contents = true.
-    let custom_media = tmp.path().join("custom_media");
-    let media_res = apply_storage_directory_update(
-        &state,
-        Some(&bootstrap_dir),
-        UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Media,
-            new_path: Some(custom_media.display().to_string()),
-            move_existing_contents: true,
-            restart_if_needed: false,
-        },
-    )
-    .await
-    .expect("move media dir");
-    assert!(media_res.moved_items_count >= 1);
-    assert!(!media_res.requires_restart);
-    assert!(!media_res.restarting);
-    assert_eq!(state.paths().media_dir(), custom_media);
-    assert_eq!(state.social().media_dir().as_deref(), Some(custom_media.as_path()));
-    assert_eq!(
-        fs::read(custom_media.join(media_name)).expect("read moved media"),
-        b"fake-jpeg-bytes"
-    );
-
-    // Reject moving a directory into its own subdirectory.
-    let nested_media = custom_media.join("nested_sub");
+    // 0c. Reject moving data_root into its own subdirectory.
+    let nested_root = bootstrap_dir.join("nested_sub");
     let nested_err = apply_storage_directory_update(
         &state,
         Some(&bootstrap_dir),
         UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Media,
-            new_path: Some(nested_media.display().to_string()),
+            new_path: Some(nested_root.display().to_string()),
             move_existing_contents: true,
             restart_if_needed: false,
         },
@@ -1356,31 +1517,90 @@ async fn storage_directory_switch_migration_and_live_reload() {
     .await;
     assert!(
         nested_err.is_err(),
-        "moving directory into its own subdirectory must fail"
+        "moving data_root into its own subdirectory must fail"
     );
 
-    // 1b. Move exports_dir with move_existing_contents = true and verify Studio path remapping.
-    let custom_exports = tmp.path().join("custom_exports");
-    let exports_res = apply_storage_directory_update(
+    // 1. Move data_root with move_existing_contents = true; verify all subdirectories follow root,
+    //    settings/DB/Wiki/media/Studio exports migrate together, and storage.json stays in bootstrap_dir.
+    let custom_root = tmp.path().join("custom_root");
+    let root_res = apply_storage_directory_update(
         &state,
         Some(&bootstrap_dir),
         UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Exports,
-            new_path: Some(custom_exports.display().to_string()),
+            new_path: Some(custom_root.display().to_string()),
             move_existing_contents: true,
             restart_if_needed: false,
         },
     )
     .await
-    .expect("move exports dir");
-    assert!(exports_res.moved_items_count >= 1);
-    let expected_pptx = custom_exports
+    .expect("move data_root");
+    assert!(root_res.moved_items_count >= 1);
+    assert!(root_res.requires_restart);
+    assert!(!root_res.restarting);
+    assert!(root_res.directories.is_custom);
+    assert_eq!(
+        root_res.directories.current_path,
+        custom_root.display().to_string()
+    );
+    assert_eq!(
+        root_res.app_status.data_dir,
+        custom_root.display().to_string()
+    );
+    assert_eq!(root_res.settings.llm_model, "custom/model-before-move:floor");
+    assert_eq!(root_res.app_status.corpus_count, 2);
+    assert_eq!(root_res.app_status.unread_feed_count, 1);
+
+    for sub in &root_res.directories.subdirectories {
+        assert_eq!(
+            sub.path,
+            custom_root.join(&sub.name).display().to_string(),
+            "subdirectory {} must derive strictly from data_root",
+            sub.name
+        );
+    }
+
+    assert_eq!(state.paths().root, custom_root);
+    assert_eq!(state.paths().db_dir(), custom_root.join("db"));
+    assert_eq!(state.paths().wiki_dir(), custom_root.join("wiki"));
+    assert_eq!(state.paths().media_dir(), custom_root.join("media"));
+    assert_eq!(state.paths().exports_dir(), custom_root.join("exports"));
+    assert_eq!(
+        state.social().media_dir().as_deref(),
+        Some(custom_root.join("media").as_path())
+    );
+    assert_eq!(
+        fs::read(custom_root.join("media").join(media_name)).expect("read moved media"),
+        b"fake-jpeg-bytes"
+    );
+
+    let expected_uploaded = custom_root
+        .join("uploads")
+        .join("uploaded-note.md")
+        .display()
+        .to_string();
+    assert!(custom_root.join("uploads").join("uploaded-note.md").is_file());
+    let uploaded_docs: Vec<_> = state
+        .db()
+        .list_corpus_docs(None)
+        .expect("list corpus docs")
+        .into_iter()
+        .filter(|d| d.origin == "uploaded")
+        .collect();
+    assert_eq!(uploaded_docs.len(), 1);
+    assert_eq!(
+        uploaded_docs[0].path, expected_uploaded,
+        "uploaded corpus_docs.path must be remapped to new root uploads dir"
+    );
+
+    let expected_pptx = custom_root
+        .join("exports")
         .join("studio-ppt_move_1")
         .join("deck.pptx")
         .display()
         .to_string();
     assert!(
-        custom_exports
+        custom_root
+            .join("exports")
             .join("studio-ppt_move_1")
             .join("deck.pptx")
             .is_file()
@@ -1393,7 +1613,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
     assert_eq!(
         remapped_row.last_export_path.as_deref(),
         Some(expected_pptx.as_str()),
-        "studio_projects.last_export_path must be remapped to new exports dir"
+        "studio_projects.last_export_path must be remapped to new root exports dir"
     );
     let remapped_meta = state
         .studio_pptx_meta
@@ -1405,27 +1625,9 @@ async fn storage_directory_switch_migration_and_live_reload() {
     assert_eq!(
         remapped_meta.pptx_path.as_deref(),
         Some(expected_pptx.as_str()),
-        "in-memory studio_pptx_meta.pptx_path must be remapped to new exports dir"
+        "in-memory studio_pptx_meta.pptx_path must be remapped to new root exports dir"
     );
 
-    // 2. Move db_dir with move_existing_contents = true and verify rows & AppStatus.
-    let custom_db = tmp.path().join("custom_db");
-    let db_move_res = apply_storage_directory_update(
-        &state,
-        Some(&bootstrap_dir),
-        UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Db,
-            new_path: Some(custom_db.display().to_string()),
-            move_existing_contents: true,
-            restart_if_needed: false,
-        },
-    )
-    .await
-    .expect("move db dir");
-    assert!(db_move_res.moved_items_count >= 1);
-    assert!(!db_move_res.requires_restart);
-    assert_eq!(db_move_res.app_status.corpus_count, 1);
-    assert_eq!(db_move_res.app_status.unread_feed_count, 1);
     let backend_hit = state
         .tool_backend
         .corpus_search(CorpusSearchParams {
@@ -1433,78 +1635,15 @@ async fn storage_directory_switch_migration_and_live_reload() {
             limit: Some(5),
         })
         .await
-        .expect("backend corpus_search after db move");
+        .expect("backend corpus_search after root move");
     assert_eq!(backend_hit["count"].as_u64(), Some(1));
 
-    // 3. Switch db_dir with move_existing_contents = false -> fresh empty DB & refreshed AppStatus.
-    let fresh_db = tmp.path().join("fresh_empty_db");
-    let db_switch_res = apply_storage_directory_update(
-        &state,
-        Some(&bootstrap_dir),
-        UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Db,
-            new_path: Some(fresh_db.display().to_string()),
-            move_existing_contents: false,
-            restart_if_needed: false,
-        },
-    )
-    .await
-    .expect("switch db dir without moving");
-    assert_eq!(db_switch_res.moved_items_count, 0);
-    assert_eq!(db_switch_res.app_status.corpus_count, 0);
-    assert_eq!(db_switch_res.app_status.unread_feed_count, 0);
-    let backend_empty = state
-        .tool_backend
-        .corpus_search(CorpusSearchParams {
-            query: "存储目录迁移".to_owned(),
-            limit: Some(5),
-        })
-        .await
-        .expect("backend corpus_search on fresh db");
-    assert_eq!(backend_empty["count"].as_u64(), Some(0));
-
-    // 4. Move wiki_dir with move_existing_contents = true (rebinds shared cache config.toml).
-    let custom_wiki = tmp.path().join("custom_wiki");
-    let wiki_res = apply_storage_directory_update(
-        &state,
-        Some(&bootstrap_dir),
-        UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::Wiki,
-            new_path: Some(custom_wiki.display().to_string()),
-            move_existing_contents: true,
-            restart_if_needed: false,
-        },
-    )
-    .await
-    .expect("move wiki dir");
-    assert!(wiki_res.moved_items_count >= 1);
-    assert!(!wiki_res.requires_restart);
     let moved_page = state
         .wiki_store()
         .read("concepts/storage-switch")
         .expect("read moved wiki page after live reload");
     assert_eq!(moved_page.title, "Storage Switch Wiki");
 
-    // 5. Move DataRoot with move_existing_contents = true; verify settings migrated,
-    //    requires_restart = true, and storage.json stays in bootstrap_dir.
-    let custom_root = tmp.path().join("custom_root");
-    let root_res = apply_storage_directory_update(
-        &state,
-        Some(&bootstrap_dir),
-        UpdateStorageDirectoryRequest {
-            kind: StorageDirectoryKind::DataRoot,
-            new_path: Some(custom_root.display().to_string()),
-            move_existing_contents: true,
-            restart_if_needed: false,
-        },
-    )
-    .await
-    .expect("move data_root");
-    assert!(root_res.moved_items_count >= 1);
-    assert!(root_res.requires_restart);
-    assert!(!root_res.restarting);
-    assert_eq!(root_res.app_status.data_dir, custom_root.display().to_string());
-    assert_eq!(root_res.settings.llm_model, "custom/model-before-move");
     assert!(
         AppPaths::storage_config_path_in(&bootstrap_dir).is_file(),
         "storage.json must remain in bootstrap_dir"
@@ -1513,13 +1652,2333 @@ async fn storage_directory_switch_migration_and_live_reload() {
         !AppPaths::storage_config_path_in(&custom_root).exists(),
         "storage.json must never be moved into the new data_root"
     );
-
     let persisted = AppPaths::load_storage_config_from(&bootstrap_dir);
-    assert_eq!(persisted.data_root, Some(custom_root));
-    assert_eq!(persisted.media_dir, Some(custom_media));
-    assert_eq!(persisted.exports_dir, Some(custom_exports));
-    assert_eq!(persisted.db_dir, Some(fresh_db));
-    assert_eq!(persisted.wiki_dir, Some(custom_wiki));
+    assert_eq!(persisted.data_root, Some(custom_root.clone()));
+
+    // 2. Switch data_root with move_existing_contents = false -> fresh empty root & DB.
+    let fresh_root = tmp.path().join("fresh_empty_root");
+    let switch_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            new_path: Some(fresh_root.display().to_string()),
+            move_existing_contents: false,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("switch data_root without moving");
+    assert_eq!(switch_res.moved_items_count, 0);
+    assert_eq!(switch_res.app_status.corpus_count, 0);
+    assert_eq!(switch_res.app_status.unread_feed_count, 0);
+    assert_eq!(state.paths().root, fresh_root);
+    let backend_empty = state
+        .tool_backend
+        .corpus_search(CorpusSearchParams {
+            query: "存储目录迁移".to_owned(),
+            limit: Some(5),
+        })
+        .await
+        .expect("backend corpus_search on fresh root");
+    assert_eq!(backend_empty["count"].as_u64(), Some(0));
+
+    // 3. Reset data_root to default (new_path = None) without moving contents.
+    let reset_res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            new_path: None,
+            move_existing_contents: false,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("reset data_root to default");
+    assert!(!reset_res.directories.is_custom);
+    assert_eq!(state.paths().root, bootstrap_dir);
+    let persisted_reset = AppPaths::load_storage_config_from(&bootstrap_dir);
+    assert_eq!(persisted_reset.data_root, None);
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn feed_bookmark_isolation_and_clear_fetched_guards() {
+    use std::sync::Arc;
+    use ideadig_core::{Direction, InterestNode, InterestsConfig, SourceRow, save_interests};
+    use ideadig_desktop_lib::commands::{
+        BookmarkTreeRequest, FeedFilterRequest, FeedTabFilter, GetFeedItemDetailRequest,
+        ReadState, build_app_status, clear_fetched_active_search_for_state,
+        clear_fetched_feed_for_state, get_feed_item_detail_for_state,
+        list_bookmark_tree_for_state, list_feed_for_state,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+
+    let secrets = SecretStore::in_memory();
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    save_interests(
+        &state.paths(),
+        &InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI Systems".to_owned(),
+                description: String::new(),
+                weight: 1.0,
+                nodes: vec![InterestNode {
+                    id: "node_agents".to_owned(),
+                    name: "Local Agents".to_owned(),
+                    description: String::new(),
+                    weight: 1.0,
+                    source: "manual".to_owned(),
+                }],
+            }],
+            custom_keywords: Vec::new(),
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save_interests");
+
+    // Seed 1 unread high-gain RSS item + 1 unread high-gain bookmark (both matched to node_agents).
+    let rss_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss-iso-1".to_owned(),
+            canonical_url: "https://example.org/rss-iso-1".to_owned(),
+            title: "Daily RSS High Gain".to_owned(),
+            author: Some("Author A".to_owned()),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-20T08:00:00Z".to_owned()),
+            raw_text: "Daily RSS body".to_owned(),
+            jev_info_gain: Some(0.92),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.9,
+            is_bookmark: false,
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss item")
+        .item_id()
+        .to_owned();
+
+    let bm_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "zh-iso-1".to_owned(),
+            canonical_url: "https://zhuanlan.zhihu.com/p/iso-1".to_owned(),
+            title: "External Zhihu Bookmark".to_owned(),
+            author: Some("Author B".to_owned()),
+            platform: "zhihu".to_owned(),
+            published_at: Some("2026-12-20T07:00:00Z".to_owned()),
+            raw_text: "Full bookmark body text".to_owned(),
+            jev_info_gain: Some(0.95),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.95,
+            is_bookmark: true,
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert bookmark item")
+        .item_id()
+        .to_owned();
+
+    state
+        .db()
+        .upsert_source(&SourceRow {
+            id: "rss_iso_src".to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: r#"{"title":"Iso Feed","xml_url":"https://example.org/iso.xml"}"#
+                .to_owned(),
+            cursor: None,
+            etag: Some("\"etag-iso\"".to_owned()),
+            last_modified: Some("Sat, 20 Dec 2026 08:00:00 GMT".to_owned()),
+            enabled: true,
+            last_sync_at: Some("2026-12-20T08:30:00Z".to_owned()),
+            last_error: Some("503".to_owned()),
+        })
+        .expect("upsert rss source");
+    state
+        .db()
+        .set_source_skip_until("rss_iso_src", Some("2026-12-21T08:30:00Z"))
+        .expect("set skip_until");
+
+    // 1. build_app_status unread_feed_count must count only non-bookmark unread items.
+    let status = build_app_status(&state).await.expect("build_app_status");
+    assert_eq!(status.unread_feed_count, 1);
+
+    // 2. list_feed_for_state on Recommended / All / Unread / HighGain / Direction must exclude bookmarks.
+    for (tab, direction_id) in [
+        (FeedTabFilter::Recommended, None),
+        (FeedTabFilter::All, None),
+        (FeedTabFilter::Unread, None),
+        (FeedTabFilter::HighGain, None),
+        (FeedTabFilter::Direction, Some("dir_ai".to_owned())),
+    ] {
+        let items = list_feed_for_state(
+            &state,
+            FeedFilterRequest {
+                tab,
+                preview_only: false,
+                date: None,
+                direction_id,
+                platform: None,
+                active_search_only: false,
+                strict_feed_date: false,
+                query: None,
+                limit: Some(50),
+                offset: Some(0),
+            },
+        )
+        .await
+        .expect("list_feed_for_state");
+        assert_eq!(items.len(), 1, "tab {tab:?} must only contain non-bookmark item");
+        assert_eq!(items[0].id, rss_id);
+        assert_eq!(items[0].raw_text, "Daily RSS body");
+        assert!(!items[0].is_bookmark);
+    }
+
+    // 3. list_bookmark_tree_for_state + get_feed_item_detail_for_state.
+    let tree = list_bookmark_tree_for_state(&state, BookmarkTreeRequest { query: None })
+        .await
+        .expect("list_bookmark_tree_for_state");
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].id, bm_id);
+    assert_eq!(tree[0].platform, "zhihu");
+    assert_eq!(tree[0].read_state, ReadState::Unread);
+
+    let detail = get_feed_item_detail_for_state(
+        &state,
+        GetFeedItemDetailRequest {
+            item_id: bm_id.clone(),
+        },
+    )
+    .await
+    .expect("get_feed_item_detail_for_state");
+    assert_eq!(detail.id, bm_id);
+    assert_eq!(detail.raw_text, "Full bookmark body text");
+    assert_eq!(detail.jev_matched_direction.as_deref(), Some("dir_ai"));
+    assert!(detail.is_bookmark);
+
+    let missing_err = get_feed_item_detail_for_state(
+        &state,
+        GetFeedItemDetailRequest {
+            item_id: "nonexistent_item_id".to_owned(),
+        },
+    )
+    .await;
+    assert!(missing_err.is_err());
+
+    // 4a. RSS clear and Active Search clear guard independently on their own background tracks.
+    let active_search_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw-search-dir-1".to_owned(),
+            canonical_url: "https://x.com/agent_lab/status/9001".to_owned(),
+            title: "Active Search Agent Thread".to_owned(),
+            author: Some("agent_lab".to_owned()),
+            platform: "twitter".to_owned(),
+            published_at: Some("2026-12-20T09:00:00Z".to_owned()),
+            raw_text: "Active search hit outside top-N RSS".to_owned(),
+            jev_info_gain: Some(0.58),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.72,
+            is_bookmark: false,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert active search item")
+        .item_id()
+        .to_owned();
+
+    // Active search items (even is_recommended = false) must appear in 今日阅读流 -> 按方向.
+    let dir_items = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Direction,
+            preview_only: false,
+            date: None,
+            direction_id: Some("dir_ai".to_owned()),
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("list_feed_for_state Direction with active search");
+    assert_eq!(dir_items.len(), 2);
+    assert!(dir_items.iter().any(|i| i.id == rss_id));
+    assert!(dir_items.iter().any(|i| i.id == active_search_id));
+
+    {
+        let mut st = state
+            .sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = true;
+    }
+    let syncing_err = clear_fetched_feed_for_state(&state).await;
+    assert!(
+        syncing_err.is_err(),
+        "clear_fetched_feed must reject while syncing == true"
+    );
+    {
+        let mut st = state
+            .sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = false;
+    }
+
+    {
+        let mut st = state
+            .active_search_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = true;
+    }
+    let search_err = clear_fetched_active_search_for_state(&state).await;
+    assert!(
+        search_err.is_err(),
+        "clear_fetched_active_search must reject while active_search_running == true"
+    );
+    let search_mig_err = state.try_acquire_storage_migration();
+    assert!(
+        search_mig_err.is_err(),
+        "storage migration must reject while active_search_running == true"
+    );
+    let st_during_search = build_app_status(&state)
+        .await
+        .expect("build_app_status while active search running");
+    assert!(st_during_search.active_search_running);
+    assert!(!st_during_search.syncing);
+    assert!(!st_during_search.bookmark_sync_running);
+    {
+        let mut st = state
+            .active_search_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = false;
+    }
+
+    // Bookmark sync status is exposed independently and blocks storage migration.
+    {
+        let mut st = state
+            .bookmark_sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = true;
+    }
+    let st_during_bm = build_app_status(&state)
+        .await
+        .expect("build_app_status while bookmark sync running");
+    assert!(st_during_bm.bookmark_sync_running);
+    assert!(!st_during_bm.syncing);
+    assert!(!st_during_bm.active_search_running);
+    assert!(
+        state.try_acquire_storage_migration().is_err(),
+        "storage migration must reject while bookmark_sync_running == true"
+    );
+    {
+        let mut st = state
+            .bookmark_sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.syncing = false;
+    }
+
+    // 4b. clear_fetched_feed_for_state & clear_fetched_active_search_for_state reject while storage migration is active.
+    {
+        let _mig_guard = state
+            .try_acquire_storage_migration()
+            .expect("acquire storage migration guard");
+        let mig_err = clear_fetched_feed_for_state(&state).await;
+        assert!(
+            mig_err.is_err(),
+            "clear_fetched_feed must reject while storage migration is active"
+        );
+        let search_mig_clear_err = clear_fetched_active_search_for_state(&state).await;
+        assert!(
+            search_mig_clear_err.is_err(),
+            "clear_fetched_active_search must reject while storage migration is active"
+        );
+    }
+
+    // 4c. clear_fetched_feed_for_state clears ONLY RSS, preserving active search & bookmarks.
+    let cleared = clear_fetched_feed_for_state(&state)
+        .await
+        .expect("clear_fetched_feed_for_state when idle");
+    assert_eq!(cleared.deleted_items, 1);
+    assert_eq!(cleared.reset_rss_sources, 1);
+
+    let dir_after_rss_clear = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Direction,
+            preview_only: false,
+            date: None,
+            direction_id: Some("dir_ai".to_owned()),
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("direction after rss clear");
+    assert_eq!(dir_after_rss_clear.len(), 1);
+    assert_eq!(dir_after_rss_clear[0].id, active_search_id);
+
+    // 4d. clear_fetched_active_search_for_state clears ONLY active search, preserving bookmarks.
+    let cleared_search = clear_fetched_active_search_for_state(&state)
+        .await
+        .expect("clear_fetched_active_search_for_state when idle");
+    assert_eq!(cleared_search.deleted_items, 1);
+
+    let dir_after_search_clear = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Direction,
+            preview_only: false,
+            date: None,
+            direction_id: Some("dir_ai".to_owned()),
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("direction after active search clear");
+    assert!(dir_after_search_clear.is_empty());
+
+    let status_after = build_app_status(&state)
+        .await
+        .expect("build_app_status after clear");
+    assert_eq!(status_after.unread_feed_count, 0);
+
+    let tree_after = list_bookmark_tree_for_state(&state, BookmarkTreeRequest { query: None })
+        .await
+        .expect("bookmark tree after clear");
+    assert_eq!(tree_after.len(), 1);
+    assert_eq!(tree_after[0].id, bm_id);
+
+    let rss_sources = state
+        .db()
+        .list_sources(Some("rss"))
+        .expect("list rss sources after clear");
+    assert_eq!(rss_sources.len(), 1);
+    assert_eq!(rss_sources[0].etag, None);
+    assert_eq!(rss_sources[0].last_modified, None);
+    assert_eq!(rss_sources[0].last_sync_at, None);
+    assert_eq!(rss_sources[0].last_error, None);
+    assert!(
+        state
+            .db()
+            .list_source_skip_until("rss")
+            .expect("skip_until after clear")
+            .is_empty()
+    );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
+    use std::sync::Arc;
+    use ideadig_core::{
+        Direction, InterestNode, InterestsConfig, PendingInterestCandidate, ProfileConfig,
+        StanceItem, load_interests, load_profile, save_interests, save_profile,
+    };
+    use ideadig_desktop_lib::commands::clear_generated_profile_and_wiki_for_state;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+
+    let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled llm");
+    let stalled_addr = stalled_listener.local_addr().expect("stalled addr");
+    let _stalled_server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = stalled_listener.accept().await {
+            sockets.push(sock);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        drop(sockets);
+    });
+    let mut initial_settings = ideadig_core::load_settings(&paths).unwrap_or_default();
+    initial_settings.llm_base_url = format!("http://{stalled_addr}/v1");
+    ideadig_core::save_settings(&paths, &initial_settings).expect("save stalled settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths.clone(),
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    save_interests(
+        &paths,
+        &InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_gen".to_owned(),
+                name: "Generated Direction".to_owned(),
+                description: "Auto generated".to_owned(),
+                weight: 0.8,
+                nodes: vec![InterestNode {
+                    id: "node_gen".to_owned(),
+                    name: "Auto Keyword".to_owned(),
+                    description: String::new(),
+                    weight: 0.8,
+                    source: "seed".to_owned(),
+                }],
+            }],
+            custom_keywords: vec![InterestNode {
+                id: "ck_1".to_owned(),
+                name: "Pinned Custom Keyword".to_owned(),
+                description: "Mine".to_owned(),
+                weight: 0.85,
+                source: "user".to_owned(),
+            }],
+            pending_candidates: vec![PendingInterestCandidate {
+                id: "cand_1".to_owned(),
+                name: "Candidate".to_owned(),
+                description: String::new(),
+                suggested_direction_id: Some("dir_gen".to_owned()),
+                reason: "test".to_owned(),
+                source_item_id: None,
+                created_at: "2026-12-21T00:00:00Z".to_owned(),
+            }],
+        },
+    )
+    .expect("save_interests");
+
+    save_profile(
+        &paths,
+        &ProfileConfig {
+            stances: vec![StanceItem {
+                id: "st_1".to_owned(),
+                position: "Generated stance".to_owned(),
+                confidence: 0.8,
+                source_doc_ids: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("save_profile");
+
+    // Seed 1 watched_dir doc (must be cleared) and 1 uploaded doc (must be preserved).
+    state
+        .db()
+        .upsert_corpus_doc(&NewCorpusDoc {
+            id: None,
+            path: tmp.path().join("watched.md").display().to_string(),
+            sha256: "hash_watched".to_owned(),
+            format: "markdown".to_owned(),
+            origin: "watched_dir".to_owned(),
+            title: "Watched Doc".to_owned(),
+            extracted_text: "Watched directory note".to_owned(),
+            word_count: 3,
+            ingested_at: None,
+            status: Some("active".to_owned()),
+        })
+        .expect("insert watched doc");
+    state
+        .db()
+        .upsert_corpus_doc(&NewCorpusDoc {
+            id: None,
+            path: tmp.path().join("uploaded.md").display().to_string(),
+            sha256: "hash_uploaded".to_owned(),
+            format: "markdown".to_owned(),
+            origin: "uploaded".to_owned(),
+            title: "Uploaded Personal Essay".to_owned(),
+            extracted_text: "Manually uploaded personal writing".to_owned(),
+            word_count: 4,
+            ingested_at: None,
+            status: Some("active".to_owned()),
+        })
+        .expect("insert uploaded doc");
+
+    // Seed 1 social bookmark (must be preserved).
+    state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw_bm_keep".to_owned(),
+            canonical_url: "https://x.com/user/status/42".to_owned(),
+            title: "Preserved Bookmark".to_owned(),
+            platform: "twitter".to_owned(),
+            raw_text: "Bookmark body".to_owned(),
+            is_bookmark: true,
+            ..Default::default()
+        })
+        .expect("insert bookmark");
+
+    // Populate a Wiki page so we verify physical wipe + hot rebuild.
+    let concepts_dir = state.wiki_store().wiki_root().join("concepts");
+    fs::create_dir_all(&concepts_dir).expect("mkdir concepts");
+    fs::write(
+        concepts_dir.join("old-knowledge.md"),
+        "---\ntitle: Old Knowledge\ntype: concept\nstatus: active\nconfidence: 0.9\nupdated_at: \"2026-12-21T00:00:00Z\"\ndirections: []\nsources: []\nlinks: []\n---\n\nOld body.",
+    )
+    .expect("write wiki page");
+    state
+        .wiki_store()
+        .engine()
+        .rebuild_index(state.wiki_store().wiki_name())
+        .expect("rebuild_index");
+    assert_eq!(state.wiki_store().page_count().expect("page_count before"), 1);
+
+    // Must reject while syncing is running.
+    {
+        let mut st = state.sync_status.lock().unwrap_or_else(|p| p.into_inner());
+        st.syncing = true;
+    }
+    assert!(
+        clear_generated_profile_and_wiki_for_state(&state)
+            .await
+            .is_err(),
+        "clear_generated_profile_and_wiki must reject when syncing"
+    );
+    {
+        let mut st = state.sync_status.lock().unwrap_or_else(|p| p.into_inner());
+        st.syncing = false;
+    }
+
+    // Enqueue stalled background `daily_high_gain_read` Wiki evolutions and verify
+    // `clear_generated_profile_and_wiki` aborts them immediately without hanging on
+    // `storage_migration_running`.
+    for idx in 0..3 {
+        let u = state.wiki_updater();
+        tokio::spawn(async move {
+            let _ = u
+                .enqueue(ideadig_core::WikiEvolveJob {
+                    trigger_kind: ideadig_core::WikiTriggerKind::DailyHighGainRead,
+                    source: ideadig_core::WikiSourcePayload {
+                        source_id: format!("stalled_read_{idx}"),
+                        kind: "feed_item".to_owned(),
+                        title: format!("Stalled Read {idx}"),
+                        locator: format!("https://example.com/read/{idx}"),
+                        author: None,
+                        content: "High gain article".to_owned(),
+                        user_note: None,
+                    },
+                    hint_query: None,
+                })
+                .await;
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let clear_started = std::time::Instant::now();
+    let cleared = clear_generated_profile_and_wiki_for_state(&state)
+        .await
+        .expect("clear_generated_profile_and_wiki");
+    assert!(
+        clear_started.elapsed() < std::time::Duration::from_secs(1),
+        "clear_generated_profile_and_wiki must not hang waiting on stalled WikiUpdater queue"
+    );
+    assert!(
+        !state.is_storage_migration_running(),
+        "storage_migration_running lock must be released immediately after clear"
+    );
+    assert_eq!(cleared.cleared_watched_docs, 1);
+    assert_eq!(cleared.preserved_custom_keywords, 1);
+
+    let interests_after = load_interests(&paths).expect("load_interests after");
+    assert!(interests_after.directions.is_empty());
+    assert!(interests_after.pending_candidates.is_empty());
+    assert_eq!(interests_after.custom_keywords.len(), 1);
+    assert_eq!(interests_after.custom_keywords[0].id, "ck_1");
+
+    let profile_after = load_profile(&paths).expect("load_profile after");
+    assert!(profile_after.stances.is_empty());
+
+    assert_eq!(
+        state.wiki_store().page_count().expect("page_count after"),
+        0,
+        "WikiStore must be freshly rebuilt and empty"
+    );
+
+    let uploaded_hits = state
+        .db()
+        .search_corpus("Manually uploaded", 10)
+        .expect("search_corpus uploaded");
+    assert_eq!(uploaded_hits.len(), 1);
+    let watched_hits = state
+        .db()
+        .search_corpus("Watched directory", 10)
+        .expect("search_corpus watched");
+    assert!(watched_hits.is_empty());
+
+    let bookmarks_after = state
+        .db()
+        .list_bookmark_tree(None)
+        .expect("list_bookmark_tree after");
+    assert_eq!(bookmarks_after.len(), 1);
+
+    state.shutdown_background_tasks();
+}
+
+#[test]
+fn test_dto_to_core_interests_marks_edited_seed_as_user_and_preserves_custom_keywords() {
+    use ideadig_core::{Direction, InterestNode, InterestsConfig};
+    use ideadig_desktop_lib::commands::{
+        InterestDirectionDto, InterestNodeDto, InterestNodeOrigin, InterestsConfigDto,
+        dto_to_core_interests,
+    };
+
+    let existing = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_1".to_owned(),
+            name: "AI Infra".to_owned(),
+            description: "Systems".to_owned(),
+            weight: 0.9,
+            nodes: vec![
+                InterestNode {
+                    id: "n_edit".to_owned(),
+                    name: "Original Seed".to_owned(),
+                    description: "original seed desc".to_owned(),
+                    weight: 0.62,
+                    source: "seed".to_owned(),
+                },
+                InterestNode {
+                    id: "n_same".to_owned(),
+                    name: "Unchanged Seed".to_owned(),
+                    description: "unchanged desc".to_owned(),
+                    weight: 0.55,
+                    source: "seed".to_owned(),
+                },
+            ],
+        }],
+        custom_keywords: vec![InterestNode {
+            id: "ck_existing".to_owned(),
+            name: "Rust Async".to_owned(),
+            description: "custom desc".to_owned(),
+            weight: 0.91,
+            source: "user".to_owned(),
+        }],
+        pending_candidates: Vec::new(),
+    };
+
+    let dto = InterestsConfigDto {
+        directions: vec![InterestDirectionDto {
+            id: "dir_1".to_owned(),
+            name: "AI Infra".to_owned(),
+            description: "Systems".to_owned(),
+            nodes: vec![
+                InterestNodeDto {
+                    id: "n_edit".to_owned(),
+                    name: "Edited Seed Name".to_owned(),
+                    origin: InterestNodeOrigin::Seed,
+                },
+                InterestNodeDto {
+                    id: "n_same".to_owned(),
+                    name: "Unchanged Seed".to_owned(),
+                    origin: InterestNodeOrigin::Seed,
+                },
+                InterestNodeDto {
+                    id: "n_brand_new".to_owned(),
+                    name: "Added In Direction".to_owned(),
+                    origin: InterestNodeOrigin::Seed,
+                },
+            ],
+        }],
+        custom_keywords: vec![
+            InterestNodeDto {
+                id: "ck_existing".to_owned(),
+                name: "Rust Async".to_owned(),
+                origin: InterestNodeOrigin::Seed,
+            },
+            InterestNodeDto {
+                id: "ck_new".to_owned(),
+                name: "WebGPU Kernels".to_owned(),
+                origin: InterestNodeOrigin::User,
+            },
+        ],
+        pending_candidates: Vec::new(),
+    };
+
+    let converted = dto_to_core_interests(&dto, &existing);
+    let nodes = &converted.directions[0].nodes;
+    assert_eq!(nodes[0].id, "n_edit");
+    assert_eq!(nodes[0].source, "user");
+    assert_eq!(nodes[0].description, "original seed desc");
+    assert!((nodes[0].weight - 0.62).abs() < 1e-6);
+
+    assert_eq!(nodes[1].id, "n_same");
+    assert_eq!(nodes[1].source, "seed");
+    assert!((nodes[1].weight - 0.55).abs() < 1e-6);
+
+    assert_eq!(nodes[2].id, "n_brand_new");
+    assert_eq!(nodes[2].source, "user");
+    assert!((nodes[2].weight - 0.75).abs() < 1e-6);
+
+    assert_eq!(converted.custom_keywords.len(), 2);
+    assert_eq!(converted.custom_keywords[0].id, "ck_existing");
+    assert_eq!(converted.custom_keywords[0].source, "user");
+    assert_eq!(converted.custom_keywords[0].description, "custom desc");
+    assert!((converted.custom_keywords[0].weight - 0.91).abs() < 1e-6);
+
+    assert_eq!(converted.custom_keywords[1].id, "ck_new");
+    assert_eq!(converted.custom_keywords[1].source, "user");
+    assert!((converted.custom_keywords[1].weight - 0.85).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn test_translate_item_and_custom_keywords_direction_filter() {
+    use std::sync::Arc;
+    use ideadig_core::config::CUSTOM_KEYWORDS_DIRECTION_ID;
+    use ideadig_core::{
+        InterestNode, InterestsConfig, load_settings, save_interests, save_settings,
+    };
+    use ideadig_desktop_lib::commands::{
+        CancelCollectionTaskRequest, CollectionTaskKind, FeedFilterRequest, FeedTabFilter,
+        GetFeedItemDetailRequest, TranslateItemRequest, cancel_collection_task_for_state,
+        get_feed_item_detail_for_state, list_feed_for_state, translate_item_for_state,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let resp_body = serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "<title_zh>测试中文标题</title_zh>\n\n这是完整的中文译文内容。"
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    secrets
+        .set_translate_api_key("mock-translate-key")
+        .expect("set translate key");
+
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    // Leave primary llm unreachable to verify translate_item uses dedicated translate_llm.
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.translate_base_url = format!("http://127.0.0.1:{port}/v1");
+    cfg.translate_model = "mock-translate-model".to_owned();
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    save_interests(
+        &paths,
+        &InterestsConfig {
+            directions: Vec::new(),
+            custom_keywords: vec![InterestNode {
+                id: "ck_rust".to_owned(),
+                name: "Rust Systems".to_owned(),
+                description: String::new(),
+                weight: 0.85,
+                source: "user".to_owned(),
+            }],
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save_interests");
+
+    let item_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw_en_1".to_owned(),
+            canonical_url: "https://x.com/rustlang/status/123456".to_owned(),
+            title: "Rust async runtime internals and zero-copy networking".to_owned(),
+            platform: "twitter".to_owned(),
+            raw_text: "Deep dive into async Rust executors, epoll polling, and zero-copy buffer management in production services.".to_owned(),
+            full_text_fetched: true,
+            jev_matched_node: Some("ck_rust".to_owned()),
+            is_recommended: Some(true),
+            rank_score: 0.9,
+            ..Default::default()
+        })
+        .expect("insert item")
+        .item_id()
+        .to_owned();
+
+    let dir_items = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Direction,
+            preview_only: false,
+            date: None,
+            direction_id: Some(CUSTOM_KEYWORDS_DIRECTION_ID.to_owned()),
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("list custom keywords direction");
+    assert_eq!(dir_items.len(), 1);
+    assert_eq!(
+        dir_items[0].jev_matched_direction.as_deref(),
+        Some(CUSTOM_KEYWORDS_DIRECTION_ID)
+    );
+    assert!(dir_items[0].can_translate);
+
+    let translated = translate_item_for_state(
+        &state,
+        TranslateItemRequest {
+            item_id: item_id.clone(),
+        },
+    )
+    .await
+    .expect("translate_item_for_state");
+    assert_eq!(translated.translated_title.as_deref(), Some("测试中文标题"));
+    assert!(translated.translated_text.contains("这是完整的中文译文内容"));
+
+    let detail = get_feed_item_detail_for_state(&state, GetFeedItemDetailRequest { item_id })
+        .await
+        .expect("get_feed_item_detail");
+    assert_eq!(detail.translated_title.as_deref(), Some("测试中文标题"));
+    assert!(
+        detail
+            .translated_text
+            .as_deref()
+            .is_some_and(|t| t.contains("这是完整的中文译文内容"))
+    );
+    assert_eq!(
+        detail.title,
+        "Rust async runtime internals and zero-copy networking"
+    );
+
+    for task in [
+        CollectionTaskKind::ColdStart,
+        CollectionTaskKind::RssSync,
+        CollectionTaskKind::ActiveSearch,
+    ] {
+        let res = cancel_collection_task_for_state(&state, CancelCollectionTaskRequest { task })
+            .expect("cancel idle task");
+        assert!(!res.cancelled);
+    }
+
+    server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
+    use std::sync::Arc;
+    use ideadig_core::{AppPaths, NewFeedItem, SecretStore};
+    use ideadig_desktop_lib::commands::{
+        RssDirectoryRequest, ThemeMode, UiAppearanceUpdateRequest, WidgetFeedMode,
+        get_ui_appearance_for_state, list_rss_directory_tree_for_state,
+        mark_feed_item_read_quiet_for_state, update_ui_appearance_for_state,
+    };
+    use ideadig_desktop_lib::state::AppState;
+    use ideadig_desktop_lib::widget::widget_min_size;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure_dirs");
+
+    // 1. Legacy ui_prefs.json lacking new fields loads cleanly with defaults.
+    fs::write(
+        paths.config_dir().join("ui_prefs.json"),
+        r#"{"tray_enabled":true,"catch_up_on_start":true,"theme":"dark","schedule_time_label":"每日 08:30"}"#,
+    )
+    .expect("write legacy ui_prefs.json");
+
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    let initial = get_ui_appearance_for_state(&state);
+    assert_eq!(initial.theme, ThemeMode::Dark);
+    assert!(!initial.desktop_widget_enabled);
+    assert_eq!(initial.ui_font_size, 13.0);
+    assert_eq!(initial.widget_font_size, 14.0);
+    assert_eq!(initial.widget_feed_mode, WidgetFeedMode::All);
+    assert_eq!(initial.widget_page_interval_secs, 8);
+    assert_eq!(initial.widget_width, 360.0);
+    assert_eq!(initial.widget_height, 438.0);
+
+    // 2. Out-of-bounds font sizes, page intervals, and undersized widget dimensions clamp to legal bounds.
+    let clamped = update_ui_appearance_for_state(
+        &state,
+        UiAppearanceUpdateRequest {
+            theme: Some(ThemeMode::Light),
+            tray_enabled: Some(false),
+            desktop_widget_enabled: Some(true),
+            ui_font_family: Some("PingFang SC".to_owned()),
+            ui_font_size: Some(5.0),
+            widget_font_family: Some("Songti SC".to_owned()),
+            widget_font_size: Some(99.0),
+            widget_feed_mode: Some(WidgetFeedMode::Recommended),
+            widget_page_interval_secs: Some(1),
+            reset_widget_bounds: false,
+        },
+    )
+    .expect("update clamped");
+    assert_eq!(clamped.ui_font_size, 11.0);
+    assert_eq!(clamped.widget_font_size, 24.0);
+    assert_eq!(clamped.widget_feed_mode, WidgetFeedMode::Recommended);
+    assert_eq!(clamped.widget_page_interval_secs, 2);
+    let (min_w24, min_h24) = widget_min_size(24.0);
+    assert!(clamped.widget_width >= min_w24);
+    assert!(clamped.widget_height >= min_h24);
+
+    // 2b. All 10 Ropad built-in themes round-trip cleanly via update_ui_appearance and accept Ropad display names.
+    for (mode, ropad_name, canonical) in [
+        (ThemeMode::CatppuccinMocha, "Catppuccin Mocha", "catppuccin_mocha"),
+        (ThemeMode::CatppuccinLatte, "Catppuccin Latte", "catppuccin_latte"),
+        (ThemeMode::TokyoNight, "TokyoNight", "tokyo_night"),
+        (ThemeMode::TokyoNightDay, "TokyoNight Day", "tokyo_night_day"),
+        (ThemeMode::Dracula, "Dracula", "dracula"),
+        (ThemeMode::GruvboxDark, "Gruvbox Dark", "gruvbox_dark"),
+        (ThemeMode::Nord, "Nord", "nord"),
+        (ThemeMode::RosePine, "Rose Pine", "rose_pine"),
+        (ThemeMode::SolarizedDark, "Solarized Dark", "solarized_dark"),
+        (ThemeMode::SolarizedLight, "Solarized Light", "solarized_light"),
+    ] {
+        assert_eq!(ThemeMode::from_preference(ropad_name), mode);
+        assert_eq!(ThemeMode::from_preference(canonical), mode);
+        let saved_theme = update_ui_appearance_for_state(
+            &state,
+            UiAppearanceUpdateRequest {
+                theme: Some(mode),
+                ..Default::default()
+            },
+        )
+        .expect("update ropad theme");
+        assert_eq!(saved_theme.theme, mode);
+        let raw_json = fs::read_to_string(paths.config_dir().join("ui_prefs.json"))
+            .expect("read ui_prefs.json");
+        assert!(
+            raw_json.contains(&format!(r#""theme": "{canonical}""#))
+                || raw_json.contains(&format!(r#""theme":"{canonical}""#)),
+            "expected canonical theme {canonical} in {raw_json}"
+        );
+    }
+    update_ui_appearance_for_state(
+        &state,
+        UiAppearanceUpdateRequest {
+            theme: Some(ThemeMode::Light),
+            ..Default::default()
+        },
+    )
+    .expect("restore light theme for subsequent assertions");
+
+    state
+        .update_ui_prefs(|p| {
+            p.widget_x = Some(120.0);
+            p.widget_y = Some(80.0);
+            p.widget_width = 100.0;
+            p.widget_height = 100.0;
+        })
+        .expect("clamp undersized dims");
+
+    // 3. save_settings-style partial update preserves appearance, tray, fonts, and widget bounds.
+    let after_schedule_update = state
+        .update_ui_prefs(|p| {
+            p.catch_up_on_start = false;
+            p.schedule_time_label = "每日 09:15".to_owned();
+        })
+        .expect("partial schedule update");
+    assert_eq!(after_schedule_update.theme, "light");
+    assert!(!after_schedule_update.tray_enabled);
+    assert!(after_schedule_update.desktop_widget_enabled);
+    assert_eq!(after_schedule_update.ui_font_family, "PingFang SC");
+    assert_eq!(after_schedule_update.ui_font_size, 11.0);
+    assert_eq!(after_schedule_update.widget_font_family, "Songti SC");
+    assert_eq!(after_schedule_update.widget_font_size, 24.0);
+    assert_eq!(after_schedule_update.widget_feed_mode, "recommended");
+    assert_eq!(after_schedule_update.widget_page_interval_secs, 2);
+    assert_eq!(after_schedule_update.widget_x, Some(120.0));
+    assert_eq!(after_schedule_update.widget_y, Some(80.0));
+    assert_eq!(after_schedule_update.widget_width, min_w24);
+    assert_eq!(after_schedule_update.widget_height, min_h24);
+    assert!(!after_schedule_update.catch_up_on_start);
+    assert_eq!(after_schedule_update.schedule_time_label, "每日 09:15");
+
+    // 4. list_rss_directory_tree exposes url and mark_feed_item_read_quiet preserves explicit feedback.
+    let item_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss-widget-1".to_owned(),
+            canonical_url: "https://example.com/widget-article".to_owned(),
+            title: "Widget Article".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "body".to_owned(),
+            feed_date: Some("2026-12-21".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss item")
+        .item_id()
+        .to_owned();
+
+    let entries = list_rss_directory_tree_for_state(
+        &state,
+        RssDirectoryRequest {
+            date: "2026-12-21".to_owned(),
+            query: None,
+        },
+    )
+    .await
+    .expect("list_rss_directory_tree");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].url, "https://example.com/widget-article");
+
+    assert!(
+        mark_feed_item_read_quiet_for_state(&state, item_id.clone()).expect("first quiet read")
+    );
+    assert!(
+        !mark_feed_item_read_quiet_for_state(&state, item_id.clone()).expect("second quiet read")
+    );
+    state
+        .db()
+        .update_feed_item_read_state(&item_id, "agreed")
+        .expect("mark agreed");
+    assert!(
+        !mark_feed_item_read_quiet_for_state(&state, item_id.clone())
+            .expect("quiet read must not overwrite agreed")
+    );
+    assert_eq!(
+        state.db().get_feed_item(&item_id).unwrap().unwrap().read_state,
+        "agreed"
+    );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn local_model_fallback_and_probe_recovery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{TestApiConnectivityRequest, run_api_connectivity_test};
+    use ideadig_desktop_lib::state::InterestGenTrigger;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_llm(
+        healthy: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock llm");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let healthy = Arc::clone(&healthy);
+                let hits = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(8192);
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if !healthy.load(Ordering::SeqCst) {
+                        let body = r#"{"error":"local server down"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body_str = header_end
+                        .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
+                        .unwrap_or_default();
+                    let reply_content = if body_str.contains("Reduce 阶段") {
+                        serde_json::json!({
+                            "interests": {
+                                "directions": [{
+                                    "id": "dir_probe",
+                                    "name": "Local Fallback",
+                                    "description": "Local-first fallback test",
+                                    "nodes": [{
+                                        "id": "node_probe",
+                                        "name": "Fallback",
+                                        "description": "Fallback routing",
+                                        "source": "seed"
+                                    }]
+                                }]
+                            },
+                            "profile": {
+                                "worldview": [],
+                                "stances": [],
+                                "criteria": [],
+                                "writing_style": {
+                                    "summary": "concise",
+                                    "tone": "direct",
+                                    "structure_rules": [],
+                                    "ppt_rules": [],
+                                    "samples": []
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else if body_str.contains("Map 阶段") {
+                        serde_json::json!({
+                            "topics": [{ "domain": "AI", "keywords": ["Fallback"], "doc_ids": ["d1"] }],
+                            "stances": [],
+                            "worldview_signals": [],
+                            "decision_criteria": [],
+                            "style_observations": { "tone": "direct", "structure_habits": [], "ppt_guidelines": [], "verbatim_excerpts": [] }
+                        })
+                        .to_string()
+                    } else if body_str.contains("commit_summary") || body_str.contains("operations") {
+                        let body_md = format!(
+                            "{}\n- Fact.\n\n{}\n- Ext.\n\n{}\n- Stance.\n\n{}\n- Inf.\n\n{}\n- 2026-12-22: test.\n",
+                            ideadig_core::SECTION_FACT,
+                            ideadig_core::SECTION_EXT_VIEW,
+                            ideadig_core::SECTION_MY_STANCE,
+                            ideadig_core::SECTION_AI_INFERENCE,
+                            ideadig_core::SECTION_EVOLUTION
+                        );
+                        serde_json::json!({
+                            "commit_summary": "wiki(test): fallback seed",
+                            "methodologies_used": [],
+                            "operations": [{
+                                "action": "upsert",
+                                "slug": "claims/fallback-seed",
+                                "frontmatter": {
+                                    "id": "claims/fallback-seed",
+                                    "type": "claim",
+                                    "title": "Fallback Seed",
+                                    "directions": ["dir_probe"],
+                                    "confidence": 0.8,
+                                    "updated_at": "2026-12-22T00:00:00Z",
+                                    "methodologies_applied": [],
+                                    "sources": [],
+                                    "links": []
+                                },
+                                "body_md": body_md
+                            }],
+                            "profile_suggestions": []
+                        })
+                        .to_string()
+                    } else {
+                        "OK".to_owned()
+                    };
+                    let resp_body = serde_json::json!({
+                        "choices": [{ "message": { "content": reply_content } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    let local_healthy = Arc::new(AtomicBool::new(false));
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let ext_healthy = Arc::new(AtomicBool::new(true));
+    let ext_hits = Arc::new(AtomicUsize::new(0));
+
+    let (local_port, local_server) =
+        spawn_mock_llm(Arc::clone(&local_healthy), Arc::clone(&local_hits)).await;
+    let (ext_port, ext_server) =
+        spawn_mock_llm(Arc::clone(&ext_healthy), Arc::clone(&ext_hits)).await;
+
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let personal_dir = dir.path().join("personal");
+    fs::create_dir_all(&personal_dir).expect("mkdir personal");
+    fs::write(
+        personal_dir.join("note.md"),
+        "# Fallback Test\n\nLocal LLM automatically falls back to external LLM on failure.",
+    )
+    .expect("write note.md");
+
+    let local_base = format!("http://127.0.0.1:{local_port}/v1");
+    let ext_base = format!("http://127.0.0.1:{ext_port}/v1");
+
+    let mut cfg = load_settings(&paths).expect("load default settings");
+    cfg.llm_base_url = ext_base.clone();
+    cfg.llm_model = "ext-llm-model".to_owned();
+    cfg.translate_base_url = ext_base.clone();
+    cfg.translate_model = "ext-tr-model".to_owned();
+    cfg.local_llm_base_url = local_base.clone();
+    cfg.local_llm_model = "local-llm-model".to_owned();
+    cfg.local_translate_base_url = local_base.clone();
+    cfg.local_translate_model = "local-tr-model".to_owned();
+    cfg.corpus_dirs = vec![personal_dir.clone()];
+    save_settings(&paths, &cfg).expect("save dual-tier settings");
+
+    let secrets = SecretStore::in_memory();
+    secrets.set_openrouter_token("ext-key").expect("set ext key");
+    secrets.set_local_llm_api_key("local-key").expect("set local key");
+
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    // Initially local slots are healthy -> Pi routes primary to local with external fallback.
+    assert!(state.local_model_health.llm.is_available());
+    assert!(state.local_model_health.translate.is_available());
+    let (primary, fallback) = state
+        .build_pi_provider_configs()
+        .expect("build_pi_provider_configs initial");
+    assert_eq!(primary.base_url, local_base);
+    assert_eq!(primary.model_id, "local-llm-model");
+    assert_eq!(fallback.as_ref().map(|p| p.base_url.as_str()), Some(ext_base.as_str()));
+
+    // 1. Real LLM business call while local returns 500 -> falls back to external and marks local unavailable.
+    let res = state
+        .enqueue_interest_generation_and_wait(InterestGenTrigger {
+            reason: "fallback test".to_owned(),
+            corpus_dirs: vec![personal_dir],
+            include_bookmarks: false,
+            bookmark_platforms: Vec::new(),
+            max_bookmarks_per_platform: 100,
+            resume_incomplete: false,
+            auto_chain_collection: false,
+            skip_wiki_seed: false,
+        })
+        .await
+        .expect("interest generation should succeed via external fallback");
+    assert_eq!(res.directions_count, 1);
+    assert!(!state.local_model_health.llm.is_available());
+    assert!(local_hits.load(Ordering::SeqCst) >= 1);
+    assert!(ext_hits.load(Ordering::SeqCst) >= 1);
+
+    // Now Pi must route directly to external with no fallback_provider.
+    let (primary_down, fallback_down) = state
+        .build_pi_provider_configs()
+        .expect("build_pi_provider_configs while local down");
+    assert_eq!(primary_down.base_url, ext_base);
+    assert!(fallback_down.is_none());
+
+    // Translate call while local returns 500 -> also falls back to external.
+    let tr_reply = state
+        .translate_llm()
+        .chat_text("Reply OK.", "Ping")
+        .await
+        .expect("translate should succeed via external fallback");
+    assert!(tr_reply.contains("OK"));
+    assert!(!state.local_model_health.translate.is_available());
+
+    // Connectivity test targeting local tier must report failure without falling back to external.
+    let local_fail_probe = run_api_connectivity_test(
+        &state,
+        Some(TestApiConnectivityRequest {
+            target_tier: Some("local".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("local connectivity test while down");
+    assert!(!local_fail_probe.llm_ok);
+    assert!(!local_fail_probe.translate_ok);
+    assert!(!local_fail_probe.asr_ok);
+    assert!(!local_fail_probe.jev_ok);
+
+    // 2. Local server recovers 200 -> background single-pass probe restores availability.
+    local_healthy.store(true, Ordering::SeqCst);
+    let recovered = state.probe_unhealthy_local_models_once().await;
+    assert_eq!(recovered, 2, "both local llm and translate should recover");
+    assert!(state.local_model_health.llm.is_available());
+    assert!(state.local_model_health.translate.is_available());
+
+    // Pi routes primary back to local with external fallback again.
+    let (primary_rec, fallback_rec) = state
+        .build_pi_provider_configs()
+        .expect("build_pi_provider_configs after recovery");
+    assert_eq!(primary_rec.base_url, local_base);
+    assert_eq!(fallback_rec.as_ref().map(|p| p.base_url.as_str()), Some(ext_base.as_str()));
+
+    // Subsequent translate call hits local mock directly without hitting external.
+    let local_before = local_hits.load(Ordering::SeqCst);
+    let ext_before = ext_hits.load(Ordering::SeqCst);
+    let tr_rec = state
+        .translate_llm()
+        .chat_text("Reply OK.", "Ping")
+        .await
+        .expect("translate after recovery");
+    assert!(tr_rec.contains("OK"));
+    assert!(local_hits.load(Ordering::SeqCst) > local_before);
+    assert_eq!(ext_hits.load(Ordering::SeqCst), ext_before);
+
+    state.shutdown_background_tasks();
+    local_server.abort();
+    ext_server.abort();
+}
+
+#[tokio::test]
+async fn list_feed_date_merging_and_widget_strict_filters() {
+    use std::sync::Arc;
+    use ideadig_core::{Direction, InterestNode, InterestsConfig, save_interests};
+    use ideadig_desktop_lib::commands::{FeedFilterRequest, FeedTabFilter, list_feed_for_state};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+
+    let secrets = SecretStore::in_memory();
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    save_interests(
+        &state.paths(),
+        &InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI Systems".to_owned(),
+                description: String::new(),
+                weight: 1.0,
+                nodes: vec![InterestNode {
+                    id: "node_agents".to_owned(),
+                    name: "Local Agents".to_owned(),
+                    description: String::new(),
+                    weight: 1.0,
+                    source: "manual".to_owned(),
+                }],
+            }],
+            custom_keywords: Vec::new(),
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save_interests");
+
+    let today = "2026-12-22";
+    let yesterday = "2026-12-21";
+
+    let rss_today = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss-today-1".to_owned(),
+            canonical_url: "https://example.org/rss-today-1".to_owned(),
+            title: "Today RSS".to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-22T08:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Today RSS body".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.9,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss_today")
+        .item_id()
+        .to_owned();
+
+    let rss_yesterday = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss-prev-1".to_owned(),
+            canonical_url: "https://example.org/rss-prev-1".to_owned(),
+            title: "Yesterday RSS".to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-21T08:00:00Z".to_owned()),
+            feed_date: Some(yesterday.to_owned()),
+            raw_text: "Yesterday RSS body".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.9,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss_yesterday")
+        .item_id()
+        .to_owned();
+
+    let as_today_rec = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw-today-rec".to_owned(),
+            canonical_url: "https://x.com/lab/status/1".to_owned(),
+            title: "Today Active Search Recommended".to_owned(),
+            author: Some("lab".to_owned()),
+            platform: "twitter".to_owned(),
+            published_at: Some("2026-12-20T06:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Today active search rec".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.85,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_today_rec")
+        .item_id()
+        .to_owned();
+
+    let as_today_nonrec = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rd-today-nonrec".to_owned(),
+            canonical_url: "https://reddit.com/r/ml/comments/1".to_owned(),
+            title: "Today Active Search Non-Rec".to_owned(),
+            author: Some("ml_user".to_owned()),
+            platform: "reddit".to_owned(),
+            published_at: Some("2026-12-20T05:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Today active search non-rec".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.6,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_today_nonrec")
+        .item_id()
+        .to_owned();
+
+    let as_prev_rec = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "hn-prev-rec".to_owned(),
+            canonical_url: "https://news.ycombinator.com/item?id=1".to_owned(),
+            title: "Yesterday Active Search Retained Rec".to_owned(),
+            author: Some("pg".to_owned()),
+            platform: "hackernews".to_owned(),
+            published_at: Some("2026-12-20T04:00:00Z".to_owned()),
+            feed_date: Some(yesterday.to_owned()),
+            raw_text: "Earlier retained active search rec".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.88,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_prev_rec")
+        .item_id()
+        .to_owned();
+
+    let as_prev_nonrec = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "arxiv-prev-nonrec".to_owned(),
+            canonical_url: "https://arxiv.org/abs/2612.99999".to_owned(),
+            title: "Yesterday Active Search Retained Non-Rec".to_owned(),
+            author: Some("researcher".to_owned()),
+            platform: "arxiv".to_owned(),
+            published_at: Some("2026-12-19T04:00:00Z".to_owned()),
+            feed_date: Some(yesterday.to_owned()),
+            raw_text: "Earlier retained active search non-rec".to_owned(),
+            jev_matched_node: Some("node_agents".to_owned()),
+            rank_score: 0.55,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_prev_nonrec")
+        .item_id()
+        .to_owned();
+
+    // 1. Default (strict_feed_date: false) Recommended merges earlier retained active-search items,
+    //    while keeping RSS strictly scoped to today.
+    let rec_merged = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Recommended,
+            preview_only: false,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("recommended merged");
+    let rec_merged_ids: Vec<&str> = rec_merged.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(rec_merged_ids.len(), 3);
+    assert!(rec_merged_ids.contains(&rss_today.as_str()));
+    assert!(rec_merged_ids.contains(&as_today_rec.as_str()));
+    assert!(rec_merged_ids.contains(&as_prev_rec.as_str()));
+    assert!(!rec_merged_ids.contains(&rss_yesterday.as_str()));
+
+    // 2. Default (strict_feed_date: false) Direction returns today's RSS + today's & earlier retained active-search.
+    let dir_merged = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Direction,
+            preview_only: false,
+            date: Some(today.to_owned()),
+            direction_id: Some("dir_ai".to_owned()),
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("direction merged");
+    let dir_merged_ids: Vec<&str> = dir_merged.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(dir_merged_ids.len(), 5);
+    assert!(dir_merged_ids.contains(&rss_today.as_str()));
+    assert!(dir_merged_ids.contains(&as_today_rec.as_str()));
+    assert!(dir_merged_ids.contains(&as_today_nonrec.as_str()));
+    assert!(dir_merged_ids.contains(&as_prev_rec.as_str()));
+    assert!(dir_merged_ids.contains(&as_prev_nonrec.as_str()));
+    assert!(!dir_merged_ids.contains(&rss_yesterday.as_str()));
+
+    // 3. All (active_search_only: false) still returns ONLY today's RSS.
+    let all_rss = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::All,
+            preview_only: false,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("all rss only");
+    assert_eq!(all_rss.len(), 1);
+    assert_eq!(all_rss[0].id, rss_today);
+
+    // 4. Widget Recommended (strict_feed_date: true, platform: None) returns ONLY today's recommended RSS & active search.
+    let widget_rec = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Recommended,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: true,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("widget recommended strict");
+    let widget_rec_ids: Vec<&str> = widget_rec.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(widget_rec_ids.len(), 2);
+    assert!(widget_rec_ids.contains(&rss_today.as_str()));
+    assert!(widget_rec_ids.contains(&as_today_rec.as_str()));
+    assert!(!widget_rec_ids.contains(&as_prev_rec.as_str()));
+
+    // 5. Widget All active search (strict_feed_date: true, active_search_only: true) returns ONLY today's active search.
+    let widget_active = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::All,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: true,
+            strict_feed_date: true,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("widget all active search strict");
+    let widget_active_ids: Vec<&str> = widget_active.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(widget_active_ids.len(), 2);
+    assert!(widget_active_ids.contains(&as_today_rec.as_str()));
+    assert!(widget_active_ids.contains(&as_today_nonrec.as_str()));
+    assert!(!widget_active_ids.contains(&rss_today.as_str()));
+    assert!(!widget_active_ids.contains(&as_prev_rec.as_str()));
+    assert!(!widget_active_ids.contains(&as_prev_nonrec.as_str()));
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn widget_clicked_is_isolated_from_gui_read_state() {
+    use std::sync::Arc;
+    use ideadig_core::SourceRow;
+    use ideadig_desktop_lib::commands::{
+        FeedFilterRequest, FeedTabFilter, ReadState, RssDirectoryRequest,
+        list_feed_for_state, list_rss_directory_tree_for_state,
+        mark_widget_item_clicked_for_state,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+
+    let secrets = SecretStore::in_memory();
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    let today = "2026-12-22";
+
+    state
+        .db()
+        .upsert_source(&SourceRow {
+            id: "rss_wc_src".to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: r#"{"title":"Widget Isolation Feed","xml_url":"https://example.org/wc.xml"}"#
+                .to_owned(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            enabled: true,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .expect("upsert rss source");
+
+    let rss_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_wc_src".to_owned()),
+            external_id: "rss-wc-1".to_owned(),
+            canonical_url: "https://example.org/rss-wc-1".to_owned(),
+            title: "Widget Clicked RSS Item".to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-22T08:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "RSS body".to_owned(),
+            rank_score: 0.9,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss item")
+        .item_id()
+        .to_owned();
+
+    let active_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw-wc-1".to_owned(),
+            canonical_url: "https://x.com/user/status/wc1".to_owned(),
+            title: "Widget Clicked Active Search Item".to_owned(),
+            author: Some("user".to_owned()),
+            platform: "twitter".to_owned(),
+            published_at: Some("2026-12-21T08:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Active search body".to_owned(),
+            rank_score: 0.85,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert active search item")
+        .item_id()
+        .to_owned();
+
+    // Initially neither item is widget_clicked and both are unread.
+    let before_feed = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Recommended,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: true,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("list_feed before click");
+    assert_eq!(before_feed.len(), 2);
+    assert!(before_feed.iter().all(|i| !i.widget_clicked && i.read_state == ReadState::Unread));
+
+    let before_rss = list_rss_directory_tree_for_state(
+        &state,
+        RssDirectoryRequest {
+            date: today.to_owned(),
+            query: None,
+        },
+    )
+    .await
+    .expect("list_rss_directory before click");
+    assert_eq!(before_rss.len(), 1);
+    assert!(!before_rss[0].widget_clicked);
+    assert_eq!(before_rss[0].read_state, ReadState::Unread);
+
+    // Marking widget clicked is idempotent and preserves ReadState::Unread.
+    assert!(
+        mark_widget_item_clicked_for_state(&state, rss_id.clone())
+            .expect("first rss widget click")
+    );
+    assert!(
+        !mark_widget_item_clicked_for_state(&state, rss_id.clone())
+            .expect("second rss widget click")
+    );
+    assert!(
+        mark_widget_item_clicked_for_state(&state, active_id.clone())
+            .expect("active search widget click")
+    );
+    assert!(mark_widget_item_clicked_for_state(&state, "nonexistent-id".to_owned()).is_err());
+
+    let after_feed = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Recommended,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: true,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("list_feed after click");
+    assert_eq!(after_feed.len(), 2);
+    for item in &after_feed {
+        assert!(item.widget_clicked, "item {} must have widget_clicked=true", item.id);
+        assert_eq!(
+            item.read_state,
+            ReadState::Unread,
+            "item {} GUI read_state must stay Unread",
+            item.id
+        );
+    }
+
+    let after_rss = list_rss_directory_tree_for_state(
+        &state,
+        RssDirectoryRequest {
+            date: today.to_owned(),
+            query: None,
+        },
+    )
+    .await
+    .expect("list_rss_directory after click");
+    assert_eq!(after_rss.len(), 1);
+    assert_eq!(after_rss[0].id, rss_id);
+    assert!(after_rss[0].widget_clicked);
+    assert_eq!(after_rss[0].read_state, ReadState::Unread);
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn save_settings_persists_interval_tiers_and_formats_next_scheduled_sync_utc() {
+    use std::sync::Arc;
+    use ideadig_core::load_settings;
+    use ideadig_desktop_lib::commands::{
+        build_app_status, build_settings_dto, save_settings_for_state,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let mut dto = build_settings_dto(&state).expect("initial settings dto");
+    assert_eq!(dto.rss_interval_mins, 60);
+    assert_eq!(dto.bookmark_interval_mins, 240);
+    assert_eq!(dto.active_search_schedule_mins, 720);
+
+    dto.rss_interval_mins = 30;
+    dto.bookmark_interval_mins = 120;
+    dto.active_search_schedule_mins = 0;
+
+    let saved_dto = save_settings_for_state(&state, dto)
+        .await
+        .expect("save_settings_for_state");
+    assert_eq!(saved_dto.rss_interval_mins, 30);
+    assert_eq!(saved_dto.bookmark_interval_mins, 120);
+    assert_eq!(saved_dto.active_search_schedule_mins, 0);
+
+    let core = load_settings(&state.paths()).expect("load persisted settings");
+    assert_eq!(core.rss_interval_mins, 30);
+    assert_eq!(core.bookmark_interval_mins, 120);
+    assert_eq!(core.active_search_schedule_mins, 0);
+
+    let unseeded_status = build_app_status(&state).await.expect("build_app_status");
+    assert!(
+        unseeded_status.next_scheduled_sync.is_none(),
+        "before interests_ready or icebreak inputs exist, no auto-run should be scheduled"
+    );
+
+    ideadig_core::save_interests(
+        &state.paths(),
+        &ideadig_core::InterestsConfig {
+            custom_keywords: Vec::new(),
+            directions: vec![ideadig_core::Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI".to_owned(),
+                description: "AI systems".to_owned(),
+                weight: 1.0,
+                nodes: vec![ideadig_core::InterestNode {
+                    id: "node_llm".to_owned(),
+                    name: "LLM".to_owned(),
+                    description: "Large language models".to_owned(),
+                    weight: 1.0,
+                    source: "cold_start".to_owned(),
+                }],
+            }],
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save_interests");
+
+    let status = build_app_status(&state).await.expect("build_app_status");
+    let next = status
+        .next_scheduled_sync
+        .expect("rss 30m track must produce next_scheduled_sync once interests_ready");
+    assert!(
+        next.ends_with(" UTC") && next.len() == 20,
+        "next_scheduled_sync must be 'YYYY-MM-DD HH:MM UTC', got '{next}'"
+    );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn personal_doc_increment_when_interests_ready_marks_dirty_without_cold_start() {
+    use std::sync::Arc;
+    use ideadig_core::{CorpusDocRow, Direction, InterestNode, InterestsConfig, save_interests};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let interests = InterestsConfig {
+        custom_keywords: Vec::new(),
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "AI systems".to_owned(),
+            weight: 1.0,
+            nodes: vec![InterestNode {
+                id: "node_llm".to_owned(),
+                name: "LLM".to_owned(),
+                description: "Large language models".to_owned(),
+                weight: 1.0,
+                source: "cold_start".to_owned(),
+            }],
+        }],
+        pending_candidates: Vec::new(),
+    };
+    save_interests(&state.paths(), &interests).expect("save_interests");
+    assert!(state.has_interests_ready());
+
+    state
+        .db()
+        .set_interest_inputs_dirty(false)
+        .expect("clear dirty flag");
+
+    let doc = CorpusDocRow {
+        id: "doc_inc_1".to_owned(),
+        path: "/tmp/note.md".to_owned(),
+        sha256: "deadbeef".to_owned(),
+        format: "markdown".to_owned(),
+        origin: "watched_dir".to_owned(),
+        title: "Incremental note".to_owned(),
+        extracted_text: "Some thoughtful note about LLM schedulers.".to_owned(),
+        word_count: 6,
+        ingested_at: "2026-12-22T00:00:00Z".to_owned(),
+        status: "active".to_owned(),
+    };
+
+    state.handle_newly_ingested_personal_docs(vec![doc], "test incremental doc");
+
+    assert!(
+        state
+            .db()
+            .is_interest_inputs_dirty()
+            .expect("is_interest_inputs_dirty")
+    );
+    assert!(
+        !state.interest_gen_runtime().running,
+        "incremental personal doc must NOT trigger full cold start when interests_ready"
+    );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
+    use std::sync::Arc;
+    use chrono::Local;
+    use ideadig_desktop_lib::commands::dismiss_chrome_disconnect_dialog_for_state;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    state.record_chrome_bridge_offline_skip("测试轨道");
+    assert!(state.chrome_alert_snapshot().pending_disconnect_dialog);
+
+    dismiss_chrome_disconnect_dialog_for_state(&state).expect("dismiss dialog");
+    assert!(!state.chrome_alert_snapshot().pending_disconnect_dialog);
+
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let stored = state
+        .ui_prefs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .last_chrome_disconnect_prompt_date
+        .clone();
+    assert_eq!(stored.as_deref(), Some(today.as_str()));
+
+    state.record_chrome_bridge_offline_skip("同日第二次跳过");
+    assert!(
+        !state.chrome_alert_snapshot().pending_disconnect_dialog,
+        "same-day offline skip must not re-arm disconnect dialog after dismissal"
+    );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn active_search_tab_and_widget_open_in_main_routing_work() {
+    use std::sync::Arc;
+    use ideadig_core::SourceRow;
+    use ideadig_desktop_lib::commands::{
+        FeedFilterRequest, FeedTabFilter, ReadState, list_feed_for_state,
+        resolve_widget_open_item_for_state,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let today = "2026-12-22";
+    let yesterday = "2026-12-21";
+
+    state
+        .db()
+        .upsert_source(&SourceRow {
+            id: "rss_src_1".to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: r#"{"title":"Tech Feed","xml_url":"https://example.com/feed.xml"}"#
+                .to_owned(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            enabled: true,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .expect("upsert source");
+
+    let rss_rec_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_src_1".to_owned()),
+            external_id: "rss-rec-1".to_owned(),
+            canonical_url: "https://example.com/rss-rec-1".to_owned(),
+            title: "Recommended RSS".to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-22T02:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "RSS recommended body".to_owned(),
+            rank_score: 0.90,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss_rec")
+        .item_id()
+        .to_owned();
+
+    let rss_nonrec_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            source_id: Some("rss_src_1".to_owned()),
+            external_id: "rss-nonrec-1".to_owned(),
+            canonical_url: "https://example.com/rss-nonrec-1".to_owned(),
+            title: "Non-Recommended RSS".to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-22T02:30:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "RSS nonrec body".to_owned(),
+            rank_score: 0.35,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss_nonrec")
+        .item_id()
+        .to_owned();
+
+    let as_today_nonrec_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tw-today-nonrec".to_owned(),
+            canonical_url: "https://x.com/test/status/101".to_owned(),
+            title: "Today Active Search Non-Recommended".to_owned(),
+            platform: "twitter".to_owned(),
+            published_at: Some("2026-12-22T03:00:00Z".to_owned()),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Twitter search hit".to_owned(),
+            rank_score: 0.52,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_today_nonrec")
+        .item_id()
+        .to_owned();
+
+    let as_prev_rec_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "hn-prev-rec-2".to_owned(),
+            canonical_url: "https://news.ycombinator.com/item?id=102".to_owned(),
+            title: "Retained Active Search Recommended".to_owned(),
+            platform: "hackernews".to_owned(),
+            published_at: Some("2026-12-21T03:00:00Z".to_owned()),
+            feed_date: Some(yesterday.to_owned()),
+            raw_text: "HN search hit".to_owned(),
+            rank_score: 0.86,
+            is_recommended: Some(true),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert as_prev_rec")
+        .item_id()
+        .to_owned();
+
+    let bm_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "bm-tw-1".to_owned(),
+            canonical_url: "https://x.com/test/status/103".to_owned(),
+            title: "Bookmarked Tweet".to_owned(),
+            platform: "twitter".to_owned(),
+            feed_date: Some(today.to_owned()),
+            raw_text: "Bookmark body".to_owned(),
+            is_bookmark: true,
+            is_recommended: Some(false),
+            read_state: Some("unread".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert bookmark")
+        .item_id()
+        .to_owned();
+
+    // 1. FeedTabFilter::ActiveSearch returns today's + retained active search (rec & non-rec),
+    //    excluding RSS and external bookmarks.
+    let active_tab_items = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::ActiveSearch,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: false,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("list ActiveSearch tab");
+    let active_ids: Vec<&str> = active_tab_items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(active_ids.len(), 2);
+    assert!(active_ids.contains(&as_today_nonrec_id.as_str()));
+    assert!(active_ids.contains(&as_prev_rec_id.as_str()));
+    assert!(!active_ids.contains(&rss_rec_id.as_str()));
+    assert!(!active_ids.contains(&rss_nonrec_id.as_str()));
+    assert!(!active_ids.contains(&bm_id.as_str()));
+
+    // 2. Right-click routing from widget resolves the exact target tab & date and marks widget_clicked
+    //    while keeping read_state untouched until FeedReader opens the item.
+    let ev_rec = resolve_widget_open_item_for_state(&state, rss_rec_id.clone())
+        .expect("resolve recommended rss");
+    assert_eq!(ev_rec.target_tab, FeedTabFilter::Recommended);
+    assert_eq!(ev_rec.feed_date, today);
+    assert_eq!(ev_rec.platform, "rss");
+
+    let ev_rss = resolve_widget_open_item_for_state(&state, rss_nonrec_id.clone())
+        .expect("resolve nonrec rss");
+    assert_eq!(ev_rss.target_tab, FeedTabFilter::All);
+    assert_eq!(ev_rss.feed_date, today);
+
+    let ev_as = resolve_widget_open_item_for_state(&state, as_today_nonrec_id.clone())
+        .expect("resolve nonrec active search");
+    assert_eq!(ev_as.target_tab, FeedTabFilter::ActiveSearch);
+    assert_eq!(ev_as.feed_date, today);
+    assert_eq!(ev_as.platform, "twitter");
+
+    let ev_bm = resolve_widget_open_item_for_state(&state, bm_id.clone())
+        .expect("resolve bookmark");
+    assert_eq!(ev_bm.target_tab, FeedTabFilter::Bookmarks);
+
+    let refreshed_as = list_feed_for_state(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::ActiveSearch,
+            preview_only: true,
+            date: Some(today.to_owned()),
+            direction_id: None,
+            platform: None,
+            active_search_only: false,
+            strict_feed_date: true,
+            query: None,
+            limit: Some(50),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("strict today active search");
+    assert_eq!(refreshed_as.len(), 1);
+    assert_eq!(refreshed_as[0].id, as_today_nonrec_id);
+    assert!(refreshed_as[0].widget_clicked);
+    assert_eq!(refreshed_as[0].read_state, ReadState::Unread);
 
     state.shutdown_background_tasks();
 }

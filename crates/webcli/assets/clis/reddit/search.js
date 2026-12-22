@@ -94,8 +94,11 @@ cli({
             throw new ArgumentError('Use one of hour, day, week, month, year or all for --time.');
         }
         const requestPath = buildRedditSearchPath({ query, subreddit, sort, time, limit });
-        await page.goto('https://www.reddit.com');
-        const rawResult = await page.evaluate(`(async () => {
+        let rawResult;
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await page.goto('https://www.reddit.com');
+                rawResult = await page.evaluate(`(async () => {
       const redditFetchJson = ${redditFetchJson.toString()};
       try {
         const fetchRankedRedditSearch = ${fetchRankedRedditSearch.toString()};
@@ -103,9 +106,23 @@ cli({
       } catch {
         return { kind: 'exception' };
       }
-    })()`).catch(error => {
-            throw pageReadError(error, 'Reddit search unavailable.', 'Check the browser connection.');
-        });
+    })()`);
+                break;
+            } catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                const isRetryableDetach = attempt === 0 && (
+                    error?.code === 'detached_mid_command'
+                    || error?.cause?.code === 'detached_mid_command'
+                    || /detached|target closed|execution context was destroyed/i.test(msg)
+                );
+                if (isRetryableDetach) {
+                    page.setActivePage?.(undefined);
+                    await new Promise(resolve => setTimeout(resolve, 800));
+                    continue;
+                }
+                throw pageReadError(error, 'Reddit search unavailable.', 'Check the browser connection.');
+            }
+        }
         const result = unwrapEvaluateResult(rawResult);
         if (result?.kind === 'login-wall') {
             throwIfLoginWall(result.sentinel, { url: '/search/' });

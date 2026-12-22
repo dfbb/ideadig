@@ -1,4 +1,13 @@
-import { AlertTriangle, Clock, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import { getTodayLocalDate, shiftLocalDate } from "../lib/ipc";
 import type {
   AppStatus,
   InterestGenerationEvent,
@@ -8,10 +17,16 @@ import type {
 
 interface SyncStatusPillProps {
   activeView: ViewId;
+  feedDate?: string;
+  onChangeFeedDate?: (nextDate: string) => void;
   status: AppStatus | null;
   liveProgress: SyncProgressEvent | null;
+  liveActiveSearchProgress?: SyncProgressEvent | null;
+  liveBookmarkProgress?: SyncProgressEvent | null;
   liveInterestProgress?: InterestGenerationEvent | null;
   syncing: boolean;
+  activeSearchRunning?: boolean;
+  bookmarkSyncRunning?: boolean;
   onTriggerSync: () => void;
   onOpenSyncProgress?: () => void;
   onOpenInterestSetup?: () => void;
@@ -33,10 +48,12 @@ const STAGE_LABELS: Record<string, string> = {
   dedupe: "去重聚类",
   jev: "智能筛选",
   hydrate: "全文抓取",
+  translate: "英文翻译",
   summarize: "LLM 摘要",
   rank: "排序入库",
   wiki: "写入知识库",
   completed: "采集完成",
+  cancelled: "已中断",
   同步完成: "同步完成",
   corpus_scan: "扫描文档",
   bookmark_cluster: "收藏聚类",
@@ -48,75 +65,118 @@ const STAGE_LABELS: Record<string, string> = {
 
 export function SyncStatusPill({
   activeView,
+  feedDate,
+  onChangeFeedDate,
   status,
   liveProgress,
+  liveActiveSearchProgress = null,
+  liveBookmarkProgress = null,
   liveInterestProgress = null,
   syncing,
+  activeSearchRunning = false,
+  bookmarkSyncRunning = false,
   onTriggerSync,
   onOpenSyncProgress,
   onOpenInterestSetup,
 }: SyncStatusPillProps) {
-  const jevDegraded = liveProgress?.jev_degraded ?? status?.jev_degraded ?? false;
-  const pct =
-    liveProgress && liveProgress.total > 0
-      ? Math.min(100, Math.round((liveProgress.completed / liveProgress.total) * 100))
-      : status?.sync_progress_pct ?? null;
-  const stageLabel = liveProgress
-    ? STAGE_LABELS[liveProgress.stage] ?? liveProgress.stage
-    : status?.sync_stage
-      ? STAGE_LABELS[status.sync_stage] ?? status.sync_stage
-      : "正在同步";
+  const jevDegraded = !!(status?.jev_degraded || (syncing && liveProgress?.jev_degraded) ||
+    (activeSearchRunning && liveActiveSearchProgress?.jev_degraded));
+  const allTracksRunning = syncing && activeSearchRunning && bookmarkSyncRunning;
+  const tracks = [
+    { running: syncing, name: "RSS", progress: liveProgress, stage: status?.sync_stage },
+    { running: activeSearchRunning, name: "搜索", progress: liveActiveSearchProgress, stage: status?.active_search_stage },
+    { running: bookmarkSyncRunning, name: "收藏", progress: liveBookmarkProgress, stage: status?.bookmark_sync_stage },
+  ].filter((track) => track.running);
+  const running = tracks.length > 0 || status?.interest_gen_running;
+  const scheduled = status?.next_scheduled_sync;
+  const date = scheduled && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(scheduled)
+    ? new Date(scheduled.replace(" ", "T").replace(" UTC", ":00Z")) : null;
+  const nextRun = date
+    ? date.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })
+    : scheduled;
 
   return (
     <header
       data-tauri-drag-region
-      className="chrome flex shrink-0 items-center justify-between border-b px-4"
+      className="chrome flex shrink-0 items-center justify-between whitespace-nowrap border-b px-4"
       style={{
         height: "var(--titlebar-h)",
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
     >
-      <div data-tauri-drag-region className="flex items-center gap-3 min-w-0">
+      <div className="flex items-center gap-2.5 min-w-0">
         <h1
           data-tauri-drag-region
-          className="truncate font-semibold tracking-tight"
-          style={{ fontSize: "14px", color: "var(--ink)" }}
+          className="shrink-0 truncate text-[14px] font-semibold tracking-tight"
+          style={{ color: "var(--ink)" }}
         >
           {VIEW_TITLES[activeView]}
         </h1>
-        {syncing && (
+
+        {activeView === "feed" && feedDate && onChangeFeedDate && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onChangeFeedDate(shiftLocalDate(feedDate, -1))}
+              className="btn-base btn-ghost btn-sm"
+              aria-label="上一天"
+              title="上一天"
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <input
+              type="date"
+              value={feedDate}
+              onChange={(e) => { if (e.target.value) onChangeFeedDate(e.target.value); }}
+              aria-label="选择阅读日期"
+              className="input-desktop text-[12px] tabular-nums"
+              style={{ height: "24px", padding: "0 6px" }}
+            />
+            <button
+              type="button"
+              onClick={() => onChangeFeedDate(shiftLocalDate(feedDate, 1))}
+              className="btn-base btn-ghost btn-sm"
+              aria-label="下一天"
+              title="下一天"
+            >
+              <ChevronRight size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeFeedDate(getTodayLocalDate())}
+              className="btn-base btn-secondary btn-sm"
+              disabled={feedDate === getTodayLocalDate()}
+            >
+              今天
+            </button>
+          </div>
+        )}
+        {tracks.length > 0 && (
           <button
             type="button"
             onClick={onOpenSyncProgress}
-            title={liveProgress?.detail || "点击查看实时采集进度与日志"}
-            className="flex min-w-0 items-center gap-2 rounded-[5px] border px-2 py-0.5 text-[12px] transition-colors hover:opacity-90"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--bg-canvas)",
-              color: "var(--ink-secondary)",
-            }}
+            title={tracks.map(({ name, progress, stage }) =>
+              name + " · " + (progress?.detail || stage || "进行中")).join("\n")}
+            className="btn-base btn-ghost btn-sm min-w-0 tabular-nums"
+            style={{ color: "var(--accent)" }}
           >
-            <span className="shrink-0 font-medium" style={{ color: "var(--accent)" }}>
-              {stageLabel}
+            <span className="truncate">
+              {tracks.map(({ name, progress, stage }) => {
+                const step = progress?.stage || stage || "";
+                const label = tracks.length === 1 ? STAGE_LABELS[step] || step : name;
+                const count = progress && progress.total > 0 ? ` ${progress.completed}/${progress.total}` : "";
+                return (label || name) + count;
+              }).join(" · ")}
             </span>
-            {liveProgress && liveProgress.total > 0 && (
-              <span className="shrink-0 tabular-nums font-mono text-[11px]">
-                {liveProgress.completed}/{liveProgress.total}
-                {pct !== null ? ` (${pct}%)` : ""}
-              </span>
-            )}
-            {liveProgress?.detail && (
-              <span className="hidden md:inline truncate max-w-[220px] text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                {liveProgress.detail}
-              </span>
-            )}
           </button>
         )}
       </div>
 
+      <div data-tauri-drag-region className="min-w-[12px] flex-1 self-stretch" />
+
       {/* Interactive controls sit outside drag hit-test by handling clicks directly */}
-      <div className="flex items-center gap-2 text-[12px]">
+      <div className="flex shrink-0 items-center gap-2 text-[12px]">
         {status?.interest_gen_running && (
           <button
             type="button"
@@ -165,7 +225,7 @@ export function SyncStatusPill({
         )}
 
         <div
-          className="flex items-center gap-1.5 rounded-[5px] border px-2 py-0.5 tabular-nums"
+          className={`model-status max-w-[185px] items-center gap-1.5 rounded-[5px] border px-2 py-0.5 tabular-nums ${running && !jevDegraded ? "hidden" : "flex"}`}
           style={{
             borderColor: jevDegraded ? "var(--warning)" : "var(--border)",
             backgroundColor: jevDegraded ? "var(--warning-soft)" : "var(--bg-canvas)",
@@ -180,36 +240,42 @@ export function SyncStatusPill({
           }
         >
           {jevDegraded ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
-          <span>
+          <span className="truncate">
             {jevDegraded
               ? "筛选已降级"
               : status?.jev_mode === "local_cpu"
                 ? "BM25 · blink-64M"
-                : status?.jev_model ?? "cloudflare/clef-flash"}
+                : status?.jev_model ?? "载入中…"}
           </span>
         </div>
 
+        {!running && nextRun && (
         <div
-          className="hidden sm:flex items-center gap-1 text-[12px] tabular-nums"
+          title={scheduled ?? undefined}
+          className="next-run flex items-center gap-1 text-[12px] tabular-nums"
           style={{ color: "var(--ink-muted)" }}
         >
           <Clock size={12} />
-          <span>下次 {status?.next_scheduled_sync ?? "07:00"}</span>
+          <span>下次 {nextRun}</span>
         </div>
+        )}
 
         <button
           type="button"
           onClick={onTriggerSync}
-          disabled={syncing}
+          disabled={allTracksRunning}
           title={
             status && !status.interests_ready
               ? "请先生成关注点后再开始抓取"
-              : "立即触发每日内容抓取与推荐"
+              : "并行启动 RSS、6 平台主动搜索与社媒收藏独立抓取线程"
           }
           className="btn-base btn-secondary btn-sm"
         >
-          <RefreshCw size={12} className={syncing ? "animate-spin" : ""} />
-          <span>{syncing ? "同步中" : "立即同步"}</span>
+          <RefreshCw
+            size={12}
+            className={syncing || activeSearchRunning || bookmarkSyncRunning ? "animate-spin" : ""}
+          />
+          <span>{allTracksRunning ? "全部同步中" : "立即同步"}</span>
         </button>
       </div>
     </header>

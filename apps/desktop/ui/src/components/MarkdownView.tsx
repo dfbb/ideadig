@@ -1,3 +1,4 @@
+import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openExternalPath } from "../lib/ipc";
@@ -123,7 +124,7 @@ const LAYER_STYLES: Record<Exclude<LayerKind, "plain">, { blockClass: string; co
   history: { blockClass: "epistemic-block epistemic-history", colorVar: "var(--ink-secondary)" },
 };
 
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   markdown,
   epistemicLayers = false,
   onSelectWikiId,
@@ -132,7 +133,13 @@ export function MarkdownView({
   const components = {
     a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
       if (href && href.startsWith("ideadig-wiki:")) {
-        const target = decodeURIComponent(href.slice("ideadig-wiki:".length));
+        if (!onSelectWikiId) return <span>{children}</span>;
+        let target: string;
+        try {
+          target = decodeURIComponent(href.slice("ideadig-wiki:".length));
+        } catch {
+          return <span>{children}</span>;
+        }
         return (
           <button
             type="button"
@@ -220,8 +227,8 @@ export function MarkdownView({
         return (
           <section key={idx} className={styleInfo.blockClass}>
             <div
-              className="mb-1.5 flex items-center justify-between font-semibold"
-              style={{ fontSize: "12px", color: styleInfo.colorVar }}
+              className="mb-1.5 flex items-center justify-between text-[12px] font-semibold"
+              style={{ color: styleInfo.colorVar }}
             >
               <span>{sec.label}</span>
             </div>
@@ -237,4 +244,4 @@ export function MarkdownView({
       })}
     </div>
   );
-}
+});

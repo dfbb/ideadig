@@ -1,0 +1,280 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { useListNavigation } from "../lib/useListNavigation";
+import { FeedReader } from "./FeedReader";
+import { listBookmarkTree } from "../lib/ipc";
+import type { BookmarkTreeEntry, FeedFocusRequest, FeedItem } from "../lib/types";
+import { formatAge } from "./FeedDetailPane";
+
+export interface BookmarksPanelProps {
+  query: string;
+  refreshToken: number;
+  focusRequest?: FeedFocusRequest | null;
+  onConsumeFocusRequest?: (seq: number) => void;
+  onAskPiWithFeed: (item: FeedItem) => void;
+  onNotify: (msg: string) => void;
+}
+
+const PLATFORM_ORDER = ["twitter", "zhihu", "weibo", "reddit"] as const;
+const PLATFORM_LABELS: Record<string, string> = {
+  twitter: "Twitter / X",
+  zhihu: "知乎",
+  weibo: "微博",
+  reddit: "Reddit",
+};
+
+interface PlatformGroup {
+  key: string;
+  label: string;
+  items: BookmarkTreeEntry[];
+}
+
+export function BookmarksPanel({
+  query,
+  refreshToken,
+  focusRequest = null,
+  onConsumeFocusRequest,
+  onAskPiWithFeed,
+  onNotify,
+}: BookmarksPanelProps) {
+  const [entries, setEntries] = useState<BookmarkTreeEntry[]>([]);
+  const [loadingTree, setLoadingTree] = useState(true);
+  const [collapsedPlatforms, setCollapsedPlatforms] = useState<Record<string, boolean>>({});
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const treeReqSeqRef = useRef(0);
+
+  // Fetch lightweight bookmark directory.
+  useEffect(() => {
+    const seq = ++treeReqSeqRef.current;
+    setLoadingTree(true);
+    listBookmarkTree({ query: query || null })
+      .then((rows) => {
+        if (seq !== treeReqSeqRef.current) return;
+        setEntries(rows);
+      })
+      .catch((err) => {
+        if (seq === treeReqSeqRef.current) {
+          setEntries([]);
+          onNotify(`加载外部收藏目录失败：${String(err)}`);
+        }
+      })
+      .finally(() => {
+        if (seq === treeReqSeqRef.current) {
+          setLoadingTree(false);
+        }
+      });
+  }, [query, refreshToken, onNotify]);
+
+  // Group entries by normalized platform key in fixed priority order + alphabetical fallback.
+  const groups = useMemo<PlatformGroup[]>(() => {
+    const map = new Map<string, PlatformGroup>();
+    for (const entry of entries) {
+      const key = entry.platform.trim().toLowerCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(entry);
+      } else {
+        map.set(key, {
+          key,
+          label: PLATFORM_LABELS[key] ?? (entry.platform.trim() || "其他"),
+          items: [entry],
+        });
+      }
+    }
+
+    const ordered: PlatformGroup[] = [];
+    for (const key of PLATFORM_ORDER) {
+      const group = map.get(key);
+      if (group) {
+        ordered.push(group);
+        map.delete(key);
+      }
+    }
+    const rest = Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+    return [...ordered, ...rest];
+  }, [entries]);
+
+  const isSearching = query.trim().length > 0;
+  const groupKeysSig = useMemo(() => groups.map((g) => g.key).join("\0"), [groups]);
+
+  // Expand only the first non-empty platform on initial load or when previously expanded group disappears.
+  useEffect(() => {
+    if (isSearching || !groupKeysSig) return;
+    const keys = groupKeysSig.split("\0");
+    setCollapsedPlatforms((prev) => {
+      const hasAnyExpanded = keys.some((k) => prev[k] === false);
+      if (hasAnyExpanded) {
+        const next: Record<string, boolean> = {};
+        for (const k of keys) {
+          next[k] = prev[k] ?? true;
+        }
+        return next;
+      }
+      const next: Record<string, boolean> = {};
+      keys.forEach((k, idx) => {
+        next[k] = idx !== 0;
+      });
+      return next;
+    });
+  }, [groupKeysSig, isSearching]);
+
+  // Flattened visible entries across currently expanded platform groups only.
+  const visibleEntries = useMemo<BookmarkTreeEntry[]>(() => {
+    const flat: BookmarkTreeEntry[] = [];
+    for (const group of groups) {
+      const collapsed = isSearching ? false : (collapsedPlatforms[group.key] ?? true);
+      if (!collapsed) {
+        flat.push(...group.items);
+      }
+    }
+    return flat;
+  }, [groups, collapsedPlatforms, isSearching]);
+
+  // Ensure selectedId stays within currently expanded visibleEntries (never a collapsed item).
+  useEffect(() => {
+    setSelectedId((prev) => {
+      if (prev && visibleEntries.some((e) => e.id === prev)) return prev;
+      return visibleEntries[0]?.id ?? null;
+    });
+  }, [visibleEntries]);
+
+  const selection = visibleEntries.find((row) => row.id === selectedId);
+  const listRef = useListNavigation(visibleEntries, selectedId, setSelectedId);
+
+  useEffect(() => {
+    if (!focusRequest || loadingTree) return;
+    const targetId = focusRequest.item_id;
+    const reqSeq = focusRequest.seq;
+    const match = entries.find((e) => e.id === targetId);
+    if (!match) {
+      onConsumeFocusRequest?.(reqSeq);
+      return;
+    }
+    const groupKey = match.platform.trim().toLowerCase();
+    if (!isSearching && (collapsedPlatforms[groupKey] ?? true)) {
+      setCollapsedPlatforms((prev) => ({ ...prev, [groupKey]: false }));
+      return;
+    }
+    setSelectedId(targetId);
+    onConsumeFocusRequest?.(reqSeq);
+  }, [focusRequest, loadingTree, entries, isSearching, collapsedPlatforms, onConsumeFocusRequest]);
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Left 2-level collapsible platform tree */}
+      <div
+        ref={listRef}
+        role="tree"
+        aria-busy={loadingTree}
+        aria-label="外部收藏平台目录"
+        className="scroll-region w-[320px] shrink-0 border-r px-2 py-2"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--bg-canvas)",
+        }}
+      >
+        {loadingTree && entries.length === 0 ? (
+          <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+            正在加载外部收藏目录…
+          </div>
+        ) : groups.length === 0 ? (
+          <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
+            {isSearching
+              ? "未找到匹配的外部收藏。"
+              : "暂无外部收藏。可在「采集与设置」中连接 Chrome 扩展并抓取社媒收藏。"}
+          </div>
+        ) : (
+          groups.map((group) => {
+            const collapsed = isSearching ? false : (collapsedPlatforms[group.key] ?? true);
+            return (
+              <div key={group.key} className="mb-2" role="treeitem" aria-expanded={!collapsed}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSearching) return;
+                    setCollapsedPlatforms((prev) => ({
+                      ...prev,
+                      [group.key]: !(prev[group.key] ?? true),
+                    }));
+                  }}
+                  className="flex w-full items-center justify-between rounded-[4px] px-1.5 py-1 text-[11.5px] font-semibold"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  <span className="flex items-center gap-1">
+                    {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    <span>{group.label}</span>
+                  </span>
+                  <span className="tabular-nums">{group.items.length}</span>
+                </button>
+
+                {!collapsed && (
+                  <div className="mt-0.5 space-y-0.5 pl-3" role="group">
+                    {group.items.map((entry) => {
+                      const selected = entry.id === selectedId;
+                      return (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          role="treeitem"
+                          tabIndex={selected ? 0 : -1}
+                          aria-selected={selected}
+                          onClick={() => setSelectedId(entry.id)}
+                          className="list-row block w-full rounded-[4px] px-2 py-1.5 text-left"
+                        >
+                          <div
+                            className="line-clamp-2 text-[12.5px] leading-snug"
+                            style={{
+                              fontWeight: entry.read_state === "unread" ? 600 : 500,
+                              color: "var(--ink)",
+                            }}
+                          >
+                            {entry.translated_title || entry.title}
+                          </div>
+                          <div
+                            className="mt-0.5 flex items-center justify-between gap-2 text-[11px] tabular-nums"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <span className="truncate">
+                              {entry.author ? entry.author : formatAge(entry.published_at ?? entry.fetched_at)}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              {entry.read_state === "agreed" && (
+                                <span style={{ color: "var(--success)" }}>已赞同</span>
+                              )}
+                              {entry.read_state === "disagreed" && (
+                                <span style={{ color: "var(--warning)" }}>已反对</span>
+                              )}
+                              {entry.read_state === "useless" && (
+                                <span style={{ color: "var(--ink-muted)" }}>已没用</span>
+                              )}
+                              {entry.author && (
+                                <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
+                              )}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Shared right detail reader */}
+      <FeedReader
+        selection={selection}
+        setRows={setEntries}
+        loading={loadingTree}
+        refreshToken={refreshToken}
+        onNotify={onNotify}
+        bookmarkPlatform={selection?.platform}
+        emptyText="在左侧平台目录中选择收藏条目以展开精读（快捷键 J / K）"
+        onAskPiWithFeed={onAskPiWithFeed}
+      />
+    </div>
+  );
+}

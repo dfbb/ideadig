@@ -1,6 +1,7 @@
 import { sendCommand, sendCommandFull } from './daemon-client.js';
 import { buildEvaluateExpression, isUnsupportedBrowserAction } from './utils.js';
 import { saveBase64ToFile } from '../utils.js';
+import { generateMuteJs } from './mute.js';
 import { generateStealthJs } from './stealth.js';
 import { waitForDomStableJs } from './dom-helpers.js';
 import { CDPBasePage, runResolve, unconfirmedInput } from './base-page.js';
@@ -96,10 +97,12 @@ export class Page extends CDPBasePage {
         };
     }
     async goto(url, options) {
+        const muted = options?.muted !== false;
         let result;
         try {
             result = await sendCommandFull('navigate', {
                 url,
+                muted,
                 ...this._cmdOpts()
             });
         } catch (err) {
@@ -107,6 +110,7 @@ export class Page extends CDPBasePage {
             this._page = undefined;
             result = await sendCommandFull('navigate', {
                 url,
+                muted,
                 ...this._cmdOpts()
             });
         }
@@ -120,6 +124,7 @@ export class Page extends CDPBasePage {
             }
             result = await sendCommandFull('navigate', {
                 url,
+                muted,
                 ...this._cmdOpts()
             });
             if (result.page) {
@@ -135,9 +140,10 @@ export class Page extends CDPBasePage {
         }
         const landedUrl = extractNavigatedUrl(result);
         this._lastUrl = landedUrl && isHttpUrl(landedUrl) ? landedUrl : url;
+        const initPrefix = muted ? `${generateMuteJs()};\n${generateStealthJs()}` : generateStealthJs();
         if (options?.waitUntil !== 'none') {
             const maxMs = options?.settleMs ?? 1000;
-            const combinedCode = `${generateStealthJs()};\n${waitForDomStableJs(maxMs, Math.min(500, maxMs))}`;
+            const combinedCode = `${initPrefix};\n${waitForDomStableJs(maxMs, Math.min(500, maxMs))}`;
             const combinedOpts = {
                 code: combinedCode,
                 ...this._cmdOpts()
@@ -161,7 +167,7 @@ export class Page extends CDPBasePage {
         } else {
             try {
                 await sendCommand('exec', {
-                    code: generateStealthJs(),
+                    code: initPrefix,
                     ...this._cmdOpts()
                 });
             } catch (err) {
@@ -240,6 +246,7 @@ export class Page extends CDPBasePage {
         return Array.isArray(result) ? result : [];
     }
     async newTab(url, options) {
+        const muted = options?.muted !== false;
         let result;
         try {
             result = await sendCommandFull('tabs', {
@@ -247,6 +254,7 @@ export class Page extends CDPBasePage {
                 ...url !== undefined && {
                     url
                 },
+                muted,
                 ...this._sessionOpts()
             });
         } catch (err) {
@@ -256,6 +264,19 @@ export class Page extends CDPBasePage {
             throw err;
         }
         this._lastUrl = null;
+        if (muted && isHttpUrl(url)) {
+            try {
+                await sendCommand('exec', {
+                    code: generateMuteJs(),
+                    ...this._sessionOpts(),
+                    ...result.page !== undefined && {
+                        page: result.page
+                    }
+                });
+            } catch (err) {
+                recoverProbe(err);
+            }
+        }
         return result.page;
     }
     async closeTab(target) {

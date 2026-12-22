@@ -25,12 +25,20 @@ cli({
   args: [
     { name: 'keyword', required: true, positional: true, help: 'Search keyword' },
     { name: 'limit', type: 'int', default: 10, help: 'Number of results (max 50)' },
+    { name: 'timescope', type: 'string', default: '', help: 'Optional Weibo timescope (e.g. custom:YYYY-MM-DD:YYYY-MM-DD)' },
   ],
   columns: ['rank', 'id', 'title', 'author', 'time', 'url'],
   func: async (page, kwargs) => {
     const limit = Math.max(1, Math.min(Number(kwargs.limit) || 10, 50));
     const keyword = encodeURIComponent(String(kwargs.keyword ?? '').trim());
-    await page.goto(`https://s.weibo.com/weibo?q=${keyword}`);
+    const timescope = typeof kwargs.timescope === 'string' ? kwargs.timescope.trim() : '';
+    const knownSeen = Array.isArray(kwargs.seen_ids) && kwargs.seen_ids.length > 0
+      ? new Set(kwargs.seen_ids.map(String))
+      : null;
+    const searchUrl = timescope
+      ? `https://s.weibo.com/weibo?q=${keyword}&typeall=1&suball=1&timescope=${encodeURIComponent(timescope)}`
+      : `https://s.weibo.com/weibo?q=${keyword}`;
+    await page.goto(searchUrl);
     await page.wait(2);
 
     const data = requireArrayEvaluateResult(unwrapEvaluateResult(await page.evaluate(`
@@ -158,7 +166,11 @@ cli({
       throw new CliError('NOT_FOUND', 'No Weibo search results found', 'Try a different keyword or ensure you are logged into weibo.com');
     }
 
-    return data.slice(0, limit).map((item, index) => {
+    const filtered = knownSeen
+      ? data.filter((item) => !item.id || !knownSeen.has(String(item.id)))
+      : data;
+
+    return filtered.slice(0, limit).map((item, index) => {
       const mainBody = formatParagraphsWithHardBreaks(item.raw_text || '');
       const mainImages = (item.images || []).map(upgradeWeiboImageUrl).filter(Boolean);
       const rtImages = (item.rt_images || []).map(upgradeWeiboImageUrl).filter(Boolean);

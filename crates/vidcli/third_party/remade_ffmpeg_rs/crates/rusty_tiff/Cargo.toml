@@ -1,0 +1,74 @@
+[package]
+name = "rusty_tiff"
+version = "0.1.15"
+edition = "2021"
+# 1.88 because the default `jpeg` feature pulls in rusty_jpeg 0.4.8, which uses
+# safe `#[target_feature]` functions and safe intrinsic calls inside them
+# (1.86 / 1.87; 1.88 is the verified build). Without `jpeg`, 1.85 builds.
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+authors = ["Mata Network <https://www.mata.network>"]
+description = "Pure-Rust TIFF and BigTIFF decoder and encoder: strips and tiles, LZW/Deflate/PackBits, CCITT G3/G4, JPEG-in-TIFF, float and predictors, multipage and SubIFDs (DNG's TIFF layer), ICC/EXIF/XMP tags. Pixel-identical to image-tiff on its matrix; malformed input errors, never panics. No C, no unsafe."
+readme = "README.md"
+keywords = ["tiff", "bigtiff", "image", "decoder", "encoder"]
+categories = ["multimedia::images", "multimedia::encoding"]
+include = ["/LICENSE", "/README.md", "/src/"]
+
+[features]
+default = ["jpeg"]
+# JPEG-in-TIFF (compression 7, shared JPEGTables) through the house `rusty_jpeg`.
+jpeg = ["dep:rusty_jpeg"]
+
+[dependencies]
+# Safe zero-copy views of sample slices as bytes (`cast_slice`): the encoder
+# writes u16..f64 samples without a conversion pass, as libtiff and the
+# `tiff` crate do with raw casts. Pure Rust; this crate stays
+# `#![forbid(unsafe_code)]`.
+bytemuck = "1"
+# DEFLATE (compression 8 and 32946) through rusty_zlib, the house pure-Rust
+# zlib: a fork of zlib-rs 0.6.9 whose compressed output is byte-identical to
+# it. No C zlib anywhere. Default features (`std`): 0.1.2 also detects AVX2
+# without `std` (cpuid from core::arch), so the SIMD inflate loop runs in
+# every build, the trap that flate2's `runtime_detection` feature guarded.
+# At least 0.1.3: its `decompress_vec` inflates into the Vec's spare capacity
+# uninitialised (as flate2 1.1.11 did; 1.1.9 zero-filled the rest of the
+# image on every strip: 101 ms against 26 ms on 1024 one-row strips).
+rusty_zlib = "0.1.4"
+rusty_jpeg = { version = "0.5.1", optional = true }
+
+[dev-dependencies]
+# Bench/example roots only (project convention, see CLAUDE.md): every
+# encoder-carrying binary declares rusty_alloc as its global allocator. The
+# library itself never does.
+rusty_alloc-api.workspace = true
+# ORACLE ONLY: image-tiff, the crate this one replaces. Every pixel test decodes
+# with both and requires byte-identical buffers.
+tiff = "0.11.3"
+# Independent CCITT G4 encoder/decoder and G3 1-D decoder (the fax crate image-tiff uses).
+fax = "0.2.6"
+# Independent LZW (the codec image-tiff uses), cross-checked both directions.
+weezl = "0.1.10"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Narrowing casts are made after explicit range checks on untrusted values; the
+# remaining ones are bounded by construction (bit depths, sample counts).
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+cast_precision_loss = "allow"
+# Exact float equality is the oracle contract in the tests.
+float_cmp = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+needless_range_loop = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+unreadable_literal = "allow"
+struct_excessive_bools = "allow"
+match_same_arms = "allow"
