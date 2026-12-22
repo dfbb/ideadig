@@ -22,7 +22,7 @@ jobs:
   release-macos-arm64:
     name: Build & Release macOS ARM64 (Apple Silicon)
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
