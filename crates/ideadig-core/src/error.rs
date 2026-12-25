@@ -36,9 +36,6 @@ pub enum CoreError {
     #[error("LLM error: {0}")]
     Llm(String),
 
-    #[error("JEV error: {0}")]
-    Jev(String),
-
     #[error("Wiki error: {0}")]
     Wiki(String),
 

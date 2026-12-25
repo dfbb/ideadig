@@ -5,6 +5,7 @@ import { ApprovalModal } from "./components/ApprovalModal";
 import { Modal } from "./components/Modal";
 import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
+import { invalidateContentProfileNames } from "./lib/contentProfiles";
 import {
   applyTheme,
   applyUiTypography,
@@ -15,6 +16,7 @@ import {
   type ThemePreference,
 } from "./lib/desktopShell";
 import {
+  checkChromeBridge,
   dismissChromeDisconnectDialog,
   getAppStatus,
   getUiAppearance,
@@ -169,7 +171,8 @@ export function App() {
     if (connected) {
       setShowChromeDisconnectModal(false);
     }
-  }, []);
+    refreshStatus();
+  }, [refreshStatus]);
 
   useEffect(() => {
     if (status?.chrome_bridge_connected || (status && !status.pending_chrome_disconnect_dialog)) {
@@ -184,6 +187,14 @@ export function App() {
     const cleanupShell = initDesktopShell();
     refreshStatus();
     let disposed = false;
+    // Automatically run browser engine (Diting / Chrome 19825) & platform login detection on startup.
+    checkChromeBridge()
+      .then(() => {
+        if (!disposed) refreshStatus();
+      })
+      .catch(() => {
+        // non-fatal on startup
+      });
     const unlisteners: Array<() => void> = [];
     const register = (stop: () => void) => {
       if (disposed) stop();
@@ -194,14 +205,14 @@ export function App() {
         if (disposed) return;
         setTheme(prefs.theme);
         applyTheme(prefs.theme);
-        applyUiTypography(prefs.ui_font_family, prefs.ui_font_size);
+        applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
       })
       .catch((err) => { if (!disposed) notify(`读取外观失败：${String(err)}`, true); });
     onUiPrefsUpdated((prefs) => {
       if (disposed) return;
       setTheme(prefs.theme);
       applyTheme(prefs.theme);
-      applyUiTypography(prefs.ui_font_family, prefs.ui_font_size);
+      applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
     }).then(register);
     const menu = isTauriRuntime() ? listen("open-settings", () => {
       if (!document.querySelector('[aria-modal="true"]')) setActiveView("settings");
@@ -262,7 +273,8 @@ export function App() {
       setLiveInterestProgress(null);
       setTheme(nextSettings.theme);
       applyTheme(nextSettings.theme);
-      applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size);
+      applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size ?? 13);
+      invalidateContentProfileNames();
       setRefreshToken((n) => n + 1);
       notify(message || `存储目录已切换，当前数据主目录：${nextStatus.data_dir}`);
     },
@@ -336,7 +348,6 @@ export function App() {
           completed: ev.completed,
           total: ev.total,
           level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-          jev_degraded: ev.jev_degraded,
         },
       ]);
       if (isTerminal) {
@@ -376,7 +387,6 @@ export function App() {
           completed: ev.completed,
           total: ev.total,
           level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-          jev_degraded: ev.jev_degraded,
         },
       ]);
       if (isTerminal) {
@@ -423,7 +433,6 @@ export function App() {
           completed: ev.completed,
           total: ev.total,
           level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-          jev_degraded: false,
         },
       ]);
       if (isTerminal) {
@@ -471,7 +480,6 @@ export function App() {
           completed: 0,
           total: 0,
           level: "error",
-          jev_degraded: false,
         },
       ]);
       if (err.job_kind === "active_search") {
@@ -523,7 +531,6 @@ export function App() {
           completed: ev.completed,
           total: ev.total,
           level: ev.kind === "failed" ? "error" : isWarn ? "warn" : "info",
-          jev_degraded: false,
         },
       ]);
       if (ev.kind === "completed") {
@@ -776,6 +783,7 @@ export function App() {
             {(activeView === "settings" || settingsDirty) && (
               <div hidden={activeView !== "settings"} className="h-full">
                 <SettingsView
+                  isActive={activeView === "settings"}
                   onDirtyChange={setSettingsDirty}
                   theme={theme}
                   hasOtherDrafts={wikiDirty || chatDirty || studioDirty || profileDirty}

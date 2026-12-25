@@ -152,7 +152,7 @@ impl DomainOp {
                 "Search personal historical writings, notes, and style guidelines (FTS5). Read-only."
             }
             Self::FeedQuery => {
-                "Query recent feed items, digests, and user feedback records. Read-only."
+                "Query recommended pool, all RSS, active search, high information-gain (>= 0.75), or bookmark views and user feedback (like/点赞, dislike/点踩, not_interested/不感兴趣, disagree/反对, bookmark/收藏, effective_read/有效阅读, read, unread). Read-only."
             }
             Self::ProfileRead => {
                 "Read the latest profile.yaml, interests.yaml, and methodology.md. Read-only."
@@ -242,10 +242,18 @@ impl DomainOp {
             Self::FeedQuery => json!({
                 "type": "object",
                 "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["recommended", "all_rss", "active_search", "high_gain", "bookmarks", "all"],
+                        "description": "Reading view: recommended (today pool), all_rss, active_search, high_gain (info_gain >= 0.75), bookmarks, or all non-bookmark articles."
+                    },
                     "query": { "type": "string" },
                     "status": { "type": "string" },
-                    "feedback": { "type": "string" },
-                    "direction": { "type": "string" },
+                    "feedback": {
+                        "type": "string",
+                        "enum": ["like", "dislike", "not_interested", "disagree", "bookmark", "effective_read", "read", "unread", "all"],
+                        "description": "Filter by feedback: like(点赞), dislike(点踩), not_interested(不感兴趣), disagree(反对), bookmark(收藏), effective_read(有效阅读), read, unread, or all."
+                    },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }),

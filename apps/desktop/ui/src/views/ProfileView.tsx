@@ -10,7 +10,11 @@ import {
   saveMethodology,
   saveProfile,
 } from "../lib/ipc";
-import type { InterestsConfig, ProfileConfig, ProfileSuggestion } from "../lib/types";
+import type {
+  InterestsConfig,
+  ProfileConfig,
+  ProfileSuggestion,
+} from "../lib/types";
 import { formatShortcut, isPlatformMod } from "../lib/desktopShell";
 import { MarkdownView } from "../components/MarkdownView";
 
@@ -91,7 +95,7 @@ export function ProfileView({
         if (!cancelled && canRefresh("interests")) setInterests(intCfg);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载兴趣树失败：${String(err)}`);
+        if (!cancelled) onNotify(`加载兴趣方向失败：${String(err)}`);
       })
       .finally(() => {
         if (!cancelled) setLoadingInterests(false);
@@ -102,7 +106,7 @@ export function ProfileView({
         if (!cancelled && canRefresh("profile")) setProfile(profCfg);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载认知画像失败：${String(err)}`);
+        if (!cancelled) onNotify(`加载用户立场失败：${String(err)}`);
       })
       .finally(() => {
         if (!cancelled) setLoadingProfile(false);
@@ -191,7 +195,7 @@ export function ProfileView({
       setInterests(updated);
       onNotify(successMsg);
     } catch (err) {
-      onNotify(`保存兴趣树失败：${String(err)}`);
+      onNotify(`保存兴趣方向失败：${String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -308,7 +312,7 @@ export function ProfileView({
     if (editingStance && !editingStance.draft.trim()) return onNotify("论点内容不能为空");
     const next = applyPendingStanceDraft(profile);
     setEditingStance(null);
-    await persistProfile(next, "已保存个人画像，已触发受影响 Wiki 主张增量对齐");
+    await persistProfile(next, "已保存用户立场（仅供 Wiki 与 Studio 使用，不参与推荐排序）");
   };
 
   const handleCommitStance = async () => {
@@ -404,7 +408,7 @@ export function ProfileView({
             onClick={() => setTab("interests")}
             className="segmented-item"
           >
-            <span>兴趣树</span>
+            <span>兴趣方向</span>
             {pendingCandCount > 0 && (
               <span className="tabular-nums font-semibold" style={{ color: "var(--accent)" }}>
                 ({pendingCandCount})
@@ -418,7 +422,7 @@ export function ProfileView({
             onClick={() => setTab("profile")}
             className="segmented-item"
           >
-            <span>认知画像与立场</span>
+            <span>用户立场（Wiki / Studio）</span>
             {pendingSugCount > 0 && (
               <span className="tabular-nums font-semibold" style={{ color: "var(--accent)" }}>
                 ({pendingSugCount})
@@ -458,7 +462,7 @@ export function ProfileView({
       {/* Tab 1: Interests */}
       {tab === "interests" && !interests && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingInterests ? "正在加载兴趣树（interests.yaml）…" : "暂未读取到兴趣树配置"}
+          {loadingInterests ? "正在加载兴趣方向骨架（interests.yaml）…" : "暂未读取到兴趣方向配置"}
         </div>
       )}
       {tab === "interests" && interests && (
@@ -491,7 +495,7 @@ export function ProfileView({
                         <div className="text-[13px] font-semibold">
                           {cand.proposed_name}{" "}
                           <span className="tabular-nums text-[11.5px] font-normal" style={{ color: "var(--ink-muted)" }}>
-                            新颖度 {Math.round(cand.novel_signal * 100)}%
+                            新颖度 {Math.round((cand.novel_signal ?? 0) * 100)}%
                           </span>
                         </div>
                         <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
@@ -523,8 +527,13 @@ export function ProfileView({
             )}
 
             {/* Directions & Keyword Card Grid */}
-            <div className="flex items-center justify-between">
-              <h2 className="text-[14px] font-semibold">关注方向与兴趣关键词</h2>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-[14px] font-semibold">兴趣方向骨架</h2>
+                <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                  仅维护结构骨架（方向与节点），不设手工节点权重；偏好轻重由本地兴趣模型与自然语言兴趣画像自动学习。
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() =>
@@ -534,7 +543,7 @@ export function ProfileView({
                       ...interests.directions,
                       {
                         id: `dir-${Date.now()}`,
-                        name: "新关注方向",
+                        name: "新兴趣方向",
                         description: "",
                         nodes: [],
                       },
@@ -1014,12 +1023,23 @@ export function ProfileView({
       {/* Tab 2: Cognitive Profile & Stances */}
       {tab === "profile" && !profile && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingProfile ? "正在加载认知画像与个人立场…" : "暂未读取到个人画像配置"}
+          {loadingProfile ? "正在加载用户立场（仅供 Wiki 与 Studio 使用）…" : "暂未读取到用户立场配置"}
         </div>
       )}
       {tab === "profile" && profile && (
         <div inert={saving} className="scroll-region flex-1 px-6 py-5">
           <div className="mx-auto w-full max-w-[1440px] space-y-5">
+            <div
+              className="rounded-[6px] border px-3.5 py-2.5 text-[12px]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-canvas)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              此页维护你的世界观、观点立场与写作风格，<strong>仅服务于 Wiki 与 Studio</strong>，完全不参与推荐排序；推荐偏好请在「兴趣方向」与「设置 → 内容配置 → 兴趣画像」中管理。
+            </div>
+
             {/* Pending profile_suggestions banner */}
             {profile.pending_suggestions.filter((s) => s.status === "pending").length > 0 && (
               <section
@@ -1030,7 +1050,7 @@ export function ProfileView({
                 }}
               >
                 <div className="mb-2 text-[12.5px] font-semibold" style={{ color: "var(--layer-stance)" }}>
-                  WikiUpdater 提炼的画像更新建议（AI 绝不静默覆写 profile.yaml）
+                  WikiUpdater 提炼的用户立场更新建议（AI 绝不静默覆写 profile.yaml）
                 </div>
                 <div className="space-y-2">
                   {profile.pending_suggestions

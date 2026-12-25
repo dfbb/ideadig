@@ -62,7 +62,7 @@ pub enum SlotCleanup {
 }
 
 impl SlotCleanup {
-    fn mark_started(&self) {
+    pub(crate) fn mark_started(&self) {
         if let Self::Local {
             guard,
             pending_runs,
@@ -117,7 +117,7 @@ impl SlotCleanup {
         }
     }
 
-    fn retain_until_ttl(self) {
+    pub(crate) fn retain_until_ttl(self) {
         match self {
             Self::Bridge { .. } => {
                 // Intentionally omit lease-release so daemon retains slot & write lease until TTL.
@@ -201,6 +201,7 @@ struct WorkerExecPayload {
     expected_access: CommandAccess,
     expected_browser: bool,
     invocation_id: u64,
+    bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
     cancel: Arc<CancelHandle>,
     slot_cleanup: Option<SlotCleanup>,
     reply: oneshot::Sender<Result<CallResult, WebCliError>>,
@@ -337,11 +338,22 @@ impl JsRuntimePool {
         req: ExecRequest,
         slot_cleanup: Option<SlotCleanup>,
     ) -> Result<CallResult, WebCliError> {
-        let payload = match self.prepare_exec_payload(req, false) {
+        self.execute_command_with_override(req, slot_cleanup, None)
+            .await
+    }
+
+    pub async fn execute_command_with_override(
+        &self,
+        req: ExecRequest,
+        slot_cleanup: Option<SlotCleanup>,
+        bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
+    ) -> Result<CallResult, WebCliError> {
+        let payload = match self.prepare_exec_payload(req, false, bridge_override.clone()) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(cleanup) = slot_cleanup {
-                    cleanup.release_known(&self.bridge).await;
+                    let eff_bridge = bridge_override.as_ref().unwrap_or(&self.bridge);
+                    cleanup.release_known(eff_bridge).await;
                 }
                 return Err(err);
             }
@@ -375,8 +387,16 @@ impl JsRuntimePool {
     /// `AsyncContext` (used for `auth_login` so 300s login waits never occupy the regular pool).
     /// Also bypasses `AccessPolicy::ReadOnly` specifically for `<site>/login` auth commands.
     pub async fn execute_transient(&self, req: ExecRequest) -> Result<CallResult, WebCliError> {
+        self.execute_transient_with_override(req, None).await
+    }
+
+    pub async fn execute_transient_with_override(
+        &self,
+        req: ExecRequest,
+        bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
+    ) -> Result<CallResult, WebCliError> {
         let allow_write = req.command == "login";
-        let mut payload = self.prepare_exec_payload(req, allow_write)?;
+        let mut payload = self.prepare_exec_payload(req, allow_write, bridge_override)?;
         let cancel = CancelHandle::new();
         let mut cancel_guard = CancelOnDrop {
             handle: Arc::clone(&cancel),
@@ -632,6 +652,7 @@ impl JsRuntimePool {
         &self,
         mut req: ExecRequest,
         allow_write_override: bool,
+        bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
     ) -> Result<WorkerExecPayload, WebCliError> {
         let snapshot = req
             .snapshot
@@ -671,6 +692,7 @@ impl JsRuntimePool {
             expected_access: spec.access,
             expected_browser: spec.browser,
             invocation_id,
+            bridge_override,
             cancel: CancelHandle::new(),
             slot_cleanup: None,
             reply: dummy_tx,
@@ -817,12 +839,15 @@ impl WorkerEngine {
             return ExecOutcome::CancelledBeforeStart;
         }
 
-        let inv = Arc::new(InvocationContext::from_config(
-            &self.config,
-            payload.invocation_id,
-            run_id.clone(),
-            req.capture_article_in_memory,
-        ));
+        let inv = Arc::new(
+            InvocationContext::from_config(
+                &self.config,
+                payload.invocation_id,
+                run_id.clone(),
+                req.capture_article_in_memory,
+            )
+            .with_bridge_override(payload.bridge_override.clone()),
+        );
         inv.set_command_identity(&req.site, &req.command);
         self.host_state.set_invocation(Some(Arc::clone(&inv)));
 
@@ -1218,7 +1243,8 @@ fn worker_thread_main(
                     // Skip already-cancelled queued jobs BEFORE starting JS (critical for writes).
                     if payload.cancel.is_cancelled() || payload.reply.is_closed() {
                         if let Some(cleanup) = payload.slot_cleanup.take() {
-                            cleanup.release_known(&bridge).await;
+                            let eff_bridge = payload.bridge_override.as_ref().unwrap_or(&bridge);
+                            cleanup.release_known(eff_bridge).await;
                         }
                         continue;
                     }
@@ -1232,7 +1258,9 @@ fn worker_thread_main(
                     match engine.run_execute(&mut payload).await {
                         ExecOutcome::CancelledBeforeStart => {
                             if let Some(cleanup) = payload.slot_cleanup.take() {
-                                cleanup.release_known(&bridge).await;
+                                let eff_bridge =
+                                    payload.bridge_override.as_ref().unwrap_or(&bridge);
+                                cleanup.release_known(eff_bridge).await;
                             }
                         }
                         ExecOutcome::CancelledMidFlight => {
@@ -1247,7 +1275,9 @@ fn worker_thread_main(
                                 if outcome_unknown {
                                     cleanup.retain_until_ttl();
                                 } else {
-                                    cleanup.release_known(&bridge).await;
+                                    let eff_bridge =
+                                        payload.bridge_override.as_ref().unwrap_or(&bridge);
+                                    cleanup.release_known(eff_bridge).await;
                                 }
                             }
                             let _ = payload.reply.send(res);

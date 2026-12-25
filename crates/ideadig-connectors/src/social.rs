@@ -20,6 +20,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 use vidcli::{AsrAudioPolicy, AsrRequest, AudioCodec, AudioContainer, AudioFormatSpec, AudioRequest, VidCli};
+pub use webcli::{DitingBinarySource, DitingUpdateReport};
+
 use webcli::{
     AccessPolicy, AuthLoginOptions, AuthLoginResult, AuthStatusMode, AuthStatusOptions,
     AuthStatusRow, BridgeStatus, BrowserConnectKind, Comment, CommentsQuery, CommentsTarget,
@@ -727,6 +729,17 @@ impl SocialConnector {
         &self.webcli
     }
 
+    pub fn set_diting_auto_update(&self, enabled: bool) {
+        self.webcli.set_diting_auto_update(enabled);
+    }
+
+    pub async fn check_diting_update(
+        &self,
+        apply: bool,
+    ) -> Result<webcli::DitingUpdateReport, ConnectorError> {
+        Ok(self.webcli.check_diting_update(apply).await?)
+    }
+
     pub async fn bridge_status(&self) -> BridgeStatus {
         match self.webcli.bridge_status().await {
             Ok(status) => status,
@@ -737,6 +750,7 @@ impl SocialConnector {
                 port: 19825,
                 profiles: Vec::new(),
                 active_leases: 0,
+                ..Default::default()
             },
         }
     }

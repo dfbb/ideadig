@@ -1,8 +1,24 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { getFeedItemDetail, hydrateItem, loadComments, openExternalPath, submitFeedback, translateItem } from "../lib/ipc";
-import type { FeedComment, FeedItem, ReadState } from "../lib/types";
+import type { FeedItemDto_Serialize, VoteStateDto } from "../lib/bindings";
+import {
+  addBlockRule,
+  getFeedItemDetail,
+  hydrateItem,
+  loadComments,
+  openExternalPath,
+  recordReadingProgress,
+  submitFeedback,
+  translateItem,
+} from "../lib/ipc";
+import type { FeedComment, FeedItem } from "../lib/types";
 import { ignoreReaderKey } from "../lib/useListNavigation";
 import { FeedDetailPane } from "./FeedDetailPane";
+import {
+  ReadingTracker,
+  estimateReadingSecs,
+  isReadingActive,
+  resolveVoteAction,
+} from "./feedRerankLogic";
 
 interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated_title">> {
   selection?: T;
@@ -14,13 +30,34 @@ interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated
   onNotify: (message: string) => void;
   onRefreshStatus?: () => void;
   onAskPiWithFeed: (item: FeedItem) => void;
+  onPoolOrder?: (poolOrder: FeedItemDto_Serialize[], anchorItemId: string) => void;
+  onBlocked?: () => void;
   markRead?: boolean;
   onMarkRead?: (id: string) => void;
 }
 
+const VOTE_NOTIFY: Record<string, string> = {
+  like: "已点赞",
+  dislike: "已点踩",
+  not_interested: "已标记不感兴趣",
+  disagree: "已记录反对立场（已送 Wiki）",
+  clear_vote: "已取消投票",
+};
+
 export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "translated_title">>({
-  selection, setRows, bookmarkPlatform, loading, refreshToken, emptyText,
-  onNotify, onRefreshStatus, onAskPiWithFeed, markRead, onMarkRead,
+  selection,
+  setRows,
+  bookmarkPlatform,
+  loading,
+  refreshToken,
+  emptyText,
+  onNotify,
+  onRefreshStatus,
+  onAskPiWithFeed,
+  onPoolOrder,
+  onBlocked,
+  markRead,
+  onMarkRead,
 }: ReaderProps<T>) {
   const id = selection?.id;
   const [detail, setDetail] = useState<FeedItem | null>(null);
@@ -31,6 +68,14 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   const [comments, setComments] = useState<Record<string, FeedComment[]>>({});
   const [commentsId, setCommentsId] = useState<string | null>(null);
   const [pending, setPending] = useState<Set<string>>(new Set());
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const onPoolOrderRef = useRef(onPoolOrder);
+  const onRefreshStatusRef = useRef(onRefreshStatus);
+  const setRowsRef = useRef(setRows);
+  onPoolOrderRef.current = onPoolOrder;
+  onRefreshStatusRef.current = onRefreshStatus;
+  setRowsRef.current = setRows;
+
   const submitting = !!id && pending.has(id);
   const setSubmitting = (target: string, busy: boolean) => {
     setPending((prev) => {
@@ -40,7 +85,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       return next;
     });
   };
-  const lastRead = useRef<string | null>(null);
+  const lastClicked = useRef<string | null>(null);
 
   useEffect(() => {
     setLoadError("");
@@ -56,46 +101,217 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       .catch((err) => {
         if (!cancelled) setLoadError(String(err));
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [id, refreshToken, retry]);
 
-  const item = selection && detail && detail.id === id
-    ? { ...detail, read_state: selection.read_state, platform: bookmarkPlatform ?? detail.platform }
-    : null;
+  const item =
+    selection && detail && detail.id === id
+      ? { ...detail, read_state: selection.read_state, platform: bookmarkPlatform ?? detail.platform }
+      : null;
 
-  // 详情成功显示后才标记已读，跳过快速浏览时尚未呈现的条目和外部收藏。
+  // 显式选中并成功加载详情后上报一次点击（弱正反馈），有效阅读由专注计时与滚动进度独立判定。
   useEffect(() => {
-    if (!markRead || !id || id !== detail?.id || loading || submitting ||
-        selection?.read_state !== "unread" || lastRead.current === id) return;
-    lastRead.current = id;
+    if (!markRead || !id || id !== detail?.id || loading || lastClicked.current === id) return;
+    lastClicked.current = id;
     onMarkRead?.(id);
-    setSubmitting(id, true);
-    void submitFeedback({ item_id: id, action: "read" })
+    void submitFeedback({ item_id: id, action: "click" })
       .then((res) => {
-        setRows((rows) => rows.map((row) =>
-          row.id === id && row.read_state === "unread" ? { ...row, read_state: res.read_state } : row
-        ));
-        onRefreshStatus?.();
+        setDetail((prev) =>
+          prev?.id === id
+            ? {
+                ...prev,
+                read_state: res.read_state,
+                vote_state: res.vote_state,
+                bookmarked_in_app: res.bookmarked_in_app,
+                effective_read: res.effective_read,
+              }
+            : prev
+        );
+        if (res.pool_order && res.pool_order.length > 0) {
+          onPoolOrderRef.current?.(res.pool_order, id);
+        } else {
+          setRowsRef.current((rows) =>
+            rows.map((row) => (row.id === id ? { ...row, read_state: res.read_state } : row))
+          );
+        }
+        onRefreshStatusRef.current?.();
       })
-      .catch((err) => {
-        onNotify(`标记已读失败：${String(err)}`);
-      })
-      .finally(() => setSubmitting(id, false));
-  }, [id, detail?.id, loading, markRead, submitting, selection?.read_state, setRows, onRefreshStatus, onMarkRead]);
+      .catch(() => {
+        // Click telemetry failures are non-fatal; keep reading uninterrupted.
+      });
+  }, [id, detail?.id, loading, markRead, onMarkRead]);
 
-  const vote = async (target: FeedItem, action: "agree" | "disagree" | "useless") => {
-    const state: ReadState = action === "agree" ? "agreed" : action === "disagree" ? "disagreed" : "useless";
-    if (submitting || loading || state === target.read_state) return;
+  // 精确采集有效阅读：仅在页面可见且窗口聚焦期间累计时长，同时跟踪最大滚动进度 [0, 1]。
+  useEffect(() => {
+    if (!id || id !== detail?.id || loading) return;
+    const rawText = detail.translated_text || detail.raw_text || "";
+    const tracker = new ReadingTracker(
+      estimateReadingSecs(rawText),
+      Date.now(),
+      isReadingActive(document.visibilityState, document.hasFocus())
+    );
+    let disposed = false;
+
+    const sendProgress = (payload: ReturnType<ReadingTracker["flush"]>) => {
+      if (!payload) return;
+      void recordReadingProgress({ item_id: id, ...payload })
+        .then((res) => {
+          if (!disposed) {
+            setDetail((prev) =>
+              prev?.id === id
+                ? {
+                    ...prev,
+                    read_state: res.read_state,
+                    vote_state: res.vote_state,
+                    bookmarked_in_app: res.bookmarked_in_app,
+                    effective_read: res.effective_read,
+                    dwell_secs: res.dwell_secs,
+                    scroll_progress: res.scroll_progress,
+                  }
+                : prev
+            );
+          }
+          if (res.pool_order && res.pool_order.length > 0) {
+            onPoolOrderRef.current?.(res.pool_order, id);
+          } else if (res.effective_read) {
+            setRowsRef.current((rows) =>
+              rows.map((row) => (row.id === id ? { ...row, read_state: res.read_state } : row))
+            );
+          }
+          if (res.model_updated) {
+            onRefreshStatusRef.current?.();
+          }
+        })
+        .catch(() => {
+          // Reading progress telemetry is best-effort.
+        });
+    };
+
+    const syncActive = () => {
+      sendProgress(
+        tracker.setActive(isReadingActive(document.visibilityState, document.hasFocus()), Date.now())
+      );
+    };
+
+    const onScroll = () => {
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      if (!isReadingActive(document.visibilityState, document.hasFocus())) return;
+      sendProgress(tracker.updateScroll(el.scrollTop, el.clientHeight, el.scrollHeight, Date.now()));
+    };
+
+    const timerId = window.setInterval(() => {
+      sendProgress(
+        tracker.tick(Date.now(), isReadingActive(document.visibilityState, document.hasFocus()))
+      );
+    }, 1000);
+
+    document.addEventListener("visibilitychange", syncActive);
+    window.addEventListener("focus", syncActive);
+    window.addEventListener("blur", syncActive);
+    const scroller = scrollContainerRef.current;
+    scroller?.addEventListener("scroll", onScroll, { passive: true });
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", syncActive);
+      window.removeEventListener("focus", syncActive);
+      window.removeEventListener("blur", syncActive);
+      scroller?.removeEventListener("scroll", onScroll);
+      sendProgress(tracker.flush(Date.now()));
+    };
+  }, [id, detail?.id, loading]);
+
+  const applyFeedbackResult = (
+    targetId: string,
+    res: Awaited<ReturnType<typeof submitFeedback>>
+  ) => {
+    setDetail((prev) =>
+      prev?.id === targetId
+        ? {
+            ...prev,
+            read_state: res.read_state,
+            vote_state: res.vote_state,
+            bookmarked_in_app: res.bookmarked_in_app,
+            effective_read: res.effective_read,
+          }
+        : prev
+    );
+    if (res.pool_order && res.pool_order.length > 0) {
+      onPoolOrderRef.current?.(res.pool_order, targetId);
+    } else {
+      setRows((rows) =>
+        rows.map((row) => (row.id === targetId ? { ...row, read_state: res.read_state } : row))
+      );
+    }
+    onRefreshStatus?.();
+  };
+
+  const vote = async (target: FeedItem, clickedVote: VoteStateDto, note?: string) => {
+    if (submitting || loading) return;
+    const action = note ? clickedVote : resolveVoteAction(target.vote_state, clickedVote);
+    setSubmitting(target.id, true);
+    try {
+      const res = await submitFeedback({
+        item_id: target.id,
+        action,
+        note: note ?? null,
+      });
+      applyFeedbackResult(target.id, res);
+      onNotify(VOTE_NOTIFY[action] ?? "已更新反馈");
+    } catch (err) {
+      onNotify(`提交反馈失败：${String(err)}`);
+    } finally {
+      setSubmitting(target.id, false);
+    }
+  };
+
+  const toggleBookmark = async (target: FeedItem) => {
+    if (submitting || loading) return;
+    const action = target.bookmarked_in_app ? "unbookmark" : "bookmark";
     setSubmitting(target.id, true);
     try {
       const res = await submitFeedback({ item_id: target.id, action });
-      setRows((rows) => rows.map((row) =>
-        row.id === target.id ? { ...row, read_state: res.read_state } : row
-      ));
-      onRefreshStatus?.();
-      onNotify(action === "agree" ? "已赞同" : action === "disagree" ? "已记录反对立场" : "已标记没用");
+      applyFeedbackResult(target.id, res);
+      onNotify(action === "bookmark" ? "已收藏" : "已取消收藏");
     } catch (err) {
-      onNotify(`提交反馈失败：${String(err)}`);
+      onNotify(`更新收藏失败：${String(err)}`);
+    } finally {
+      setSubmitting(target.id, false);
+    }
+  };
+
+  const blockSource = async (target: FeedItem) => {
+    const sourceId = target.source_id.trim();
+    if (!sourceId || submitting || loading) return;
+    const label = target.source_title || target.author || sourceId;
+    setSubmitting(target.id, true);
+    try {
+      await addBlockRule({ kind: "source", value: sourceId, label });
+      onNotify(`已屏蔽来源：${label}`);
+      onBlocked?.();
+      onRefreshStatus?.();
+    } catch (err) {
+      onNotify(`屏蔽来源失败：${String(err)}`);
+    } finally {
+      setSubmitting(target.id, false);
+    }
+  };
+
+  const blockTopic = async (target: FeedItem, topic: string) => {
+    const normalized = topic.trim();
+    if (!normalized || submitting || loading) return;
+    setSubmitting(target.id, true);
+    try {
+      await addBlockRule({ kind: "topic", value: normalized, label: normalized });
+      onNotify(`已屏蔽话题：${normalized}`);
+      onBlocked?.();
+      onRefreshStatus?.();
+    } catch (err) {
+      onNotify(`屏蔽话题失败：${String(err)}`);
     } finally {
       setSubmitting(target.id, false);
     }
@@ -180,7 +396,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     } catch (err) {
       onNotify(`加载评论失败：${String(err)}`);
     } finally {
-      setCommentsId((prev) => prev === item.id ? null : prev);
+      setCommentsId((prev) => (prev === item.id ? null : prev));
     }
   };
 
@@ -194,12 +410,29 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     const onKey = (e: KeyboardEvent) => {
       if (ignoreReaderKey(e) || e.repeat) return;
       switch (e.key.toLowerCase()) {
-        case "1": void vote(item, "agree"); break;
-        case "2": void vote(item, "disagree"); break;
-        case "3": void vote(item, "useless"); break;
-        case "o": open(item.canonical_url); break;
-        case "a": onAskPiWithFeed(item); break;
-        default: return;
+        case "1":
+          void vote(item, "like");
+          break;
+        case "2":
+          void vote(item, "dislike");
+          break;
+        case "3":
+          void vote(item, "not_interested");
+          break;
+        case "4":
+          void vote(item, "disagree");
+          break;
+        case "s":
+          void toggleBookmark(item);
+          break;
+        case "o":
+          open(item.canonical_url);
+          break;
+        case "a":
+          onAskPiWithFeed(item);
+          break;
+        default:
+          return;
       }
       e.preventDefault();
     };
@@ -210,8 +443,12 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   if (id && loadError) {
     return (
       <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6">
-        <p role="alert" className="break-all">无法读取正文 · {loadError}</p>
-        <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>重试</button>
+        <p role="alert" className="break-all">
+          无法读取正文 · {loadError}
+        </p>
+        <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>
+          重试
+        </button>
       </div>
     );
   }
@@ -226,10 +463,14 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       loadingComments={commentsId === id}
       submitting={submitting}
       comments={id ? comments[id] : undefined}
+      scrollContainerRef={scrollContainerRef}
       onHydrate={hydrate}
       onTranslate={() => void translate()}
       onLoadComments={showComments}
       onFeedback={vote}
+      onToggleBookmark={(target) => void toggleBookmark(target)}
+      onBlockSource={(target) => void blockSource(target)}
+      onBlockTopic={(target, topic) => void blockTopic(target, topic)}
       onAskPiWithFeed={onAskPiWithFeed}
       onOpenExternal={open}
     />

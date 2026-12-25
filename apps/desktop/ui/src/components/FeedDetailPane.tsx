@@ -1,5 +1,8 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
+  Ban,
+  Bookmark,
+  ChevronRight,
   ExternalLink,
   FileText,
   Languages,
@@ -9,6 +12,8 @@ import {
   ThumbsUp,
   XCircle,
 } from "lucide-react";
+import { useContentProfileNames } from "../lib/contentProfiles";
+import type { VoteStateDto } from "../lib/bindings";
 import type { FeedComment, FeedItem } from "../lib/types";
 
 const MarkdownView = lazy(() => import("./MarkdownView").then((m) => ({ default: m.MarkdownView })));
@@ -23,10 +28,14 @@ export interface FeedDetailPaneProps {
   loadingComments: boolean;
   submitting: boolean;
   comments?: FeedComment[];
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
   onHydrate: (parseArxivPdf: boolean) => void;
   onTranslate: () => void;
   onLoadComments: () => void;
-  onFeedback: (item: FeedItem, action: "agree" | "disagree" | "useless") => void;
+  onFeedback: (item: FeedItem, action: VoteStateDto, note?: string) => void;
+  onToggleBookmark?: (item: FeedItem) => void;
+  onBlockSource?: (item: FeedItem) => void;
+  onBlockTopic?: (item: FeedItem, topic: string) => void;
   onAskPiWithFeed: (item: FeedItem) => void;
   onOpenExternal: (url: string) => void;
 }
@@ -273,20 +282,57 @@ export function FeedDetailPane({
   loadingComments: _loadingComments,
   submitting,
   comments,
+  scrollContainerRef,
   onHydrate,
   onTranslate,
   onLoadComments: _onLoadComments,
   onFeedback,
+  onToggleBookmark,
+  onBlockSource,
+  onBlockTopic,
   onAskPiWithFeed,
   onOpenExternal,
 }: FeedDetailPaneProps) {
+  const profileNames = useContentProfileNames();
   const itemId = item?.id ?? null;
   const hasTranslation = Boolean(item?.translated_text);
   const [viewLang, setViewLang] = useState<"zh" | "orig">(hasTranslation ? "zh" : "orig");
+  const [disagreeOpen, setDisagreeOpen] = useState(false);
+  const [disagreeNote, setDisagreeNote] = useState("");
+  const [blockMenuOpen, setBlockMenuOpen] = useState(false);
+  const blockMenuRef = useRef<HTMLDivElement>(null);
+  const disagreeBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setViewLang(hasTranslation ? "zh" : "orig");
+    setDisagreeOpen(false);
+    setDisagreeNote("");
+    setBlockMenuOpen(false);
   }, [itemId, hasTranslation]);
+
+  useEffect(() => {
+    if (!blockMenuOpen && !disagreeOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (blockMenuOpen && blockMenuRef.current && !blockMenuRef.current.contains(e.target as Node)) {
+        setBlockMenuOpen(false);
+      }
+      if (disagreeOpen && disagreeBoxRef.current && !disagreeBoxRef.current.contains(e.target as Node)) {
+        setDisagreeOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setBlockMenuOpen(false);
+        setDisagreeOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [blockMenuOpen, disagreeOpen]);
 
   const showingZh = viewLang === "zh" && hasTranslation;
   const activeMarkdown = showingZh ? (item?.translated_text ?? "") : (item?.raw_text ?? "");
@@ -311,14 +357,68 @@ export function FeedDetailPane({
     );
   }
 
-  const hideScores =
-    (item.is_bookmark || item.is_recommended === false) &&
-    item.rank_score <= 0 &&
-    item.jev_info_gain <= 0;
+  const rankScore = item.rank_score ?? 0;
+  const infoGainScore =
+    item.score_info_gain ?? (item.info_gain_score_10 !== null ? item.info_gain_score_10 / 10 : 0);
+  const hideScores = (item.is_bookmark || !item.in_pool) && rankScore <= 0 && infoGainScore <= 0;
+  const profileLabel = item.profile_id
+    ? (profileNames[item.profile_id] ?? item.profile_id)
+    : null;
+  const qualityDisplay =
+    typeof item.quality_10 === "number" && Number.isFinite(item.quality_10)
+      ? item.quality_10
+      : typeof item.profile_score === "number" && Number.isFinite(item.profile_score)
+        ? item.profile_score
+        : null;
+  const profileReason = item.profile_reason?.trim() ?? "";
+  const profileTags = item.tags ?? [];
+  const topics = item.topics ?? [];
+  const keywords = item.keywords ?? [];
+  const claims = item.claims ?? [];
+  const innovation = item.innovation?.trim() ?? "";
+  const clusterRelated = item.cluster_related ?? [];
+  const hasStructuredFeatures =
+    topics.length > 0 || keywords.length > 0 || claims.length > 0 || innovation.length > 0;
+  const showScoreBasis =
+    !hideScores || profileReason.length > 0 || profileTags.length > 0 || hasStructuredFeatures;
+  const scoreBreakdown: Array<{ label: string; value: string }> = [
+    ...(item.score_quality !== null ? [{ label: "质量", value: `${(item.score_quality * 100).toFixed(0)}` }] : []),
+    ...(item.score_local_interest !== null ? [{ label: "本地兴趣", value: `${(item.score_local_interest * 100).toFixed(0)}` }] : []),
+    ...(item.score_llm_semantic !== null ? [{ label: "LLM 语义", value: `${(item.score_llm_semantic * 100).toFixed(0)}` }] : []),
+    ...(item.score_info_gain !== null ? [{ label: "信息增量", value: `${(item.score_info_gain * 100).toFixed(0)}` }] : []),
+    ...(item.score_explore !== null ? [{ label: "探索", value: `${(item.score_explore * 100).toFixed(0)}` }] : []),
+    ...(item.score_freshness !== null ? [{ label: "时效衰减", value: item.score_freshness.toFixed(2) }] : []),
+    ...(item.score_penalty !== null && item.score_penalty > 0
+      ? [{ label: "惩罚", value: `-${(item.score_penalty * 100).toFixed(0)}` }]
+      : []),
+    { label: "综合分", value: `${(rankScore * 100).toFixed(0)}` },
+  ];
+  const rawSubScores: Array<{ label: string; value: string }> = [
+    ...(item.quality_score_10 !== null ? [{ label: "质量/10", value: item.quality_score_10.toFixed(1) }] : []),
+    ...(item.importance_score_10 !== null ? [{ label: "重要性/10", value: item.importance_score_10.toFixed(1) }] : []),
+    ...(item.originality_score_10 !== null ? [{ label: "原创性/10", value: item.originality_score_10.toFixed(1) }] : []),
+    ...(item.info_gain_score_10 !== null ? [{ label: "增量/10", value: item.info_gain_score_10.toFixed(1) }] : []),
+  ];
+  const activeVote: VoteStateDto | null =
+    item.vote_state ??
+    (item.read_state === "like" ||
+    item.read_state === "dislike" ||
+    item.read_state === "not_interested" ||
+    item.read_state === "disagree"
+      ? item.read_state
+      : null);
+  const canBlockSource = Boolean(onBlockSource && item.source_id.trim().length > 0);
+  const canBlockTopics = Boolean(onBlockTopic && topics.length > 0);
+  const canBlock = canBlockSource || canBlockTopics;
+  const sourceBlockLabel = item.source_title || item.author || item.source_id;
+  const enrichmentBlocks = item.enrichment?.blocks ?? [];
+  const enrichmentSources = item.enrichment?.sources ?? [];
+  const hasEnrichmentBlocks = enrichmentBlocks.length > 0;
   const showRecommendReason = item.recommend_reason.trim().length > 0;
-  const showSummary = item.summary_md.trim().length > 0;
+  const showSummary = !hasEnrichmentBlocks && item.summary_md.trim().length > 0;
   const showMethodology = item.methodology_notes.length > 0;
-  const hasDigestSection = showRecommendReason || showSummary || showMethodology;
+  const hasDigestSection =
+    showRecommendReason || hasEnrichmentBlocks || showSummary || showMethodology;
   const hasExternalUrl =
     item.canonical_url.startsWith("http://") || item.canonical_url.startsWith("https://");
   const conciseOriginalTitle = deriveConciseHeadline(item.title);
@@ -339,7 +439,12 @@ export function FeedDetailPane({
       className="flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--bg-surface)" }}
     >
-      <div key={item.id} className="scroll-region flex-1 px-6 py-5" style={{ opacity: loading ? 0.65 : 1 }}>
+      <div
+        ref={scrollContainerRef}
+        key={item.id}
+        className="scroll-region flex-1 px-6 py-5"
+        style={{ opacity: loading ? 0.65 : 1 }}
+      >
         <article className="mx-auto max-w-[720px] [overflow-wrap:anywhere]">
           <div
             className="mb-2 flex flex-wrap items-center gap-2 text-[12px] tabular-nums"
@@ -352,14 +457,209 @@ export function FeedDetailPane({
             <span>· {formatAge(item.published_at)}</span>
             {!hideScores && (
               <>
-                <span>· 综合分 {(item.rank_score * 100).toFixed(0)}</span>
-                <span>· 信息增量 {(item.jev_info_gain * 100).toFixed(0)}%</span>
+                {profileLabel && (
+                  <span
+                    className="rounded-[3px] px-1.5 py-[1px] text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    {profileLabel}
+                  </span>
+                )}
+                {qualityDisplay !== null && <span>· 质量 {qualityDisplay.toFixed(1)}</span>}
+                <span>· 综合分 {(rankScore * 100).toFixed(0)}</span>
+                <span>· 信息增量 {(infoGainScore * 100).toFixed(0)}%</span>
               </>
+            )}
+            {item.effective_read && (
+              <span style={{ color: "var(--success)" }}>· 有效阅读</span>
+            )}
+            {item.is_bookmark && (
+              <span style={{ color: "var(--accent)" }}>· 外部收藏（强正样本）</span>
             )}
             {item.cluster_sources.length > 1 && (
               <span>· 同事件源：{item.cluster_sources.join(" / ")}</span>
             )}
           </div>
+
+          {showScoreBasis && (
+            <details
+              className="group mb-3 rounded-[6px] border"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-canvas)",
+              }}
+            >
+              <summary
+                className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <ChevronRight
+                  size={12}
+                  className="shrink-0 transition-transform group-open:rotate-90"
+                />
+                <span>评分依据与结构化特征</span>
+              </summary>
+              <div
+                className="selectable space-y-2 border-t px-3 py-2.5 text-[12px]"
+                style={{ borderColor: "var(--border)", color: "var(--ink-secondary)" }}
+              >
+                {profileReason && (
+                  <div className="leading-relaxed" style={{ color: "var(--ink)" }}>
+                    {profileReason}
+                  </div>
+                )}
+                {topics.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>话题：</span>
+                    {topics.map((topic) => (
+                      <span
+                        key={topic}
+                        className="rounded-[3px] px-1.5 py-[1px] text-[11px] font-medium"
+                        style={{
+                          backgroundColor: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {topic}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {keywords.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>关键词：</span>
+                    {keywords.map((kw) => (
+                      <span
+                        key={kw}
+                        className="rounded-[3px] border px-1.5 py-[1px] text-[11px]"
+                        style={{
+                          borderColor: "var(--border-strong)",
+                          backgroundColor: "var(--bg-surface)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {kw}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {profileTags.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {profileTags.map((tag, idx) => (
+                      <span
+                        key={`${tag}-${idx}`}
+                        className="rounded-[3px] border px-1.5 py-[1px] text-[11px]"
+                        style={{
+                          borderColor: "var(--border-strong)",
+                          backgroundColor: "var(--bg-surface)",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {claims.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>核心观点：</div>
+                    <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11.5px]" style={{ color: "var(--ink)" }}>
+                      {claims.map((claim, idx) => (
+                        <li key={idx}>{claim}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {innovation && (
+                  <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--ink)" }}>
+                    <span style={{ color: "var(--ink-muted)" }}>技术创新：</span>
+                    {innovation}
+                  </div>
+                )}
+                {!hideScores && (
+                  <div className="space-y-1 text-[11.5px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {scoreBreakdown.map((entry) => (
+                        <span key={entry.label}>
+                          {entry.label} <strong className="font-medium" style={{ color: "var(--ink-secondary)" }}>{entry.value}</strong>
+                        </span>
+                      ))}
+                    </div>
+                    {rawSubScores.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {rawSubScores.map((entry) => (
+                          <span key={entry.label}>
+                            {entry.label} {entry.value}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
+
+          {clusterRelated.length > 0 && (
+            <details
+              className="group mb-3 rounded-[6px] border"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-canvas)",
+              }}
+            >
+              <summary
+                className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <ChevronRight
+                  size={12}
+                  className="shrink-0 transition-transform group-open:rotate-90"
+                />
+                <span>其他报道（{clusterRelated.length}）</span>
+              </summary>
+              <ul
+                className="selectable m-0 list-none space-y-1.5 border-t px-3 py-2 text-[12px]"
+                style={{ borderColor: "var(--border)" }}
+              >
+                {clusterRelated.map((rel) => {
+                  const relTitle = rel.translated_title || rel.title;
+                  const relSource = rel.source_title || rel.platform;
+                  const isHttp =
+                    rel.canonical_url.startsWith("http://") ||
+                    rel.canonical_url.startsWith("https://");
+                  return (
+                    <li key={rel.id} className="flex items-baseline justify-between gap-2 leading-snug">
+                      {isHttp ? (
+                        <a
+                          href={rel.canonical_url}
+                          title={rel.canonical_url}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            if (!actionsDisabled) onOpenExternal(rel.canonical_url);
+                          }}
+                          className="min-w-0 flex-1 truncate underline-offset-2 hover:underline"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {relTitle}
+                        </a>
+                      ) : (
+                        <span className="min-w-0 flex-1 truncate" style={{ color: "var(--ink)" }}>
+                          {relTitle}
+                        </span>
+                      )}
+                      <span className="shrink-0 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                        {relSource} · {formatAge(rel.published_at)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          )}
 
           <h2
             className="selectable text-[18px] font-semibold tracking-tight"
@@ -508,11 +808,74 @@ export function FeedDetailPane({
                   </div>
                 )}
 
-                {showSummary && (
-                  <section className="mb-5">
-                    <h3 className="mb-1.5 text-[13px] font-semibold">中文精炼摘要</h3>
-                    <MarkdownView markdown={item.summary_md} className="prose-article" />
-                  </section>
+                {hasEnrichmentBlocks ? (
+                  <div className="mb-5 space-y-4">
+                    {enrichmentBlocks.map((block) => (
+                      <section key={block.id}>
+                        <h3 className="mb-1.5 text-[13px] font-semibold">{block.title}</h3>
+                        <MarkdownView markdown={block.content} className="prose-article" />
+                      </section>
+                    ))}
+                    {enrichmentSources.length > 0 && (
+                      <details
+                        className="group rounded-[6px] border"
+                        style={{
+                          borderColor: "var(--border)",
+                          backgroundColor: "var(--bg-canvas)",
+                        }}
+                      >
+                        <summary
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium"
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          <ChevronRight
+                            size={12}
+                            className="shrink-0 transition-transform group-open:rotate-90"
+                          />
+                          <span>参考来源（{enrichmentSources.length}）</span>
+                        </summary>
+                        <ul
+                          className="selectable m-0 list-none space-y-1.5 border-t px-3 py-2 text-[12px]"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          {enrichmentSources.map((src) => {
+                            const isHttpUrl =
+                              src.url.startsWith("http://") || src.url.startsWith("https://");
+                            const label = `[${src.id}] ${src.title || src.url}`;
+                            return (
+                              <li key={src.id} className="leading-snug">
+                                {isHttpUrl ? (
+                                  <a
+                                    href={src.url}
+                                    title={src.url}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      if (!actionsDisabled) {
+                                        onOpenExternal(src.url);
+                                      }
+                                    }}
+                                    className="underline-offset-2 hover:underline"
+                                    style={{ color: "var(--accent)" }}
+                                  >
+                                    {label}
+                                  </a>
+                                ) : (
+                                  <span style={{ color: "var(--ink-secondary)" }}>{label}</span>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </details>
+                    )}
+                  </div>
+                ) : (
+                  showSummary && (
+                    <section className="mb-5">
+                      <h3 className="mb-1.5 text-[13px] font-semibold">中文精炼摘要</h3>
+                      <MarkdownView markdown={item.summary_md} className="prose-article" />
+                    </section>
+                  )
                 )}
 
                 {showMethodology && (
@@ -579,21 +942,21 @@ export function FeedDetailPane({
       <div
         role="toolbar"
         aria-label="阅读反馈操作栏"
-        className="reader-actions chrome flex shrink-0 items-center justify-between gap-2 border-t px-4 py-2"
+        className="reader-actions chrome relative flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-2"
         style={{
           backgroundColor: "var(--bg-canvas)",
           borderColor: "var(--border)",
         }}
       >
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            aria-pressed={item.read_state === "agreed"}
+            aria-pressed={activeVote === "like"}
             disabled={actionsDisabled || submitting}
-            onClick={() => onFeedback(item, "agree")}
+            onClick={() => onFeedback(item, "like")}
             className="btn-base btn-secondary"
             style={
-              item.read_state === "agreed"
+              activeVote === "like"
                 ? {
                     backgroundColor: "var(--success)",
                     borderColor: "var(--success)",
@@ -603,11 +966,11 @@ export function FeedDetailPane({
             }
           >
             <ThumbsUp size={13} />
-            <span>{item.read_state === "agreed" ? "已赞同" : "赞同"}</span>
+            <span>{activeVote === "like" ? "已点赞" : "点赞"}</span>
             <kbd
               className="kbd-hint"
               style={
-                item.read_state === "agreed"
+                activeVote === "like"
                   ? {
                       backgroundColor: "rgba(255,255,255,0.2)",
                       borderColor: "transparent",
@@ -619,28 +982,29 @@ export function FeedDetailPane({
               1
             </kbd>
           </button>
+
           <button
             type="button"
-            aria-pressed={item.read_state === "disagreed"}
+            aria-pressed={activeVote === "dislike"}
             disabled={actionsDisabled || submitting}
-            onClick={() => onFeedback(item, "disagree")}
+            onClick={() => onFeedback(item, "dislike")}
             className="btn-base btn-secondary"
             style={
-              item.read_state === "disagreed"
+              activeVote === "dislike"
                 ? {
-                    backgroundColor: "var(--warning)",
-                    borderColor: "var(--warning)",
-                    color: "var(--accent-fg)",
+                    backgroundColor: "var(--ink-secondary)",
+                    borderColor: "var(--ink-secondary)",
+                    color: "var(--bg-surface)",
                   }
                 : undefined
             }
           >
             <ThumbsDown size={13} />
-            <span>{item.read_state === "disagreed" ? "已反对" : "反对"}</span>
+            <span>{activeVote === "dislike" ? "已点踩" : "点踩"}</span>
             <kbd
               className="kbd-hint"
               style={
-                item.read_state === "disagreed"
+                activeVote === "dislike"
                   ? {
                       backgroundColor: "rgba(255,255,255,0.2)",
                       borderColor: "transparent",
@@ -652,28 +1016,29 @@ export function FeedDetailPane({
               2
             </kbd>
           </button>
+
           <button
             type="button"
-            aria-pressed={item.read_state === "useless"}
+            aria-pressed={activeVote === "not_interested"}
             disabled={actionsDisabled || submitting}
-            onClick={() => onFeedback(item, "useless")}
+            onClick={() => onFeedback(item, "not_interested")}
             className="btn-base btn-secondary"
             style={
-              item.read_state === "useless"
+              activeVote === "not_interested"
                 ? {
-                    backgroundColor: "var(--ink-secondary)",
-                    borderColor: "var(--ink-secondary)",
-                    color: "var(--bg-surface)",
+                    backgroundColor: "var(--danger)",
+                    borderColor: "var(--danger)",
+                    color: "var(--accent-fg)",
                   }
                 : undefined
             }
           >
             <XCircle size={13} />
-            <span>{item.read_state === "useless" ? "已没用" : "没用"}</span>
+            <span>{activeVote === "not_interested" ? "已不感兴趣" : "不感兴趣"}</span>
             <kbd
               className="kbd-hint"
               style={
-                item.read_state === "useless"
+                activeVote === "not_interested"
                   ? {
                       backgroundColor: "rgba(255,255,255,0.2)",
                       borderColor: "transparent",
@@ -685,6 +1050,204 @@ export function FeedDetailPane({
               3
             </kbd>
           </button>
+
+          <div ref={disagreeBoxRef} className="relative">
+            <button
+              type="button"
+              aria-pressed={activeVote === "disagree"}
+              aria-expanded={disagreeOpen}
+              disabled={actionsDisabled || submitting}
+              onClick={() => {
+                if (activeVote === "disagree") {
+                  onFeedback(item, "disagree");
+                } else {
+                  setBlockMenuOpen(false);
+                  setDisagreeOpen((prev) => !prev);
+                }
+              }}
+              className="btn-base btn-secondary"
+              style={
+                activeVote === "disagree"
+                  ? {
+                      backgroundColor: "var(--warning)",
+                      borderColor: "var(--warning)",
+                      color: "var(--accent-fg)",
+                    }
+                  : undefined
+              }
+            >
+              <span>{activeVote === "disagree" ? "已反对" : "反对"}</span>
+              <kbd
+                className="kbd-hint"
+                style={
+                  activeVote === "disagree"
+                    ? {
+                        backgroundColor: "rgba(255,255,255,0.2)",
+                        borderColor: "transparent",
+                        color: "inherit",
+                      }
+                    : undefined
+                }
+              >
+                4
+              </kbd>
+            </button>
+
+            {disagreeOpen && (
+              <div
+                className="absolute bottom-full left-0 z-30 mb-2 w-[280px] rounded-[6px] border p-2.5 shadow-lg"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-strong)",
+                }}
+              >
+                <div className="mb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink)" }}>
+                  记录反对立场（送入 Wiki，仅弱正反馈）
+                </div>
+                <textarea
+                  value={disagreeNote}
+                  onChange={(e) => setDisagreeNote(e.target.value)}
+                  rows={2}
+                  placeholder="补充你的不同观点（可选）"
+                  className="mb-2 w-full rounded-[4px] border px-2 py-1.5 text-[12px]"
+                  style={{
+                    borderColor: "var(--border-strong)",
+                    backgroundColor: "var(--bg-canvas)",
+                    color: "var(--ink)",
+                  }}
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    className="btn-base btn-secondary btn-sm"
+                    onClick={() => setDisagreeOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-base btn-primary btn-sm"
+                    onClick={() => {
+                      const trimmed = disagreeNote.trim();
+                      setDisagreeOpen(false);
+                      setDisagreeNote("");
+                      onFeedback(item, "disagree", trimmed || undefined);
+                    }}
+                  >
+                    提交反对
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {onToggleBookmark && (
+            <button
+              type="button"
+              aria-pressed={item.bookmarked_in_app}
+              disabled={actionsDisabled || submitting}
+              onClick={() => onToggleBookmark(item)}
+              className="btn-base btn-secondary"
+              style={
+                item.bookmarked_in_app
+                  ? {
+                      backgroundColor: "var(--accent)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-fg)",
+                    }
+                  : undefined
+              }
+            >
+              <Bookmark size={13} />
+              <span>{item.bookmarked_in_app ? "已收藏" : "收藏"}</span>
+              <kbd
+                className="kbd-hint"
+                style={
+                  item.bookmarked_in_app
+                    ? {
+                        backgroundColor: "rgba(255,255,255,0.2)",
+                        borderColor: "transparent",
+                        color: "inherit",
+                      }
+                    : undefined
+                }
+              >
+                S
+              </kbd>
+            </button>
+          )}
+
+          {canBlock && (
+            <div ref={blockMenuRef} className="relative">
+              <button
+                type="button"
+                aria-expanded={blockMenuOpen}
+                aria-haspopup="menu"
+                disabled={actionsDisabled || submitting}
+                onClick={() => {
+                  setDisagreeOpen(false);
+                  setBlockMenuOpen((prev) => !prev);
+                }}
+                className="btn-base btn-secondary"
+              >
+                <Ban size={13} />
+                <span>屏蔽</span>
+              </button>
+
+              {blockMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="屏蔽来源或话题"
+                  className="absolute bottom-full left-0 z-30 mb-2 min-w-[200px] max-w-[280px] rounded-[6px] border p-1 shadow-lg"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-strong)",
+                  }}
+                >
+                  {canBlockSource && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBlockMenuOpen(false);
+                        onBlockSource?.(item);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      <Ban size={12} className="shrink-0" style={{ color: "var(--danger)" }} />
+                      <span className="truncate">屏蔽来源：{sourceBlockLabel}</span>
+                    </button>
+                  )}
+                  {canBlockTopics && (
+                    <>
+                      {canBlockSource && (
+                        <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+                      )}
+                      <div className="px-2.5 py-1 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                        屏蔽话题
+                      </div>
+                      {topics.map((topic) => (
+                        <button
+                          key={topic}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setBlockMenuOpen(false);
+                            onBlockTopic?.(item, topic);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                          style={{ color: "var(--ink)" }}
+                        >
+                          <span className="truncate">#{topic}</span>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">

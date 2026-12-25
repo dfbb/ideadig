@@ -2,24 +2,20 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use axum::extract::State;
-use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use ideadig_connectors::RawFeedItem;
 use ideadig_core::{
     AppPaths, ClearFetchedResult, DEFAULT_METHODOLOGY_MD, Database, Direction, FeedFilter,
-    InterestNode, InterestsConfig, JevClient, JevInput, JevMode, JevNodeSpec, JobRunRow,
-    LlmClient, NewCorpusDoc, NewFeedItem, NewFeedbackEvent, ProfileConfig, SecretStore, Settings,
-    SourceRow, StanceItem, StorageDirsConfig, UpsertOutcome, WikiStore, WorldviewItem,
-    WritingSample, WritingStyle, canonicalize_url, dedupe_and_cluster, load_interests,
-    load_methodology, load_profile, load_settings, passes_jev_gate, save_interests,
+    InterestNode, InterestsConfig, JobRunRow, NewCorpusDoc, NewFeedItem, NewFeedbackEvent,
+    ProfileConfig, SecretStore, Settings, SourceRow, StanceItem, StorageDirsConfig, UpsertOutcome,
+    WikiStore, WorldviewItem, WritingSample, WritingStyle, canonicalize_url, dedupe_and_cluster,
+    load_interests, load_methodology, load_profile, load_settings, save_interests,
     save_methodology, save_profile, save_settings,
 };
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use serde_json::json;
 
 #[test]
 fn canonicalize_url_strips_tracking_params_and_clusters_similar_stories() {
@@ -208,161 +204,6 @@ fn sqlite_corpus_fts5_searches_chinese_and_marks_missing() {
     assert_eq!(reloaded.status, "source_missing");
 }
 
-#[tokio::test]
-async fn jev_client_serializes_verified_decisions_schema_and_normalizes_score() {
-    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-    let captured_clone = Arc::clone(&captured);
-
-    let app = Router::new()
-        .route(
-            "/decisions",
-            post(
-                |State(store): State<Arc<Mutex<Option<Value>>>>, Json(body): Json<Value>| async move {
-                    *store.lock().unwrap() = Some(body);
-                    Json(json!({
-                        "answers": {
-                            "is_relevant": { "noul": 0.8 },
-                            "matched_node": { "choice": "n1" },
-                            "info_gain": { "score": 3.0 },
-                            "novel_topic_signal": { "noul": 0.2 }
-                        }
-                    }))
-                },
-            ),
-        )
-        .with_state(captured_clone);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve");
-    });
-
-    let client = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: format!("http://{addr}"),
-            model: "cloudflare/clef-flash".to_owned(),
-        },
-        Some("test-token".to_owned()),
-    )
-    .expect("create jev client");
-
-    let input = JevInput {
-        item_id: "item-1".to_owned(),
-        platform: "hn".to_owned(),
-        author: Some("author1".to_owned()),
-        title: "Embedded Rust Knowledge Engine".to_owned(),
-        content: "Detailed benchmark comparing Tantivy BM25 and SQLite FTS5.".to_owned(),
-        user_criteria: vec!["Prefer primary engineering benchmarks".to_owned()],
-        nodes: vec![JevNodeSpec {
-            id: "n1".to_owned(),
-            name: "Local Knowledge Engines".to_owned(),
-            description: "Local-first wikis, Rust search engines, SQLite WAL".to_owned(),
-        }],
-    };
-
-    let eval = client.evaluate(&input, None).await.expect("jev evaluate");
-    assert!((eval.is_relevant - 0.8).abs() < 1e-9);
-    assert_eq!(eval.matched_node, "n1");
-    assert!(
-        (eval.info_gain - 0.75).abs() < 1e-9,
-        "expected 3.0 / 4.0 == 0.75, got {}",
-        eval.info_gain
-    );
-    assert!((eval.novel_topic_signal - 0.2).abs() < 1e-9);
-    assert!(!eval.degraded);
-    assert!(passes_jev_gate(&eval, false));
-
-    let req_body = captured
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("captured /decisions request");
-    assert_eq!(req_body["model"], "cloudflare/clef-flash");
-    assert!(req_body["state"].is_object());
-    assert!(req_body["questions"].is_object());
-    assert!(
-        req_body["questions"]["is_relevant"]["instructions"]
-            .as_str()
-            .is_some()
-    );
-    assert_eq!(req_body["questions"]["is_relevant"]["type"], "noul");
-    assert_eq!(req_body["questions"]["matched_node"]["type"], "choice");
-    assert!(req_body["questions"]["matched_node"]["criteria"]["none"].is_string());
-    assert_eq!(req_body["questions"]["info_gain"]["type"], "score");
-    assert_eq!(
-        req_body["questions"]["info_gain"]["criteria"]
-            .as_array()
-            .map(Vec::len),
-        Some(5)
-    );
-    assert_eq!(req_body["questions"]["novel_topic_signal"]["type"], "noul");
-}
-
-#[tokio::test]
-async fn jev_client_falls_back_to_llm_on_403_and_429() {
-    for status_code in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
-        let app = Router::new()
-            .route(
-                "/decisions",
-                post(move || async move { (status_code, "blocked or rate limited") }),
-            )
-            .route(
-                "/chat/completions",
-                post(|| async {
-                    Json(json!({
-                        "choices": [{
-                            "message": {
-                                "content": "```json\n{\"evaluations\":[{\"item_id\":\"it-42\",\"is_relevant\":0.83,\"matched_node\":\"n1\",\"info_gain\":0.72,\"novel_topic_signal\":0.15}]}\n```"
-                            }
-                        }]
-                    }))
-                }),
-            );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve");
-        });
-
-        let base = format!("http://{addr}");
-        let jev = JevClient::new(
-            JevMode::OpenRouterDecisions {
-                base_url: base.clone(),
-                model: "cloudflare/clef-flash".to_owned(),
-            },
-            Some("test-token".to_owned()),
-        )
-        .expect("create jev");
-        let llm = LlmClient::new(base, "test-token", "qwen/qwen4-35b-a3b").expect("create llm");
-
-        let input = JevInput {
-            item_id: "it-42".to_owned(),
-            platform: "rss".to_owned(),
-            author: None,
-            title: "Fallback Test Article".to_owned(),
-            content: "Substantial primary engineering evidence.".to_owned(),
-            user_criteria: vec!["High signal only".to_owned()],
-            nodes: vec![JevNodeSpec {
-                id: "n1".to_owned(),
-                name: "Agent Systems".to_owned(),
-                description: "Local agent engineering".to_owned(),
-            }],
-        };
-
-        let eval = jev
-            .evaluate(&input, Some(&llm))
-            .await
-            .expect("fallback should succeed");
-        assert!(eval.degraded, "must mark degraded == true on {status_code}");
-        assert_eq!(eval.matched_node, "n1");
-        assert!((eval.is_relevant - 0.83).abs() < 1e-9);
-        assert!((eval.info_gain - 0.72).abs() < 1e-9);
-        assert!((eval.novel_topic_signal - 0.15).abs() < 1e-9);
-    }
-}
-
 #[test]
 fn strip_think_tags_handles_matched_orphan_and_unclosed_blocks() {
     assert_eq!(
@@ -477,48 +318,6 @@ async fn chat_json_retries_once_after_truncated_reasoning_and_ignores_draft_arra
 }
 
 #[test]
-fn build_jev_request_omits_matched_node_when_no_interest_nodes() {
-    let mode = JevMode::OpenRouterDecisions {
-        base_url: "https://openrouter.ai/api/v1".to_owned(),
-        model: "cloudflare/clef-flash".to_owned(),
-    };
-    let empty_input = JevInput {
-        item_id: "c1".to_owned(),
-        platform: "rss".to_owned(),
-        author: None,
-        title: "Test".to_owned(),
-        content: "Body".to_owned(),
-        user_criteria: vec![],
-        nodes: vec![],
-    };
-    let (_, body_empty) = ideadig_core::build_jev_request(&mode, &empty_input);
-    let q_empty = body_empty["questions"].as_object().expect("questions object");
-    assert!(
-        !q_empty.contains_key("matched_node"),
-        "matched_node must be omitted when criteria would only contain 'none'"
-    );
-    assert!(q_empty.contains_key("is_relevant"));
-    assert!(q_empty.contains_key("info_gain"));
-    assert!(q_empty.contains_key("novel_topic_signal"));
-
-    let with_node = JevInput {
-        nodes: vec![JevNodeSpec {
-            id: "node_ai".to_owned(),
-            name: "AI".to_owned(),
-            description: "AI systems".to_owned(),
-        }],
-        ..empty_input
-    };
-    let (_, body_with_node) = ideadig_core::build_jev_request(&mode, &with_node);
-    let criteria = body_with_node["questions"]["matched_node"]["criteria"]
-        .as_object()
-        .expect("matched_node criteria object");
-    assert!(criteria.len() >= 2);
-    assert!(criteria.contains_key("node_ai"));
-    assert!(criteria.contains_key("none"));
-}
-
-#[test]
 fn config_and_methodology_roundtrip_excludes_secrets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = AppPaths::new(dir.path());
@@ -526,28 +325,12 @@ fn config_and_methodology_roundtrip_excludes_secrets() {
 
     let secret_store = SecretStore::in_memory();
     let dummy_secret = "sk-or-v1-super-secret-never-persist";
-    let dummy_jev_secret = "sk-jev-independent-secret";
-    let dummy_typesafe_secret = "ts-direct-independent-secret";
     secret_store
         .set_openrouter_token(dummy_secret)
         .expect("store token in memory");
-    secret_store
-        .set_jev_api_key(dummy_jev_secret)
-        .expect("store jev key in memory");
-    secret_store
-        .set_typesafe_api_key(dummy_typesafe_secret)
-        .expect("store typesafe key in memory");
     assert_eq!(
         secret_store.get_openrouter_token().as_deref(),
         Some(dummy_secret)
-    );
-    assert_eq!(
-        secret_store.get_jev_api_key().as_deref(),
-        Some(dummy_jev_secret)
-    );
-    assert_eq!(
-        secret_store.get_typesafe_api_key().as_deref(),
-        Some(dummy_typesafe_secret)
     );
 
     let settings = Settings {
@@ -654,7 +437,7 @@ fn sql_matched_nodes_filter_delete_rss_and_incomplete_job() {
             title: format!("Item {idx}"),
             platform: "rss".to_owned(),
             raw_text: "body".to_owned(),
-            jev_matched_node: Some(node.to_owned()),
+            matched_node: Some(node.to_owned()),
             rank_score: rank,
             ..Default::default()
         })
@@ -670,8 +453,8 @@ fn sql_matched_nodes_filter_delete_rss_and_incomplete_job() {
         })
         .expect("query matched_nodes");
     assert_eq!(filtered.len(), 2);
-    assert_eq!(filtered[0].jev_matched_node.as_deref(), Some("node_a"));
-    assert_eq!(filtered[1].jev_matched_node.as_deref(), Some("node_c"));
+    assert_eq!(filtered[0].matched_node.as_deref(), Some("node_a"));
+    assert_eq!(filtered[1].matched_node.as_deref(), Some("node_c"));
 
     let empty = db
         .query_feed(&FeedFilter {
@@ -824,20 +607,20 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
 
     let store = SecretStore::encrypted_file(&secrets_path);
     let llm_key = "sk-llm-local-encrypted-secret-123";
-    let jev_key = "sk-jev-local-encrypted-secret-456";
-    let ts_key = "ts-direct-local-encrypted-secret-789";
+    let translate_key = "sk-translate-local-encrypted-secret-456";
+    let asr_key = "sk-asr-local-encrypted-secret-789";
 
     store.set_openrouter_token(llm_key).expect("set llm key");
-    store.set_jev_api_key(jev_key).expect("set jev key");
-    store.set_typesafe_api_key(ts_key).expect("set ts key");
+    store.set_translate_api_key(translate_key).expect("set translate key");
+    store.set_asr_api_key(asr_key).expect("set asr key");
     assert!(secrets_path.exists(), "secrets.enc must be created");
 
     let raw = std::fs::read(&secrets_path).expect("read encrypted secrets");
     assert!(raw.starts_with(b"IDGSEC01"), "must carry versioned magic header");
     let raw_lossy = String::from_utf8_lossy(&raw);
     assert!(!raw_lossy.contains(llm_key), "ciphertext must not leak llm key");
-    assert!(!raw_lossy.contains(jev_key), "ciphertext must not leak jev key");
-    assert!(!raw_lossy.contains(ts_key), "ciphertext must not leak typesafe key");
+    assert!(!raw_lossy.contains(translate_key), "ciphertext must not leak translate key");
+    assert!(!raw_lossy.contains(asr_key), "ciphertext must not leak asr key");
     assert!(
         !raw_lossy.contains("openrouter_token"),
         "ciphertext must encrypt JSON field names"
@@ -857,17 +640,17 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
     // Fresh SecretStore simulates app restart and decrypts from disk.
     let reopened = SecretStore::encrypted_file(&secrets_path);
     assert_eq!(reopened.get_openrouter_token().as_deref(), Some(llm_key));
-    assert_eq!(reopened.get_jev_api_key().as_deref(), Some(jev_key));
-    assert_eq!(reopened.get_typesafe_api_key().as_deref(), Some(ts_key));
+    assert_eq!(reopened.get_translate_api_key().as_deref(), Some(translate_key));
+    assert_eq!(reopened.get_asr_api_key().as_deref(), Some(asr_key));
 
     // Deleting a single secret preserves sibling keys across restarts.
     reopened
-        .delete_typesafe_api_key()
-        .expect("delete typesafe key");
+        .delete_asr_api_key()
+        .expect("delete asr key");
     let after_delete = SecretStore::load_encrypted_file(&secrets_path).expect("decrypt map");
     assert_eq!(after_delete.get("openrouter_token").map(String::as_str), Some(llm_key));
-    assert_eq!(after_delete.get("jev_api_key").map(String::as_str), Some(jev_key));
-    assert!(!after_delete.contains_key("typesafe_api_key"));
+    assert_eq!(after_delete.get("translate_api_key").map(String::as_str), Some(translate_key));
+    assert!(!after_delete.contains_key("asr_api_key"));
 
     // Flipping a byte in ciphertext must fail AEAD authentication.
     let mut tampered = std::fs::read(&secrets_path).expect("read for tamper");
@@ -1525,7 +1308,7 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
     use ideadig_connectors::RssConnector;
     use ideadig_core::{
         ColdStartOptions, ColdStartService, DailySyncService, Direction, InterestNode,
-        InterestsConfig, JevClient, JevMode, LlmConcurrencyLimiter, Settings, SourceRow,
+        InterestsConfig, LlmConcurrencyLimiter, Settings, SourceRow,
         SyncOptions, SyncTrigger, save_interests, save_settings,
     };
 
@@ -1644,6 +1427,7 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
                     }
 
                     let sys = payload["messages"][0]["content"].as_str().unwrap_or("");
+                    let usr = payload["messages"][1]["content"].as_str().unwrap_or("");
                     let content = if sys.contains("画像归并器") {
                         serde_json::json!({
                             "interests": {
@@ -1687,11 +1471,63 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
                             }
                         })
                         .to_string()
+                    } else if sys.contains("兴趣画像与个性化评分规则") {
+                        serde_json::json!({
+                            "interest_profile": {
+                                "long_term_interests": "本地 AI 工程",
+                                "short_term_interests": "调度与量化",
+                                "positive_preferences": "系统底层实测",
+                                "negative_preferences": "空泛营销",
+                                "quality_depth_innovation": "高信噪比",
+                                "emerging_interests": "并发控制"
+                            },
+                            "profile_rules": [{ "profile_id": "tech-news", "custom_rules": "关注工程深度" }]
+                        })
+                        .to_string()
+                    } else if sys.contains("理解与评分") {
+                        let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                        let end = usr.find("</untrusted_items>").unwrap();
+                        let arr: Vec<serde_json::Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                        let results: Vec<serde_json::Value> = arr
+                            .iter()
+                            .map(|it| serde_json::json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "profile_id": "tech-news",
+                                "zh_title": it["title"],
+                                "topics": [format!("topic-{}", it["index"].as_u64().unwrap_or(0))],
+                                "keywords": ["systems"],
+                                "claims": ["measured"],
+                                "innovation": "kernel",
+                                "scores": { "quality": 8.5, "importance": 8.5, "originality": 8.5, "info_gain": 8.5 }
+                            }))
+                            .collect();
+                        serde_json::json!({ "results": results }).to_string()
+                    } else if sys.contains("精排") {
+                        let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                        let end = usr.find("</untrusted_items>").unwrap();
+                        let arr: Vec<serde_json::Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                        let results: Vec<serde_json::Value> = arr
+                            .iter()
+                            .map(|it| serde_json::json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "semantic": 0.9,
+                                "recommend_reason": "高度匹配本地 AI 工程"
+                            }))
+                            .collect();
+                        serde_json::json!({ "results": results }).to_string()
+                    } else if sys.contains("# Tool planning") {
+                        serde_json::json!({ "tool_requests": [] }).to_string()
                     } else {
                         serde_json::json!({
                             "summary_one_liner": "一句摘要",
-                            "summary_md": "详细摘要内容",
-                            "recommend_reason": "高度匹配本地 AI 工程",
+                            "blocks": [{
+                                "id": "summary",
+                                "title": "摘要",
+                                "content": "详细摘要内容",
+                                "source_refs": []
+                            }],
                             "methodology_notes": [],
                             "novel_interest_candidate": null
                         })
@@ -1761,19 +1597,10 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
         .with_concurrency_limiter(shared_limiter.clone());
 
     let cold_start = ColdStartService::new(paths_cs.clone(), db_cs, llm_interest.clone(), None, None);
-    let jev = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: "cloudflare/clef-flash".to_owned(),
-        },
-        Some("k".to_owned()),
-    )
-    .expect("jev");
     let daily_sync = DailySyncService::new(
         paths_ds.clone(),
         db_ds,
         llm_daily.clone(),
-        jev,
         RssConnector::new().expect("rss"),
         None,
         None,
@@ -2419,7 +2246,7 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
             title: "Read 95".to_owned(),
             platform: "rss".to_owned(),
             raw_text: "Body 1".to_owned(),
-            jev_matched_node: Some("node_1".to_owned()),
+            matched_node: Some("node_1".to_owned()),
             rank_score: 0.95,
             read_state: Some("read".to_owned()),
             is_recommended: Some(true),
@@ -2438,7 +2265,7 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
             title: "Unread 70".to_owned(),
             platform: "rss".to_owned(),
             raw_text: "Body 2".to_owned(),
-            jev_matched_node: Some("node_1".to_owned()),
+            matched_node: Some("node_1".to_owned()),
             rank_score: 0.70,
             read_state: Some("unread".to_owned()),
             is_recommended: Some(true),
@@ -2457,7 +2284,7 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
             title: "Unread 85".to_owned(),
             platform: "rss".to_owned(),
             raw_text: "Body 3".to_owned(),
-            jev_matched_node: Some("node_1".to_owned()),
+            matched_node: Some("node_1".to_owned()),
             rank_score: 0.85,
             read_state: Some("unread".to_owned()),
             is_recommended: Some(true),
@@ -2545,32 +2372,28 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
     assert_eq!(dir_19.len(), 1);
     assert_eq!(dir_19[0].title, "Prev Day RSS");
 
-    // 3. Feedback vote switching: Agree (+0.08 -> 0.58) -> Useless (-0.08 - 0.04 -> 0.46) -> Disagree (+0.04 + 0.03 -> 0.53),
+    // 3. Feedback vote switching: Agree -> Useless -> Disagree (node weights are no longer mutated),
     //    and Read never overwrites an explicit vote.
     let fb = FeedbackService::new(paths.clone(), Arc::clone(&db), None);
     let p1 = fb
         .record_feedback_immediate(&id_unread_85, FeedbackAction::Agree { note: None })
         .expect("vote agree");
     assert_eq!(p1.read_state, "agreed");
-    assert!((p1.updated_node_weight.unwrap() - 0.58).abs() < 1e-9);
 
     // Same vote twice is idempotent
-    let p1_dup = fb
+    let _p1_dup = fb
         .record_feedback_immediate(&id_unread_85, FeedbackAction::Agree { note: None })
         .expect("vote agree idempotent");
-    assert_eq!(p1_dup.updated_node_weight, None);
 
     let p2 = fb
         .record_feedback_immediate(&id_unread_85, FeedbackAction::Useless)
         .expect("switch to useless");
     assert_eq!(p2.read_state, "useless");
-    assert!((p2.updated_node_weight.unwrap() - 0.46).abs() < 1e-9);
 
     let p3 = fb
         .record_feedback_immediate(&id_unread_85, FeedbackAction::Disagree { note: None })
         .expect("switch to disagree");
     assert_eq!(p3.read_state, "disagreed");
-    assert!((p3.updated_node_weight.unwrap() - 0.53).abs() < 1e-9);
 
     let p_read = fb
         .record_feedback_immediate(&id_unread_85, FeedbackAction::Read { dwell_secs: None })
@@ -2581,9 +2404,9 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
 
 #[test]
 fn settings_local_fields_toml_roundtrip_and_legacy_compat() {
-    use ideadig_core::{JevMode, Settings, resolve_local_asr_api_key, resolve_local_translate_api_key, SecretStore};
+    use ideadig_core::{Settings, resolve_local_asr_api_key, resolve_local_translate_api_key, SecretStore};
 
-    // Legacy TOML without any local_* fields deserializes cleanly.
+    // Legacy TOML without any local_* fields and with deprecated [jev_mode] deserializes cleanly.
     let legacy_toml = r#"
 llm_base_url = "https://openrouter.ai/api/v1"
 llm_model = "qwen/qwen4-35b-a3b:floor"
@@ -2595,11 +2418,9 @@ kind = "local_cpu"
     assert!(!legacy.has_local_llm());
     assert!(!legacy.has_local_translate());
     assert!(!legacy.has_local_asr());
-    assert!(!legacy.has_local_jev());
     assert!(legacy.local_llm_base_url.is_empty());
-    assert!(legacy.local_jev_mode.is_none());
 
-    // Roundtrip with local_* and local_jev_mode populated.
+    // Roundtrip with local_* populated.
     let mut cfg = Settings {
         local_llm_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
         local_llm_model: "qwen3:32b".to_owned(),
@@ -2607,25 +2428,13 @@ kind = "local_cpu"
         local_translate_model: "hy-mt:7b".to_owned(),
         local_asr_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
         local_asr_model: "whisper-local".to_owned(),
-        local_jev_mode: Some(JevMode::OpenRouterDecisions {
-            base_url: "http://127.0.0.1:11435/v1/".to_owned(),
-            model: "local-jev".to_owned(),
-        }),
         ..Settings::default()
     };
     cfg.normalize();
     assert!(cfg.has_local_llm());
     assert!(cfg.has_local_translate());
     assert!(cfg.has_local_asr());
-    assert!(cfg.has_local_jev());
     assert_eq!(cfg.local_llm_base_url, "http://127.0.0.1:11434/v1");
-    assert_eq!(
-        cfg.local_jev_mode,
-        Some(JevMode::OpenRouterDecisions {
-            base_url: "http://127.0.0.1:11435/v1".to_owned(),
-            model: "local-jev".to_owned(),
-        })
-    );
 
     let encoded = toml::to_string_pretty(&cfg).expect("serialize settings with local fields");
     let decoded: Settings = toml::from_str(&encoded).expect("deserialize roundtrip settings");
@@ -2788,4 +2597,855 @@ async fn llm_client_local_primary_fallback_and_recovery() {
 
     local_srv.abort();
     ext_srv.abort();
+}
+
+#[test]
+fn schema_v2_clean_slate_upgrade_wipes_old_rec_state_and_preserves_assets() {
+    use ideadig_core::db::{TARGET_SCHEMA_VERSION, clear_legacy_filter_logs};
+    use rusqlite::{Connection, params};
+    use std::collections::HashSet;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_root = tmp.path();
+    let db_path = data_root.join("db").join("ideadig.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir db");
+    let log_dir = data_root.join("filter-logs").join("rss").join("2026-12-20");
+    std::fs::create_dir_all(&log_dir).expect("mkdir filter-logs");
+    let legacy_log = log_dir.join("old.json");
+    std::fs::write(&legacy_log, r#"{"old":true}"#).expect("write legacy log");
+
+    // Seed a legacy (user_version = 0) database with all pre-refactor tables & data.
+    {
+        let conn = Connection::open(&db_path).expect("open legacy db");
+        conn.execute_batch(
+            "CREATE TABLE corpus_docs (
+                id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL,
+                format TEXT NOT NULL, origin TEXT NOT NULL, title TEXT NOT NULL,
+                extracted_text TEXT NOT NULL, word_count INTEGER NOT NULL,
+                ingested_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active'
+            );
+            CREATE VIRTUAL TABLE corpus_docs_fts USING fts5(doc_id UNINDEXED, title, extracted_text, tokenize='unicode61');
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform TEXT NOT NULL,
+                config_json TEXT NOT NULL, cursor TEXT, etag TEXT, last_modified TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, last_sync_at TEXT, last_error TEXT, skip_until TEXT
+            );
+            CREATE TABLE feed_items (
+                id TEXT PRIMARY KEY, source_id TEXT, external_id TEXT NOT NULL,
+                canonical_url TEXT NOT NULL UNIQUE, cluster_id TEXT, title TEXT NOT NULL,
+                author TEXT, platform TEXT NOT NULL, published_at TEXT, fetched_at TEXT NOT NULL,
+                raw_text TEXT NOT NULL, full_text_fetched INTEGER NOT NULL DEFAULT 0,
+                summary_md TEXT, recommend_reason TEXT, methodology_notes_json TEXT,
+                jev_relevant REAL, jev_info_gain REAL, jev_matched_node TEXT,
+                jev_novel_signal REAL, jev_degraded INTEGER NOT NULL DEFAULT 0,
+                rank_score REAL NOT NULL DEFAULT 0.0, is_bookmark INTEGER NOT NULL DEFAULT 0,
+                read_state TEXT NOT NULL DEFAULT 'unread', is_recommended INTEGER NOT NULL DEFAULT 1,
+                feed_date TEXT, translated_title TEXT, translated_text TEXT,
+                widget_clicked INTEGER NOT NULL DEFAULT 0, profile_id TEXT, profile_score REAL,
+                profile_reason TEXT, tags_json TEXT, enrichment_blocks_json TEXT, summary_one_liner TEXT
+            );
+            CREATE TABLE feed_item_sources (
+                platform TEXT NOT NULL, external_id TEXT NOT NULL,
+                feed_item_id TEXT NOT NULL, is_bookmark INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (platform, external_id)
+            );
+            CREATE TABLE feedback_events (
+                id TEXT PRIMARY KEY, item_id TEXT NOT NULL, action TEXT NOT NULL,
+                matched_node TEXT, author_key TEXT, created_at TEXT NOT NULL,
+                wiki_synced INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(item_id) REFERENCES feed_items(id) ON DELETE CASCADE
+            );
+            CREATE TABLE entity_weights (
+                key TEXT PRIMARY KEY, positive_count INTEGER NOT NULL DEFAULT 0,
+                negative_count INTEGER NOT NULL DEFAULT 0, weight_delta REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE profile_suggestions (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+                source_ref TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL
+            );
+            CREATE TABLE studio_projects (
+                id TEXT PRIMARY KEY, topic TEXT NOT NULL, output_kind TEXT NOT NULL,
+                pi_session_id TEXT, blueprint_json TEXT, draft_md TEXT,
+                last_export_path TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE job_runs (
+                id TEXT PRIMARY KEY, job_kind TEXT NOT NULL, checkpoint_json TEXT,
+                started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL,
+                stats_json TEXT, error_summary TEXT
+            );
+            CREATE TABLE text_embeddings (
+                key TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+                dim INTEGER NOT NULL, vector BLOB NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE platform_search_usage (
+                platform TEXT NOT NULL, hour_bucket TEXT NOT NULL,
+                search_count INTEGER NOT NULL DEFAULT 0, last_search_at TEXT,
+                PRIMARY KEY (platform, hour_bucket)
+            );
+            CREATE TABLE bookmark_platform_stats (
+                platform TEXT PRIMARY KEY, remote_total INTEGER, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE app_meta (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+            );",
+        )
+        .expect("create legacy schema");
+
+        conn.execute(
+            "INSERT INTO sources VALUES ('rss_1', 'rss', 'rss', '{\"title\":\"Keep Feed\"}', 'cur', 'etag-123', 'Wed, 01 Jan 2025 00:00:00 GMT', 1, '2026-12-20T00:00:00Z', 'timeout', '2026-12-30T00:00:00Z')",
+            [],
+        ).expect("rss source");
+        conn.execute(
+            "INSERT INTO sources VALUES ('soc_1', 'social', 'twitter', '{\"handle\":\"me\"}', 'soc-cur', NULL, NULL, 1, '2026-12-20T00:00:00Z', NULL, NULL)",
+            [],
+        ).expect("social source");
+        conn.execute(
+            "INSERT INTO feed_items (id, source_id, external_id, canonical_url, title, platform, fetched_at, raw_text, jev_relevant, jev_info_gain, jev_matched_node, rank_score, is_bookmark, is_recommended, feed_date)
+             VALUES ('old_rss', 'rss_1', 'r1', 'https://example.com/old-rss', 'Old RSS', 'rss', '2026-12-01T00:00:00Z', 'old body', 0.9, 0.8, 'node_a', 0.95, 0, 1, '2026-12-01')",
+            [],
+        ).expect("old rss");
+        conn.execute(
+            "INSERT INTO feed_items (id, source_id, external_id, canonical_url, title, author, platform, fetched_at, raw_text, rank_score, is_bookmark, read_state, is_recommended, feed_date, translated_title, translated_text)
+             VALUES ('bm_tw', NULL, 'tw-99', 'https://x.com/u/status/99', 'Saved Tweet', 'Alice', 'twitter', '2026-12-10T00:00:00Z', 'full tweet body', 0.4, 1, 'unread', 1, '2026-12-10', '保存的推文', '完整译文')",
+            [],
+        ).expect("bookmark");
+        conn.execute(
+            "INSERT INTO feed_item_sources VALUES ('rss', 'r1', 'old_rss', 0), ('twitter', 'tw-99', 'bm_tw', 1), ('twitter', 'tw-seen-orphan', '__bookmark_seen__', 1)",
+            [],
+        ).expect("aliases");
+        conn.execute(
+            "INSERT INTO bookmark_platform_stats VALUES ('twitter', 128, '2026-12-10T00:00:00Z')",
+            [],
+        ).expect("bm stats");
+        conn.execute(
+            "INSERT INTO feedback_events VALUES ('fb_old', 'old_rss', 'agree', 'node_a', 'rss:a', '2026-12-01T01:00:00Z', 0)",
+            [],
+        ).expect("old fb");
+        conn.execute(
+            "INSERT INTO entity_weights VALUES ('node:a', 3, 1, 0.2, '2026-12-01T01:00:00Z')",
+            [],
+        ).expect("old entity_weights");
+        conn.execute(
+            "INSERT INTO job_runs VALUES ('jr_old', 'daily_sync', '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:05:00Z', 'completed', '{}', NULL)",
+            [],
+        ).expect("old job run");
+        conn.execute(
+            "INSERT INTO text_embeddings VALUES ('feed:old_rss', 'blink', 'h1', 2, zeroblob(8), '2026-12-01T00:00:00Z')",
+            [],
+        ).expect("old embedding");
+        conn.execute(
+            "INSERT INTO corpus_docs VALUES ('doc_1', '/tmp/keep.md', 'sha', 'markdown', 'uploaded', 'Keep Doc', 'rust systems programming notes', 4, '2026-12-05T00:00:00Z', 'active')",
+            [],
+        ).expect("doc");
+        conn.execute(
+            "INSERT INTO corpus_docs_fts VALUES ('doc_1', 'Keep Doc', 'rust systems programming notes')",
+            [],
+        ).expect("doc fts");
+        conn.execute(
+            "INSERT INTO profile_suggestions VALUES ('ps_1', 'stance', '{\"v\":1}', 'wiki/a.md', 'pending', '2026-12-05T00:00:00Z')",
+            [],
+        ).expect("ps");
+        conn.execute(
+            "INSERT INTO studio_projects VALUES ('st_1', 'Essay', 'article', NULL, NULL, 'draft', NULL, '2026-12-05T00:00:00Z')",
+            [],
+        ).expect("studio");
+        conn.execute(
+            "INSERT INTO platform_search_usage VALUES ('twitter', '2026-12-20T10', 4, '2026-12-20T10:30:00Z')",
+            [],
+        ).expect("usage");
+        conn.execute(
+            "INSERT INTO app_meta VALUES ('time_decay_rank_v1', '1', '2026-12-01T00:00:00Z'), ('active_search_initial_30d_done', '1', '2026-12-01T00:00:00Z')",
+            [],
+        ).expect("meta");
+    }
+
+    let db = Database::open(&db_path).expect("upgrade to v2");
+    assert_eq!(TARGET_SCHEMA_VERSION, 2);
+
+    // Inspect raw SQLite schema & version.
+    {
+        let conn = Connection::open(&db_path).expect("inspect upgraded");
+        let uv: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(uv, 2);
+
+        let has_entity_weights: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_weights')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check entity_weights");
+        assert!(!has_entity_weights, "entity_weights must be dropped in v2");
+
+        let mut stmt = conn.prepare("PRAGMA table_info(feed_items)").expect("pragma");
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("cols")
+            .filter_map(std::result::Result::ok)
+            .collect();
+        for forbidden in [
+            "jev_relevant",
+            "jev_info_gain",
+            "jev_matched_node",
+            "jev_novel_signal",
+            "jev_degraded",
+            "is_recommended",
+        ] {
+            assert!(!cols.contains(forbidden), "legacy column {forbidden} must be removed");
+        }
+        for required in [
+            "simhash",
+            "cluster_primary_id",
+            "in_pool",
+            "features_json",
+            "quality_score_10",
+            "importance_score_10",
+            "originality_score_10",
+            "info_gain_score_10",
+            "quality_10",
+            "score_quality",
+            "score_local_interest",
+            "score_llm_semantic",
+            "score_info_gain",
+            "score_explore",
+            "score_freshness",
+            "score_penalty",
+            "vote_state",
+            "dwell_secs",
+            "scroll_progress",
+            "exposed_at",
+            "clicked_at",
+            "effective_read",
+        ] {
+            assert!(cols.contains(required), "missing v2 column {required}");
+        }
+        for tbl in [
+            "feedback_item_state",
+            "block_rules",
+            "local_model_state",
+            "interest_persona_versions",
+            "profile_scoring_rules_versions",
+            "recommender_daily_metrics",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    params![tbl],
+                    |r| r.get(0),
+                )
+                .expect("check table");
+            assert!(exists, "missing v2 table {tbl}");
+        }
+        let emb_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM text_embeddings", [], |r| r.get(0))
+            .expect("emb count");
+        assert_eq!(emb_count, 0);
+    }
+
+    // Cleared recommendation state.
+    assert!(db.get_feed_item("old_rss").expect("get old_rss").is_none());
+    assert!(db.list_feedback_events(None, 20).expect("fb").is_empty());
+    assert!(db.list_job_runs(None, 20).expect("jobs").is_empty());
+    assert!(!db.has_completed_initial_active_search().expect("meta reset"));
+    assert!(!db.get_seen_external_ids("rss", false).expect("rss seen").contains("r1"));
+
+    // Filter-logs cleanup flag & helper.
+    assert!(db.take_pending_filter_logs_cleanup().expect("take pending"));
+    assert!(!db.take_pending_filter_logs_cleanup().expect("already taken"));
+    let removed_logs = clear_legacy_filter_logs(data_root).expect("clear legacy logs");
+    assert!(removed_logs >= 1);
+    assert!(!legacy_log.exists());
+
+    // RSS conditional request cache & backoff reset while config preserved.
+    let rss_sources = db.list_sources(Some("rss")).expect("rss sources");
+    assert_eq!(rss_sources.len(), 1);
+    assert_eq!(rss_sources[0].etag, None);
+    assert_eq!(rss_sources[0].last_modified, None);
+    assert_eq!(rss_sources[0].last_error, None);
+    assert!(db.list_source_skip_until("rss").expect("skip_until").is_empty());
+    assert!(rss_sources[0].config_json.contains("Keep Feed"));
+    assert_eq!(rss_sources[0].cursor.as_deref(), Some("cur"));
+
+    // Strictly preserved assets.
+    let bm = db.get_feed_item("bm_tw").expect("bm").expect("bm survives");
+    assert!(bm.is_bookmark);
+    assert!(!bm.is_recommended, "bookmarks never enter pool");
+    assert_eq!(bm.raw_text, "full tweet body");
+    assert_eq!(bm.translated_title.as_deref(), Some("保存的推文"));
+    assert_eq!(bm.translated_text.as_deref(), Some("完整译文"));
+    let seen_bm = db.get_seen_external_ids("twitter", true).expect("seen bm");
+    assert!(seen_bm.contains("tw-99"));
+    assert!(seen_bm.contains("tw-seen-orphan"));
+    assert_eq!(
+        db.list_bookmark_remote_totals().expect("totals").get("twitter").copied(),
+        Some(128)
+    );
+    assert_eq!(db.list_corpus_docs(None).expect("docs").len(), 1);
+    assert_eq!(db.search_corpus("rust", 5).expect("fts").len(), 1);
+    assert_eq!(db.list_profile_suggestions(None).expect("ps").len(), 1);
+    assert_eq!(db.list_studio_projects().expect("studio").len(), 1);
+    assert_eq!(
+        db.get_platform_search_usage("twitter", "2026-12-20T10").expect("usage").0,
+        4
+    );
+
+    // Persisted rank_score is returned verbatim (no read-time decay mutation).
+    assert!((bm.rank_score - 0.4).abs() < 1e-12);
+
+    // Insert a v2 article, reopen, and verify idempotency (v2 data NOT wiped).
+    let v2_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "v2-1".to_owned(),
+            canonical_url: "https://example.com/v2-1".to_owned(),
+            title: "V2 Article".to_owned(),
+            platform: "rss".to_owned(),
+            fetched_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            published_at: Some("2020-01-01T00:00:00Z".to_owned()),
+            rank_score: 0.77,
+            is_recommended: Some(true),
+            feed_date: Some("2020-01-01".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert v2")
+        .item_id()
+        .to_owned();
+    drop(db);
+
+    let reopened = Database::open(&db_path).expect("reopen v2");
+    let got = reopened.get_feed_item(&v2_id).expect("get v2").expect("v2 survives");
+    assert!((got.rank_score - 0.77).abs() < 1e-12, "no read-time time decay");
+    assert!(!reopened.take_pending_filter_logs_cleanup().expect("not pending on v2 reopen"));
+}
+
+#[test]
+fn v2_articles_simhash_cluster_scoring_deep_analysis_and_atomic_pool_commit() {
+    use ideadig_core::db::{
+        ArticleDeepAnalysisUpdate, ArticleRerankUpdate, ArticleUnderstandingUpdate, NewArticle,
+    };
+
+    let db = Database::open_in_memory().expect("open db");
+    let high_bit_simhash: u64 = 0xDEAD_BEEF_CAFE_BABE;
+
+    let primary_id = db
+        .upsert_article(&NewArticle {
+            external_id: "art-1".to_owned(),
+            canonical_url: "https://example.com/art-1".to_owned(),
+            title: "Primary Event Story".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Full primary story text".to_owned(),
+            simhash: Some(high_bit_simhash),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .expect("upsert primary")
+        .item_id()
+        .to_owned();
+
+    let related_id = db
+        .upsert_article(&NewArticle {
+            external_id: "art-2".to_owned(),
+            canonical_url: "https://other.example.com/art-2".to_owned(),
+            title: "Follow-up Coverage".to_owned(),
+            platform: "hackernews".to_owned(),
+            raw_text: "Related coverage".to_owned(),
+            simhash: Some(high_bit_simhash ^ 0b11),
+            cluster_primary_id: Some(primary_id.clone()),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .expect("upsert related")
+        .item_id()
+        .to_owned();
+
+    let bm_id = db
+        .upsert_article(&NewArticle {
+            external_id: "bm-1".to_owned(),
+            canonical_url: "https://x.com/u/status/101".to_owned(),
+            title: "External Bookmark".to_owned(),
+            platform: "twitter".to_owned(),
+            raw_text: "Saved externally".to_owned(),
+            is_bookmark: true,
+            in_pool: true, // must be forced to false for external bookmarks
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .expect("upsert bookmark")
+        .item_id()
+        .to_owned();
+
+    db.update_article_understanding(
+        &primary_id,
+        &ArticleUnderstandingUpdate {
+            profile_id: Some("tech-blog".to_owned()),
+            translated_title: Some("主事件报道".to_owned()),
+            features_json: Some(r#"{"topics":["rust"],"keywords":["sqlite"],"claims":["atomic"],"innovation":"wal"}"#.to_owned()),
+            tags_json: Some(r#"["rust"]"#.to_owned()),
+            quality_score_10: Some(9.0),
+            importance_score_10: Some(8.0),
+            originality_score_10: Some(7.0),
+            info_gain_score_10: Some(8.5),
+            quality_10: Some(8.0),
+        },
+    )
+    .expect("understanding");
+
+    db.update_article_rerank(
+        &primary_id,
+        &ArticleRerankUpdate {
+            score_quality: 0.80,
+            score_local_interest: 0.72,
+            score_llm_semantic: 0.88,
+            score_info_gain: 0.78,
+            score_explore: 0.50,
+            score_freshness: 0.95,
+            score_penalty: 0.0,
+            rank_score: 0.79,
+            recommend_reason: Some("高原创度 SQLite 存储引擎剖析".to_owned()),
+        },
+    )
+    .expect("rerank");
+
+    db.update_article_deep_analysis(
+        &primary_id,
+        &ArticleDeepAnalysisUpdate {
+            summary_md: Some("## 深度解析\n内容".to_owned()),
+            summary_one_liner: Some("一句话结论".to_owned()),
+            enrichment_blocks_json: Some(r#"[{"kind":"takeaways","items":["a"]}]"#.to_owned()),
+            methodology_notes_json: Some(r#"{"steps":1}"#.to_owned()),
+            profile_score: Some(8.0),
+            profile_reason: Some("工程深度优秀".to_owned()),
+        },
+    )
+    .expect("deep analysis");
+
+    // Atomic pool commit ignores external bookmarks even if returned by callback.
+    let committed = db
+        .commit_daily_pool_selection("2026-12-25", |existing| {
+            assert!(existing.is_empty());
+            vec![primary_id.clone(), bm_id.clone()]
+        })
+        .expect("commit pool");
+    assert_eq!(committed, vec![primary_id.clone()]);
+
+    let primary = db.get_article(&primary_id).expect("get").expect("exists");
+    assert_eq!(primary.simhash, Some(high_bit_simhash));
+    assert!(primary.in_pool);
+    assert!(!primary.is_bookmark);
+    assert_eq!(primary.profile_id.as_deref(), Some("tech-blog"));
+    assert_eq!(primary.quality_10, Some(8.0));
+    assert_eq!(primary.score_llm_semantic, Some(0.88));
+    assert_eq!(primary.recommend_reason.as_deref(), Some("高原创度 SQLite 存储引擎剖析"));
+    assert_eq!(primary.enrichment_blocks_json.as_deref(), Some(r#"[{"kind":"takeaways","items":["a"]}]"#));
+
+    let bm = db.get_article(&bm_id).expect("get bm").expect("exists");
+    assert!(bm.is_bookmark);
+    assert!(!bm.in_pool);
+
+    let related = db.list_cluster_related_articles(&primary_id).expect("cluster");
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].id, related_id);
+    assert_eq!(related[0].cluster_primary_id.as_deref(), Some(primary_id.as_str()));
+
+    let pool = db.list_pool_articles("2026-12-25").expect("pool");
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].id, primary_id);
+
+    // Reranking pool unread scores preserves membership and persists exact updated rank.
+    db.update_pool_order_scores(&[(primary_id.clone(), 0.91, 0.44, 0.90, 0.05, 0.82)])
+        .expect("update pool order scores");
+    let updated = db.get_article(&primary_id).expect("get").expect("exists");
+    assert!((updated.score_local_interest.unwrap() - 0.91).abs() < 1e-12);
+    assert!((updated.rank_score - 0.82).abs() < 1e-12);
+    assert!(updated.in_pool);
+}
+
+#[test]
+fn v2_feedback_atomic_merge_effective_count_and_block_rules() {
+    use ideadig_core::db::{FeedbackSignal, NewArticle};
+
+    let db = Database::open_in_memory().expect("open db");
+    let art_a = db
+        .upsert_article(&NewArticle {
+            external_id: "fb-a".to_owned(),
+            canonical_url: "https://example.com/fb-a".to_owned(),
+            title: "Article A".to_owned(),
+            platform: "rss".to_owned(),
+            feed_date: Some("2026-12-25".to_owned()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("art_a")
+        .item_id()
+        .to_owned();
+    let art_b = db
+        .upsert_article(&NewArticle {
+            external_id: "fb-b".to_owned(),
+            canonical_url: "https://example.com/fb-b".to_owned(),
+            title: "Article B".to_owned(),
+            platform: "rss".to_owned(),
+            feed_date: Some("2026-12-25".to_owned()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("art_b")
+        .item_id()
+        .to_owned();
+    let ext_bm = db
+        .upsert_article(&NewArticle {
+            external_id: "fb-bm".to_owned(),
+            canonical_url: "https://x.com/u/status/55".to_owned(),
+            title: "External BM".to_owned(),
+            platform: "twitter".to_owned(),
+            is_bookmark: true,
+            ..Default::default()
+        })
+        .expect("bm")
+        .item_id()
+        .to_owned();
+
+    // Exposure once per day (duplicate same-day exposure is idempotent).
+    let exp1 = db
+        .apply_feedback_event(
+            &art_b,
+            FeedbackSignal::Exposure { date: "2026-12-22".to_owned() },
+            None,
+            None,
+            "2026-12-22T08:00:00Z",
+        )
+        .expect("exp1");
+    assert!(exp1.inserted_exposure_today);
+    let exp2 = db
+        .apply_feedback_event(
+            &art_b,
+            FeedbackSignal::Exposure { date: "2026-12-22".to_owned() },
+            None,
+            None,
+            "2026-12-22T09:00:00Z",
+        )
+        .expect("exp2");
+    assert!(!exp2.inserted_exposure_today);
+    assert_eq!(db.list_feedback_events(Some(&art_b), 10).unwrap().len(), 1);
+    assert_eq!(db.count_effective_interactions_since(None).unwrap(), 0);
+    assert_eq!(
+        db.list_unclicked_exposed_before("2026-12-25T00:00:00Z").unwrap().len(),
+        1
+    );
+
+    // Widget click isolates read_state and does NOT count as effective interaction.
+    let w_res = db
+        .apply_feedback_event(
+            &art_a,
+            FeedbackSignal::WidgetClick,
+            None,
+            None,
+            "2026-12-25T01:00:00Z",
+        )
+        .expect("widget click");
+    assert!(w_res.current.widget_clicked);
+    assert!(w_res.first_linucb_eligible);
+    assert!(db.mark_feedback_linucb_updated(&art_a).unwrap());
+    assert!(!db.mark_feedback_linucb_updated(&art_a).unwrap());
+    assert_eq!(db.get_article(&art_a).unwrap().unwrap().read_state, "unread");
+    assert_eq!(db.count_effective_interactions_since(None).unwrap(), 0);
+
+    // Reading progress keeps max dwell/scroll and latches effective_read.
+    db.apply_feedback_event(
+        &art_a,
+        FeedbackSignal::ReadingProgress {
+            dwell_secs: 45.0,
+            scroll_progress: 0.72,
+            effective_read: true,
+        },
+        None,
+        None,
+        "2026-12-25T02:00:00Z",
+    )
+    .expect("read1");
+    let read2 = db
+        .apply_feedback_event(
+            &art_a,
+            FeedbackSignal::ReadingProgress {
+                dwell_secs: 10.0,
+                scroll_progress: 0.20,
+                effective_read: false,
+            },
+            None,
+            None,
+            "2026-12-25T02:05:00Z",
+        )
+        .expect("read2");
+    assert!((read2.current.dwell_secs - 45.0).abs() < 1e-9);
+    assert!((read2.current.scroll_progress - 0.72).abs() < 1e-9);
+    assert!(read2.current.effective_read);
+    assert_eq!(db.count_effective_interactions_since(None).unwrap(), 1);
+
+    // Explicit vote switching: last wins; external_bookmark never increments effective n.
+    let v1 = db
+        .apply_feedback_event(
+            &art_a,
+            FeedbackSignal::Vote { vote: "like".to_owned() },
+            None,
+            Some(r#"["rust"]"#),
+            "2026-12-25T03:00:00Z",
+        )
+        .expect("like");
+    assert_eq!(v1.current.vote_state.as_deref(), Some("like"));
+    let v2 = db
+        .apply_feedback_event(
+            &art_a,
+            FeedbackSignal::Vote { vote: "not_interested".to_owned() },
+            Some("too noisy"),
+            Some(r#"["crypto"]"#),
+            "2026-12-25T03:05:00Z",
+        )
+        .expect("not interested");
+    assert_eq!(v2.previous.unwrap().vote_state.as_deref(), Some("like"));
+    assert_eq!(v2.current.vote_state.as_deref(), Some("not_interested"));
+    assert_eq!(db.get_article(&art_a).unwrap().unwrap().vote_state.as_deref(), Some("not_interested"));
+
+    db.apply_feedback_event(
+        &ext_bm,
+        FeedbackSignal::ExternalBookmark,
+        None,
+        None,
+        "2026-12-25T04:00:00Z",
+    )
+    .expect("external bm");
+    assert_eq!(db.count_effective_interactions_since(None).unwrap(), 1);
+    assert_eq!(
+        db.count_effective_interactions_since(Some("2026-12-25T02:30:00Z")).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.count_effective_interactions_since(Some("2026-12-25T04:00:00Z")).unwrap(),
+        0
+    );
+
+    // Raw event stream preserved alongside merged state.
+    assert_eq!(db.list_feedback_events(Some(&art_a), 20).unwrap().len(), 5);
+
+    // Block rules CRUD (idempotent, case-insensitive topics).
+    let r_src = db.add_block_rule("source", "rss_spam", Some("Spam Feed")).expect("block src");
+    let r_src_dup = db.add_block_rule("source", "rss_spam", Some("Spam Feed")).expect("dup src");
+    assert_eq!(r_src.id, r_src_dup.id);
+    let r_topic = db.add_block_rule("topic", "Crypto", Some("Crypto")).expect("block topic");
+    assert_eq!(r_topic.value, "crypto");
+    assert_eq!(db.list_block_rules(None).unwrap().len(), 2);
+    assert_eq!(db.list_block_rules(Some("topic")).unwrap().len(), 1);
+    assert!(db.remove_block_rule_by_target("topic", "crypto").unwrap());
+    assert!(db.remove_block_rule(&r_src.id).unwrap());
+    assert!(db.list_block_rules(None).unwrap().is_empty());
+}
+
+#[test]
+fn v2_local_model_state_and_30_version_persona_and_profile_rules_rollback() {
+    use ideadig_core::db::LocalModelStateRow;
+
+    let db = Database::open_in_memory().expect("open db");
+    assert!(db.load_local_model_state().unwrap().is_none());
+
+    let model = LocalModelStateRow {
+        dim: 2,
+        sparse_dim: 2,
+        rocchio_s_pos: vec![1.5, -0.5],
+        rocchio_s_neg: vec![0.25, 0.75],
+        rocchio_prototype: vec![0.8, -0.6],
+        effective_n: 14,
+        adagrad_weights: vec![0.1, 0.2, -0.3, 0.4],
+        adagrad_bias: -0.15,
+        adagrad_grad_sq: vec![1.0, 2.0, 3.0, 4.0],
+        adagrad_bias_grad_sq: 0.5,
+        linucb_a_inv: vec![1.0, 0.0, 0.0, 0.5],
+        topic_penalties_json: r#"{"crypto":{"weight":0.15,"ts":"2026-12-25T00:00:00Z"}}"#.to_owned(),
+        last_full_retrain_at: Some("2026-12-25T06:00:00Z".to_owned()),
+        updated_at: "2026-12-25T06:00:00Z".to_owned(),
+    };
+    db.save_local_model_state(&model).expect("save model");
+    let loaded = db.load_local_model_state().unwrap().expect("loaded");
+    assert_eq!(loaded.dim, 2);
+    assert_eq!(loaded.sparse_dim, 2);
+    assert_eq!(loaded.effective_n, 14);
+    assert_eq!(loaded.rocchio_s_pos, model.rocchio_s_pos);
+    assert_eq!(loaded.rocchio_s_neg, model.rocchio_s_neg);
+    assert_eq!(loaded.rocchio_prototype, model.rocchio_prototype);
+    assert_eq!(loaded.adagrad_weights, model.adagrad_weights);
+    assert_eq!(loaded.adagrad_grad_sq, model.adagrad_grad_sq);
+    assert!((loaded.adagrad_bias - (-0.15)).abs() < 1e-12);
+    assert!((loaded.adagrad_bias_grad_sq - 0.5).abs() < 1e-12);
+    assert_eq!(loaded.linucb_a_inv, model.linucb_a_inv);
+    assert_eq!(loaded.topic_penalties_json, model.topic_penalties_json);
+    assert_eq!(loaded.last_full_retrain_at.as_deref(), Some("2026-12-25T06:00:00Z"));
+
+    // Rejects mismatched blob dimensions atomically without overwriting previous valid state.
+    let mut bad_model = model.clone();
+    bad_model.rocchio_s_pos = vec![1.0];
+    assert!(db.save_local_model_state(&bad_model).is_err());
+    assert_eq!(db.load_local_model_state().unwrap().unwrap().rocchio_s_pos, vec![1.5, -0.5]);
+
+    // Interest persona: save 35 versions -> strictly retains latest 30 (6..=35), only v35 active.
+    for i in 1..=35u64 {
+        let saved = db
+            .save_interest_persona_version(
+                &format!("persona v{i}"),
+                Some(&format!(r#"{{"v":{i}}}"#)),
+                i * 10,
+                if i == 1 { "bootstrap" } else { "auto" },
+            )
+            .expect("save persona");
+        assert!(saved.is_active);
+    }
+    let versions = db.list_interest_persona_versions(50).unwrap();
+    assert_eq!(versions.len(), 30);
+    assert_eq!(versions.first().unwrap().version, 35);
+    assert_eq!(versions.last().unwrap().version, 6);
+    assert_eq!(versions.iter().filter(|v| v.is_active).count(), 1);
+    assert_eq!(db.get_active_interest_persona().unwrap().unwrap().content_md, "persona v35");
+
+    // Atomic rollback to v12 keeps all 30 versions intact and switches active pointer.
+    let rolled = db.activate_interest_persona_version(12).expect("rollback persona");
+    assert_eq!(rolled.version, 12);
+    assert!(rolled.is_active);
+    assert_eq!(db.get_active_interest_persona().unwrap().unwrap().version, 12);
+    let after_rollback = db.list_interest_persona_versions(50).unwrap();
+    assert_eq!(after_rollback.len(), 30);
+    assert_eq!(after_rollback.iter().filter(|v| v.is_active).count(), 1);
+    assert!(db.activate_interest_persona_version(999).is_err());
+
+    // Profile scoring rules: independent 30-version retention & rollback per profile_id.
+    for i in 1..=33u64 {
+        db.save_profile_scoring_rule_version(
+            "tech-blog",
+            &format!("tech rules v{i}"),
+            i,
+            "auto",
+        )
+        .expect("tech rule");
+    }
+    db.save_profile_scoring_rule_version("paper", "paper rules v1", 1, "bootstrap")
+        .expect("paper rule");
+
+    let tech_versions = db.list_profile_scoring_rule_versions("tech-blog", 50).unwrap();
+    assert_eq!(tech_versions.len(), 30);
+    assert_eq!(tech_versions.first().unwrap().version, 33);
+    assert_eq!(tech_versions.last().unwrap().version, 4);
+    assert_eq!(db.list_profile_scoring_rule_versions("paper", 50).unwrap().len(), 1);
+
+    db.activate_profile_scoring_rule_version("tech-blog", 10)
+        .expect("rollback tech rule");
+    assert_eq!(
+        db.get_active_profile_scoring_rule("tech-blog").unwrap().unwrap().rules_md,
+        "tech rules v10"
+    );
+    assert_eq!(
+        db.get_active_profile_scoring_rule("paper").unwrap().unwrap().rules_md,
+        "paper rules v1"
+    );
+    assert_eq!(db.list_active_profile_scoring_rules().unwrap().len(), 2);
+}
+
+#[test]
+fn v2_recommender_daily_metrics_recompute_and_window_summary() {
+    use ideadig_core::db::{DailyMetricsRow, FeedbackSignal, NewArticle};
+
+    let db = Database::open_in_memory().expect("open db");
+    let a1 = db
+        .upsert_article(&NewArticle {
+            external_id: "m1".to_owned(),
+            canonical_url: "https://example.com/m1".to_owned(),
+            title: "M1".to_owned(),
+            platform: "rss".to_owned(),
+            feed_date: Some("2026-12-25".to_owned()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let a2 = db
+        .upsert_article(&NewArticle {
+            external_id: "m2".to_owned(),
+            canonical_url: "https://example.com/m2".to_owned(),
+            title: "M2".to_owned(),
+            platform: "rss".to_owned(),
+            feed_date: Some("2026-12-25".to_owned()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+
+    db.apply_feedback_event(&a1, FeedbackSignal::Exposure { date: "2026-12-25".to_owned() }, None, None, "2026-12-25T08:00:00Z").unwrap();
+    db.apply_feedback_event(&a1, FeedbackSignal::Click, None, None, "2026-12-25T08:05:00Z").unwrap();
+    db.apply_feedback_event(&a1, FeedbackSignal::ReadingProgress { dwell_secs: 60.0, scroll_progress: 0.9, effective_read: true }, None, None, "2026-12-25T08:06:00Z").unwrap();
+    db.apply_feedback_event(&a1, FeedbackSignal::Vote { vote: "like".to_owned() }, None, None, "2026-12-25T08:07:00Z").unwrap();
+
+    db.apply_feedback_event(&a2, FeedbackSignal::Exposure { date: "2026-12-25".to_owned() }, None, None, "2026-12-25T08:00:00Z").unwrap();
+    db.apply_feedback_event(&a2, FeedbackSignal::Vote { vote: "dislike".to_owned() }, None, None, "2026-12-25T08:10:00Z").unwrap();
+
+    let today_metrics = db
+        .recompute_daily_metrics("2026-12-25", Some(0.8), Some(0.6))
+        .expect("recompute");
+    assert_eq!(today_metrics.pool_size, 2);
+    assert_eq!(today_metrics.exposures, 2);
+    assert_eq!(today_metrics.clicks, 1);
+    assert_eq!(today_metrics.effective_reads, 1);
+    assert_eq!(today_metrics.likes, 1);
+    assert_eq!(today_metrics.dislikes, 1);
+    assert!((today_metrics.topic_dedup_ratio - 0.8).abs() < 1e-12);
+
+    // Earlier day inside 7d window and another day outside 7d window (inside 30d window).
+    db.upsert_daily_metrics(&DailyMetricsRow {
+        metric_date: "2026-12-20".to_owned(),
+        pool_size: 4,
+        exposures: 2,
+        clicks: 2,
+        effective_reads: 1,
+        likes: 1,
+        dislikes: 0,
+        not_interested: 0,
+        disagrees: 0,
+        bookmarks: 1,
+        topic_dedup_ratio: 0.6,
+        avg_pairwise_cosine_distance: 0.4,
+        updated_at: "2026-12-20T23:59:00Z".to_owned(),
+    })
+    .unwrap();
+    db.upsert_daily_metrics(&DailyMetricsRow {
+        metric_date: "2026-12-10".to_owned(),
+        pool_size: 10,
+        exposures: 6,
+        clicks: 3,
+        effective_reads: 3,
+        likes: 2,
+        dislikes: 1,
+        not_interested: 0,
+        disagrees: 0,
+        bookmarks: 0,
+        topic_dedup_ratio: 0.5,
+        avg_pairwise_cosine_distance: 0.5,
+        updated_at: "2026-12-10T23:59:00Z".to_owned(),
+    })
+    .unwrap();
+
+    let s7 = db.summarize_daily_metrics(7, "2026-12-25").expect("7d");
+    assert_eq!(s7.daily.len(), 2);
+    assert_eq!(s7.start_date, "2026-12-19");
+    assert_eq!(s7.exposures, 4);
+    assert_eq!(s7.likes, 2);
+    assert_eq!(s7.dislikes, 1);
+    assert_eq!(s7.effective_reads, 2);
+    assert!((s7.like_rate - 0.5).abs() < 1e-12);
+    assert!((s7.dislike_rate - 0.25).abs() < 1e-12);
+    assert!((s7.effective_read_rate - 0.5).abs() < 1e-12);
+    assert!((s7.avg_topic_dedup_ratio - 0.7).abs() < 1e-12);
+    assert!((s7.avg_pairwise_cosine_distance - 0.5).abs() < 1e-12);
+
+    let s30 = db.summarize_daily_metrics(30, "2026-12-25").expect("30d");
+    assert_eq!(s30.daily.len(), 3);
+    assert_eq!(s30.exposures, 10);
+    assert_eq!(s30.likes, 4);
 }

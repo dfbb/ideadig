@@ -1,6 +1,6 @@
-//! Debug-only LLM & JEV request/response logger.
+//! Debug-only LLM request/response logger.
 //!
-//! In debug builds (`cfg(debug_assertions)`), writes every outbound LLM/JEV request
+//! In debug builds (`cfg(debug_assertions)`), writes every outbound LLM request
 //! (payload size in bytes/chars and full JSON body) together with responses and transport
 //! errors to `<executable_dir>/llm-requests.log`, truncating/overwriting the file once on
 //! each process startup. Compiles to zero-cost no-ops in release builds.

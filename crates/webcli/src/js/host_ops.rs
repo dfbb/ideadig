@@ -33,6 +33,7 @@ pub struct InvocationContext {
     pub capture_article_in_memory: bool,
     pub site: Mutex<String>,
     pub command: Mutex<String>,
+    pub bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
 }
 
 impl InvocationContext {
@@ -60,7 +61,16 @@ impl InvocationContext {
             capture_article_in_memory,
             site: Mutex::new(String::new()),
             command: Mutex::new(String::new()),
+            bridge_override: None,
         }
+    }
+
+    pub fn with_bridge_override(
+        mut self,
+        bridge_override: Option<Arc<dyn BrowserCommandBridge>>,
+    ) -> Self {
+        self.bridge_override = bridge_override;
+        self
     }
 
     pub fn from_config(
@@ -713,7 +723,8 @@ pub fn install_globals(ctx: &Ctx<'_>, state: Arc<WorkerHostState>) -> QResult<()
                             payload,
                             timeout_ms,
                         };
-                        match st.bridge.send_command(req).await {
+                        let active_bridge = inv.bridge_override.as_ref().unwrap_or(&st.bridge);
+                        match active_bridge.send_command(req).await {
                             Ok(resp) => json!({
                                 "ok": true,
                                 "data": resp.data,
@@ -799,6 +810,18 @@ fn serialize_bridge_error(err: WebCliError) -> JsonValue {
             "path": path,
             "op": op,
             "error": format!("Disk access denied for {op} on '{path}'"),
+        }),
+        WebCliError::UnsupportedCapability {
+            site,
+            command,
+            reason,
+        } => json!({
+            "ok": false,
+            "errorKind": "CommandExecution",
+            "code": "unsupported_capability",
+            "site": site,
+            "command": command,
+            "error": format!("unsupported capability for '{site}/{command}': {reason}"),
         }),
         WebCliError::CommandExecution {
             code,

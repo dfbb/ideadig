@@ -23,8 +23,8 @@ pub use catalog::{
 pub use config::{
     AccessPolicy, AdapterOrigin, BridgeCommandRequest, BridgeCommandResponse, BridgeMode,
     BridgeStatus, BrowserCommandBridge, BrowserProfileInfo, CallRequest, CallResult, CatalogStats,
-    ExecMode, ExecRequest, FsPolicy, ProfileSelection, SiteSessionMode, SiteSlotPolicy,
-    UpstreamSource, WebCliBuilder, WebCliConfig, WindowMode,
+    DitingBinarySource, DitingUpdateReport, ExecMode, ExecRequest, FsPolicy, ProfileSelection,
+    SiteSessionMode, SiteSlotPolicy, UpstreamSource, WebCliBuilder, WebCliConfig, WindowMode,
 };
 pub use error::{AuthRecovery, BrowserConnectKind, WebCliError};
 pub use facade::{
@@ -36,8 +36,8 @@ pub use tools::{tool_schemas, ToolDefinition};
 
 use crate::auth::AuthRunner;
 use crate::browser::{
-    generate_run_id, slot_session_name, AdaptiveTransport, SiteSlotScheduler, DEFAULT_CONTEXT_ID,
-    SLOT_WAIT_DEFAULT_MS,
+    domains_for_site, generate_run_id, maybe_open_extension_store_if_uninstalled, slot_session_name,
+    AdaptiveTransport, CookieStore, SiteSlotScheduler, DEFAULT_CONTEXT_ID, SLOT_WAIT_DEFAULT_MS,
 };
 use crate::catalog::args::coerce_and_validate_args;
 use crate::catalog::manifest::parse_manifest;
@@ -83,13 +83,17 @@ pub struct WebCli {
 }
 
 impl WebCliBuilder {
-    /// Builds a `WebCli` instance backed by `AdaptiveTransport` (prewarming `Auto`/`EmbeddedOnly`).
+    /// Builds a `WebCli` instance backed by `AdaptiveTransport` (prewarming L1/L2 modes).
     pub fn build(self) -> Result<WebCli, WebCliError> {
         let config = Arc::new(self.into_config());
         let transport = AdaptiveTransport::new(Arc::clone(&config));
         transport.prewarm();
         let bridge: Arc<dyn BrowserCommandBridge> = Arc::new(transport.clone());
-        let slots = Arc::clone(transport.site_slots());
+        let slots = if config.bridge_mode == BridgeMode::DitingWithExtensionFallback {
+            SiteSlotScheduler::with_default_ttl()
+        } else {
+            Arc::clone(transport.site_slots())
+        };
         WebCli::build_internal(config, Some(transport), bridge, slots)
     }
 
@@ -247,7 +251,10 @@ impl WebCli {
         let needs_browser = spec_needs_browser(&spec);
 
         // Budget connect_timeout strictly BEFORE starting JS worker command_timeout
-        if needs_browser {
+        // (skip 45s L2 ensure_ready under DitingWithExtensionFallback; L1/L2 budgets run inside tier fallback).
+        if needs_browser
+            && self.inner.config.bridge_mode != BridgeMode::DitingWithExtensionFallback
+        {
             if let Some(ref transport) = self.inner.adaptive_transport {
                 transport
                     .ensure_ready(effective_profile.as_ref(), self.inner.config.connect_timeout)
@@ -277,7 +284,12 @@ impl WebCli {
         let (run_id, session_override, is_pooled_slot, slot_cleanup) =
             if let Some(policy) = slot_policy {
                 let wait_budget = Duration::from_millis(SLOT_WAIT_DEFAULT_MS).max(timeout);
-                if self.inner.adaptive_transport.is_some() {
+                if self.inner.adaptive_transport.is_some()
+                    && matches!(
+                        self.inner.config.bridge_mode,
+                        BridgeMode::Auto | BridgeMode::EmbeddedOnly | BridgeMode::ExternalOnly
+                    )
+                {
                     // Real bridge (EmbeddedBridge or External Daemon): acquire via `slot-acquire`
                     // so the daemon resolves the actual connected Chrome Extension contextId.
                     let run_id = generate_run_id();
@@ -357,6 +369,7 @@ impl WebCli {
                 (None, None, false, None)
             };
 
+        let access = spec.access;
         let exec_req = ExecRequest {
             site: spec.site,
             command: spec.name,
@@ -374,10 +387,361 @@ impl WebCli {
             snapshot: Some(snapshot),
         };
 
-        self.inner
-            .pool
-            .execute_command_with_cleanup(exec_req, slot_cleanup)
+        self.execute_with_tier_fallback(exec_req, slot_cleanup, access, needs_browser)
             .await
+    }
+
+    async fn execute_with_tier_fallback(
+        &self,
+        req: ExecRequest,
+        slot_cleanup: Option<SlotCleanup>,
+        access: CommandAccess,
+        needs_browser: bool,
+    ) -> Result<CallResult, WebCliError> {
+        let Some(ref transport) = self.inner.adaptive_transport else {
+            return self
+                .inner
+                .pool
+                .execute_command_with_cleanup(req, slot_cleanup)
+                .await;
+        };
+        if self.inner.config.bridge_mode != BridgeMode::DitingWithExtensionFallback
+            || !needs_browser
+        {
+            return self
+                .inner
+                .pool
+                .execute_command_with_cleanup(req, slot_cleanup)
+                .await;
+        }
+
+        let snapshot = req
+            .snapshot
+            .clone()
+            .unwrap_or_else(|| self.current_snapshot());
+        let domains = domains_for_site(&snapshot, &req.site);
+        let l1_budget = self
+            .inner
+            .config
+            .connect_timeout
+            .min(Duration::from_secs(10));
+        let l2_budget = self
+            .inner
+            .config
+            .connect_timeout
+            .min(Duration::from_secs(3));
+        let mut slot_guard = FallbackSlotGuard::new(slot_cleanup);
+        slot_guard.mark_started();
+        let is_required_profile = matches!(req.profile, Some(ProfileSelection::Required(_)));
+
+        // 1. L1 Attempt (diting browser-level CDP), bypassed when caller pins a Required profile.
+        let mut l1_err: WebCliError;
+        let mut l1_healthy = false;
+        let mut auth_false_res: Option<CallResult> = None;
+        if is_required_profile {
+            l1_err = WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::ProfileRequired,
+                message: "Explicit Required profile routed directly to L2 Chrome Extension."
+                    .to_string(),
+                hint: None,
+            };
+        } else {
+            match transport.ensure_l1_ready(l1_budget).await {
+                Ok(()) => {
+                    l1_healthy = true;
+
+                    // Seed missing cookies for target domains strictly BEFORE acquiring L1 read guard.
+                    let seeded_cdp_vals = if !domains.is_empty()
+                        && !transport
+                            .diting_manager()
+                            .cookie_store()
+                            .has_cookies_for_domains(&domains)
+                    {
+                        let seeded = if transport
+                            .is_extension_connected_fast_for_profile(req.profile.as_ref())
+                            .await
+                        {
+                            transport
+                                .fetch_extension_cookies_for_profile(
+                                    req.profile.as_ref(),
+                                    &domains,
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                .ok()
+                        } else if let Some((bin, _)) = transport.diting_manager().resolved_binary()
+                        {
+                            transport
+                                .cookie_importer()
+                                .import_chrome_cookies(&bin, &domains)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        match seeded {
+                            Some(ref cookies) if !cookies.is_empty() => {
+                                let _ = transport
+                                    .diting_manager()
+                                    .cookie_store()
+                                    .merge_and_save_0600(cookies);
+                                CookieStore::to_cdp_values(cookies)
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    // Single read guard per L1 attempt; NO re-entrant read/write lock calls inside.
+                    let l1_outcome = {
+                        let guard = transport.diting_manager().acquire_read_guard().await;
+                        if let Some(ref sc) = *guard {
+                            if !seeded_cdp_vals.is_empty() {
+                                let _ = sc
+                                    .cdp
+                                    .set_browser_cookies(&seeded_cdp_vals, Duration::from_secs(3))
+                                    .await;
+                            }
+                            let l1_bridge = transport.l1_bridge_for_cdp(Arc::clone(&sc.cdp));
+                            let res = self
+                                .inner
+                                .pool
+                                .execute_command_with_override(
+                                    req.clone(),
+                                    None,
+                                    Some(Arc::clone(&l1_bridge)),
+                                )
+                                .await;
+                            Some((res, l1_bridge))
+                        } else {
+                            None
+                        }
+                        // `guard` dropped here strictly before any retry, backfill, or L2 call.
+                    };
+
+                    match l1_outcome {
+                        Some((Ok(res), l1_bridge)) => {
+                            if is_auth_false_result(&req, &res) {
+                                auth_false_res = Some(res);
+                                l1_err = WebCliError::AuthRequired {
+                                    domain: domains
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| req.site.clone()),
+                                    message: "L1 auth check reported logged_in=false".to_string(),
+                                    recovery: None,
+                                };
+                            } else {
+                                slot_guard.release_known(&l1_bridge).await;
+                                return Ok(res);
+                            }
+                        }
+                        Some((Err(err), l1_bridge)) => {
+                            // NEVER fallback on Write + UnknownOutcome
+                            if access == CommandAccess::Write && err.is_outcome_unknown() {
+                                slot_guard.retain_until_ttl();
+                                return Err(err);
+                            }
+                            if !is_tier_fallback_eligible(&err) {
+                                slot_guard.release_known(&l1_bridge).await;
+                                return Err(err);
+                            }
+                            l1_err = err;
+                        }
+                        None => {
+                            l1_healthy = false;
+                            l1_err = WebCliError::BrowserConnect {
+                                kind: BrowserConnectKind::DaemonUnavailable,
+                                message: "Diting sidecar disappeared before L1 dispatch"
+                                    .to_string(),
+                                hint: None,
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    l1_err = err;
+                }
+            }
+        }
+
+        // 2. Channel 2 offline cookie refresh shortcut (read guard already dropped)
+        if l1_healthy
+            && matches!(
+                l1_err,
+                WebCliError::AuthRequired { .. } | WebCliError::LoginWall { .. }
+            )
+            && !domains.is_empty()
+            && !transport
+                .is_extension_connected_fast_for_profile(req.profile.as_ref())
+                .await
+        {
+            if let Some((bin, _)) = transport.diting_manager().resolved_binary() {
+                if let Ok(cookies) = transport
+                    .cookie_importer()
+                    .import_chrome_cookies(&bin, &domains)
+                    .await
+                {
+                    if !cookies.is_empty() {
+                        let _ = transport
+                            .diting_manager()
+                            .cookie_store()
+                            .merge_and_save_0600(&cookies);
+                        let cdp_vals = CookieStore::to_cdp_values(&cookies);
+                        let retry_outcome = {
+                            let guard = transport.diting_manager().acquire_read_guard().await;
+                            if let Some(ref sc) = *guard {
+                                if !cdp_vals.is_empty() {
+                                    let _ = sc
+                                        .cdp
+                                        .set_browser_cookies(&cdp_vals, Duration::from_secs(3))
+                                        .await;
+                                }
+                                let l1_bridge =
+                                    transport.l1_bridge_for_cdp(Arc::clone(&sc.cdp));
+                                let res = self
+                                    .inner
+                                    .pool
+                                    .execute_command_with_override(
+                                        req.clone(),
+                                        None,
+                                        Some(Arc::clone(&l1_bridge)),
+                                    )
+                                    .await;
+                                Some((res, l1_bridge))
+                            } else {
+                                None
+                            }
+                        };
+                        match retry_outcome {
+                            Some((Ok(res), l1_bridge)) => {
+                                if is_auth_false_result(&req, &res) {
+                                    auth_false_res = Some(res);
+                                } else {
+                                    slot_guard.release_known(&l1_bridge).await;
+                                    return Ok(res);
+                                }
+                            }
+                            Some((Err(err), l1_bridge)) => {
+                                if access == CommandAccess::Write && err.is_outcome_unknown() {
+                                    slot_guard.retain_until_ttl();
+                                    return Err(err);
+                                }
+                                if !is_tier_fallback_eligible(&err) {
+                                    slot_guard.release_known(&l1_bridge).await;
+                                    return Err(err);
+                                }
+                                l1_err = err;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. L2 Chrome Extension 19825 fallback (read guard already dropped)
+        match transport
+            .ensure_l2_ready(req.profile.as_ref(), l2_budget)
+            .await
+        {
+            Ok(()) => {
+                let l2_bridge = transport.l2_bridge();
+                let mut l2_req = req;
+                let profile_for_backfill = l2_req.profile.clone();
+                l2_req.run_id = None;
+                l2_req.session_override = None;
+                l2_req.is_pooled_slot = false;
+                let res = self
+                    .inner
+                    .pool
+                    .execute_command_with_override(l2_req, None, Some(Arc::clone(&l2_bridge)))
+                    .await;
+                let outcome_unknown = res.as_ref().err().is_some_and(|e| e.is_outcome_unknown());
+                if outcome_unknown {
+                    slot_guard.retain_until_ttl();
+                } else {
+                    slot_guard.release_known(&l2_bridge).await;
+                }
+                if let Ok(ref ok_res) = res {
+                    let l2_logged_out =
+                        crate::auth::extract_logged_in(&ok_res.data) == Some(false);
+                    if auth_false_res.is_some() && l2_logged_out {
+                        return Ok(auth_false_res.unwrap());
+                    }
+                    if !domains.is_empty()
+                        && !matches!(profile_for_backfill, Some(ProfileSelection::Required(_)))
+                    {
+                        self.backfill_cookies_from_l2_to_l1(
+                            transport,
+                            profile_for_backfill.as_ref(),
+                            &domains,
+                        )
+                        .await;
+                    }
+                }
+                res
+            }
+            Err(l2_err) => {
+                let noop: Arc<dyn BrowserCommandBridge> = Arc::new(NoopCleanupBridge);
+                slot_guard.release_known(&noop).await;
+                if matches!(
+                    l2_err,
+                    WebCliError::BrowserConnect {
+                        kind: BrowserConnectKind::ExtensionNotConnected,
+                        ..
+                    }
+                ) {
+                    maybe_open_extension_store_if_uninstalled(
+                        self.inner.config.open_extension_store_on_missing,
+                    );
+                }
+                if let Some(orig) = auth_false_res {
+                    Ok(orig)
+                } else if matches!(l1_err, WebCliError::BrowserConnect { .. }) {
+                    Err(l2_err)
+                } else {
+                    Err(annotate_offline_l2_hint(l1_err))
+                }
+            }
+        }
+    }
+
+    async fn backfill_cookies_from_l2_to_l1(
+        &self,
+        transport: &AdaptiveTransport,
+        profile: Option<&ProfileSelection>,
+        domains: &[String],
+    ) {
+        if matches!(profile, Some(ProfileSelection::Required(_))) {
+            return;
+        }
+        let Ok(cookies) = transport
+            .fetch_extension_cookies_for_profile(profile, domains, Duration::from_secs(3))
+            .await
+        else {
+            return;
+        };
+        if cookies.is_empty() {
+            return;
+        }
+        let _ = transport
+            .diting_manager()
+            .cookie_store()
+            .merge_and_save_0600(&cookies);
+        // Inject only the newly fetched cookies so fresh cookies rotated by other sites in L1 stay intact.
+        let cdp_vals = CookieStore::to_cdp_values(&cookies);
+        if cdp_vals.is_empty() {
+            return;
+        }
+        let guard = transport.diting_manager().acquire_read_guard().await;
+        if let Some(ref sc) = *guard {
+            let _ = sc
+                .cdp
+                .set_browser_cookies(&cdp_vals, Duration::from_secs(3))
+                .await;
+        }
     }
 
     pub async fn auth_status(
@@ -402,6 +766,113 @@ impl WebCli {
         opts: AuthLoginOptions,
     ) -> Result<AuthLoginResult, WebCliError> {
         let snapshot = self.current_snapshot();
+
+        // When L2 Chrome Extension is offline under DitingWithExtensionFallback, first try
+        // exporting fresh cookies from Chrome (Channel 2) and verifying identity on L1 diting.
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            let effective_profile = opts.profile.clone().or_else(|| self.profile());
+            if self.inner.config.bridge_mode == BridgeMode::DitingWithExtensionFallback
+                && !matches!(effective_profile, Some(ProfileSelection::Required(_)))
+                && !transport
+                    .is_extension_connected_fast_for_profile(effective_profile.as_ref())
+                    .await
+            {
+                let site_lc = site.trim().to_ascii_lowercase();
+                let domains = domains_for_site(&snapshot, &site_lc);
+                if !domains.is_empty() {
+                    if let Some((bin, _)) = transport.diting_manager().resolved_binary() {
+                        if let Ok(cookies) = transport
+                            .cookie_importer()
+                            .import_chrome_cookies_force(&bin, &domains)
+                            .await
+                        {
+                            if !cookies.is_empty() {
+                                let _ = transport
+                                    .diting_manager()
+                                    .cookie_store()
+                                    .merge_and_save_0600(&cookies);
+                                let l1_budget = self
+                                    .inner
+                                    .config
+                                    .connect_timeout
+                                    .min(Duration::from_secs(10));
+                                if transport.ensure_l1_ready(l1_budget).await.is_ok() {
+                                    let cdp_vals = CookieStore::to_cdp_values(&cookies);
+                                    let verify_timeout = opts
+                                        .timeout
+                                        .unwrap_or_else(|| Duration::from_secs(30))
+                                        .min(Duration::from_secs(30));
+                                    let mut verify_args = serde_json::Map::new();
+                                    verify_args.insert(
+                                        "timeout".to_string(),
+                                        Value::from(verify_timeout.as_secs().max(1)),
+                                    );
+                                    let verify_req = ExecRequest {
+                                        site: site_lc.clone(),
+                                        command: "whoami".to_string(),
+                                        args: verify_args,
+                                        mode: ExecMode::Normal,
+                                        timeout: verify_timeout,
+                                        window_mode: WindowMode::Background,
+                                        site_session: Some(SiteSessionMode::Ephemeral),
+                                        profile: effective_profile,
+                                        keep_tab: false,
+                                        run_id: None,
+                                        session_override: None,
+                                        is_pooled_slot: false,
+                                        capture_article_in_memory: false,
+                                        snapshot: Some(Arc::clone(&snapshot)),
+                                    };
+                                    let verify_res = {
+                                        let guard =
+                                            transport.diting_manager().acquire_read_guard().await;
+                                        if let Some(ref sc) = *guard {
+                                            if !cdp_vals.is_empty() {
+                                                let _ = sc
+                                                    .cdp
+                                                    .set_browser_cookies(
+                                                        &cdp_vals,
+                                                        Duration::from_secs(3),
+                                                    )
+                                                    .await;
+                                            }
+                                            let l1_bridge =
+                                                transport.l1_bridge_for_cdp(Arc::clone(&sc.cdp));
+                                            Some(
+                                                self.inner
+                                                    .pool
+                                                    .execute_command_with_override(
+                                                        verify_req,
+                                                        None,
+                                                        Some(l1_bridge),
+                                                    )
+                                                    .await,
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(Ok(res)) = verify_res {
+                                        if auth::extract_logged_in(&res.data) != Some(false) {
+                                            let identity = auth::extract_identity(&res.data);
+                                            return Ok(AuthLoginResult {
+                                                site: site_lc,
+                                                logged_in: true,
+                                                status: "logged_in".to_string(),
+                                                identity,
+                                                data: res.data,
+                                                elapsed_ms: res.elapsed_ms,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         auth::run_auth_login(self, &snapshot, site, opts).await
     }
 
@@ -429,11 +900,59 @@ impl WebCli {
             None => Ok(BridgeStatus {
                 mode: "custom".to_string(),
                 connected: true,
-                daemon_version: None,
                 port: self.inner.config.bridge_port,
-                profiles: Vec::new(),
-                active_leases: 0,
+                ..Default::default()
             }),
+        }
+    }
+
+    /// Ensures the L1 `diting` sidecar is running under `DitingWithExtensionFallback`.
+    pub async fn ensure_diting_running(&self) -> Result<(), WebCliError> {
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            if matches!(
+                self.inner.config.bridge_mode,
+                BridgeMode::DitingWithExtensionFallback
+            ) {
+                transport
+                    .diting_manager()
+                    .ensure_running(self.inner.config.connect_timeout)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_diting_auto_update(&self, enabled: bool) {
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            transport.diting_manager().set_auto_update(enabled);
+        }
+    }
+
+    pub fn diting_auto_update(&self) -> bool {
+        self.inner
+            .adaptive_transport
+            .as_ref()
+            .is_some_and(|t| t.diting_manager().auto_update())
+    }
+
+    pub async fn check_diting_update(&self, apply: bool) -> Result<DitingUpdateReport, WebCliError> {
+        match &self.inner.adaptive_transport {
+            Some(transport) => transport.diting_manager().check_update(apply).await,
+            None => Ok(DitingUpdateReport {
+                current_version: None,
+                latest_version: None,
+                update_available: false,
+                applied: false,
+                hot_swapped: false,
+                message: "No managed diting sidecar configured".to_string(),
+            }),
+        }
+    }
+
+    pub fn shutdown_nonblocking(&self) {
+        self.inner.pool.shutdown();
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            transport.shutdown_nonblocking();
         }
     }
 
@@ -555,7 +1074,10 @@ impl AuthRunner for WebCli {
         if req.profile.is_none() {
             req.profile = self.profile();
         }
-        Box::pin(async move { self.inner.pool.execute_command(req).await })
+        Box::pin(async move {
+            self.execute_with_tier_fallback(req, None, CommandAccess::Read, true)
+                .await
+        })
     }
 
     fn run_transient(
@@ -565,7 +1087,202 @@ impl AuthRunner for WebCli {
         if req.profile.is_none() {
             req.profile = self.profile();
         }
-        Box::pin(async move { self.inner.pool.execute_transient(req).await })
+        Box::pin(async move {
+            if let Some(ref transport) = self.inner.adaptive_transport {
+                if self.inner.config.bridge_mode == BridgeMode::DitingWithExtensionFallback {
+                    let l2_budget = self
+                        .inner
+                        .config
+                        .connect_timeout
+                        .min(Duration::from_secs(3));
+                    if let Err(err) = transport
+                        .ensure_l2_ready(req.profile.as_ref(), l2_budget)
+                        .await
+                    {
+                        if matches!(
+                            err,
+                            WebCliError::BrowserConnect {
+                                kind: BrowserConnectKind::ExtensionNotConnected,
+                                ..
+                            }
+                        ) {
+                            maybe_open_extension_store_if_uninstalled(
+                                self.inner.config.open_extension_store_on_missing,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    let snapshot = req
+                        .snapshot
+                        .clone()
+                        .unwrap_or_else(|| self.current_snapshot());
+                    let domains = domains_for_site(&snapshot, &req.site);
+                    let profile_for_backfill = req.profile.clone();
+                    let res = self
+                        .inner
+                        .pool
+                        .execute_transient_with_override(req, Some(transport.l2_bridge()))
+                        .await?;
+                    let logged_in = crate::auth::extract_logged_in(&res.data).unwrap_or(true);
+                    if logged_in
+                        && !domains.is_empty()
+                        && !matches!(profile_for_backfill, Some(ProfileSelection::Required(_)))
+                    {
+                        self.backfill_cookies_from_l2_to_l1(
+                            transport,
+                            profile_for_backfill.as_ref(),
+                            &domains,
+                        )
+                        .await;
+                    }
+                    return Ok(res);
+                }
+            }
+            self.inner.pool.execute_transient(req).await
+        })
+    }
+}
+
+struct FallbackSlotGuard(Option<SlotCleanup>);
+
+impl FallbackSlotGuard {
+    fn new(cleanup: Option<SlotCleanup>) -> Self {
+        Self(cleanup)
+    }
+
+    fn mark_started(&self) {
+        if let Some(ref c) = self.0 {
+            c.mark_started();
+        }
+    }
+
+    async fn release_known(&mut self, bridge: &Arc<dyn BrowserCommandBridge>) {
+        if let Some(c) = self.0.take() {
+            c.release_known(bridge).await;
+        }
+    }
+
+    fn retain_until_ttl(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.retain_until_ttl();
+        }
+    }
+}
+
+impl Drop for FallbackSlotGuard {
+    fn drop(&mut self) {
+        // If caller future is dropped mid-flight, retain the slot until TTL rather than releasing early.
+        if let Some(c) = self.0.take() {
+            c.retain_until_ttl();
+        }
+    }
+}
+
+struct NoopCleanupBridge;
+
+impl BrowserCommandBridge for NoopCleanupBridge {
+    fn send_command(
+        &self,
+        _req: BridgeCommandRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<BridgeCommandResponse, WebCliError>> + Send>> {
+        Box::pin(async move {
+            Ok(BridgeCommandResponse {
+                data: Value::Null,
+                page: None,
+            })
+        })
+    }
+}
+
+fn is_auth_false_result(req: &ExecRequest, res: &CallResult) -> bool {
+    (req.mode == ExecMode::AuthQuickCheck || req.command == "whoami")
+        && crate::auth::extract_logged_in(&res.data) == Some(false)
+}
+
+/// Returns `true` for explicit WAF / anti-bot / CAPTCHA signals (excluding generic 403/429).
+pub fn is_waf_or_captcha_error(err: &WebCliError) -> bool {
+    let text = match err {
+        WebCliError::LoginWall { body_preview, .. } => body_preview.to_ascii_lowercase(),
+        WebCliError::CommandExecution { code, message, hint } => {
+            format!("{} {} {}", code, message, hint.as_deref().unwrap_or("")).to_ascii_lowercase()
+        }
+        WebCliError::AuthRequired { message, .. } => message.to_ascii_lowercase(),
+        WebCliError::Other(m) => m.to_ascii_lowercase(),
+        _ => return false,
+    };
+    const MARKERS: &[&str] = &[
+        "captcha",
+        "turnstile",
+        "cf-challenge",
+        "cloudflare",
+        "perimeterx",
+        "datadome",
+        "akamai",
+        "verify you are human",
+        "anti-bot",
+        "challenge_detected",
+        "risk_control",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+fn is_tier_fallback_eligible(err: &WebCliError) -> bool {
+    if matches!(
+        err,
+        WebCliError::Argument(_)
+            | WebCliError::WriteDisabled { .. }
+            | WebCliError::DiskAccessDenied { .. }
+            | WebCliError::SessionBusy { .. }
+            | WebCliError::EmptyResult { .. }
+    ) {
+        return false;
+    }
+    matches!(
+        err,
+        WebCliError::BrowserConnect { .. }
+            | WebCliError::AuthRequired { .. }
+            | WebCliError::LoginWall { .. }
+            | WebCliError::UnsupportedCapability { .. }
+    ) || matches!(
+        err,
+        WebCliError::CommandExecution { code, .. } if code == "unsupported_capability"
+    ) || is_waf_or_captcha_error(err)
+}
+
+fn annotate_offline_l2_hint(err: WebCliError) -> WebCliError {
+    let suffix = " (L2 Chrome Extension 19825 is offline for fallback)";
+    match err {
+        WebCliError::AuthRequired {
+            domain,
+            message,
+            recovery,
+        } => WebCliError::AuthRequired {
+            domain,
+            message: format!("{message}{suffix}"),
+            recovery,
+        },
+        WebCliError::UnsupportedCapability {
+            site,
+            command,
+            reason,
+        } => WebCliError::UnsupportedCapability {
+            site,
+            command,
+            reason: format!("{reason}{suffix}"),
+        },
+        WebCliError::CommandExecution {
+            code,
+            message,
+            hint,
+        } => WebCliError::CommandExecution {
+            code,
+            message,
+            hint: Some(match hint {
+                Some(h) => format!("{h}{suffix}"),
+                None => "L2 Chrome Extension 19825 is offline for fallback".to_string(),
+            }),
+        },
+        other => other,
     }
 }
 

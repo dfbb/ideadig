@@ -37,10 +37,31 @@ pub enum FsPolicy {
     Unrestricted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DitingBinarySource {
+    EnvOverride,
+    AutoUpdated,
+    Bundled,
+    Path,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DitingUpdateReport {
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub applied: bool,
+    pub hot_swapped: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", content = "endpoint", rename_all = "kebab-case")]
 pub enum BridgeMode {
     #[default]
+    DitingWithExtensionFallback,
+    /// Explicit extension-only auto mode (Embedded <-> External 19825, no diting).
     Auto,
     EmbeddedOnly,
     ExternalOnly,
@@ -123,8 +144,13 @@ pub struct WebCliConfig {
     pub env_allowlist: HashSet<String>,
     pub fs_policy: FsPolicy,
     pub bridge_port: u16,
+    pub open_extension_store_on_missing: bool,
     #[doc(hidden)]
     pub http_rewrite_base: Option<String>,
+}
+
+pub fn default_open_extension_store_on_missing() -> bool {
+    std::env::var("WEBCLI_DISABLE_EXTENSION_PROMPT").as_deref() != Ok("1")
 }
 
 pub fn default_state_dir() -> PathBuf {
@@ -154,7 +180,7 @@ impl Default for WebCliConfig {
         Self {
             window_mode: WindowMode::Background,
             access_policy: AccessPolicy::ReadOnly,
-            bridge_mode: BridgeMode::Auto,
+            bridge_mode: BridgeMode::default(),
             profile: None,
             state_dir,
             external_adapters_dir: None,
@@ -170,6 +196,7 @@ impl Default for WebCliConfig {
             env_allowlist: default_env_allowlist(),
             fs_policy: FsPolicy::NoDiskIo,
             bridge_port: 19825,
+            open_extension_store_on_missing: default_open_extension_store_on_missing(),
             http_rewrite_base: None,
         }
     }
@@ -195,6 +222,7 @@ pub struct WebCliBuilder {
     pub env_allowlist: HashSet<String>,
     pub fs_policy: FsPolicy,
     pub bridge_port: u16,
+    pub open_extension_store_on_missing: bool,
     #[doc(hidden)]
     pub http_rewrite_base: Option<String>,
 }
@@ -210,7 +238,7 @@ impl WebCliBuilder {
         Self {
             window_mode: WindowMode::Background,
             access_policy: AccessPolicy::ReadOnly,
-            bridge_mode: BridgeMode::Auto,
+            bridge_mode: BridgeMode::default(),
             profile: None,
             state_dir: None,
             external_adapters_dir: None,
@@ -226,6 +254,7 @@ impl WebCliBuilder {
             env_allowlist: default_env_allowlist(),
             fs_policy: FsPolicy::NoDiskIo,
             bridge_port: 19825,
+            open_extension_store_on_missing: default_open_extension_store_on_missing(),
             http_rewrite_base: None,
         }
     }
@@ -315,6 +344,11 @@ impl WebCliBuilder {
         self
     }
 
+    pub fn open_extension_store_on_missing(mut self, open: bool) -> Self {
+        self.open_extension_store_on_missing = open;
+        self
+    }
+
     #[doc(hidden)]
     pub fn http_rewrite_base(mut self, base: impl Into<String>) -> Self {
         self.http_rewrite_base = Some(base.into());
@@ -345,6 +379,7 @@ impl WebCliBuilder {
             env_allowlist: self.env_allowlist,
             fs_policy: self.fs_policy,
             bridge_port: self.bridge_port,
+            open_extension_store_on_missing: self.open_extension_store_on_missing,
             http_rewrite_base: self.http_rewrite_base,
         }
     }
@@ -428,7 +463,7 @@ pub struct BrowserProfileInfo {
     pub is_default: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BridgeStatus {
     pub mode: String,
     pub connected: bool,
@@ -436,6 +471,16 @@ pub struct BridgeStatus {
     pub port: u16,
     pub profiles: Vec<BrowserProfileInfo>,
     pub active_leases: usize,
+    #[serde(default)]
+    pub diting_running: bool,
+    #[serde(default)]
+    pub diting_version: Option<String>,
+    #[serde(default)]
+    pub diting_source: Option<DitingBinarySource>,
+    #[serde(default)]
+    pub extension_connected: bool,
+    #[serde(default)]
+    pub extension_version: Option<String>,
 }
 
 pub trait BrowserCommandBridge: Send + Sync + 'static {

@@ -543,7 +543,7 @@ fn build_recovery(catalog: &CatalogSnapshot, site: &str) -> AuthRecovery {
     }
 }
 
-fn extract_logged_in(data: &Value) -> Option<bool> {
+pub(crate) fn extract_logged_in(data: &Value) -> Option<bool> {
     match data {
         Value::Bool(b) => Some(*b),
         Value::Object(map) => map.get("logged_in").and_then(Value::as_bool),
@@ -590,7 +590,7 @@ fn scalar_string(v: &Value) -> Option<String> {
     }
 }
 
-fn extract_identity(data: &Value) -> String {
+pub(crate) fn extract_identity(data: &Value) -> String {
     let blocked = blocked_identity_key_regex();
     let priority_keys = [
         "username",

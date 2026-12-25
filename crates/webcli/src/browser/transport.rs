@@ -1,5 +1,7 @@
 use crate::browser::bridge::EmbeddedBridge;
 use crate::browser::cdp::DirectCdpTransport;
+use crate::browser::cookies::{CanonicalCookie, Channel2Importer, CookieStore};
+use crate::browser::diting::{DitingManager, L1CdpBridge};
 use crate::browser::protocol::{
     generate_cmd_id, is_daemon_version_compatible, is_pre_dispatch_error, now_epoch_ms,
     supports_command_journal, DaemonCommand, DaemonResult, DaemonStatus,
@@ -75,13 +77,15 @@ struct TransportInner {
     profile_override: RwLock<Option<ProfileSelection>>,
     http: reqwest::Client,
     site_slots: Arc<SiteSlotScheduler>,
+    diting: Arc<DitingManager>,
+    cookie_importer: Arc<Channel2Importer>,
     mode: Mutex<ActiveTransport>,
     init_lock: tokio::sync::Mutex<()>,
 }
 
-/// Adaptive browser transport managing the `Embedded ↔ ExternalClient` state machine
-/// (plus optional `DirectCdp`), 4-attempt idempotent retry loop, `FsPolicy` enforcement,
-/// and separate `connect_timeout` vs `command_timeout` budgets.
+/// Adaptive browser transport managing the 2-tier L1 `diting` ↔ L2 `Embedded/ExternalClient`
+/// state machine (plus optional `DirectCdp`), 4-attempt idempotent retry loop, `FsPolicy`
+/// enforcement, and separate `connect_timeout` vs `command_timeout` budgets.
 #[derive(Clone)]
 pub struct AdaptiveTransport {
     inner: Arc<TransportInner>,
@@ -94,12 +98,19 @@ impl AdaptiveTransport {
             .build()
             .expect("failed to build reqwest client for loopback bridge");
         let initial_profile = config.profile.clone();
+        let diting = Arc::new(DitingManager::new(
+            &config.state_dir,
+            config.env_overrides.clone(),
+        ));
+        let cookie_importer = Arc::new(Channel2Importer::new(&config.state_dir));
         Self {
             inner: Arc::new(TransportInner {
                 config,
                 profile_override: RwLock::new(initial_profile),
                 http,
                 site_slots: SiteSlotScheduler::with_default_ttl(),
+                diting,
+                cookie_importer,
                 mode: Mutex::new(ActiveTransport::Uninit),
                 init_lock: tokio::sync::Mutex::new(()),
             }),
@@ -110,6 +121,129 @@ impl AdaptiveTransport {
         &self.inner.site_slots
     }
 
+    pub fn diting_manager(&self) -> &Arc<DitingManager> {
+        &self.inner.diting
+    }
+
+    pub fn cookie_importer(&self) -> &Arc<Channel2Importer> {
+        &self.inner.cookie_importer
+    }
+
+    pub fn l1_bridge_for_cdp(&self, cdp: Arc<DirectCdpTransport>) -> Arc<dyn BrowserCommandBridge> {
+        Arc::new(L1CdpBridge::new(cdp))
+    }
+
+    pub fn l2_bridge(&self) -> Arc<dyn BrowserCommandBridge> {
+        Arc::new(self.clone())
+    }
+
+    pub async fn ensure_l1_ready(&self, budget: Duration) -> Result<(), WebCliError> {
+        let capped = budget.min(Duration::from_secs(10));
+        self.inner.diting.ensure_running(capped).await
+    }
+
+    pub async fn ensure_l2_ready(
+        &self,
+        profile: Option<&ProfileSelection>,
+        budget: Duration,
+    ) -> Result<(), WebCliError> {
+        let capped = budget.min(Duration::from_secs(3));
+        let (req_ctx, pref_ctx) = match profile {
+            Some(ProfileSelection::Required(c)) => (Some(c.clone()), None),
+            Some(ProfileSelection::Preferred(c)) => (None, Some(c.clone())),
+            None => self.inner.profile_route_params(None, None),
+        };
+        self.inner
+            .wait_for_ready(req_ctx.as_deref(), pref_ctx.as_deref(), capped)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn is_extension_connected_fast(&self) -> bool {
+        self.is_extension_connected_fast_for_profile(None).await
+    }
+
+    pub async fn is_extension_connected_fast_for_profile(
+        &self,
+        profile: Option<&ProfileSelection>,
+    ) -> bool {
+        let (req_ctx, pref_ctx) = match profile {
+            Some(ProfileSelection::Required(c)) => (Some(c.clone()), None),
+            Some(ProfileSelection::Preferred(c)) => (None, Some(c.clone())),
+            None => self.inner.profile_route_params(None, None),
+        };
+        let active = {
+            let guard = self.inner.mode.lock().unwrap();
+            guard.clone()
+        };
+        match active {
+            ActiveTransport::Embedded(bridge) if !bridge.is_shut_down() => {
+                bridge
+                    .status(req_ctx.as_deref(), pref_ctx.as_deref())
+                    .extension_connected
+            }
+            _ => self
+                .inner
+                .fetch_external_status(
+                    req_ctx.as_deref(),
+                    pref_ctx.as_deref(),
+                    Duration::from_millis(500),
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|st| {
+                    is_daemon_version_compatible(st.daemon_version.as_deref())
+                        && st.extension_connected
+                }),
+        }
+    }
+
+    /// Channel 1: fetch cookies for explicit target domains from connected L2 `19825` extension.
+    pub async fn fetch_extension_cookies(
+        &self,
+        domains: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<CanonicalCookie>, WebCliError> {
+        self.fetch_extension_cookies_for_profile(None, domains, timeout)
+            .await
+    }
+
+    pub async fn fetch_extension_cookies_for_profile(
+        &self,
+        profile: Option<&ProfileSelection>,
+        domains: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<CanonicalCookie>, WebCliError> {
+        if domains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut collected = Vec::new();
+        for domain in domains {
+            let mut payload = serde_json::json!({ "domain": domain });
+            if let Some(obj) = payload.as_object_mut() {
+                match profile {
+                    Some(ProfileSelection::Required(c)) => {
+                        obj.insert("contextId".to_string(), Value::String(c.clone()));
+                    }
+                    Some(ProfileSelection::Preferred(c)) => {
+                        obj.insert("preferredContextId".to_string(), Value::String(c.clone()));
+                    }
+                    None => {}
+                }
+            }
+            let resp = self
+                .send_command(BridgeCommandRequest {
+                    action: "cookies".to_string(),
+                    payload,
+                    timeout_ms: Some(timeout.as_millis() as u64),
+                })
+                .await?;
+            collected.extend(CookieStore::from_extension_cookies(&resp.data));
+        }
+        Ok(collected)
+    }
+
     pub fn profile(&self) -> Option<ProfileSelection> {
         self.inner.profile_override.read().unwrap().clone()
     }
@@ -118,19 +252,30 @@ impl AdaptiveTransport {
         *self.inner.profile_override.write().unwrap() = profile;
     }
 
-    /// Spawn a non-blocking startup probe/bind in `Auto` or `EmbeddedOnly` mode.
+    /// Spawn a non-blocking startup probe/bind in `DitingWithExtensionFallback`, `Auto`, or `EmbeddedOnly` mode.
     pub fn prewarm(&self) {
-        if !matches!(
-            self.inner.config.bridge_mode,
-            BridgeMode::Auto | BridgeMode::EmbeddedOnly
-        ) {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let inner = Arc::clone(&self.inner);
-            handle.spawn(async move {
-                let _ = inner.ensure_transport().await;
-            });
+        match self.inner.config.bridge_mode {
+            BridgeMode::DitingWithExtensionFallback => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let inner = Arc::clone(&self.inner);
+                    handle.spawn(async move {
+                        let _ = inner.ensure_transport().await;
+                    });
+                    let diting = Arc::clone(&self.inner.diting);
+                    handle.spawn(async move {
+                        let _ = diting.ensure_running(Duration::from_secs(10)).await;
+                    });
+                }
+            }
+            BridgeMode::Auto | BridgeMode::EmbeddedOnly => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let inner = Arc::clone(&self.inner);
+                    handle.spawn(async move {
+                        let _ = inner.ensure_transport().await;
+                    });
+                }
+            }
+            BridgeMode::ExternalOnly | BridgeMode::DirectCdp(_) => {}
         }
     }
 
@@ -149,14 +294,75 @@ impl AdaptiveTransport {
         let port = self.inner.config.bridge_port;
         match &self.inner.config.bridge_mode {
             BridgeMode::DirectCdp(endpoint) => {
-                let connected = matches!(&*self.inner.mode.lock().unwrap(), ActiveTransport::DirectCdp(_));
+                let connected = matches!(
+                    &*self.inner.mode.lock().unwrap(),
+                    ActiveTransport::DirectCdp(_)
+                );
                 Ok(BridgeStatus {
                     mode: format!("direct-cdp:{endpoint}"),
                     connected,
-                    daemon_version: None,
                     port,
-                    profiles: vec![],
-                    active_leases: 0,
+                    ..Default::default()
+                })
+            }
+            BridgeMode::DitingWithExtensionFallback => {
+                let (diting_running, diting_version, diting_source) =
+                    self.inner.diting.status();
+                let (req_ctx, pref_ctx) = self.inner.profile_route_params(None, None);
+                // Non-fatal L2 probe: any L2 error (e.g. incompatible daemon on 19825)
+                // degrades strictly to extension_connected = false so healthy L1 stays connected.
+                let l2_status = match self.inner.ensure_transport().await {
+                    Ok(ActiveTransport::Embedded(bridge)) => {
+                        let st = bridge.status(req_ctx.as_deref(), pref_ctx.as_deref());
+                        Some(daemon_status_to_bridge_status("embedded", st))
+                    }
+                    Ok(ActiveTransport::ExternalClient { .. }) => self
+                        .inner
+                        .fetch_external_status(
+                            req_ctx.as_deref(),
+                            pref_ctx.as_deref(),
+                            STATUS_PROBE_TIMEOUT,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|st| is_daemon_version_compatible(st.daemon_version.as_deref()))
+                        .map(|st| daemon_status_to_bridge_status("external", st)),
+                    _ => None,
+                };
+                let (extension_connected, extension_version, daemon_version, profiles, active_leases, l2_mode) =
+                    match l2_status {
+                        Some(st) => (
+                            st.extension_connected,
+                            st.extension_version,
+                            st.daemon_version,
+                            st.profiles,
+                            st.active_leases,
+                            st.mode,
+                        ),
+                        None => (false, None, None, Vec::new(), 0, "disconnected".to_string()),
+                    };
+                let mode = if diting_running && extension_connected {
+                    "diting+extension".to_string()
+                } else if diting_running {
+                    "diting".to_string()
+                } else if extension_connected {
+                    l2_mode
+                } else {
+                    "disconnected".to_string()
+                };
+                Ok(BridgeStatus {
+                    mode,
+                    connected: diting_running || extension_connected,
+                    daemon_version,
+                    port,
+                    profiles,
+                    active_leases,
+                    diting_running,
+                    diting_version,
+                    diting_source,
+                    extension_connected,
+                    extension_version,
                 })
             }
             _ => {
@@ -180,21 +386,15 @@ impl AdaptiveTransport {
                             Some(st) => Ok(daemon_status_to_bridge_status("external", st)),
                             None => Ok(BridgeStatus {
                                 mode: "external".to_string(),
-                                connected: false,
-                                daemon_version: None,
                                 port,
-                                profiles: vec![],
-                                active_leases: 0,
+                                ..Default::default()
                             }),
                         }
                     }
                     ActiveTransport::DirectCdp(_) | ActiveTransport::Uninit => Ok(BridgeStatus {
                         mode: "uninit".to_string(),
-                        connected: false,
-                        daemon_version: None,
                         port,
-                        profiles: vec![],
-                        active_leases: 0,
+                        ..Default::default()
                     }),
                 }
             }
@@ -224,8 +424,9 @@ impl AdaptiveTransport {
             .map(|_| ())
     }
 
-    /// Graceful async shutdown of any embedded bridge or direct CDP connection.
+    /// Graceful async shutdown of L1 `diting` sidecar and any embedded bridge or direct CDP connection.
     pub async fn shutdown(&self) -> Result<(), WebCliError> {
+        self.inner.diting.shutdown().await;
         self.shutdown_nonblocking();
         tokio::time::sleep(Duration::from_millis(30)).await;
         Ok(())
@@ -233,6 +434,7 @@ impl AdaptiveTransport {
 
     /// Non-blocking shutdown safe to call inside `Drop` (even outside a Tokio runtime).
     pub fn shutdown_nonblocking(&self) {
+        self.inner.diting.shutdown_nonblocking();
         let prev = {
             let mut guard = self.inner.mode.lock().unwrap();
             std::mem::replace(&mut *guard, ActiveTransport::Uninit)
@@ -400,7 +602,7 @@ impl TransportInner {
                 *self.mode.lock().unwrap() = ActiveTransport::Embedded(Arc::clone(&arc));
                 Ok(ActiveTransport::Embedded(arc))
             }
-            BridgeMode::Auto => {
+            BridgeMode::Auto | BridgeMode::DitingWithExtensionFallback => {
                 if let ActiveTransport::Embedded(b) = &current {
                     if !b.is_shut_down() {
                         return Ok(ActiveTransport::Embedded(Arc::clone(b)));
@@ -725,11 +927,16 @@ impl TransportInner {
         }
 
         // 2. Separate connect_timeout: wait for bridge + extension readiness BEFORE starting command_timeout
+        let ready_budget = if self.config.bridge_mode == BridgeMode::DitingWithExtensionFallback {
+            self.config.connect_timeout.min(Duration::from_secs(3))
+        } else {
+            self.config.connect_timeout
+        };
         let initial_ready = self
             .wait_for_ready(
                 context_id.as_deref(),
                 preferred_context_id.as_deref(),
-                self.config.connect_timeout,
+                ready_budget,
             )
             .await?;
         let mut pinned_context_id = initial_ready.context_id;
@@ -1106,6 +1313,9 @@ fn daemon_status_to_bridge_status(mode: &str, st: DaemonStatus) -> BridgeStatus 
         port: st.port,
         profiles,
         active_leases: st.session_leases.len(),
+        extension_connected: st.extension_connected,
+        extension_version: st.extension_version,
+        ..Default::default()
     }
 }
 

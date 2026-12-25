@@ -5,17 +5,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Local, Utc};
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
 
+mod articles;
+mod feedback;
+mod intelligence;
+pub use articles::{
+    ArticleDeepAnalysisUpdate, ArticleRerankUpdate, ArticleRow, ArticleUnderstandingUpdate,
+    NewArticle, PoolOrderScoreUpdate,
+};
+pub use feedback::{
+    BlockRuleRow, FeedbackItemStateRow, FeedbackSignal, FeedbackTransitionResult,
+};
+pub use intelligence::{
+    DailyMetricsRow, EffectivenessSummary, InterestPersonaVersionRow, LocalModelStateRow,
+    MAX_RETAINED_VERSION_SNAPSHOTS, ProfileScoringRuleVersionRow,
+};
+
+/// Current SQLite schema version stored in `PRAGMA user_version`.
+pub const TARGET_SCHEMA_VERSION: i32 = 2;
+
 const META_ACTIVE_SEARCH_INITIAL_30D_DONE: &str = "active_search_initial_30d_done";
-const META_TIME_DECAY_RANK_V1: &str = "time_decay_rank_v1";
+const META_FILTER_LOGS_CLEANUP_PENDING: &str = "filter_logs_cleanup_pending";
 pub const META_INTEREST_INPUTS_DIRTY: &str = "interest_inputs_dirty";
 
-const MIGRATION_V1: &str = r#"
+const PRESERVED_BASE_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS corpus_docs (
     id TEXT PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
@@ -52,43 +70,6 @@ CREATE TABLE IF NOT EXISTS sources (
     skip_until TEXT
 );
 
-CREATE TABLE IF NOT EXISTS feed_items (
-    id TEXT PRIMARY KEY,
-    source_id TEXT,
-    external_id TEXT NOT NULL,
-    canonical_url TEXT NOT NULL UNIQUE,
-    cluster_id TEXT,
-    title TEXT NOT NULL,
-    author TEXT,
-    platform TEXT NOT NULL,
-    published_at TEXT,
-    fetched_at TEXT NOT NULL,
-    raw_text TEXT NOT NULL,
-    full_text_fetched INTEGER NOT NULL DEFAULT 0,
-    summary_md TEXT,
-    recommend_reason TEXT,
-    methodology_notes_json TEXT,
-    jev_relevant REAL,
-    jev_info_gain REAL,
-    jev_matched_node TEXT,
-    jev_novel_signal REAL,
-    jev_degraded INTEGER NOT NULL DEFAULT 0,
-    rank_score REAL NOT NULL DEFAULT 0.0,
-    is_bookmark INTEGER NOT NULL DEFAULT 0,
-    read_state TEXT NOT NULL DEFAULT 'unread',
-    is_recommended INTEGER NOT NULL DEFAULT 1,
-    feed_date TEXT,
-    translated_title TEXT,
-    translated_text TEXT,
-    widget_clicked INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_feed_items_rank ON feed_items(rank_score DESC, fetched_at DESC);
-CREATE INDEX IF NOT EXISTS idx_feed_items_read_state ON feed_items(read_state);
-CREATE INDEX IF NOT EXISTS idx_feed_items_bookmark ON feed_items(is_bookmark);
-CREATE INDEX IF NOT EXISTS idx_feed_items_node ON feed_items(jev_matched_node);
-CREATE INDEX IF NOT EXISTS idx_feed_items_platform_ext ON feed_items(platform, external_id);
-
 CREATE TABLE IF NOT EXISTS feed_item_sources (
     platform TEXT NOT NULL,
     external_id TEXT NOT NULL,
@@ -101,27 +82,6 @@ CREATE INDEX IF NOT EXISTS idx_feed_item_sources_platform_bm ON feed_item_source
 
 CREATE INDEX IF NOT EXISTS idx_bookmark_sources_item
     ON feed_item_sources(feed_item_id, platform) WHERE is_bookmark = 1;
-
-CREATE TABLE IF NOT EXISTS feedback_events (
-    id TEXT PRIMARY KEY,
-    item_id TEXT NOT NULL,
-    action TEXT NOT NULL,
-    matched_node TEXT,
-    author_key TEXT,
-    created_at TEXT NOT NULL,
-    wiki_synced INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY(item_id) REFERENCES feed_items(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_feedback_events_item ON feedback_events(item_id);
-
-CREATE TABLE IF NOT EXISTS entity_weights (
-    key TEXT PRIMARY KEY,
-    positive_count INTEGER NOT NULL DEFAULT 0,
-    negative_count INTEGER NOT NULL DEFAULT 0,
-    weight_delta REAL NOT NULL DEFAULT 0.0,
-    updated_at TEXT NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS profile_suggestions (
     id TEXT PRIMARY KEY,
@@ -140,6 +100,212 @@ CREATE TABLE IF NOT EXISTS studio_projects (
     blueprint_json TEXT,
     draft_md TEXT,
     last_export_path TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platform_search_usage (
+    platform TEXT NOT NULL,
+    hour_bucket TEXT NOT NULL,
+    search_count INTEGER NOT NULL DEFAULT 0,
+    last_search_at TEXT,
+    PRIMARY KEY (platform, hour_bucket)
+);
+
+CREATE TABLE IF NOT EXISTS bookmark_platform_stats (
+    platform TEXT PRIMARY KEY,
+    remote_total INTEGER,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;
+
+const FEED_ITEMS_V2_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS feed_items (
+    id TEXT PRIMARY KEY,
+    source_id TEXT,
+    external_id TEXT NOT NULL,
+    canonical_url TEXT NOT NULL UNIQUE,
+    cluster_id TEXT,
+    cluster_primary_id TEXT,
+    simhash INTEGER,
+    title TEXT NOT NULL,
+    author TEXT,
+    platform TEXT NOT NULL,
+    published_at TEXT,
+    fetched_at TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    full_text_fetched INTEGER NOT NULL DEFAULT 0,
+    summary_md TEXT,
+    recommend_reason TEXT,
+    methodology_notes_json TEXT,
+    profile_id TEXT,
+    profile_score REAL,
+    profile_reason TEXT,
+    tags_json TEXT,
+    enrichment_blocks_json TEXT,
+    summary_one_liner TEXT,
+    features_json TEXT,
+    quality_score_10 REAL,
+    importance_score_10 REAL,
+    originality_score_10 REAL,
+    info_gain_score_10 REAL,
+    quality_10 REAL,
+    score_quality REAL,
+    score_local_interest REAL,
+    score_llm_semantic REAL,
+    score_info_gain REAL,
+    score_explore REAL,
+    score_freshness REAL,
+    score_penalty REAL,
+    rank_score REAL NOT NULL DEFAULT 0.0,
+    is_bookmark INTEGER NOT NULL DEFAULT 0,
+    in_pool INTEGER NOT NULL DEFAULT 0,
+    read_state TEXT NOT NULL DEFAULT 'unread',
+    vote_state TEXT,
+    dwell_secs REAL NOT NULL DEFAULT 0.0,
+    scroll_progress REAL NOT NULL DEFAULT 0.0,
+    exposed_at TEXT,
+    clicked_at TEXT,
+    effective_read INTEGER NOT NULL DEFAULT 0,
+    feed_date TEXT,
+    translated_title TEXT,
+    translated_text TEXT,
+    widget_clicked INTEGER NOT NULL DEFAULT 0,
+    matched_node TEXT
+);
+"#;
+
+const V2_DOMAIN_TABLES_AND_INDEXES_DDL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_feed_items_rank ON feed_items(rank_score DESC, fetched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feed_items_read_state ON feed_items(read_state);
+CREATE INDEX IF NOT EXISTS idx_feed_items_bookmark ON feed_items(is_bookmark);
+CREATE INDEX IF NOT EXISTS idx_feed_items_node ON feed_items(matched_node);
+CREATE INDEX IF NOT EXISTS idx_feed_items_platform_ext ON feed_items(platform, external_id);
+CREATE INDEX IF NOT EXISTS idx_feed_items_cluster_primary ON feed_items(cluster_primary_id);
+CREATE INDEX IF NOT EXISTS idx_feed_items_date_pool ON feed_items(feed_date, in_pool, is_bookmark);
+CREATE INDEX IF NOT EXISTS idx_feed_items_reading_order
+    ON feed_items(feed_date, in_pool, is_bookmark,
+        CASE WHEN read_state = 'unread' THEN 0 ELSE 1 END, rank_score DESC, fetched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feed_items_unread
+    ON feed_items(read_state, in_pool, is_bookmark)
+    WHERE read_state = 'unread' AND in_pool = 1 AND is_bookmark = 0;
+
+CREATE TABLE IF NOT EXISTS feedback_item_state (
+    item_id TEXT PRIMARY KEY,
+    vote_state TEXT,
+    bookmarked_in_app INTEGER NOT NULL DEFAULT 0,
+    exposed_at TEXT,
+    last_exposed_date TEXT,
+    clicked_at TEXT,
+    widget_clicked INTEGER NOT NULL DEFAULT 0,
+    dwell_secs REAL NOT NULL DEFAULT 0.0,
+    scroll_progress REAL NOT NULL DEFAULT 0.0,
+    effective_read INTEGER NOT NULL DEFAULT 0,
+    has_linucb_update INTEGER NOT NULL DEFAULT 0,
+    is_effective_interaction INTEGER NOT NULL DEFAULT 0,
+    effective_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(item_id) REFERENCES feed_items(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_state_effective
+    ON feedback_item_state(is_effective_interaction, effective_at);
+CREATE INDEX IF NOT EXISTS idx_feedback_state_exposed
+    ON feedback_item_state(exposed_at)
+    WHERE exposed_at IS NOT NULL AND clicked_at IS NULL AND effective_read = 0 AND vote_state IS NULL;
+
+CREATE TABLE IF NOT EXISTS feedback_events (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    note TEXT,
+    dwell_secs REAL,
+    scroll_progress REAL,
+    matched_node TEXT,
+    author_key TEXT,
+    topics_json TEXT,
+    created_at TEXT NOT NULL,
+    wiki_synced INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(item_id) REFERENCES feed_items(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_events_item ON feedback_events(item_id);
+CREATE INDEX IF NOT EXISTS idx_feedback_events_created ON feedback_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS block_rules (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('source', 'topic')),
+    value TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(kind, value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_block_rules_kind ON block_rules(kind);
+
+CREATE TABLE IF NOT EXISTS local_model_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    dim INTEGER NOT NULL,
+    sparse_dim INTEGER NOT NULL,
+    rocchio_s_pos BLOB NOT NULL,
+    rocchio_s_neg BLOB NOT NULL,
+    rocchio_prototype BLOB NOT NULL,
+    effective_n INTEGER NOT NULL DEFAULT 0,
+    adagrad_weights BLOB NOT NULL,
+    adagrad_bias REAL NOT NULL DEFAULT 0.0,
+    adagrad_grad_sq BLOB NOT NULL,
+    adagrad_bias_grad_sq REAL NOT NULL DEFAULT 0.0,
+    linucb_a_inv BLOB NOT NULL,
+    topic_penalties_json TEXT NOT NULL DEFAULT '{}',
+    last_full_retrain_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS interest_persona_versions (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_md TEXT NOT NULL,
+    structured_json TEXT,
+    effective_n_baseline INTEGER NOT NULL DEFAULT 0,
+    trigger_reason TEXT NOT NULL DEFAULT 'auto',
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_persona_active ON interest_persona_versions(is_active);
+
+CREATE TABLE IF NOT EXISTS profile_scoring_rules_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    rules_md TEXT NOT NULL,
+    effective_n_baseline INTEGER NOT NULL DEFAULT 0,
+    trigger_reason TEXT NOT NULL DEFAULT 'auto',
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(profile_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_profile_rules_lookup
+    ON profile_scoring_rules_versions(profile_id, is_active, version DESC);
+
+CREATE TABLE IF NOT EXISTS recommender_daily_metrics (
+    metric_date TEXT PRIMARY KEY,
+    pool_size INTEGER NOT NULL DEFAULT 0,
+    exposures INTEGER NOT NULL DEFAULT 0,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    effective_reads INTEGER NOT NULL DEFAULT 0,
+    likes INTEGER NOT NULL DEFAULT 0,
+    dislikes INTEGER NOT NULL DEFAULT 0,
+    not_interested INTEGER NOT NULL DEFAULT 0,
+    disagrees INTEGER NOT NULL DEFAULT 0,
+    bookmarks INTEGER NOT NULL DEFAULT 0,
+    topic_dedup_ratio REAL NOT NULL DEFAULT 0.0,
+    avg_pairwise_cosine_distance REAL NOT NULL DEFAULT 0.0,
     updated_at TEXT NOT NULL
 );
 
@@ -166,29 +332,37 @@ CREATE TABLE IF NOT EXISTS text_embeddings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_text_embeddings_model ON text_embeddings(model_id);
-
-CREATE TABLE IF NOT EXISTS platform_search_usage (
-    platform TEXT NOT NULL,
-    hour_bucket TEXT NOT NULL,
-    search_count INTEGER NOT NULL DEFAULT 0,
-    last_search_at TEXT,
-    PRIMARY KEY (platform, hour_bucket)
-);
-
-CREATE TABLE IF NOT EXISTS bookmark_platform_stats (
-    platform TEXT PRIMARY KEY,
-    remote_total INTEGER,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS app_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
 "#;
 
-/// Thread-safe SQLite database handle backed by WAL mode and FTS5.
+/// Removes legacy `<data_root>/filter-logs/` files created before schema v2.
+pub fn clear_legacy_filter_logs(data_root: &Path) -> Result<usize> {
+    let root = data_root.join("filter-logs");
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![root.clone()];
+    let mut dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path.clone());
+                dirs.push(path);
+            } else {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(removed)
+}
+
+/// Thread-safe SQLite database handle backed by WAL mode, FTS5, and `PRAGMA user_version`.
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -213,96 +387,46 @@ impl Database {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(MIGRATION_V1)?;
-        // Additive migration for databases created before `sources.skip_until` existed.
-        let has_skip_until: bool = {
-            let mut stmt = conn.prepare("PRAGMA table_info(sources)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            cols.filter_map(std::result::Result::ok)
-                .any(|c| c == "skip_until")
-        };
-        if !has_skip_until {
-            conn.execute("ALTER TABLE sources ADD COLUMN skip_until TEXT", [])?;
-        }
 
-        // Additive migrations for `feed_items.is_recommended` and `feed_items.feed_date`.
-        let feed_cols: HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(feed_items)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            cols.filter_map(std::result::Result::ok).collect()
-        };
-        if !feed_cols.contains("is_recommended") {
-            conn.execute(
-                "ALTER TABLE feed_items ADD COLUMN is_recommended INTEGER NOT NULL DEFAULT 1",
-                [],
-            )?;
-        }
-        if !feed_cols.contains("feed_date") {
-            conn.execute("ALTER TABLE feed_items ADD COLUMN feed_date TEXT", [])?;
-        }
-        if !feed_cols.contains("translated_title") {
-            conn.execute("ALTER TABLE feed_items ADD COLUMN translated_title TEXT", [])?;
-        }
-        if !feed_cols.contains("translated_text") {
-            conn.execute("ALTER TABLE feed_items ADD COLUMN translated_text TEXT", [])?;
-        }
-        if !feed_cols.contains("widget_clicked") {
-            conn.execute(
-                "ALTER TABLE feed_items ADD COLUMN widget_clicked INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        conn.execute(
-            "UPDATE feed_items SET author = replace(replace(author, '<em>', ''), '</em>', '')
-             WHERE author LIKE '%<em>%' OR author LIKE '%</em>%'",
-            [],
-        )?;
-        conn.execute(
-            "UPDATE feed_items
-             SET feed_date = COALESCE(date(fetched_at, 'localtime'), substr(fetched_at, 1, 10))
-             WHERE feed_date IS NULL OR trim(feed_date) = ''",
-            [],
-        )?;
-        // 旧库补齐列后才能创建依赖这些列的索引。
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_feed_items_date_rec
-                ON feed_items(feed_date, is_recommended, is_bookmark);
-             CREATE INDEX IF NOT EXISTS idx_feed_items_reading_order
-                ON feed_items(feed_date, is_recommended, is_bookmark,
-                    CASE WHEN read_state = 'unread' THEN 0 ELSE 1 END, rank_score DESC, fetched_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_feed_items_unread
-                ON feed_items(read_state, is_recommended, is_bookmark)
-                WHERE read_state = 'unread' AND is_recommended = 1 AND is_bookmark = 0;",
-        )?;
-
-        repair_legacy_twitter_formatting(&mut conn)?;
-        migrate_time_decay_rank_scores(&mut conn)?;
-
-        let has_initial_flag: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_meta WHERE key = ?1",
-                params![META_ACTIVE_SEARCH_INITIAL_30D_DONE],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if has_initial_flag.is_none() {
-            let already_ran_active_search: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM feed_items WHERE is_bookmark = 0 AND platform != 'rss')
-                     OR EXISTS(SELECT 1 FROM platform_search_usage)",
-                [],
-                |row| row.get(0),
-            )?;
-            if already_ran_active_search {
-                conn.execute(
-                    "INSERT INTO app_meta (key, value, updated_at) VALUES (?1, '1', ?2)",
-                    params![META_ACTIVE_SEARCH_INITIAL_30D_DONE, Utc::now().to_rfc3339()],
-                )?;
-            }
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version < TARGET_SCHEMA_VERSION {
+            migrate_to_v2_clean_slate(&mut conn)?;
         }
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Returns whether a v1→v2 upgrade left `<data_root>/filter-logs/` pending cleanup,
+    /// clearing the flag atomically once read.
+    pub fn take_pending_filter_logs_cleanup(&self) -> Result<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1",
+                params![META_FILTER_LOGS_CLEANUP_PENDING],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let was_pending = matches!(pending.as_deref(), Some("1") | Some("true"));
+        if pending.is_some() {
+            tx.execute(
+                "DELETE FROM app_meta WHERE key = ?1",
+                params![META_FILTER_LOGS_CLEANUP_PENDING],
+            )?;
+        }
+        tx.commit()?;
+        Ok(was_pending)
+    }
+
+    /// Wave 1 expand-contract no-op: Profile half-life locking is stripped from storage.
+    pub fn set_profile_half_lives(&self, _map: HashMap<String, f64>) {}
+
+    /// Wave 1 expand-contract stub: storage no longer maintains mutable half-life state.
+    pub fn half_life_for(&self, _profile_id: Option<&str>) -> f64 {
+        7.0
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -444,10 +568,12 @@ impl Database {
         Ok(deleted_items)
     }
 
-    /// Lists retained non-bookmark active-search items for high-similarity deduplication.
-    /// Returns `(id, platform, author, title, raw_text)` tuples ordered newest-first.
-    pub fn list_active_search_dedup_snapshots(
+    /// Lists recommended non-bookmark items (RSS + active search) on or after `since_date`
+    /// for cross-day vector/BM25F deduplication, ordered newest-first.
+    /// Returns `(id, platform, author, title, raw_text)` tuples.
+    pub fn list_cross_day_dedup_snapshots(
         &self,
+        since_date: &str,
         limit: usize,
     ) -> Result<Vec<(String, String, Option<String>, String, String)>> {
         if limit == 0 {
@@ -457,11 +583,11 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, platform, author, title, raw_text
              FROM feed_items
-             WHERE is_bookmark = 0 AND platform != 'rss'
+             WHERE is_bookmark = 0 AND in_pool = 1 AND feed_date >= ?1
              ORDER BY fetched_at DESC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![since_date, limit as i64], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -470,6 +596,85 @@ impl Database {
                 row.get(4)?,
             ))
         })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn query_quota_rows(conn: &Connection, feed_date: &str) -> Result<Vec<QuotaRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, matched_node, tags_json, source_id, platform
+             FROM feed_items
+             WHERE feed_date = ?1 AND in_pool = 1 AND is_bookmark = 0",
+        )?;
+        let rows = stmt.query_map(params![feed_date], |row| {
+            Ok(QuotaRow {
+                profile_id: row.get(0)?,
+                matched_node: row.get(1)?,
+                tags_json: row.get(2)?,
+                source_id: row.get(3)?,
+                platform: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists already-recommended non-bookmark rows for `feed_date` to initialize quota counters.
+    pub fn list_recommended_quota_rows(&self, feed_date: &str) -> Result<Vec<QuotaRow>> {
+        let conn = self.lock_conn()?;
+        Self::query_quota_rows(&conn, feed_date)
+    }
+
+    /// Wave 1 compat alias delegating to [`Self::commit_daily_pool_selection`].
+    pub fn commit_daily_quota_selection<F>(&self, feed_date: &str, select: F) -> Result<Vec<String>>
+    where
+        F: FnOnce(&[QuotaRow]) -> Vec<String>,
+    {
+        self.commit_daily_pool_selection(feed_date, select)
+    }
+
+    /// Lists historical recommended/bookmarked feed items in `[since_date, before_date)` excluding
+    /// `exclude_url`, ordered newest-first for `history_search`.
+    pub fn list_history_candidates(
+        &self,
+        before_date: &str,
+        since_date: &str,
+        exclude_url: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryCandidate>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, canonical_url, feed_date,
+                    COALESCE(summary_one_liner, substr(summary_md, 1, 300), substr(raw_text, 1, 300))
+             FROM feed_items
+             WHERE feed_date < ?1
+               AND feed_date >= ?2
+               AND canonical_url != ?3
+               AND (in_pool = 1 OR is_bookmark = 1)
+             ORDER BY feed_date DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![before_date, since_date, exclude_url, limit as i64],
+            |row| {
+                Ok(HistoryCandidate {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    url: row.get(2)?,
+                    feed_date: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    text: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                })
+            },
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -565,7 +770,7 @@ impl Database {
         Ok(self.lock_conn()?.query_row(
             "SELECT (SELECT count(*) FROM corpus_docs WHERE status = 'active'),
                     (SELECT count(*) FROM feed_items
-                     WHERE read_state = 'unread' AND is_recommended = 1 AND is_bookmark = 0)",
+                     WHERE read_state = 'unread' AND in_pool = 1 AND is_bookmark = 0)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
@@ -937,7 +1142,7 @@ impl Database {
 
         let mut existing: Option<(String, i64, i64)> = tx
             .query_row(
-                "SELECT id, is_bookmark, is_recommended FROM feed_items WHERE canonical_url = ?1",
+                "SELECT id, is_bookmark, in_pool FROM feed_items WHERE canonical_url = ?1",
                 params![item.canonical_url],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -952,7 +1157,7 @@ impl Database {
             let raw_plat = item.platform.trim().to_ascii_lowercase();
             let by_uid: Option<(String, i64, i64, String)> = tx
                 .query_row(
-                    "SELECT id, is_bookmark, is_recommended, canonical_url
+                    "SELECT id, is_bookmark, in_pool, canonical_url
                      FROM feed_items
                      WHERE (platform = ?1 OR platform = ?2) AND external_id = ?3
                      LIMIT 1",
@@ -962,7 +1167,7 @@ impl Database {
                 .optional()?
                 .or(tx
                     .query_row(
-                        "SELECT f.id, f.is_bookmark, f.is_recommended, f.canonical_url
+                        "SELECT f.id, f.is_bookmark, f.in_pool, f.canonical_url
                          FROM feed_item_sources s
                          JOIN feed_items f ON f.id = s.feed_item_id
                          WHERE (s.platform = ?1 OR s.platform = ?2) AND s.external_id = ?3
@@ -986,7 +1191,11 @@ impl Database {
             .clone()
             .unwrap_or_else(|| Utc::now().to_rfc3339());
         let read_state = item.read_state.as_deref().unwrap_or("unread");
-        let is_recommended = item.is_recommended.unwrap_or(true);
+        let is_recommended = if item.is_bookmark {
+            false
+        } else {
+            item.is_recommended.unwrap_or(true)
+        };
         let feed_date = item
             .feed_date
             .clone()
@@ -997,15 +1206,15 @@ impl Database {
             "INSERT INTO feed_items (
                 id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                 published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                is_recommended, feed_date, translated_title, translated_text
+                methodology_notes_json, score_info_gain, matched_node,
+                rank_score, is_bookmark, read_state,
+                in_pool, feed_date, translated_title, translated_text
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22, ?23,
-                ?24, ?25, ?26, ?27
+                ?15, ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24
              )
              ON CONFLICT(canonical_url) DO UPDATE SET
                 source_id = COALESCE(feed_items.source_id, excluded.source_id),
@@ -1013,8 +1222,9 @@ impl Database {
                     WHEN feed_items.is_bookmark = 1 OR excluded.is_bookmark = 1 THEN 1
                     ELSE 0
                 END,
-                is_recommended = CASE
-                    WHEN feed_items.is_recommended = 1 OR excluded.is_recommended = 1 THEN 1
+                in_pool = CASE
+                    WHEN feed_items.is_bookmark = 1 OR excluded.is_bookmark = 1 THEN 0
+                    WHEN feed_items.in_pool = 1 OR excluded.in_pool = 1 THEN 1
                     ELSE 0
                 END,
                 feed_date = COALESCE(feed_items.feed_date, excluded.feed_date),
@@ -1041,9 +1251,9 @@ impl Database {
                     WHEN feed_items.full_text_fetched = 1 OR excluded.full_text_fetched = 1 THEN 1
                     ELSE 0
                 END,
-                jev_matched_node = COALESCE(
-                    NULLIF(feed_items.jev_matched_node, 'none'),
-                    excluded.jev_matched_node
+                matched_node = COALESCE(
+                    NULLIF(feed_items.matched_node, 'none'),
+                    excluded.matched_node
                 ),
                 rank_score = CASE
                     WHEN feed_items.rank_score > 0.0 THEN feed_items.rank_score
@@ -1065,11 +1275,8 @@ impl Database {
                 item.summary_md,
                 item.recommend_reason,
                 item.methodology_notes_json,
-                item.jev_relevant,
-                item.jev_info_gain,
-                item.jev_matched_node,
-                item.jev_novel_signal,
-                i64::from(item.jev_degraded),
+                item.score_info_gain,
+                item.matched_node,
                 item.rank_score,
                 i64::from(item.is_bookmark),
                 read_state,
@@ -1146,20 +1353,21 @@ impl Database {
                 "INSERT INTO feed_items (
                     id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                    is_recommended, feed_date, translated_title, translated_text
+                    methodology_notes_json, score_info_gain, matched_node,
+                    rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17, ?18,
-                    ?19, ?20, ?21, ?22, ?23,
-                    ?24, ?25, ?26, ?27
+                    ?15, ?16, ?17,
+                    ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24
                  )
                  ON CONFLICT(canonical_url) DO UPDATE SET
                     source_id = COALESCE(feed_items.source_id, excluded.source_id),
-                    is_recommended = CASE
-                        WHEN feed_items.is_recommended = 1 OR excluded.is_recommended = 1 THEN 1
+                    in_pool = CASE
+                        WHEN feed_items.is_bookmark = 1 OR excluded.is_bookmark = 1 THEN 0
+                        WHEN feed_items.in_pool = 1 OR excluded.in_pool = 1 THEN 1
                         ELSE 0
                     END,
                     feed_date = COALESCE(feed_items.feed_date, excluded.feed_date),
@@ -1196,15 +1404,12 @@ impl Database {
                     item.summary_md,
                     item.recommend_reason,
                     item.methodology_notes_json,
-                    item.jev_relevant,
-                    item.jev_info_gain,
-                    item.jev_matched_node,
-                    item.jev_novel_signal,
-                    i64::from(item.jev_degraded),
+                    item.score_info_gain,
+                    item.matched_node,
                     item.rank_score,
                     i64::from(item.is_bookmark),
                     read_state,
-                    i64::from(is_rec),
+                    i64::from(is_rec && !item.is_bookmark),
                     feed_date,
                     item.translated_title,
                     item.translated_text,
@@ -1353,7 +1558,7 @@ impl Database {
                AND platform != 'rss'
                AND (translated_title IS NULL OR trim(translated_title) = '')
                AND trim(title) != ''
-             ORDER BY is_recommended DESC, fetched_at DESC",
+             ORDER BY in_pool DESC, fetched_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveSearchTitleCandidate {
@@ -1419,9 +1624,9 @@ impl Database {
         }
         if let Some(is_recommended) = filter.is_recommended {
             if is_recommended && filter.include_non_recommended_active_search {
-                clauses.push("(is_recommended = 1 OR platform != 'rss')".to_owned());
+                clauses.push("(in_pool = 1 OR platform != 'rss')".to_owned());
             } else {
-                clauses.push("is_recommended = ?".to_owned());
+                clauses.push("in_pool = ?".to_owned());
                 sql_params.push(Value::Integer(i64::from(is_recommended)));
             }
         }
@@ -1447,7 +1652,7 @@ impl Database {
             sql_params.push(Value::Text(excl.clone()));
         }
         if let Some(node_id) = &filter.matched_node {
-            clauses.push("jev_matched_node = ?".to_owned());
+            clauses.push("matched_node = ?".to_owned());
             sql_params.push(Value::Text(node_id.clone()));
         }
         if let Some(nodes) = &filter.matched_nodes {
@@ -1455,14 +1660,14 @@ impl Database {
                 clauses.push("1 = 0".to_owned());
             } else {
                 let placeholders = vec!["?"; nodes.len()].join(", ");
-                clauses.push(format!("jev_matched_node IN ({placeholders})"));
+                clauses.push(format!("matched_node IN ({placeholders})"));
                 for node in nodes {
                     sql_params.push(Value::Text(node.clone()));
                 }
             }
         }
         if let Some(min_gain) = filter.min_info_gain {
-            clauses.push("jev_info_gain >= ?".to_owned());
+            clauses.push("score_info_gain >= ?".to_owned());
             sql_params.push(Value::Real(min_gain));
         }
         if let Some(search) = &filter.search_query {
@@ -1489,7 +1694,6 @@ impl Database {
 
         let limit = filter.limit.unwrap_or(50);
         let offset = filter.offset.unwrap_or(0);
-        let now = Utc::now();
 
         let is_iso_date_prefix = |s: Option<&str>| -> bool {
             let Some(bytes) = s.map(str::as_bytes) else {
@@ -1504,9 +1708,10 @@ impl Database {
             let sql = format!(
                 "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                         published_at, fetched_at, '' AS raw_text, full_text_fetched, substr(summary_md, 1, 180), recommend_reason, NULL,
-                        jev_relevant, jev_info_gain, jev_matched_node,
-                        jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                        is_recommended, feed_date, translated_title, NULL AS translated_text, widget_clicked
+                        NULL, score_info_gain, matched_node,
+                        NULL, 0, rank_score, is_bookmark, read_state,
+                        in_pool, feed_date, translated_title, NULL AS translated_text, widget_clicked,
+                        profile_id, profile_score, profile_reason, tags_json, NULL AS enrichment_blocks_json, summary_one_liner
                  FROM feed_items
                  {where_sql}"
             );
@@ -1514,14 +1719,7 @@ impl Database {
             let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), map_feed_item_row)?;
             let mut out = Vec::new();
             for item in rows {
-                let mut row = item?;
-                row.rank_score = crate::ranking::effective_time_decayed_rank_score(
-                    row.rank_score,
-                    row.published_at.as_deref(),
-                    &row.fetched_at,
-                    now,
-                );
-                out.push(row);
+                out.push(item?);
             }
             out.sort_by(|a, b| {
                 if filter.is_bookmark == Some(true) {
@@ -1576,23 +1774,12 @@ impl Database {
         {
             let mut stmt = conn.prepare(&stub_sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
-                let id: String = r.get(0)?;
-                let read_state: String = r.get(1)?;
-                let published_at: Option<String> = r.get(2)?;
-                let fetched_at: String = r.get(3)?;
-                let stored_rank: f64 = r.get(4)?;
-                let effective_rank = crate::ranking::effective_time_decayed_rank_score(
-                    stored_rank,
-                    published_at.as_deref(),
-                    &fetched_at,
-                    now,
-                );
                 Ok(SortStub {
-                    id,
-                    read_state,
-                    published_at,
-                    fetched_at,
-                    effective_rank,
+                    id: r.get(0)?,
+                    read_state: r.get(1)?,
+                    published_at: r.get(2)?,
+                    fetched_at: r.get(3)?,
+                    effective_rank: r.get(4)?,
                 })
             })?;
             for s in rows {
@@ -1642,9 +1829,10 @@ impl Database {
         let full_sql = format!(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason, methodology_notes_json,
-                    jev_relevant, jev_info_gain, jev_matched_node,
-                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                    is_recommended, feed_date, translated_title, translated_text, widget_clicked
+                    NULL, score_info_gain, matched_node,
+                    NULL, 0, rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                    profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
              FROM feed_items
              WHERE id IN ({placeholders})"
         );
@@ -1663,8 +1851,7 @@ impl Database {
         }
         let mut out = Vec::with_capacity(page_stubs.len());
         for stub in page_stubs {
-            if let Some(mut row) = by_id.remove(&stub.id) {
-                row.rank_score = stub.effective_rank;
+            if let Some(row) = by_id.remove(&stub.id) {
                 out.push(row);
             }
         }
@@ -1673,26 +1860,19 @@ impl Database {
 
     pub fn get_feed_item(&self, id: &str) -> Result<Option<FeedItemRow>> {
         let conn = self.lock_conn()?;
-        let mut row = conn
+        let row = conn
             .query_row(
                 "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                         published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                        methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                        jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                        is_recommended, feed_date, translated_title, translated_text, widget_clicked
+                        methodology_notes_json, NULL, score_info_gain, matched_node,
+                        NULL, 0, rank_score, is_bookmark, read_state,
+                        in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                        profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
                  FROM feed_items WHERE id = ?1",
                 params![id],
                 map_feed_item_row,
             )
             .optional()?;
-        if let Some(ref mut item) = row {
-            item.rank_score = crate::ranking::effective_time_decayed_rank_score(
-                item.rank_score,
-                item.published_at.as_deref(),
-                &item.fetched_at,
-                Utc::now(),
-            );
-        }
         Ok(row)
     }
 
@@ -1709,12 +1889,15 @@ impl Database {
                  summary_md = COALESCE(?4, summary_md),
                  recommend_reason = COALESCE(?5, recommend_reason),
                  methodology_notes_json = COALESCE(?6, methodology_notes_json),
-                 jev_relevant = COALESCE(?7, jev_relevant),
-                 jev_info_gain = COALESCE(?8, jev_info_gain),
-                 jev_matched_node = COALESCE(?9, jev_matched_node),
-                 jev_novel_signal = COALESCE(?10, jev_novel_signal),
-                 jev_degraded = COALESCE(?11, jev_degraded),
-                 rank_score = COALESCE(?12, rank_score)
+                 score_info_gain = COALESCE(?7, score_info_gain),
+                 matched_node = COALESCE(?8, matched_node),
+                 rank_score = COALESCE(?9, rank_score),
+                 profile_id = COALESCE(?10, profile_id),
+                 profile_score = COALESCE(?11, profile_score),
+                 profile_reason = COALESCE(?12, profile_reason),
+                 tags_json = COALESCE(?13, tags_json),
+                 enrichment_blocks_json = COALESCE(?14, enrichment_blocks_json),
+                 summary_one_liner = COALESCE(?15, summary_one_liner)
              WHERE id = ?1",
             params![
                 id,
@@ -1723,12 +1906,15 @@ impl Database {
                 update.summary_md,
                 update.recommend_reason,
                 update.methodology_notes_json,
-                update.jev_relevant,
-                update.jev_info_gain,
-                update.jev_matched_node,
-                update.jev_novel_signal,
-                update.jev_degraded.map(i64::from),
+                update.score_info_gain,
+                update.matched_node,
                 update.rank_score,
+                update.profile_id,
+                update.profile_score,
+                update.profile_reason,
+                update.tags_json,
+                update.enrichment_blocks_json,
+                update.summary_one_liner,
             ],
         )?;
         Ok(())
@@ -1778,9 +1964,10 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                    is_recommended, feed_date, translated_title, translated_text, widget_clicked
+                    methodology_notes_json, NULL, score_info_gain, matched_node,
+                    NULL, 0, rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                    profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
              FROM feed_items
              WHERE full_text_fetched = 0
                AND (trim(title) LIKE 'https://%' OR trim(title) LIKE 'http://%')
@@ -2173,7 +2360,7 @@ impl Database {
                     f.published_at,
                     f.fetched_at,
                     f.read_state,
-                    f.is_recommended,
+                    f.in_pool,
                     f.translated_title,
                     f.canonical_url,
                     f.widget_clicked
@@ -2482,48 +2669,6 @@ impl Database {
             }
         }
         Ok(out)
-    }
-
-    pub fn adjust_entity_weight(
-        &self,
-        key: &str,
-        positive_inc: i64,
-        negative_inc: i64,
-        weight_delta_inc: f64,
-    ) -> Result<EntityWeightRow> {
-        let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO entity_weights (key, positive_count, negative_count, weight_delta, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(key) DO UPDATE SET
-                positive_count = entity_weights.positive_count + excluded.positive_count,
-                negative_count = entity_weights.negative_count + excluded.negative_count,
-                weight_delta = entity_weights.weight_delta + excluded.weight_delta,
-                updated_at = excluded.updated_at",
-            params![key, positive_inc, negative_inc, weight_delta_inc, now],
-        )?;
-        let row = conn.query_row(
-            "SELECT key, positive_count, negative_count, weight_delta, updated_at
-             FROM entity_weights WHERE key = ?1",
-            params![key],
-            map_entity_weight_row,
-        )?;
-        Ok(row)
-    }
-
-    pub fn get_entity_weight_map(&self) -> Result<HashMap<String, EntityWeightRow>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT key, positive_count, negative_count, weight_delta, updated_at FROM entity_weights",
-        )?;
-        let rows = stmt.query_map([], map_entity_weight_row)?;
-        let mut map = HashMap::new();
-        for item in rows {
-            let row = item?;
-            map.insert(row.key.clone(), row);
-        }
-        Ok(map)
     }
 
     // -----------------------------------------------------------------------
@@ -2950,11 +3095,12 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                    is_recommended, feed_date, translated_title, translated_text, widget_clicked
+                    methodology_notes_json, NULL, score_info_gain, matched_node,
+                    NULL, 0, rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                    profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
              FROM feed_items
-             WHERE read_state IN ('agreed', 'useless') OR is_bookmark = 1
+             WHERE read_state IN ('agreed', 'like', 'bookmark', 'useless', 'dislike', 'not_interested') OR is_bookmark = 1
              ORDER BY fetched_at DESC
              LIMIT ?1",
         )?;
@@ -2976,11 +3122,12 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
-                    methodology_notes_json, jev_relevant, jev_info_gain, jev_matched_node,
-                    jev_novel_signal, jev_degraded, rank_score, is_bookmark, read_state,
-                    is_recommended, feed_date, translated_title, translated_text, widget_clicked
+                    methodology_notes_json, NULL, score_info_gain, matched_node,
+                    NULL, 0, rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                    profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
              FROM feed_items
-             WHERE fetched_at >= ?1 AND is_recommended = 1
+             WHERE fetched_at >= ?1 AND in_pool = 1
              ORDER BY fetched_at DESC
              LIMIT ?2",
         )?;
@@ -3082,11 +3229,8 @@ pub struct NewFeedItem {
     pub summary_md: Option<String>,
     pub recommend_reason: Option<String>,
     pub methodology_notes_json: Option<String>,
-    pub jev_relevant: Option<f64>,
-    pub jev_info_gain: Option<f64>,
-    pub jev_matched_node: Option<String>,
-    pub jev_novel_signal: Option<f64>,
-    pub jev_degraded: bool,
+    pub score_info_gain: Option<f64>,
+    pub matched_node: Option<String>,
     pub rank_score: f64,
     pub is_bookmark: bool,
     pub read_state: Option<String>,
@@ -3128,11 +3272,8 @@ pub struct FeedItemRow {
     pub summary_md: Option<String>,
     pub recommend_reason: Option<String>,
     pub methodology_notes_json: Option<String>,
-    pub jev_relevant: Option<f64>,
-    pub jev_info_gain: Option<f64>,
-    pub jev_matched_node: Option<String>,
-    pub jev_novel_signal: Option<f64>,
-    pub jev_degraded: bool,
+    pub score_info_gain: Option<f64>,
+    pub matched_node: Option<String>,
     pub rank_score: f64,
     pub is_bookmark: bool,
     pub read_state: String,
@@ -3141,6 +3282,30 @@ pub struct FeedItemRow {
     pub translated_title: Option<String>,
     pub translated_text: Option<String>,
     pub widget_clicked: bool,
+    pub profile_id: Option<String>,
+    pub profile_score: Option<f64>,
+    pub profile_reason: Option<String>,
+    pub tags_json: Option<String>,
+    pub enrichment_blocks_json: Option<String>,
+    pub summary_one_liner: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaRow {
+    pub profile_id: Option<String>,
+    pub matched_node: Option<String>,
+    pub tags_json: Option<String>,
+    pub source_id: Option<String>,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryCandidate {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub feed_date: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3220,12 +3385,15 @@ pub struct FeedEnrichmentUpdate {
     pub summary_md: Option<String>,
     pub recommend_reason: Option<String>,
     pub methodology_notes_json: Option<String>,
-    pub jev_relevant: Option<f64>,
-    pub jev_info_gain: Option<f64>,
-    pub jev_matched_node: Option<String>,
-    pub jev_novel_signal: Option<f64>,
-    pub jev_degraded: Option<bool>,
+    pub score_info_gain: Option<f64>,
+    pub matched_node: Option<String>,
     pub rank_score: Option<f64>,
+    pub profile_id: Option<String>,
+    pub profile_score: Option<f64>,
+    pub profile_reason: Option<String>,
+    pub tags_json: Option<String>,
+    pub enrichment_blocks_json: Option<String>,
+    pub summary_one_liner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3248,15 +3416,6 @@ pub struct FeedbackEventRow {
     pub author_key: Option<String>,
     pub created_at: String,
     pub wiki_synced: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct EntityWeightRow {
-    pub key: String,
-    pub positive_count: i64,
-    pub negative_count: i64,
-    pub weight_delta: f64,
-    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3350,7 +3509,6 @@ fn local_date_from_iso(iso: &str) -> String {
 
 fn map_feed_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedItemRow> {
     let full_text: i64 = row.get(11)?;
-    let degraded: i64 = row.get(19)?;
     let is_bm: i64 = row.get(21)?;
     let is_rec: i64 = row.get(23)?;
     let widget_clicked: i64 = row.get(27)?;
@@ -3370,11 +3528,8 @@ fn map_feed_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedItemRow> {
         summary_md: row.get(12)?,
         recommend_reason: row.get(13)?,
         methodology_notes_json: row.get(14)?,
-        jev_relevant: row.get(15)?,
-        jev_info_gain: row.get(16)?,
-        jev_matched_node: row.get(17)?,
-        jev_novel_signal: row.get(18)?,
-        jev_degraded: degraded != 0,
+        score_info_gain: row.get(16)?,
+        matched_node: row.get(17)?,
         rank_score: row.get(20)?,
         is_bookmark: is_bm != 0,
         read_state: row.get(22)?,
@@ -3383,6 +3538,12 @@ fn map_feed_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedItemRow> {
         translated_title: row.get(25)?,
         translated_text: row.get(26)?,
         widget_clicked: widget_clicked != 0,
+        profile_id: row.get(28)?,
+        profile_score: row.get(29)?,
+        profile_reason: row.get(30)?,
+        tags_json: row.get(31)?,
+        enrichment_blocks_json: row.get(32)?,
+        summary_one_liner: row.get(33)?,
     })
 }
 
@@ -3396,16 +3557,6 @@ fn map_feedback_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedbackE
         author_key: row.get(4)?,
         created_at: row.get(5)?,
         wiki_synced: synced != 0,
-    })
-}
-
-fn map_entity_weight_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntityWeightRow> {
-    Ok(EntityWeightRow {
-        key: row.get(0)?,
-        positive_count: row.get(1)?,
-        negative_count: row.get(2)?,
-        weight_delta: row.get(3)?,
-        updated_at: row.get(4)?,
     })
 }
 
@@ -3493,178 +3644,142 @@ fn normalize_db_platform(platform: &str) -> String {
     }
 }
 
-fn concise_twitter_title_from_text(text: &str, fallback_title: &str) -> String {
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty()
-            || trimmed == "---"
-            || trimmed == "***"
-            || (trimmed.starts_with("![") && trimmed.ends_with(')'))
-        {
-            continue;
-        }
-        let cleaned = trimmed
-            .trim_start_matches(['>', '#', ' '])
-            .replace("**", "")
-            .replace("__", "");
-        let mut unwrapped = String::with_capacity(cleaned.len());
-        let mut rest = cleaned.as_str();
-        while let Some(open) = rest.find('[') {
-            unwrapped.push_str(&rest[..open]);
-            let after_open = &rest[open + 1..];
-            if let Some(close) = after_open.find("](") {
-                let label = &after_open[..close];
-                let after_mid = &after_open[close + 2..];
-                if let Some(end_paren) = after_mid.find(')') {
-                    unwrapped.push_str(label);
-                    rest = &after_mid[end_paren + 1..];
-                    continue;
-                }
-            }
-            unwrapped.push('[');
-            rest = after_open;
-        }
-        unwrapped.push_str(rest);
-        let line = unwrapped.trim();
-        if !line.is_empty() {
-            let mut clipped: String = line.chars().take(80).collect();
-            if line.chars().count() > 80 {
-                clipped.push_str("...");
-            }
-            return clipped;
-        }
-    }
-    fallback_title.lines().next().unwrap_or(fallback_title).trim().to_owned()
-}
-
-fn migrate_time_decay_rank_scores(conn: &mut Connection) -> Result<()> {
-    let already_done: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_meta WHERE key = ?1",
-            params![META_TIME_DECAY_RANK_V1],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if already_done.as_deref() == Some("1") {
-        return Ok(());
-    }
-
-    let now = Utc::now();
-    let mut updates: Vec<(String, f64)> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, platform, published_at, fetched_at, length(raw_text), rank_score
-             FROM feed_items
-             WHERE rank_score > 0.0 AND jev_relevant IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, f64>(5)?,
-            ))
-        })?;
-        for r in rows {
-            let (id, platform, published_at, fetched_at, raw_len, old_score) = r?;
-            let fetched_dt =
-                ideadig_connectors::parse_published_timestamp(fetched_at.trim(), now).unwrap_or(now);
-            let age_at_fetch_hours = published_at
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| ideadig_connectors::parse_published_timestamp(s, fetched_dt))
-                .map(|pub_dt| (fetched_dt - pub_dt).num_seconds().max(0) as f64 / 3600.0)
-                .unwrap_or(0.0);
-            let tau = crate::ranking::freshness_tau_hours(&platform, raw_len >= 4000);
-            let old_t_fresh = crate::ranking::compute_freshness(age_at_fetch_hours, tau);
-            let base = ((old_score - 0.20 * old_t_fresh) / 0.80).clamp(0.0, 1.0);
-            let new_score =
-                (base * crate::ranking::compute_time_decay_multiplier(age_at_fetch_hours))
-                    .clamp(0.0, 1.0);
-            if (new_score - old_score).abs() > 1e-9 {
-                updates.push((id, new_score));
-            }
-        }
-    }
-
-    let tx = conn.transaction()?;
-    for (id, score) in updates {
-        tx.execute(
-            "UPDATE feed_items SET rank_score = ?2 WHERE id = ?1",
-            params![id, score],
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO app_meta (key, value, updated_at)
-         VALUES (?1, '1', ?2)
-         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
-        params![META_TIME_DECAY_RANK_V1, now.to_rfc3339()],
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |r| r.get(0),
     )?;
-    tx.commit()?;
-    Ok(())
+    Ok(exists)
 }
 
-fn repair_legacy_twitter_formatting(conn: &mut Connection) -> Result<()> {
-    let mut updates: Vec<(String, String, Option<String>)> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, title, raw_text, translated_text
-             FROM feed_items
-             WHERE platform = 'twitter'
-               AND (
-                   instr(title, char(10)) > 0
-                   OR length(title) > 160
-                   OR instr(raw_text, char(10)) > 0
-                   OR translated_text IS NOT NULL
-               )",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, title, raw_text, translated_text) = row?;
-            let new_title = if title.contains('\n') || title.chars().count() > 110 {
-                let source = if !raw_text.trim().is_empty() {
-                    &raw_text
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    Ok(cols)
+}
+
+fn migrate_to_v2_clean_slate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let had_feed_items = table_exists(&tx, "feed_items")?;
+    let had_legacy_data = had_feed_items
+        || table_exists(&tx, "entity_weights")?
+        || table_exists(&tx, "feedback_events")?
+        || table_exists(&tx, "job_runs")?
+        || table_exists(&tx, "text_embeddings")?
+        || table_exists(&tx, "app_meta")?;
+
+    tx.execute_batch(PRESERVED_BASE_TABLES_DDL)?;
+
+    let source_cols = table_columns(&tx, "sources")?;
+    if !source_cols.contains("skip_until") {
+        tx.execute("ALTER TABLE sources ADD COLUMN skip_until TEXT", [])?;
+    }
+
+    // Clear legacy recommendation state before rebuilding `feed_items` so FK constraints never block.
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS feedback_events;
+         DROP TABLE IF EXISTS entity_weights;",
+    )?;
+    if table_exists(&tx, "job_runs")? {
+        tx.execute("DELETE FROM job_runs", [])?;
+    }
+    if table_exists(&tx, "text_embeddings")? {
+        tx.execute("DELETE FROM text_embeddings", [])?;
+    }
+    tx.execute("DELETE FROM feed_item_sources WHERE is_bookmark = 0", [])?;
+    tx.execute("DELETE FROM app_meta", [])?;
+
+    if had_feed_items {
+        tx.execute_batch("ALTER TABLE feed_items RENAME TO feed_items_legacy;")?;
+        let old_cols = table_columns(&tx, "feed_items_legacy")?;
+        tx.execute_batch(FEED_ITEMS_V2_DDL)?;
+
+        let copy_cols: [(&str, &str); 27] = [
+            ("id", "id"),
+            ("source_id", "NULL"),
+            ("external_id", "''"),
+            ("canonical_url", "canonical_url"),
+            ("cluster_id", "NULL"),
+            ("title", "title"),
+            ("author", "NULL"),
+            ("platform", "platform"),
+            ("published_at", "NULL"),
+            ("fetched_at", "fetched_at"),
+            ("raw_text", "''"),
+            ("full_text_fetched", "0"),
+            ("summary_md", "NULL"),
+            ("recommend_reason", "NULL"),
+            ("methodology_notes_json", "NULL"),
+            ("profile_id", "NULL"),
+            ("profile_score", "NULL"),
+            ("profile_reason", "NULL"),
+            ("tags_json", "NULL"),
+            ("enrichment_blocks_json", "NULL"),
+            ("summary_one_liner", "NULL"),
+            ("rank_score", "0.0"),
+            ("is_bookmark", "1"),
+            ("read_state", "'unread'"),
+            ("feed_date", "COALESCE(date(fetched_at, 'localtime'), substr(fetched_at, 1, 10))"),
+            ("translated_title", "NULL"),
+            ("translated_text", "NULL"),
+        ];
+        let mut target_names: Vec<&str> = copy_cols.iter().map(|(name, _)| *name).collect();
+        target_names.push("in_pool");
+        target_names.push("widget_clicked");
+        let mut select_exprs: Vec<String> = copy_cols
+            .iter()
+            .map(|(name, fallback)| {
+                if old_cols.contains(*name) {
+                    (*name).to_owned()
                 } else {
-                    &title
-                };
-                concise_twitter_title_from_text(source, &title)
-            } else {
-                title.clone()
-            };
-            let new_zh = translated_text.as_deref().map(|zh| {
-                if zh.trim().is_empty() {
-                    zh.to_owned()
-                } else {
-                    ideadig_connectors::format_paragraphs_with_hard_breaks(zh)
+                    (*fallback).to_owned()
                 }
-            });
-            if new_title != title || new_zh != translated_text {
-                updates.push((id, new_title, new_zh));
-            }
-        }
+            })
+            .collect();
+        select_exprs.push("0".to_owned());
+        select_exprs.push(if old_cols.contains("widget_clicked") {
+            "COALESCE(widget_clicked, 0)".to_owned()
+        } else {
+            "0".to_owned()
+        });
+
+        let copy_sql = format!(
+            "INSERT INTO feed_items ({}) SELECT {} FROM feed_items_legacy WHERE is_bookmark = 1",
+            target_names.join(", "),
+            select_exprs.join(", ")
+        );
+        tx.execute(&copy_sql, [])?;
+        tx.execute_batch("DROP TABLE feed_items_legacy;")?;
+    } else {
+        tx.execute_batch(FEED_ITEMS_V2_DDL)?;
     }
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let tx = conn.transaction()?;
-    {
-        let mut upd = tx.prepare(
-            "UPDATE feed_items SET title = ?2, translated_text = ?3 WHERE id = ?1",
+
+    // Reset RSS conditional request cache and backoff state so the first post-upgrade sync never hits 304 empty pool.
+    tx.execute(
+        "UPDATE sources
+         SET etag = NULL,
+             last_modified = NULL,
+             last_error = NULL,
+             skip_until = NULL
+         WHERE kind = 'rss'",
+        [],
+    )?;
+
+    tx.execute_batch(V2_DOMAIN_TABLES_AND_INDEXES_DDL)?;
+
+    if had_legacy_data {
+        tx.execute(
+            "INSERT INTO app_meta (key, value, updated_at) VALUES (?1, '1', ?2)",
+            params![META_FILTER_LOGS_CLEANUP_PENDING, Utc::now().to_rfc3339()],
         )?;
-        for (id, new_title, new_zh) in updates {
-            upd.execute(params![id, new_title, new_zh])?;
-        }
     }
+
+    tx.execute_batch(&format!("PRAGMA user_version = {TARGET_SCHEMA_VERSION};"))?;
     tx.commit()?;
     Ok(())
 }
@@ -4085,59 +4200,7 @@ mod tests {
     }
 
     #[test]
-    fn test_repair_legacy_twitter_titles_and_translated_hard_breaks() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let db_path = tmp.path().join("legacy_tw.db");
-        {
-            let db = Database::open(&db_path).expect("open db");
-            let long_raw = "🧱 DeepSeek-V4 is not just 1M context.\n\n1️⃣ The real problem is cost.\n🔹 more attention compute\n🔹 larger KV cache";
-            let item_id = db
-                .upsert_feed_item(&NewFeedItem {
-                    external_id: "2076653008616825251".to_owned(),
-                    canonical_url: "https://x.com/i/status/2076653008616825251".to_owned(),
-                    title: long_raw.to_owned(),
-                    platform: "twitter".to_owned(),
-                    raw_text: long_raw.to_owned(),
-                    full_text_fetched: true,
-                    ..Default::default()
-                })
-                .expect("insert")
-                .item_id()
-                .to_owned();
-            db.update_feed_item_translation(
-                &item_id,
-                long_raw,
-                Some("🧱 DeepSeek-V4 不只是 100 万上下文"),
-                "1️⃣ 真正的问题是成本。\n🔹 更多的注意力计算\n🔹 更大的 KV Cache",
-            )
-            .expect("save zh");
-        }
-
-        // Re-open database to trigger startup repair_legacy_twitter_formatting
-        let reopened = Database::open(&db_path).expect("reopen db");
-        let rows = reopened
-            .query_feed(&FeedFilter {
-                platform: Some("twitter".to_owned()),
-                ..Default::default()
-            })
-            .expect("query twitter");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "🧱 DeepSeek-V4 is not just 1M context.");
-        assert!(
-            rows[0]
-                .translated_text
-                .as_deref()
-                .unwrap()
-                .contains("1️⃣ 真正的问题是成本。  \n🔹 更多的注意力计算  \n🔹 更大的 KV Cache"),
-            "got: {:?}",
-            rows[0].translated_text
-        );
-        let keys = reopened.get_active_search_seen_lookup_keys().expect("keys");
-        assert!(keys.contains("tw:2076653008616825251"));
-    }
-
-    #[test]
-    fn test_initial_active_search_flag_migration_and_clear_preservation() {
+    fn test_initial_active_search_flag_and_clear_preservation() {
         // Brand-new empty DB starts with initial 30d window not yet completed.
         let fresh = Database::open_in_memory().expect("fresh db");
         assert!(!fresh.has_completed_initial_active_search().expect("flag"));
@@ -4161,81 +4224,6 @@ mod tests {
         assert!(
             fresh.has_completed_initial_active_search().expect("flag"),
             "clearing fetched active search items must preserve initial 30d flag"
-        );
-
-        // Existing DB with prior active search item (no app_meta row yet) auto-migrates to done.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let existing_path = tmp.path().join("existing_items.db");
-        {
-            let db = Database::open(&existing_path).expect("open existing");
-            db.upsert_feed_item(&NewFeedItem {
-                external_id: "rd_1".to_owned(),
-                canonical_url: "https://reddit.com/r/rust/1".to_owned(),
-                title: "Old search item".to_owned(),
-                platform: "reddit".to_owned(),
-                raw_text: "body".to_owned(),
-                ..Default::default()
-            })
-            .expect("insert");
-            db.lock_conn()
-                .expect("lock")
-                .execute("DELETE FROM app_meta", [])
-                .expect("drop meta");
-        }
-        let reopened = Database::open(&existing_path).expect("reopen");
-        assert!(
-            reopened
-                .has_completed_initial_active_search()
-                .expect("migrated flag")
-        );
-
-        // Existing DB with only platform_search_usage history also auto-migrates to done.
-        let usage_path = tmp.path().join("existing_usage.db");
-        {
-            let db = Database::open(&usage_path).expect("open usage");
-            db.record_platform_search("twitter", "2026-12-20T00", "2026-12-20T00:01:00Z")
-                .expect("usage");
-            db.lock_conn()
-                .expect("lock")
-                .execute("DELETE FROM app_meta", [])
-                .expect("drop meta");
-        }
-        let reopened_usage = Database::open(&usage_path).expect("reopen usage");
-        assert!(
-            reopened_usage
-                .has_completed_initial_active_search()
-                .expect("migrated usage flag")
-        );
-
-        // Existing DB with only RSS/bookmarks stays on initial 30d window.
-        let rss_only_path = tmp.path().join("rss_only.db");
-        {
-            let db = Database::open(&rss_only_path).expect("open rss only");
-            db.upsert_feed_item(&NewFeedItem {
-                external_id: "rss_1".to_owned(),
-                canonical_url: "https://blog.example.com/1".to_owned(),
-                title: "RSS item".to_owned(),
-                platform: "rss".to_owned(),
-                raw_text: "body".to_owned(),
-                ..Default::default()
-            })
-            .expect("insert rss");
-            db.upsert_feed_item(&NewFeedItem {
-                external_id: "tw_bm".to_owned(),
-                canonical_url: "https://x.com/i/status/1".to_owned(),
-                title: "Bookmark".to_owned(),
-                platform: "twitter".to_owned(),
-                raw_text: "body".to_owned(),
-                is_bookmark: true,
-                ..Default::default()
-            })
-            .expect("insert bm");
-        }
-        let reopened_rss = Database::open(&rss_only_path).expect("reopen rss");
-        assert!(
-            !reopened_rss
-                .has_completed_initial_active_search()
-                .expect("not completed")
         );
     }
 
@@ -4372,13 +4360,15 @@ mod tests {
             .expect("get emb");
         assert!(emb.is_empty(), "deleted item embedding must be cleaned up");
 
-        let snapshots = db.list_active_search_dedup_snapshots(10).expect("snapshots");
+        let snapshots = db
+            .list_cross_day_dedup_snapshots("2026-12-01", 10)
+            .expect("snapshots");
         let snap_ids: HashSet<String> = snapshots.into_iter().map(|s| s.0).collect();
         assert!(!snap_ids.contains(&expired_unread_id));
         assert!(snap_ids.contains(&expired_read_id));
         assert!(snap_ids.contains(&expired_fb_id));
         assert!(snap_ids.contains(&fresh_unread_id));
-        assert!(!snap_ids.contains(&old_rss_id));
+        assert!(snap_ids.contains(&old_rss_id));
         assert!(!snap_ids.contains(&old_bm_id));
     }
 
@@ -4498,10 +4488,10 @@ mod tests {
             (rss_id, search_id)
         };
 
-        // Re-open triggers Database::init `<em>` author cleanup.
+        // Re-open keeps author unmodified (legacy `<em>` repair stripped from storage).
         let db = Database::open(&db_path).expect("reopen");
         let search_before = db.get_feed_item(&search_id).expect("get").expect("exists");
-        assert_eq!(search_before.author.as_deref(), Some("Ai虎哥"));
+        assert_eq!(search_before.author.as_deref(), Some("<em>Ai</em>虎哥"));
         assert!(!search_before.widget_clicked);
         assert_eq!(search_before.read_state, "unread");
 
@@ -4629,5 +4619,337 @@ mod tests {
         assert_eq!(r2.status, "failed");
         assert_eq!(r2.error_summary.as_deref(), Some("boom"));
         assert!(r2.finished_at.is_some());
+    }
+
+    #[test]
+    fn test_content_profile_columns_idempotent_migration() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_profile_cols.db");
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE feed_items (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT,
+                    external_id TEXT NOT NULL,
+                    canonical_url TEXT NOT NULL UNIQUE,
+                    cluster_id TEXT,
+                    title TEXT NOT NULL,
+                    author TEXT,
+                    platform TEXT NOT NULL,
+                    published_at TEXT,
+                    fetched_at TEXT NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    full_text_fetched INTEGER NOT NULL DEFAULT 0,
+                    summary_md TEXT,
+                    recommend_reason TEXT,
+                    methodology_notes_json TEXT,
+                    jev_relevant REAL,
+                    jev_info_gain REAL,
+                    jev_matched_node TEXT,
+                    jev_novel_signal REAL,
+                    jev_degraded INTEGER NOT NULL DEFAULT 0,
+                    rank_score REAL NOT NULL DEFAULT 0.0,
+                    is_bookmark INTEGER NOT NULL DEFAULT 0,
+                    read_state TEXT NOT NULL DEFAULT 'unread'
+                );",
+            )
+            .expect("create legacy table");
+        }
+
+        let expected = [
+            "profile_id",
+            "profile_score",
+            "profile_reason",
+            "tags_json",
+            "enrichment_blocks_json",
+            "summary_one_liner",
+        ];
+        for _ in 0..2 {
+            let db = Database::open(&db_path).expect("reopen migrated");
+            let conn = db.lock_conn().expect("lock");
+            let mut stmt = conn.prepare("PRAGMA table_info(feed_items)").expect("pragma");
+            let cols: HashSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .expect("cols")
+                .filter_map(std::result::Result::ok)
+                .collect();
+            for col in expected {
+                assert!(cols.contains(col), "missing column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_update_feed_item_enrichment_profile_fields_coalesce() {
+        let db = Database::open_in_memory().expect("db");
+        let id = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "p1".to_owned(),
+                canonical_url: "https://example.com/p1".to_owned(),
+                title: "Profile test".to_owned(),
+                platform: "rss".to_owned(),
+                feed_date: Some("2026-12-24".to_owned()),
+                ..Default::default()
+            })
+            .expect("upsert")
+            .item_id()
+            .to_owned();
+
+        db.update_feed_item_enrichment(
+            &id,
+            &FeedEnrichmentUpdate {
+                profile_id: Some("tech-blog".to_owned()),
+                profile_score: Some(8.5),
+                profile_reason: Some("深度工程复盘".to_owned()),
+                tags_json: Some(r#"["rust","sqlite"]"#.to_owned()),
+                enrichment_blocks_json: Some(r#"{"blocks":[{"id":"summary"}]}"#.to_owned()),
+                summary_one_liner: Some("一句话摘要".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("update all");
+
+        db.update_feed_item_enrichment(
+            &id,
+            &FeedEnrichmentUpdate {
+                profile_score: Some(9.0),
+                ..Default::default()
+            },
+        )
+        .expect("partial update");
+
+        let full = db.get_feed_item(&id).expect("get").expect("row");
+        assert_eq!(full.profile_id.as_deref(), Some("tech-blog"));
+        assert_eq!(full.profile_score, Some(9.0));
+        assert_eq!(full.profile_reason.as_deref(), Some("深度工程复盘"));
+        assert_eq!(full.tags_json.as_deref(), Some(r#"["rust","sqlite"]"#));
+        assert_eq!(
+            full.enrichment_blocks_json.as_deref(),
+            Some(r#"{"blocks":[{"id":"summary"}]}"#)
+        );
+        assert_eq!(full.summary_one_liner.as_deref(), Some("一句话摘要"));
+
+        let preview = db
+            .query_feed(&FeedFilter {
+                preview_only: true,
+                feed_date: Some("2026-12-24".to_owned()),
+                ..Default::default()
+            })
+            .expect("preview");
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].profile_id.as_deref(), Some("tech-blog"));
+        assert!(preview[0].enrichment_blocks_json.is_none());
+    }
+
+    #[test]
+    fn test_list_cross_day_dedup_snapshots_filters_recommended_and_date() {
+        let db = Database::open_in_memory().expect("db");
+        let rec_in_range = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "r1".to_owned(),
+                canonical_url: "https://example.com/r1".to_owned(),
+                title: "Recommended RSS".to_owned(),
+                platform: "rss".to_owned(),
+                is_recommended: Some(true),
+                feed_date: Some("2026-12-20".to_owned()),
+                ..Default::default()
+            })
+            .expect("r1")
+            .item_id()
+            .to_owned();
+        let unrec_in_range = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "r2".to_owned(),
+                canonical_url: "https://example.com/r2".to_owned(),
+                title: "Unrecommended RSS".to_owned(),
+                platform: "rss".to_owned(),
+                is_recommended: Some(false),
+                feed_date: Some("2026-12-21".to_owned()),
+                ..Default::default()
+            })
+            .expect("r2")
+            .item_id()
+            .to_owned();
+        let rec_old = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "r3".to_owned(),
+                canonical_url: "https://example.com/r3".to_owned(),
+                title: "Old RSS".to_owned(),
+                platform: "rss".to_owned(),
+                is_recommended: Some(true),
+                feed_date: Some("2026-12-10".to_owned()),
+                ..Default::default()
+            })
+            .expect("r3")
+            .item_id()
+            .to_owned();
+        let bm = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "bm1".to_owned(),
+                canonical_url: "https://example.com/bm1".to_owned(),
+                title: "Bookmark".to_owned(),
+                platform: "twitter".to_owned(),
+                is_bookmark: true,
+                is_recommended: Some(true),
+                feed_date: Some("2026-12-22".to_owned()),
+                ..Default::default()
+            })
+            .expect("bm1")
+            .item_id()
+            .to_owned();
+
+        let ids: HashSet<String> = db
+            .list_cross_day_dedup_snapshots("2026-12-15", 50)
+            .expect("snaps")
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert!(ids.contains(&rec_in_range));
+        assert!(!ids.contains(&unrec_in_range));
+        assert!(!ids.contains(&rec_old));
+        assert!(!ids.contains(&bm));
+    }
+
+    #[test]
+    fn test_commit_daily_quota_selection_atomic() {
+        let db = Database::open_in_memory().expect("db");
+        assert!((db.half_life_for(Some("tech-blog")) - 7.0).abs() < f64::EPSILON);
+
+        let existing = db
+            .upsert_feed_item(&NewFeedItem {
+                source_id: Some("src-1".to_owned()),
+                external_id: "q0".to_owned(),
+                canonical_url: "https://example.com/q0".to_owned(),
+                title: "Already selected".to_owned(),
+                platform: "rss".to_owned(),
+                is_recommended: Some(true),
+                feed_date: Some("2026-12-24".to_owned()),
+                matched_node: Some("node-a".to_owned()),
+                ..Default::default()
+            })
+            .expect("q0")
+            .item_id()
+            .to_owned();
+        db.update_feed_item_enrichment(
+            &existing,
+            &FeedEnrichmentUpdate {
+                profile_id: Some("tech-news".to_owned()),
+                tags_json: Some(r#"["ai"]"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("enrich q0");
+
+        let cand1 = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "q1".to_owned(),
+                canonical_url: "https://example.com/q1".to_owned(),
+                title: "Candidate 1".to_owned(),
+                platform: "rss".to_owned(),
+                is_recommended: Some(false),
+                feed_date: Some("2026-12-24".to_owned()),
+                ..Default::default()
+            })
+            .expect("q1")
+            .item_id()
+            .to_owned();
+        let cand2 = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "q2".to_owned(),
+                canonical_url: "https://example.com/q2".to_owned(),
+                title: "Candidate 2".to_owned(),
+                platform: "hackernews".to_owned(),
+                is_recommended: Some(false),
+                feed_date: Some("2026-12-24".to_owned()),
+                ..Default::default()
+            })
+            .expect("q2")
+            .item_id()
+            .to_owned();
+
+        let selected = db
+            .commit_daily_quota_selection("2026-12-24", |rows| {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].profile_id.as_deref(), Some("tech-news"));
+                assert_eq!(rows[0].matched_node.as_deref(), Some("node-a"));
+                assert_eq!(rows[0].source_id.as_deref(), Some("src-1"));
+                vec![cand1.clone()]
+            })
+            .expect("commit");
+        assert_eq!(selected, vec![cand1.clone()]);
+        assert!(db.get_feed_item(&cand1).unwrap().unwrap().is_recommended);
+        assert!(!db.get_feed_item(&cand2).unwrap().unwrap().is_recommended);
+
+        let updated_rows = db
+            .list_recommended_quota_rows("2026-12-24")
+            .expect("quota rows");
+        assert_eq!(updated_rows.len(), 2);
+    }
+
+    #[test]
+    fn test_list_history_candidates_filters_and_coalesces_text() {
+        let db = Database::open_in_memory().expect("db");
+        let id_old_rec = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "h1".to_owned(),
+                canonical_url: "https://example.com/h1".to_owned(),
+                title: "Older recommended".to_owned(),
+                platform: "rss".to_owned(),
+                raw_text: "raw fallback".to_owned(),
+                summary_md: Some("summary md fallback".to_owned()),
+                is_recommended: Some(true),
+                feed_date: Some("2026-12-20".to_owned()),
+                ..Default::default()
+            })
+            .expect("h1")
+            .item_id()
+            .to_owned();
+        db.update_feed_item_enrichment(
+            &id_old_rec,
+            &FeedEnrichmentUpdate {
+                summary_one_liner: Some("one liner wins".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("enrich h1");
+
+        db.upsert_feed_item(&NewFeedItem {
+            external_id: "h2".to_owned(),
+            canonical_url: "https://example.com/h2".to_owned(),
+            title: "Same day".to_owned(),
+            platform: "rss".to_owned(),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-24".to_owned()),
+            ..Default::default()
+        })
+        .expect("h2");
+        db.upsert_feed_item(&NewFeedItem {
+            external_id: "h3".to_owned(),
+            canonical_url: "https://example.com/self".to_owned(),
+            title: "Excluded URL".to_owned(),
+            platform: "rss".to_owned(),
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-22".to_owned()),
+            ..Default::default()
+        })
+        .expect("h3");
+        db.upsert_feed_item(&NewFeedItem {
+            external_id: "h4".to_owned(),
+            canonical_url: "https://example.com/h4".to_owned(),
+            title: "Unrecommended".to_owned(),
+            platform: "rss".to_owned(),
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-22".to_owned()),
+            ..Default::default()
+        })
+        .expect("h4");
+
+        let rows = db
+            .list_history_candidates("2026-12-24", "2026-12-15", "https://example.com/self", 10)
+            .expect("history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id_old_rec);
+        assert_eq!(rows[0].text, "one liner wins");
     }
 }

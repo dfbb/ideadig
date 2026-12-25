@@ -60,9 +60,20 @@ export function Sidebar({
     return () => mq.removeEventListener("change", onChange);
   }, [theme]);
   const resolvedDark = isThemeDark(theme, systemDark);
-  const bridgeDisconnected = status != null && !status.chrome_bridge_connected;
+  const engineConnected = Boolean(status?.diting_running || status?.chrome_bridge_connected);
+  const bridgeDisconnected = status != null && !engineConnected;
   const unauthPlatforms = status?.chrome_unauthenticated_platforms ?? [];
-  const cookieExpired = Boolean(status?.chrome_bridge_connected && unauthPlatforms.length > 0);
+  const cookieExpired = Boolean(engineConnected && unauthPlatforms.length > 0);
+  const engineLabel = status?.diting_running
+    ? "Diting 就绪"
+    : engineConnected
+      ? "Chrome 已连接"
+      : "浏览器引擎离线";
+  const engineTooltip = status?.diting_running
+    ? `Diting v${status.diting_version ?? "unknown"} 运行中 · Chrome 扩展${status.extension_connected ? "已连接" : "未连接（按需回退）"}`
+    : engineConnected
+      ? "Chrome 扩展桥已连接"
+      : "浏览器引擎离线，点击前往采集配置诊断";
 
   return (
     <aside
@@ -173,7 +184,7 @@ export function Sidebar({
               onClick={onOpenChromeDiagnostics}
               title={
                 bridgeDisconnected
-                  ? "Chrome 扩展桥（19825）未连接，点击前往采集配置诊断"
+                  ? engineTooltip
                   : `登录态失效：${unauthPlatforms.join(" / ")}（点击前往采集配置诊断）`
               }
               className="flex min-w-0 items-center gap-1.5 truncate text-[11px] font-medium"
@@ -191,23 +202,24 @@ export function Sidebar({
               />
               <span className="truncate">
                 {bridgeDisconnected
-                  ? "Chrome 桥未连接"
+                  ? "浏览器引擎离线"
                   : `社媒未登录 (${unauthPlatforms.length})`}
               </span>
             </button>
           ) : (
-            <span className="flex min-w-0 items-center gap-1.5 truncate text-[11px]">
+            <span
+              className="flex min-w-0 items-center gap-1.5 truncate text-[11px]"
+              title={engineTooltip}
+            >
               <span
                 className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{
-                  backgroundColor: status?.chrome_bridge_connected
+                  backgroundColor: engineConnected
                     ? "var(--success)"
                     : "var(--ink-muted)",
                 }}
               />
-              <span className="truncate">
-                {status?.chrome_bridge_connected ? "Chrome 已连接" : "Chrome 桥未连接"}
-              </span>
+              <span className="truncate">{engineLabel}</span>
             </span>
           )}
           <button

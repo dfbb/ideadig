@@ -1,5 +1,8 @@
 //! Checkpointed cold-start pipeline (Step A Map-Reduce -> Step B initial Wiki -> Step C defaults),
-//! uploaded document ingestion, and watched-directory reconciliation.
+//! uploaded document ingestion, watched-directory reconciliation, and `InterestDomain`.
+
+mod interest_domain;
+pub use interest_domain::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -22,8 +25,9 @@ use uuid::Uuid;
 
 use crate::config::{
     Direction, InterestsConfig, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, ensure_default_configs,
-    load_interests, load_profile, save_profile,
+    load_interests, load_profile, load_settings, save_profile,
 };
+use crate::content_profile::ContentProfileCatalog;
 use crate::daily_sync::SyncProgress;
 use crate::db::{
     CorpusDocRow, Database, FeedFilter, FeedItemRow, JobRunRow, NewCorpusDoc, NewFeedItem,
@@ -31,7 +35,9 @@ use crate::db::{
 };
 use crate::dedupe::{canonicalize_url, dedupe_and_cluster};
 use crate::error::{CoreError, Result};
+use crate::filter_log::{FilterLogSession, FilterScoreEntry, FilterStepRecord, FilterTrack};
 use crate::llm::{ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit};
+use crate::local_ranker::LocalInterestModel;
 use crate::paths::AppPaths;
 use crate::prompts::{
     p01_cold_start_doc_map, p02_cold_start_doc_map_merge, p02_cold_start_profile_reduce,
@@ -196,6 +202,8 @@ pub struct ColdStartService {
     translate_llm: LlmClient,
     wiki_updater: Option<WikiUpdater>,
     social: Option<SocialConnector>,
+    interest_model: Option<Arc<LocalInterestModel>>,
+    profile_catalog: Option<Arc<ContentProfileCatalog>>,
 }
 
 impl ColdStartService {
@@ -214,6 +222,8 @@ impl ColdStartService {
             translate_llm,
             wiki_updater,
             social,
+            interest_model: None,
+            profile_catalog: None,
         }
     }
 
@@ -223,8 +233,24 @@ impl ColdStartService {
         self
     }
 
+    /// Attaches the local interest model so cold-start completion initializes the Rocchio
+    /// prototype and v1 **兴趣画像** / **个性化评分规则** via `InterestDomain`.
+    pub fn with_interest_model(mut self, interest_model: Arc<LocalInterestModel>) -> Self {
+        self.interest_model = Some(interest_model);
+        self
+    }
+
+    /// Attaches the shared `ContentProfileCatalog` used when bootstrapping v1 scoring rules.
+    pub fn with_content_profile_catalog(
+        mut self,
+        profile_catalog: Arc<ContentProfileCatalog>,
+    ) -> Self {
+        self.profile_catalog = Some(profile_catalog);
+        self
+    }
+
     /// Incrementally syncs social bookmarks from the Chrome OpenCLI bridge into SQLite
-    /// (`is_bookmark = 1`) without running daily RSS/active-search/JEV pipelines.
+    /// (`is_bookmark = 1`) without running daily RSS/active-search pipelines.
     pub async fn sync_bookmarks_for_interests(
         &self,
         bookmark_platforms: &[String],
@@ -247,6 +273,17 @@ impl ColdStartService {
     ) -> Result<BookmarkSyncSummary> {
         self.paths.ensure_dirs()?;
         let mut summary = BookmarkSyncSummary::default();
+        let debug_filter_log = load_settings(&self.paths)
+            .map(|s| s.debug_recommendation_log)
+            .unwrap_or(false);
+        let bm_feed_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let bm_run_id = format!("{}_bookmarks_ingest", Utc::now().format("%Y%m%dT%H%M%SZ"));
+        let mut filter_log = FilterLogSession::new(
+            &self.paths,
+            debug_filter_log,
+            &bm_run_id,
+            &bm_feed_date,
+        );
 
         if bookmark_platforms.is_empty() {
             summary.per_platform_totals = self.db.count_bookmarks_by_platform()?;
@@ -365,6 +402,44 @@ impl ColdStartService {
                         for item in report.items.into_iter().rev() {
                             let canonical = canonicalize_url(&item.url);
                             if !canonical.is_empty() && seen_urls.contains(&canonical) {
+                                if filter_log.is_enabled() {
+                                    filter_log.ensure_item(
+                                        &canonical,
+                                        FilterTrack::Bookmarks,
+                                        &item.title,
+                                        &item.platform,
+                                        None,
+                                    );
+                                    let reason =
+                                        "收藏 URL 已存在，跳过重复入库（外部收藏默认跳过推荐过滤）"
+                                            .to_owned();
+                                    filter_log.record_step(
+                                        &canonical,
+                                        FilterStepRecord {
+                                            stage: "bookmark_ingest".to_owned(),
+                                            stage_label: "外部收藏入库".to_owned(),
+                                            outcome: "skipped".to_owned(),
+                                            algorithm: "外部收藏直通入库".to_owned(),
+                                            model: None,
+                                            scores: vec![FilterScoreEntry::new(
+                                                "platform",
+                                                "平台",
+                                                item.platform.clone(),
+                                            )],
+                                            reason: reason.clone(),
+                                            prompt_system: None,
+                                            prompt_user: None,
+                                            raw_output: None,
+                                            batch_ref: None,
+                                            duration_ms: None,
+                                            recorded_at: Utc::now().to_rfc3339_opts(
+                                                chrono::SecondsFormat::Secs,
+                                                true,
+                                            ),
+                                        },
+                                    );
+                                    filter_log.set_final(&canonical, "bookmarked", reason, None, None);
+                                }
                                 let _ = self.db.record_seen_bookmark_ids(
                                     &report.platform,
                                     std::slice::from_ref(&item.external_id),
@@ -373,7 +448,7 @@ impl ColdStartService {
                             }
                             let outcome = self.db.upsert_feed_item(&NewFeedItem {
                                 external_id: item.external_id.clone(),
-                                canonical_url: canonical,
+                                canonical_url: canonical.clone(),
                                 title: item.title.clone(),
                                 author: item.author.clone(),
                                 platform: item.platform.clone(),
@@ -383,10 +458,104 @@ impl ColdStartService {
                                 is_bookmark: true,
                                 ..Default::default()
                             })?;
+                            let item_id = outcome.item_id().to_owned();
+                            let log_url = if filter_log.is_enabled()
+                                && matches!(
+                                    outcome,
+                                    UpsertOutcome::BookmarkMerged(_)
+                                        | UpsertOutcome::DuplicateSkipped(_)
+                                ) {
+                                self.db
+                                    .get_feed_item(&item_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| r.canonical_url)
+                                    .filter(|u| !u.trim().is_empty())
+                                    .unwrap_or_else(|| canonical.clone())
+                            } else {
+                                canonical.clone()
+                            };
                             if matches!(outcome, UpsertOutcome::DuplicateSkipped(_)) {
+                                if filter_log.is_enabled() {
+                                    filter_log.ensure_item(
+                                        &log_url,
+                                        FilterTrack::Bookmarks,
+                                        &item.title,
+                                        &item.platform,
+                                        None,
+                                    );
+                                    let reason =
+                                        "命中已入库重复收藏，跳过重复入库（外部收藏默认跳过推荐过滤）"
+                                            .to_owned();
+                                    filter_log.set_item_id(&log_url, &item_id);
+                                    filter_log.record_step(
+                                        &log_url,
+                                        FilterStepRecord {
+                                            stage: "bookmark_ingest".to_owned(),
+                                            stage_label: "外部收藏入库".to_owned(),
+                                            outcome: "skipped".to_owned(),
+                                            algorithm: "外部收藏直通入库".to_owned(),
+                                            model: None,
+                                            scores: vec![FilterScoreEntry::new(
+                                                "platform",
+                                                "平台",
+                                                item.platform.clone(),
+                                            )],
+                                            reason: reason.clone(),
+                                            prompt_system: None,
+                                            prompt_user: None,
+                                            raw_output: None,
+                                            batch_ref: None,
+                                            duration_ms: None,
+                                            recorded_at: Utc::now().to_rfc3339_opts(
+                                                chrono::SecondsFormat::Secs,
+                                                true,
+                                            ),
+                                        },
+                                    );
+                                    filter_log.set_final(&log_url, "bookmarked", reason, None, None);
+                                }
                                 continue;
                             }
-                            synced_bookmark_ids.push(outcome.item_id().to_owned());
+                            if filter_log.is_enabled() {
+                                filter_log.ensure_item(
+                                    &log_url,
+                                    FilterTrack::Bookmarks,
+                                    &item.title,
+                                    &item.platform,
+                                    None,
+                                );
+                                let reason =
+                                    "新收藏已直接入库（外部收藏默认跳过推荐过滤）".to_owned();
+                                filter_log.set_item_id(&log_url, &item_id);
+                                filter_log.record_step(
+                                    &log_url,
+                                    FilterStepRecord {
+                                        stage: "bookmark_ingest".to_owned(),
+                                        stage_label: "外部收藏入库".to_owned(),
+                                        outcome: "passed".to_owned(),
+                                        algorithm: "外部收藏直通入库".to_owned(),
+                                        model: None,
+                                        scores: vec![FilterScoreEntry::new(
+                                            "platform",
+                                            "平台",
+                                            item.platform.clone(),
+                                        )],
+                                        reason: reason.clone(),
+                                        prompt_system: None,
+                                        prompt_user: None,
+                                        raw_output: None,
+                                        batch_ref: None,
+                                        duration_ms: None,
+                                        recorded_at: Utc::now().to_rfc3339_opts(
+                                            chrono::SecondsFormat::Secs,
+                                            true,
+                                        ),
+                                    },
+                                );
+                                filter_log.set_final(&log_url, "bookmarked", reason, None, None);
+                            }
+                            synced_bookmark_ids.push(item_id);
                             inserted_this += 1;
                             summary.fetched_count += 1;
                         }
@@ -522,6 +691,7 @@ impl ColdStartService {
             );
         }
 
+        filter_log.flush();
         summary.synced_item_ids = synced_bookmark_ids;
         summary.per_platform_totals = self.db.count_bookmarks_by_platform()?;
         summary.total_bookmarks = summary.per_platform_totals.values().sum();
@@ -1551,6 +1721,46 @@ impl ColdStartService {
         if !checkpoint.step_c_done {
             ensure_default_configs(&self.paths)?;
             checkpoint.step_c_done = true;
+        }
+
+        // ---- Step D: Initialize Rocchio prior & v1 interest persona when wired ----
+        if let Some(interest_model) = &self.interest_model {
+            emit_progress(
+                &progress,
+                "interest_bootstrap",
+                0,
+                1,
+                "正在初始化本地兴趣原型与首版自然语言兴趣画像…",
+            );
+            let catalog = match &self.profile_catalog {
+                Some(cat) => Arc::clone(cat),
+                None => Arc::new(ContentProfileCatalog::load(self.paths.clone(), None)?),
+            };
+            let domain = InterestDomain::new(
+                self.paths.clone(),
+                Arc::clone(&self.db),
+                self.llm.clone(),
+                Arc::clone(interest_model),
+                catalog,
+            );
+            if let Err(err) = domain.bootstrap_after_cold_start().await {
+                self.save_job_state(
+                    &job_id,
+                    &started_at,
+                    "failed",
+                    &checkpoint,
+                    None,
+                    Some(err.to_string()),
+                )?;
+                return Err(err);
+            }
+            emit_progress(
+                &progress,
+                "interest_bootstrap",
+                1,
+                1,
+                "本地兴趣原型与首版兴趣画像初始化完成",
+            );
         }
 
         let final_interests = load_interests(&self.paths)?;

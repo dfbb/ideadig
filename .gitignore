@@ -2,10 +2,12 @@
 target/
 node_modules/
 apps/desktop/ui/dist/
+apps/desktop/src-tauri/binaries/
 
 # Local runtime & OS files
 data/
 .agy-memory/
+.scratch/
 secrets.enc
 .secrets.enc.tmp.*
 *.enc

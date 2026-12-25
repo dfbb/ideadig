@@ -286,7 +286,7 @@ export function WikiView({
                         className="list-row flex w-full items-center justify-between rounded-[4px] px-2 py-1 text-left text-[12.5px]"
                       >
                         <span className="truncate" title={p.title}>{p.title}</span>
-                        {"confidence" in p && (
+                        {"confidence" in p && p.confidence != null && (
                           <span className="ml-1.5 shrink-0 tabular-nums text-[11px]" style={{ color: "var(--ink-muted)" }}>
                             {Math.round(p.confidence * 100)}%
                           </span>
@@ -376,7 +376,7 @@ export function WikiView({
             <div className="mx-auto max-w-[720px]">
               <h1 className="selectable mb-2 text-[19px] font-semibold [overflow-wrap:anywhere]">{pageDetail.title}</h1>
               <div className="selectable mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] tabular-nums [overflow-wrap:anywhere]" style={{ color: "var(--ink-muted)" }}>
-                <span>置信度 {Math.round(pageDetail.confidence * 100)}%</span>
+                <span>置信度 {Math.round((pageDetail.confidence ?? 0) * 100)}%</span>
                 <span>方向：{pageDetail.directions.join(" / ") || "未分组"}</span>
                 <span>方法论：{pageDetail.methodologies_applied.join("、") || "基础归档"}</span>
                 <span>更新：{pageDetail.updated_at.slice(0, 16).replace("T", " ")}</span>

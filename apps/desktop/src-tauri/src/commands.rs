@@ -1,6 +1,7 @@
-//! Frozen 41-command & 6-event Tauri IPC layer matching `apps/desktop/ui/src/lib/{types,ipc}.ts` 1-to-1.
+//! Thin Tauri IPC layer delegating directly to C1–C7a deep modules (`ContentProfileCatalog`,
+//! `InterestDomain`, `FeedPoolAndFeedback`, and `TaskCoordinator`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,24 +11,27 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use ideadig_agent::{AgentMode, ChatTurnRequest, PiStreamEvent, StudioPptxPhase};
 use ideadig_connectors::parse_opml;
-use ideadig_core::config::CUSTOM_KEYWORDS_DIRECTION_ID;
 use ideadig_core::prompts::{is_dedicated_mt_model, p19_hy_mt_translate_en_zh_user};
 use ideadig_core::{
-    AppPaths, BUNDLED_MODEL_NAME, BlueprintCounterargument, BlueprintReference, BlueprintRequest,
-    BlueprintSection, ChatMessage, ContentTranslator, CriterionItem,
-    DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS, DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
-    DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS, DEFAULT_BOOKMARK_INTERVAL_MINS,
-    DEFAULT_LLM_INITIAL_CONCURRENCY, DEFAULT_RSS_INTERVAL_MINS, Direction, DocumentBlueprint,
-    FeedFilter, FeedItemRow, FeedbackAction, InterestNode, InterestsConfig, JevClient, JevInput,
-    JevMode, JevNodeSpec, LlmClient, LlmConcurrencyLimiter, LocalEmbedder,
-    LocalGpuPriorityLimiter, MAX_BOOKMARKS_HARD_CAP, ProfileConfig, STORAGE_CONFIG_FILENAME,
-    SourceRow, StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger, TranslatableKind,
+    AppPaths, ArticleRow, BlockRuleKind, BlockRuleRow, BlueprintCounterargument,
+    BlueprintReference, BlueprintRequest, BlueprintSection, ChatMessage,
+    ContentProfileCatalogConfig, ContentProfileCatalogSnapshot, ContentProfilePolicy,
+    ContentTranslator, CriterionItem, DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS,
+    DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR, DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS,
+    DEFAULT_BOOKMARK_INTERVAL_MINS, DEFAULT_LLM_INITIAL_CONCURRENCY, DEFAULT_RSS_INTERVAL_MINS,
+    DailyMetricsRow, DiffLineKind, DirectionSkeleton, DocumentBlueprint, EffectivenessSummary,
+    FeedArticleView, FeedView, FeedViewQuery, FeedbackSignalWeights, GlobalRankWeights,
+    InterestNodeSkeleton, InterestPersonaVersionRow, InterestsSkeleton, LlmClient,
+    LlmConcurrencyLimiter, LocalEmbedder, LocalGpuPriorityLimiter, MAX_BOOKMARKS_HARD_CAP,
+    PersonaEvolutionReport, PoolFeedbackEvent, ProfileConfig, ProfileQuotaRules, ProfileToolRules,
+    ProfileScoringRuleVersionRow, RecommendationConfig, STORAGE_CONFIG_FILENAME, SourceRow,
+    StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger, TranslatableKind, VersionDiff,
     WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle,
-    can_offer_item_translation, compute_next_scheduled_run, default_openrouter_base_url,
-    is_translatable_source, load_interests, load_methodology, load_profile, load_settings,
-    needs_zh_translation, same_url_origin,
-    save_methodology as core_save_methodology, save_profile as core_save_profile,
-    save_settings as core_save_settings, strip_think_tags, write_file_atomic,
+    can_offer_item_translation, compute_next_scheduled_run, is_translatable_source,
+    load_methodology, load_profile, load_settings, needs_zh_translation, normalize_search_platform,
+    same_url_origin, save_methodology as core_save_methodology,
+    save_profile as core_save_profile, save_settings as core_save_settings, strip_think_tags,
+    write_file_atomic,
 };
 use ideadig_ingest::parse_file;
 use serde::{Deserialize, Serialize};
@@ -40,6 +44,7 @@ use tauri_specta::{Builder as SpectaBuilder, collect_commands};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::host_event::HostEventMessage;
 use crate::state::{AppState, InterestGenTrigger, PiSessionRecord, StudioPptxMeta};
 
 // ---------------------------------------------------------------------------
@@ -51,19 +56,47 @@ use crate::state::{AppState, InterestGenTrigger, PiSessionRecord, StudioPptxMeta
 pub enum ReadState {
     Unread,
     Read,
-    Agreed,
-    Disagreed,
-    Useless,
+    Like,
+    Dislike,
+    NotInterested,
+    Disagree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum VoteStateDto {
+    Like,
+    Dislike,
+    NotInterested,
+    Disagree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackActionDto {
-    Agree,
+    Like,
+    Dislike,
+    NotInterested,
     Disagree,
-    Useless,
-    Read,
-    ExternalBookmark,
+    ClearVote,
+    Bookmark,
+    Unbookmark,
+    Click,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockRuleKindDto {
+    Source,
+    Topic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKindDto {
+    Unchanged,
+    Added,
+    Removed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -119,15 +152,6 @@ pub enum AgentModeKind {
     StudioPptx,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum JevProviderMode {
-    LocalCpu,
-    #[default]
-    OpenrouterDecisions,
-    TypesafeDirect,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
@@ -157,7 +181,6 @@ pub enum FeedTabFilter {
     Unread,
     HighGain,
     Bookmarks,
-    Direction,
     ActiveSearch,
 }
 
@@ -299,12 +322,23 @@ pub struct AppStatus {
     pub bookmark_sync_running: bool,
     pub bookmark_sync_stage: Option<String>,
     pub bookmark_sync_progress_pct: Option<u32>,
-    pub jev_mode: JevProviderMode,
-    pub jev_model: String,
-    pub jev_degraded: bool,
+    #[serde(default)]
+    pub persona_evolve_running: bool,
+    #[serde(default)]
+    pub active_persona_version: Option<i32>,
+    #[serde(default)]
+    pub effective_interactions_since_persona: u32,
     pub next_scheduled_sync: Option<String>,
     pub last_sync_at: Option<String>,
     pub chrome_bridge_connected: bool,
+    #[serde(default)]
+    pub diting_running: bool,
+    #[serde(default)]
+    pub diting_version: Option<String>,
+    #[serde(default)]
+    pub diting_source: Option<String>,
+    #[serde(default)]
+    pub extension_connected: bool,
     #[serde(default)]
     pub chrome_unauthenticated_platforms: Vec<String>,
     #[serde(default)]
@@ -357,26 +391,20 @@ pub struct DailySyncResultDto {
     pub job_id: String,
     pub fetched_total: u32,
     pub clustered_total: u32,
-    pub passed_jev: u32,
     pub new_bookmarks: u32,
-    pub jev_degraded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct FeedFilterRequest {
     pub tab: FeedTabFilter,
     #[serde(default)]
-    pub preview_only: bool,
-    #[serde(default)]
     pub date: Option<String>,
-    #[serde(default)]
-    pub direction_id: Option<String>,
     #[serde(default)]
     pub platform: Option<String>,
     #[serde(default)]
-    pub active_search_only: bool,
+    pub feedback: Option<String>,
     #[serde(default)]
-    pub strict_feed_date: bool,
+    pub unread_only: bool,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -392,16 +420,60 @@ pub struct MethodologyNoteDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct EnrichmentBlockDto {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub source_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct EnrichmentSourceDto {
+    pub id: String,
+    pub tool: String,
+    pub block_id: String,
+    pub title: String,
+    pub url: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct EnrichmentDto {
+    pub blocks: Vec<EnrichmentBlockDto>,
+    pub sources: Vec<EnrichmentSourceDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ClusterRelatedArticleDto {
+    pub id: String,
+    pub title: String,
+    pub translated_title: Option<String>,
+    pub platform: String,
+    #[serde(default)]
+    pub source_title: Option<String>,
+    pub canonical_url: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct FeedItemDto {
     pub id: String,
     pub source_id: String,
     pub external_id: String,
     pub canonical_url: String,
     pub cluster_id: Option<String>,
+    #[serde(default)]
+    pub cluster_primary_id: Option<String>,
+    #[serde(default)]
+    pub cluster_related: Vec<ClusterRelatedArticleDto>,
     pub cluster_sources: Vec<String>,
+    #[serde(default)]
+    pub simhash_hex: Option<String>,
     pub title: String,
     pub translated_title: Option<String>,
     pub author: Option<String>,
+    #[serde(default)]
+    pub source_title: Option<String>,
     pub platform: String,
     pub published_at: Option<String>,
     pub fetched_at: String,
@@ -410,22 +482,75 @@ pub struct FeedItemDto {
     pub full_text_fetched: bool,
     pub can_translate: bool,
     pub summary_md: String,
+    #[serde(default)]
+    pub summary_one_liner: Option<String>,
     pub recommend_reason: String,
     pub methodology_notes: Vec<MethodologyNoteDto>,
-    pub jev_relevant: f64,
-    pub jev_info_gain: f64,
-    pub jev_matched_node: Option<String>,
-    pub jev_matched_direction: Option<String>,
-    pub jev_novel_signal: f64,
-    pub jev_degraded: bool,
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub claims: Vec<String>,
+    #[serde(default)]
+    pub innovation: Option<String>,
+    #[serde(default)]
+    pub quality_score_10: Option<f64>,
+    #[serde(default)]
+    pub importance_score_10: Option<f64>,
+    #[serde(default)]
+    pub originality_score_10: Option<f64>,
+    #[serde(default)]
+    pub info_gain_score_10: Option<f64>,
+    #[serde(default)]
+    pub quality_10: Option<f64>,
+    #[serde(default)]
+    pub score_quality: Option<f64>,
+    #[serde(default)]
+    pub score_local_interest: Option<f64>,
+    #[serde(default)]
+    pub score_llm_semantic: Option<f64>,
+    #[serde(default)]
+    pub score_info_gain: Option<f64>,
+    #[serde(default)]
+    pub score_explore: Option<f64>,
+    #[serde(default)]
+    pub score_freshness: Option<f64>,
+    #[serde(default)]
+    pub score_penalty: Option<f64>,
     pub rank_score: f64,
     pub is_bookmark: bool,
+    #[serde(default)]
+    pub bookmarked_in_app: bool,
+    #[serde(default)]
+    pub in_pool: bool,
     pub read_state: ReadState,
+    #[serde(default)]
+    pub vote_state: Option<VoteStateDto>,
+    #[serde(default)]
+    pub effective_read: bool,
+    #[serde(default)]
+    pub dwell_secs: f64,
+    #[serde(default)]
+    pub scroll_progress: f64,
+    #[serde(default)]
+    pub exposed_at: Option<String>,
+    #[serde(default)]
+    pub clicked_at: Option<String>,
     pub is_arxiv: bool,
-    pub is_recommended: bool,
     pub feed_date: Option<String>,
     #[serde(default)]
     pub widget_clicked: bool,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_score: Option<f64>,
+    #[serde(default)]
+    pub profile_reason: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub enrichment: Option<EnrichmentDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +609,70 @@ pub struct GetFeedItemDetailRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct GetItemFilterLogRequest {
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub canonical_url: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub is_bookmark: Option<bool>,
+    #[serde(default)]
+    pub feed_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FilterScoreEntryDto {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ResolvedFilterStepDto {
+    pub stage: String,
+    pub stage_label: String,
+    pub outcome: String,
+    pub algorithm: String,
+    pub model: Option<String>,
+    pub scores: Vec<FilterScoreEntryDto>,
+    pub reason: String,
+    pub prompt_system: Option<String>,
+    pub prompt_user: Option<String>,
+    pub raw_output: Option<String>,
+    pub batch_ref: Option<String>,
+    pub retried: bool,
+    pub batch_error: Option<String>,
+    pub duration_ms: Option<u32>,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ResolvedFilterRunDto {
+    pub run_id: String,
+    pub track: String,
+    pub started_at: String,
+    pub feed_date: String,
+    pub item_id: Option<String>,
+    pub final_outcome: String,
+    pub final_reason: String,
+    pub final_profile_id: Option<String>,
+    pub final_rank_score: Option<f64>,
+    pub log_file_path: String,
+    pub steps: Vec<ResolvedFilterStepDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ItemFilterLogResponse {
+    pub found: bool,
+    pub log_file_path: Option<String>,
+    pub item_title: Option<String>,
+    pub canonical_url: Option<String>,
+    pub runs: Vec<ResolvedFilterRunDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ClearFetchedFeedResult {
     pub deleted_items: u32,
     pub reset_rss_sources: u32,
@@ -495,19 +684,161 @@ pub struct ClearFetchedActiveSearchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecordExposureRequest {
+    pub item_id: String,
+    pub visible_secs: f64,
+    #[serde(default)]
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecordExposureResult {
+    pub item_id: String,
+    pub recorded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecordReadingProgressRequest {
+    pub item_id: String,
+    pub dwell_secs: f64,
+    pub scroll_progress: f64,
+    #[serde(default)]
+    pub estimated_read_secs: Option<f64>,
+    pub window_focused: bool,
+    pub page_visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SubmitFeedbackRequest {
     pub item_id: String,
     pub action: FeedbackActionDto,
     #[serde(default)]
-    pub dwell_seconds: Option<u32>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SubmitFeedbackResult {
     pub item_id: String,
+    pub recorded: bool,
     pub read_state: ReadState,
+    pub vote_state: Option<VoteStateDto>,
+    pub bookmarked_in_app: bool,
+    pub effective_read: bool,
+    pub dwell_secs: f64,
+    pub scroll_progress: f64,
+    pub model_updated: bool,
+    pub reordered: bool,
     pub wiki_enqueued: bool,
-    pub updated_node_weight: Option<f64>,
+    /// Latest authoritative **入选池** order for the item's `feed_date`, returned when reordered.
+    #[serde(default)]
+    pub pool_order: Option<Vec<FeedItemDto>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BlockRuleDto {
+    pub id: String,
+    pub kind: BlockRuleKindDto,
+    pub value: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct AddBlockRuleRequest {
+    pub kind: BlockRuleKindDto,
+    pub value: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct InterestPersonaVersionDto {
+    pub version: i32,
+    pub content_md: String,
+    #[serde(default)]
+    pub structured_json: Option<String>,
+    pub effective_n_baseline: u32,
+    pub trigger_reason: String,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ProfileScoringRuleVersionDto {
+    pub profile_id: String,
+    pub version: i32,
+    pub rules_md: String,
+    pub effective_n_baseline: u32,
+    pub trigger_reason: String,
+    pub is_active: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct TextDiffLineDto {
+    pub kind: DiffLineKindDto,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct VersionDiffDto {
+    pub from_version: i32,
+    pub to_version: i32,
+    pub lines: Vec<TextDiffLineDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PersonaEvolutionResultDto {
+    pub persona: InterestPersonaVersionDto,
+    pub profile_rules: Vec<ProfileScoringRuleVersionDto>,
+    pub effective_n_baseline: u32,
+    pub feedback_items_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DailyMetricsDto {
+    pub metric_date: String,
+    pub pool_size: u32,
+    pub exposures: u32,
+    pub clicks: u32,
+    pub effective_reads: u32,
+    pub likes: u32,
+    pub dislikes: u32,
+    pub not_interested: u32,
+    pub disagrees: u32,
+    pub bookmarks: u32,
+    pub topic_dedup_ratio: f64,
+    pub avg_pairwise_cosine_distance: f64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct EffectivenessSummaryDto {
+    pub days: u32,
+    pub start_date: String,
+    pub end_date: String,
+    pub pool_size: u32,
+    pub exposures: u32,
+    pub clicks: u32,
+    pub effective_reads: u32,
+    pub likes: u32,
+    pub dislikes: u32,
+    pub not_interested: u32,
+    pub disagrees: u32,
+    pub bookmarks: u32,
+    pub like_rate: f64,
+    pub dislike_rate: f64,
+    pub effective_read_rate: f64,
+    pub avg_topic_dedup_ratio: f64,
+    pub avg_pairwise_cosine_distance: f64,
+    pub daily: Vec<DailyMetricsDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecommenderEffectivenessResponse {
+    pub last_7_days: EffectivenessSummaryDto,
+    pub last_30_days: EffectivenessSummaryDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1016,6 +1347,99 @@ pub struct MethodologyDoc {
     pub updated_at: String,
 }
 
+// ---------------------------------------------------------------------------
+// Content Profiles (Horizon-compatible)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ContentProfileRulesDto {
+    pub enabled: bool,
+    pub min_score: Option<f64>,
+    pub decay_half_life_days: f64,
+    pub tools_web_search: bool,
+    pub tools_history_search: bool,
+    pub tools_max_requests: u32,
+    pub quota_max_daily_items: Option<u32>,
+    pub quota_max_topic_ratio: Option<f64>,
+    pub quota_max_per_source: Option<u32>,
+}
+
+impl From<ContentProfilePolicy> for ContentProfileRulesDto {
+    fn from(r: ContentProfilePolicy) -> Self {
+        Self {
+            enabled: r.enabled,
+            min_score: r.min_score,
+            decay_half_life_days: r.decay_half_life_days,
+            tools_web_search: r.tools.web_search,
+            tools_history_search: r.tools.history_search,
+            tools_max_requests: r.tools.max_requests as u32,
+            quota_max_daily_items: r
+                .quota
+                .max_daily_items
+                .map(|v| v.min(u32::MAX as usize) as u32),
+            quota_max_topic_ratio: r.quota.max_topic_ratio,
+            quota_max_per_source: r
+                .quota
+                .max_per_source
+                .map(|v| v.min(u32::MAX as usize) as u32),
+        }
+    }
+}
+
+impl TryFrom<ContentProfileRulesDto> for ContentProfilePolicy {
+    type Error = String;
+
+    fn try_from(d: ContentProfileRulesDto) -> Result<Self, Self::Error> {
+        let max_requests = u8::try_from(d.tools_max_requests)
+            .map_err(|_| "tools_max_requests 超出有效范围（0..=255）".to_owned())?;
+        Ok(Self {
+            enabled: d.enabled,
+            min_score: d.min_score,
+            decay_half_life_days: d.decay_half_life_days,
+            tools: ProfileToolRules {
+                web_search: d.tools_web_search,
+                history_search: d.tools_history_search,
+                max_requests,
+            },
+            quota: ProfileQuotaRules {
+                max_daily_items: d.quota_max_daily_items.map(|v| v as usize),
+                max_topic_ratio: d.quota_max_topic_ratio,
+                max_per_source: d.quota_max_per_source.map(|v| v as usize),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ContentProfileDto {
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    pub origin: String,
+    pub definition_json: String,
+    pub match_md: String,
+    pub analysis_md: String,
+    pub enrichment_md: String,
+    pub rules: ContentProfileRulesDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ContentProfilesStateDto {
+    pub default_profile: String,
+    pub daily_max_items: u32,
+    pub max_topic_ratio: f64,
+    pub profiles: Vec<ContentProfileDto>,
+    pub load_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SaveContentProfileRequest {
+    pub id: String,
+    pub match_md: String,
+    pub analysis_md: String,
+    pub enrichment_md: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct RssFeedSource {
     pub id: String,
@@ -1025,12 +1449,16 @@ pub struct RssFeedSource {
     pub enabled: bool,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub profile_route: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct PlatformToggleConfig {
     pub platform: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub profile_route: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1038,6 +1466,10 @@ pub struct PlatformBookmarkStat {
     pub platform: String,
     pub fetched_count: u32,
     pub remote_total: Option<u32>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 fn default_active_search_max_per_hour_u32() -> u32 {
@@ -1129,6 +1561,137 @@ pub struct MoveDesktopWidgetRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct GlobalRankWeightsDto {
+    pub quality: f64,
+    pub local_interest: f64,
+    pub llm_semantic: f64,
+    pub info_gain: f64,
+    pub exploration: f64,
+}
+
+impl Default for GlobalRankWeightsDto {
+    fn default() -> Self {
+        Self::from(GlobalRankWeights::default())
+    }
+}
+
+impl From<GlobalRankWeights> for GlobalRankWeightsDto {
+    fn from(w: GlobalRankWeights) -> Self {
+        Self {
+            quality: w.quality,
+            local_interest: w.local_interest,
+            llm_semantic: w.llm_semantic,
+            info_gain: w.info_gain,
+            exploration: w.exploration,
+        }
+    }
+}
+
+impl From<GlobalRankWeightsDto> for GlobalRankWeights {
+    fn from(w: GlobalRankWeightsDto) -> Self {
+        Self {
+            quality: w.quality,
+            local_interest: w.local_interest,
+            llm_semantic: w.llm_semantic,
+            info_gain: w.info_gain,
+            exploration: w.exploration,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FeedbackSignalWeightsDto {
+    pub like: f64,
+    pub favorite: f64,
+    pub external_bookmark: f64,
+    pub effective_read: f64,
+    pub click: f64,
+    pub disagree: f64,
+    pub dislike: f64,
+    pub not_interested: f64,
+    pub ignored_impression: f64,
+}
+
+impl Default for FeedbackSignalWeightsDto {
+    fn default() -> Self {
+        Self::from(FeedbackSignalWeights::default())
+    }
+}
+
+impl From<FeedbackSignalWeights> for FeedbackSignalWeightsDto {
+    fn from(w: FeedbackSignalWeights) -> Self {
+        Self {
+            like: w.like,
+            favorite: w.favorite,
+            external_bookmark: w.external_bookmark,
+            effective_read: w.effective_read,
+            click: w.click,
+            disagree: w.disagree,
+            dislike: w.dislike,
+            not_interested: w.not_interested,
+            ignored_impression: w.ignored_impression,
+        }
+    }
+}
+
+impl From<FeedbackSignalWeightsDto> for FeedbackSignalWeights {
+    fn from(w: FeedbackSignalWeightsDto) -> Self {
+        Self {
+            like: w.like,
+            favorite: w.favorite,
+            external_bookmark: w.external_bookmark,
+            effective_read: w.effective_read,
+            click: w.click,
+            disagree: w.disagree,
+            dislike: w.dislike,
+            not_interested: w.not_interested,
+            ignored_impression: w.ignored_impression,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecommendationConfigDto {
+    #[serde(default)]
+    pub prefilter_budget_k: Option<u32>,
+    pub rerank_budget_m: u32,
+    #[serde(default)]
+    pub rank_weights: GlobalRankWeightsDto,
+    #[serde(default)]
+    pub feedback_weights: FeedbackSignalWeightsDto,
+}
+
+impl Default for RecommendationConfigDto {
+    fn default() -> Self {
+        Self::from(RecommendationConfig::default())
+    }
+}
+
+impl From<RecommendationConfig> for RecommendationConfigDto {
+    fn from(c: RecommendationConfig) -> Self {
+        Self {
+            prefilter_budget_k: c
+                .prefilter_budget_k
+                .map(|v| v.min(u32::MAX as usize) as u32),
+            rerank_budget_m: c.rerank_budget_m.min(u32::MAX as usize) as u32,
+            rank_weights: GlobalRankWeightsDto::from(c.rank_weights),
+            feedback_weights: FeedbackSignalWeightsDto::from(c.feedback_weights),
+        }
+    }
+}
+
+impl From<RecommendationConfigDto> for RecommendationConfig {
+    fn from(c: RecommendationConfigDto) -> Self {
+        Self {
+            prefilter_budget_k: c.prefilter_budget_k.map(|v| v as usize),
+            rerank_budget_m: c.rerank_budget_m as usize,
+            rank_weights: GlobalRankWeights::from(c.rank_weights),
+            feedback_weights: FeedbackSignalWeights::from(c.feedback_weights),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SettingsConfig {
     pub rss_feeds: Vec<RssFeedSource>,
     pub active_search_platforms: Vec<PlatformToggleConfig>,
@@ -1157,12 +1720,6 @@ pub struct SettingsConfig {
     pub asr_api_key_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_api_key_input: Option<String>,
-    pub jev_mode: JevProviderMode,
-    pub jev_base_url: String,
-    pub jev_model: String,
-    pub jev_api_key_configured: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jev_api_key_input: Option<String>,
     #[serde(default)]
     pub local_llm_base_url: String,
     #[serde(default)]
@@ -1200,21 +1757,7 @@ pub struct SettingsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr_last_error: Option<String>,
     #[serde(default)]
-    pub local_jev_enabled: bool,
-    #[serde(default)]
-    pub local_jev_mode: JevProviderMode,
-    #[serde(default)]
-    pub local_jev_base_url: String,
-    #[serde(default)]
-    pub local_jev_model: String,
-    #[serde(default)]
-    pub local_jev_api_key_configured: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_jev_api_key_input: Option<String>,
-    #[serde(default)]
-    pub local_jev_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_jev_last_error: Option<String>,
+    pub recommendation: RecommendationConfigDto,
     pub schedule_cron: String,
     pub schedule_time_label: String,
     #[serde(default = "default_rss_interval_mins_u32")]
@@ -1223,6 +1766,10 @@ pub struct SettingsConfig {
     pub bookmark_interval_mins: u32,
     #[serde(default = "default_active_search_schedule_mins_u32")]
     pub active_search_schedule_mins: u32,
+    #[serde(default = "default_true_bool")]
+    pub diting_auto_update: bool,
+    #[serde(default)]
+    pub debug_recommendation_log: bool,
     pub tray_enabled: bool,
     pub catch_up_on_start: bool,
     pub theme: ThemeMode,
@@ -1278,14 +1825,6 @@ pub struct TestApiConnectivityRequest {
     pub asr_model: Option<String>,
     #[serde(default)]
     pub asr_api_key_input: Option<String>,
-    #[serde(default)]
-    pub jev_mode: Option<JevProviderMode>,
-    #[serde(default)]
-    pub jev_base_url: Option<String>,
-    #[serde(default)]
-    pub jev_model: Option<String>,
-    #[serde(default)]
-    pub jev_api_key_input: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1299,10 +1838,9 @@ pub struct ApiConnectivityResult {
     pub asr_ok: bool,
     pub asr_latency_ms: Option<u32>,
     pub asr_message: String,
-    pub jev_ok: bool,
-    pub jev_latency_ms: Option<u32>,
-    pub jev_message: String,
-    pub jev_degraded: bool,
+    pub embedder_ok: bool,
+    pub embedder_latency_ms: Option<u32>,
+    pub embedder_message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1318,8 +1856,33 @@ pub struct ChromeBridgeDiagnostics {
     pub connected: bool,
     pub endpoint: String,
     pub extension_version: Option<String>,
+    #[serde(default)]
+    pub diting_running: bool,
+    #[serde(default)]
+    pub diting_version: Option<String>,
+    #[serde(default)]
+    pub diting_source: Option<String>,
+    #[serde(default)]
+    pub extension_connected: bool,
+    #[serde(default = "default_true_bool")]
+    pub diting_auto_update: bool,
     pub platforms: Vec<PlatformAuthStatus>,
     pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CheckDitingUpdateRequest {
+    pub apply: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DitingUpdateResult {
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub applied: bool,
+    pub hot_swapped: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1452,7 +2015,6 @@ pub struct SyncProgressEvent {
     pub detail: String,
     pub completed: u32,
     pub total: u32,
-    pub jev_degraded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1533,7 +2095,6 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
     let st = Arc::clone(state);
     let (
         paths,
-        settings,
         interests_ready,
         corpus_count,
         wiki_page_count,
@@ -1542,11 +2103,13 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         active_search_runtime,
         bookmark_sync_runtime,
         interest_runtime,
+        persona_evolve_running,
+        active_persona_version,
+        effective_interactions_since_persona,
     ) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let paths = st.paths();
         let db = st.db();
         let wiki_store = st.wiki_store();
-        let settings = load_settings(&paths).map_err(|e| e.to_string())?;
         let interests_ready = st.has_interests_ready();
         let (corpus_count, unread_feed_count) = db.sidebar_counts().map_err(|e| e.to_string())?;
         let wiki_page_count = wiki_store.page_count().map_err(|e| e.to_string())?;
@@ -1566,9 +2129,20 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let interest_runtime = st.interest_gen_runtime();
+        let persona_evolve_running = st.task_coordinator().is_persona_evolve_running();
+        let active_persona_version = st
+            .interest_domain()
+            .active_persona()
+            .ok()
+            .flatten()
+            .map(|p| clamp_i64_to_i32(p.version));
+        let effective_interactions_since_persona = st
+            .interest_domain()
+            .effective_interactions_since_active()
+            .map(clamp_u64_to_u32)
+            .unwrap_or(0);
         Ok((
             paths,
-            settings,
             interests_ready,
             corpus_count,
             wiki_page_count,
@@ -1577,27 +2151,21 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
             active_search_runtime,
             bookmark_sync_runtime,
             interest_runtime,
+            persona_evolve_running,
+            active_persona_version,
+            effective_interactions_since_persona,
         ))
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    let (jev_mode, jev_model) = match &settings.jev_mode {
-        JevMode::LocalCpu { model_name } => (JevProviderMode::LocalCpu, model_name.clone()),
-        JevMode::OpenRouterDecisions { model, .. } => {
-            (JevProviderMode::OpenrouterDecisions, model.clone())
-        }
-        JevMode::TypeSafeDirect { .. } => {
-            (JevProviderMode::TypesafeDirect, "typesafe-systemone".to_owned())
-        }
-    };
-
     let bridge = state.social().bridge_status().await;
-    if bridge.connected {
+    let bridge_connected = bridge.connected || bridge.diting_running || bridge.extension_connected;
+    if bridge_connected {
         state.mark_chrome_bridge_connected();
     }
     let (snapshot, _snap_settings) = state
-        .build_orchestrator_snapshot(Utc::now(), Some(bridge.connected), false)
+        .build_orchestrator_snapshot(Utc::now(), Some(bridge_connected), false)
         .await
         .map_err(|e| e.to_string())?;
     let next_scheduled_sync =
@@ -1624,12 +2192,16 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         bookmark_sync_running: bookmark_sync_runtime.syncing,
         bookmark_sync_stage: bookmark_sync_runtime.sync_stage,
         bookmark_sync_progress_pct: bookmark_sync_runtime.sync_progress_pct,
-        jev_mode,
-        jev_model,
-        jev_degraded: runtime.jev_degraded || active_search_runtime.jev_degraded,
+        persona_evolve_running,
+        active_persona_version,
+        effective_interactions_since_persona,
         next_scheduled_sync,
         last_sync_at: runtime.last_sync_at,
-        chrome_bridge_connected: bridge.connected,
+        chrome_bridge_connected: bridge_connected,
+        diting_running: bridge.diting_running,
+        diting_version: bridge.diting_version,
+        diting_source: bridge.diting_source.map(diting_source_string),
+        extension_connected: bridge.extension_connected,
         chrome_unauthenticated_platforms: chrome_alert.unauthenticated_platforms,
         pending_chrome_disconnect_dialog: chrome_alert.pending_disconnect_dialog,
     })
@@ -1727,19 +2299,16 @@ pub async fn run_cold_start(
 }
 
 // 3. trigger_daily_sync
-pub fn trigger_daily_sync_for_state(
-    state: &Arc<AppState>,
+#[tauri::command(rename_all = "snake_case")]
+pub async fn trigger_daily_sync(
     req: TriggerDailySyncRequest,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<DailySyncResultDto, String> {
     let job_id = if req.rss_only {
         state.start_rss_sync_background(SyncTrigger::Manual, req.force)?
     } else {
-        let started = state.start_all_collection_tracks_background(
-            SyncTrigger::Manual,
-            req.force,
-            req.platforms,
-        )?;
-        started
+        state
+            .start_all_collection_tracks_background(SyncTrigger::Manual, req.force, req.platforms)?
             .into_iter()
             .next()
             .unwrap_or_else(|| format!("sync_{}", Uuid::new_v4().simple()))
@@ -1748,23 +2317,14 @@ pub fn trigger_daily_sync_for_state(
         job_id,
         fetched_total: 0,
         clustered_total: 0,
-        passed_jev: 0,
         new_bookmarks: 0,
-        jev_degraded: false,
     })
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn trigger_daily_sync(
-    req: TriggerDailySyncRequest,
-    state: State<'_, Arc<AppState>>,
-) -> Result<DailySyncResultDto, String> {
-    trigger_daily_sync_for_state(state.inner(), req)
-}
-
-pub fn trigger_active_search_for_state(
-    state: &Arc<AppState>,
+pub async fn trigger_active_search(
     req: Option<TriggerActiveSearchRequest>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<BackgroundTaskStartResult, String> {
     let platforms = req.and_then(|r| r.platforms);
     let job_id = state.start_active_search_background(SyncTrigger::Manual, platforms)?;
@@ -1775,35 +2335,100 @@ pub fn trigger_active_search_for_state(
     })
 }
 
-// 50. trigger_active_search
-#[tauri::command(rename_all = "snake_case")]
-pub async fn trigger_active_search(
-    req: Option<TriggerActiveSearchRequest>,
-    state: State<'_, Arc<AppState>>,
-) -> Result<BackgroundTaskStartResult, String> {
-    trigger_active_search_for_state(state.inner(), req)
+fn clamp_u64_to_u32(v: u64) -> u32 {
+    v.min(u32::MAX as u64) as u32
 }
 
-fn build_node_to_dir_map(interests: &InterestsConfig) -> HashMap<String, String> {
-    let mut node_to_dir: HashMap<String, String> = HashMap::new();
-    for dir in &interests.directions {
-        for node in &dir.nodes {
-            node_to_dir.insert(node.id.clone(), dir.id.clone());
-        }
-    }
-    for node in &interests.custom_keywords {
-        node_to_dir.insert(node.id.clone(), CUSTOM_KEYWORDS_DIRECTION_ID.to_owned());
-    }
-    node_to_dir
+fn clamp_i64_to_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-fn map_feed_row_to_dto(row: FeedItemRow, node_to_dir: &HashMap<String, String>) -> FeedItemDto {
-    let matched_dir = row
-        .jev_matched_node
-        .as_ref()
-        .and_then(|n| node_to_dir.get(n).cloned());
+fn parse_vote_state(raw: Option<&str>) -> Option<VoteStateDto> {
+    match raw.map(str::trim) {
+        Some("like") => Some(VoteStateDto::Like),
+        Some("dislike") => Some(VoteStateDto::Dislike),
+        Some("not_interested") => Some(VoteStateDto::NotInterested),
+        Some("disagree") => Some(VoteStateDto::Disagree),
+        _ => None,
+    }
+}
 
+#[derive(Default)]
+struct ParsedArticleFeatures {
+    topics: Vec<String>,
+    keywords: Vec<String>,
+    claims: Vec<String>,
+    innovation: Option<String>,
+}
+
+fn parse_article_features(raw: Option<&str>) -> ParsedArticleFeatures {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return ParsedArticleFeatures::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return ParsedArticleFeatures::default();
+    };
+    let extract_vec = |key: &str| -> Vec<String> {
+        val.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let innovation = val
+        .get("innovation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ParsedArticleFeatures {
+        topics: extract_vec("topics"),
+        keywords: extract_vec("keywords"),
+        claims: extract_vec("claims"),
+        innovation,
+    }
+}
+
+fn build_rss_source_title_map(db: &ideadig_core::Database) -> HashMap<String, String> {
+    db.list_sources(Some("rss"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            let title = serde_json::from_str::<Value>(&s.config_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
+                })?;
+            Some((s.id, title))
+        })
+        .collect()
+}
+
+fn map_article_to_dto(
+    row: ArticleRow,
+    bookmarked_in_app: bool,
+    cluster_related: Vec<ClusterRelatedArticleDto>,
+    rss_source_titles: &HashMap<String, String>,
+) -> FeedItemDto {
     let methodology_notes = parse_methodology_notes(row.methodology_notes_json.as_deref());
+    let tags = parse_tags_json(row.tags_json.as_deref());
+    let enrichment = parse_enrichment_json(row.enrichment_blocks_json.as_deref());
+    let features = parse_article_features(row.features_json.as_deref());
+    let topics = if !features.topics.is_empty() {
+        features.topics
+    } else {
+        tags.clone()
+    };
     let is_arxiv =
         row.platform.eq_ignore_ascii_case("arxiv") || row.canonical_url.contains("arxiv.org");
     let can_translate = can_offer_item_translation(
@@ -1813,6 +2438,35 @@ fn map_feed_row_to_dto(row: FeedItemRow, node_to_dir: &HashMap<String, String>) 
         &row.raw_text,
         row.full_text_fetched,
     );
+    let source_title = if row.platform.eq_ignore_ascii_case("rss") {
+        row.source_id
+            .as_deref()
+            .and_then(|id| rss_source_titles.get(id).cloned())
+    } else {
+        None
+    };
+    let mut cluster_sources = Vec::new();
+    let mut seen_sources = HashSet::new();
+    let primary_label = source_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(row.platform.as_str());
+    if !primary_label.is_empty() && seen_sources.insert(primary_label.to_ascii_lowercase()) {
+        cluster_sources.push(primary_label.to_owned());
+    }
+    for rel in &cluster_related {
+        let label = rel
+            .source_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rel.platform.as_str());
+        if !label.is_empty() && seen_sources.insert(label.to_ascii_lowercase()) {
+            cluster_sources.push(label.to_owned());
+        }
+    }
+    let vote_state = parse_vote_state(row.vote_state.as_deref());
 
     FeedItemDto {
         id: row.id,
@@ -1820,10 +2474,14 @@ fn map_feed_row_to_dto(row: FeedItemRow, node_to_dir: &HashMap<String, String>) 
         external_id: row.external_id,
         canonical_url: row.canonical_url,
         cluster_id: row.cluster_id,
-        cluster_sources: vec![row.platform.clone()],
+        cluster_primary_id: row.cluster_primary_id,
+        cluster_related,
+        cluster_sources,
+        simhash_hex: row.simhash.map(|s| format!("{s:016x}")),
         title: row.title,
         translated_title: row.translated_title,
         author: row.author,
+        source_title,
         platform: row.platform,
         published_at: row.published_at,
         fetched_at: row.fetched_at,
@@ -1832,203 +2490,261 @@ fn map_feed_row_to_dto(row: FeedItemRow, node_to_dir: &HashMap<String, String>) 
         full_text_fetched: row.full_text_fetched,
         can_translate,
         summary_md: row.summary_md.unwrap_or_default(),
+        summary_one_liner: row.summary_one_liner,
         recommend_reason: row.recommend_reason.unwrap_or_default(),
         methodology_notes,
-        jev_relevant: row.jev_relevant.unwrap_or(0.0),
-        jev_info_gain: row.jev_info_gain.unwrap_or(0.0),
-        jev_matched_node: row.jev_matched_node,
-        jev_matched_direction: matched_dir,
-        jev_novel_signal: row.jev_novel_signal.unwrap_or(0.0),
-        jev_degraded: row.jev_degraded,
+        topics,
+        keywords: features.keywords,
+        claims: features.claims,
+        innovation: features.innovation,
+        quality_score_10: row.quality_score_10,
+        importance_score_10: row.importance_score_10,
+        originality_score_10: row.originality_score_10,
+        info_gain_score_10: row.info_gain_score_10,
+        quality_10: row.quality_10,
+        score_quality: row.score_quality,
+        score_local_interest: row.score_local_interest,
+        score_llm_semantic: row.score_llm_semantic,
+        score_info_gain: row.score_info_gain,
+        score_explore: row.score_explore,
+        score_freshness: row.score_freshness,
+        score_penalty: row.score_penalty,
         rank_score: row.rank_score,
         is_bookmark: row.is_bookmark,
+        bookmarked_in_app,
+        in_pool: row.in_pool,
         read_state: parse_read_state(&row.read_state),
+        vote_state,
+        effective_read: row.effective_read,
+        dwell_secs: row.dwell_secs,
+        scroll_progress: row.scroll_progress,
+        exposed_at: row.exposed_at,
+        clicked_at: row.clicked_at,
         is_arxiv,
-        is_recommended: row.is_recommended,
         feed_date: row.feed_date,
         widget_clicked: row.widget_clicked,
+        profile_id: row.profile_id,
+        profile_score: row.profile_score,
+        profile_reason: row.profile_reason.unwrap_or_default(),
+        tags,
+        enrichment,
     }
 }
 
-pub async fn list_feed_for_state(
+fn build_cluster_related_dtos(
+    related_rows: &[ArticleRow],
+    exclude_id: &str,
+    rss_source_titles: &HashMap<String, String>,
+) -> Vec<ClusterRelatedArticleDto> {
+    related_rows
+        .iter()
+        .filter(|r| r.id != exclude_id)
+        .map(|r| {
+            let source_title = if r.platform.eq_ignore_ascii_case("rss") {
+                r.source_id
+                    .as_deref()
+                    .and_then(|id| rss_source_titles.get(id).cloned())
+            } else {
+                None
+            };
+            ClusterRelatedArticleDto {
+                id: r.id.clone(),
+                title: r.title.clone(),
+                translated_title: r.translated_title.clone(),
+                platform: r.platform.clone(),
+                source_title,
+                canonical_url: r.canonical_url.clone(),
+                published_at: r.published_at.clone(),
+            }
+        })
+        .collect()
+}
+
+fn map_view_list_to_dtos(
+    db: &ideadig_core::Database,
+    views: Vec<FeedArticleView>,
+) -> Vec<FeedItemDto> {
+    let resolved: Vec<(ArticleRow, bool)> = views
+        .into_iter()
+        .filter_map(|v| {
+            let row = db.get_article(&v.id).ok().flatten()?;
+            Some((row, v.bookmarked_in_app))
+        })
+        .collect();
+    let mut related_by_primary: HashMap<String, Vec<ArticleRow>> = HashMap::new();
+    for (row, _) in &resolved {
+        let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
+        if !related_by_primary.contains_key(primary_id) {
+            let rels = db
+                .list_cluster_related_articles(primary_id)
+                .unwrap_or_default();
+            related_by_primary.insert(primary_id.to_owned(), rels);
+        }
+    }
+    let need_rss_titles = resolved
+        .iter()
+        .any(|(r, _)| r.platform.eq_ignore_ascii_case("rss"))
+        || related_by_primary
+            .values()
+            .flatten()
+            .any(|r| r.platform.eq_ignore_ascii_case("rss"));
+    let rss_source_titles = if need_rss_titles {
+        build_rss_source_title_map(db)
+    } else {
+        HashMap::new()
+    };
+    resolved
+        .into_iter()
+        .map(|(row, bookmarked_in_app)| {
+            let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
+            let cluster_related = related_by_primary
+                .get(primary_id)
+                .map(|rows| build_cluster_related_dtos(rows, &row.id, &rss_source_titles))
+                .unwrap_or_default();
+            map_article_to_dto(row, bookmarked_in_app, cluster_related, &rss_source_titles)
+        })
+        .collect()
+}
+
+fn query_pool_dtos_for_date(state: &AppState, feed_date: Option<&str>) -> Result<Vec<FeedItemDto>, String> {
+    let query = FeedViewQuery {
+        view: FeedView::Recommended,
+        feed_date: feed_date
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned),
+        limit: 200,
+        ..Default::default()
+    };
+    let views = state.feed_pool().query(&query).map_err(|e| e.to_string())?;
+    Ok(map_view_list_to_dtos(&state.db(), views))
+}
+
+/// Queries authoritative feed views strictly through `FeedPoolAndFeedback::query_view`.
+pub async fn query_feed_items(
     state: &Arc<AppState>,
     filter: FeedFilterRequest,
 ) -> Result<Vec<FeedItemDto>, String> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let paths = state.paths();
-        let db = state.db();
-        let interests = if filter.preview_only && filter.tab != FeedTabFilter::Direction {
-            Default::default()
-        } else {
-            load_interests(&paths).unwrap_or_default()
-        };
-        let node_to_dir = build_node_to_dir_map(&interests);
-
-        let matched_nodes = if filter.tab == FeedTabFilter::Direction {
-            if let Some(ref target_dir) = filter.direction_id {
-                let node_ids: Vec<String> = if target_dir == CUSTOM_KEYWORDS_DIRECTION_ID {
-                    interests
-                        .custom_keywords
-                        .iter()
-                        .map(|n| n.id.clone())
-                        .collect()
-                } else {
-                    interests
-                        .directions
-                        .iter()
-                        .filter(|d| d.id == *target_dir)
-                        .flat_map(|d| d.nodes.iter().map(|n| n.id.clone()))
-                        .collect()
-                };
-                if node_ids.is_empty() {
-                    return Ok(Vec::new());
-                }
-                Some(node_ids)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let platform = filter
-            .platform
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(|p| p.to_ascii_lowercase());
-
         let feed_date = filter
             .date
             .as_deref()
             .map(str::trim)
             .filter(|d| !d.is_empty())
             .map(str::to_owned);
-
-        let is_recommended = match filter.tab {
-            FeedTabFilter::Recommended
-            | FeedTabFilter::Unread
-            | FeedTabFilter::HighGain
-            | FeedTabFilter::Direction => Some(true),
-            FeedTabFilter::All | FeedTabFilter::Bookmarks | FeedTabFilter::ActiveSearch => None,
+        let view = match filter.tab {
+            FeedTabFilter::Recommended | FeedTabFilter::Unread => FeedView::Recommended,
+            FeedTabFilter::All => {
+                if feed_date.is_some() {
+                    FeedView::AllRss
+                } else {
+                    FeedView::AllNonBookmark
+                }
+            }
+            FeedTabFilter::HighGain => FeedView::HighGain,
+            FeedTabFilter::Bookmarks => FeedView::Bookmarks,
+            FeedTabFilter::ActiveSearch => FeedView::ActiveSearch,
         };
-
-        let is_active_search_tab =
-            filter.active_search_only || filter.tab == FeedTabFilter::ActiveSearch;
-
-        let effective_platform = if is_active_search_tab {
-            platform
-        } else if filter.tab == FeedTabFilter::All && feed_date.is_some() {
-            platform.or_else(|| Some("rss".to_owned()))
-        } else {
-            platform
-        };
-
-        let db_filter = FeedFilter {
-            read_state: match filter.tab {
-                FeedTabFilter::Unread => Some("unread".to_owned()),
-                _ => None,
-            },
-            exclude_useless: matches!(filter.tab, FeedTabFilter::Unread),
-            is_bookmark: match filter.tab {
-                FeedTabFilter::Bookmarks => Some(true),
-                _ => Some(false),
-            },
-            is_recommended,
-            include_non_recommended_active_search: matches!(filter.tab, FeedTabFilter::Direction),
-            merge_retained_active_search: !filter.strict_feed_date
-                && !filter.active_search_only
-                && matches!(
-                    filter.tab,
-                    FeedTabFilter::Recommended
-                        | FeedTabFilter::Unread
-                        | FeedTabFilter::HighGain
-                        | FeedTabFilter::Direction
-                        | FeedTabFilter::ActiveSearch
-                ),
+        let query = FeedViewQuery {
+            view,
             feed_date,
-            unread_first: matches!(filter.tab, FeedTabFilter::Recommended),
-            preview_only: filter.preview_only,
-            platform: effective_platform,
-            exclude_platform: if is_active_search_tab {
-                Some("rss".to_owned())
-            } else {
-                None
-            },
-            min_info_gain: match filter.tab {
-                FeedTabFilter::HighGain => Some(0.75),
-                _ => None,
-            },
-            matched_nodes,
-            search_query: filter.query.clone(),
-            limit: Some(filter.limit.unwrap_or(100) as usize),
-            offset: Some(filter.offset.unwrap_or(0) as usize),
-            ..Default::default()
+            platform: filter.platform,
+            feedback: filter.feedback,
+            unread_only: filter.unread_only || filter.tab == FeedTabFilter::Unread,
+            search_query: filter.query,
+            limit: filter.limit.unwrap_or(100) as usize,
+            offset: filter.offset.unwrap_or(0) as usize,
         };
-
-        let rows = db.query_feed(&db_filter).map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| map_feed_row_to_dto(row, &node_to_dir))
-            .collect())
+        let views = state.feed_pool().query(&query).map_err(|e| e.to_string())?;
+        Ok(map_view_list_to_dtos(&state.db(), views))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-// 4. list_feed
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_feed(
     filter: FeedFilterRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<FeedItemDto>, String> {
-    list_feed_for_state(state.inner(), filter).await
+    query_feed_items(state.inner(), filter).await
 }
 
-// 5. submit_feedback
-#[tauri::command(rename_all = "snake_case")]
-pub async fn submit_feedback(
-    req: SubmitFeedbackRequest,
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+fn build_submit_feedback_result(
+    state: &AppState,
+    outcome: ideadig_core::PoolFeedbackOutcome,
 ) -> Result<SubmitFeedbackResult, String> {
-    let core_action = match req.action {
-        FeedbackActionDto::Agree => FeedbackAction::Agree { note: None },
-        FeedbackActionDto::Disagree => FeedbackAction::Disagree { note: None },
-        FeedbackActionDto::Useless => FeedbackAction::Useless,
-        FeedbackActionDto::Read => FeedbackAction::Read {
-            dwell_secs: req.dwell_seconds.map(u64::from),
-        },
-        FeedbackActionDto::ExternalBookmark => FeedbackAction::ExternalBookmark,
+    let fb_state = state
+        .db()
+        .get_feedback_item_state(&outcome.item_id)
+        .map_err(|e| e.to_string())?;
+    let article = state
+        .db()
+        .get_article(&outcome.item_id)
+        .map_err(|e| e.to_string())?;
+    let pool_order = if outcome.reordered {
+        let feed_date = article.as_ref().and_then(|a| a.feed_date.as_deref());
+        Some(query_pool_dtos_for_date(state, feed_date)?)
+    } else {
+        None
     };
+    Ok(SubmitFeedbackResult {
+        item_id: outcome.item_id,
+        recorded: outcome.recorded,
+        read_state: parse_read_state(&outcome.read_state),
+        vote_state: parse_vote_state(outcome.vote_state.as_deref()),
+        bookmarked_in_app: fb_state.as_ref().is_some_and(|s| s.bookmarked_in_app),
+        effective_read: outcome.effective_read,
+        dwell_secs: fb_state.as_ref().map_or(0.0, |s| s.dwell_secs),
+        scroll_progress: fb_state.as_ref().map_or(0.0, |s| s.scroll_progress),
+        model_updated: outcome.model_updated,
+        reordered: outcome.reordered,
+        wiki_enqueued: outcome.pending_wiki.is_some(),
+        pool_order,
+    })
+}
 
-    let svc = state.feedback_service();
-    let item_id = req.item_id.clone();
-    let svc_for_record = svc.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        svc_for_record.record_feedback_immediate(&item_id, core_action)
+/// Applies a single `PoolFeedbackEvent`, spawns any async Wiki update, and returns the
+/// latest authoritative **入选池** order whenever the unread pool is reordered.
+pub async fn apply_pool_feedback(
+    state: &Arc<AppState>,
+    item_id: String,
+    event: PoolFeedbackEvent,
+) -> Result<SubmitFeedbackResult, String> {
+    let st_record = Arc::clone(state);
+    let item_for_record = item_id.clone();
+    let (outcome, result) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let now = Utc::now();
+        let pool_date = st_record
+            .db()
+            .get_article(&item_for_record)
+            .ok()
+            .flatten()
+            .and_then(|a| a.feed_date);
+        let outcome = st_record
+            .feed_pool()
+            .record_feedback(&item_for_record, event, now, pool_date.as_deref())
+            .map_err(|e| e.to_string())?;
+        let res = build_submit_feedback_result(&st_record, outcome.clone())?;
+        Ok((outcome, res))
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
 
-    let wiki_enqueued = prepared.pending_wiki.is_some();
-    if let Some(pending) = prepared.pending_wiki {
-        let action_label = prepared.action.clone();
-        let app_clone = app.clone();
+    if let Some(pending) = outcome.pending_wiki {
+        let feed_pool = state.feed_pool();
+        let host_event = state.host_event();
+        let trigger_label = pending.job.trigger_kind.as_str().to_owned();
         tokio::spawn(async move {
-            match svc.run_pending_wiki(pending).await {
+            match feed_pool.run_pending_wiki(pending).await {
                 Ok(report) => {
-                    let _ = app_clone.emit(
-                        "wiki_evolved",
-                        WikiEvolvedEvent {
-                            commit_oid: report.commit_hash,
-                            summary: report.commit_summary,
-                            touched_pages: report.touched_slugs,
-                            trigger_kind: action_label,
-                        },
-                    );
+                    host_event.emit(HostEventMessage::WikiEvolved {
+                        commit_oid: report.commit_hash,
+                        summary: report.commit_summary,
+                        touched_pages: report.touched_slugs,
+                        trigger_kind: trigger_label,
+                    });
                 }
                 Err(err) => {
                     warn!("background WikiUpdater evolution after feedback failed: {err}");
@@ -2037,25 +2753,161 @@ pub async fn submit_feedback(
         });
     }
 
-    let read_state = parse_read_state(&prepared.read_state);
+    Ok(result)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn record_feed_exposure(
+    req: RecordExposureRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RecordExposureResult, String> {
+    let res = apply_pool_feedback(
+        state.inner(),
+        req.item_id,
+        PoolFeedbackEvent::Exposure {
+            date: req.date,
+            visible_secs: req.visible_secs,
+        },
+    )
+    .await?;
+    Ok(RecordExposureResult {
+        item_id: res.item_id,
+        recorded: res.recorded,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn record_widget_click(
+    item_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let res = apply_pool_feedback(state.inner(), item_id, PoolFeedbackEvent::WidgetClick).await?;
+    Ok(res.recorded)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn record_reading_progress(
+    req: RecordReadingProgressRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SubmitFeedbackResult, String> {
+    apply_pool_feedback(
+        state.inner(),
+        req.item_id,
+        PoolFeedbackEvent::ReadingProgress {
+            dwell_secs: req.dwell_secs,
+            scroll_progress: req.scroll_progress,
+            estimated_read_secs: req.estimated_read_secs,
+            window_focused: req.window_focused,
+            page_visible: req.page_visible,
+        },
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn submit_feedback(
+    req: SubmitFeedbackRequest,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SubmitFeedbackResult, String> {
+    let note = req.note;
+    let event = match req.action {
+        FeedbackActionDto::Like => PoolFeedbackEvent::Like { note },
+        FeedbackActionDto::Dislike => PoolFeedbackEvent::Dislike { note },
+        FeedbackActionDto::NotInterested => PoolFeedbackEvent::NotInterested { note },
+        FeedbackActionDto::Disagree => PoolFeedbackEvent::Disagree { note },
+        FeedbackActionDto::ClearVote => PoolFeedbackEvent::ClearVote,
+        FeedbackActionDto::Bookmark => PoolFeedbackEvent::Bookmark,
+        FeedbackActionDto::Unbookmark => PoolFeedbackEvent::Unbookmark,
+        FeedbackActionDto::Click => PoolFeedbackEvent::Click,
+    };
+    let result = apply_pool_feedback(state.inner(), req.item_id, event).await?;
     let _ = app.emit_to(
         crate::widget::WIDGET_WINDOW_LABEL,
         "gui_feed_read_state",
         GuiFeedReadStateEvent {
-            item_id: prepared.item_id.clone(),
-            read_state,
+            item_id: result.item_id.clone(),
+            read_state: result.read_state,
         },
     );
-
-    Ok(SubmitFeedbackResult {
-        item_id: prepared.item_id,
-        read_state,
-        wiki_enqueued,
-        updated_node_weight: prepared.updated_node_weight,
-    })
+    Ok(result)
 }
 
-pub async fn hydrate_item_for_state(
+fn block_rule_kind_to_core(kind: BlockRuleKindDto) -> BlockRuleKind {
+    match kind {
+        BlockRuleKindDto::Source => BlockRuleKind::Source,
+        BlockRuleKindDto::Topic => BlockRuleKind::Topic,
+    }
+}
+
+fn block_rule_row_to_dto(row: BlockRuleRow) -> BlockRuleDto {
+    let kind = if row.kind.eq_ignore_ascii_case("topic") {
+        BlockRuleKindDto::Topic
+    } else {
+        BlockRuleKindDto::Source
+    };
+    BlockRuleDto {
+        id: row.id,
+        kind,
+        value: row.value,
+        label: row.label,
+        created_at: row.created_at,
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_block_rules(
+    kind: Option<BlockRuleKindDto>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<BlockRuleDto>, String> {
+    let db = state.db();
+    tokio::task::spawn_blocking(move || {
+        ideadig_core::FeedPoolAndFeedback::list_block_rules(
+            &db,
+            kind.map(block_rule_kind_to_core),
+        )
+        .map(|rows| rows.into_iter().map(block_rule_row_to_dto).collect())
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn add_block_rule(
+    req: AddBlockRuleRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BlockRuleDto, String> {
+    let db = state.db();
+    tokio::task::spawn_blocking(move || {
+        ideadig_core::FeedPoolAndFeedback::add_block_rule(
+            &db,
+            block_rule_kind_to_core(req.kind),
+            &req.value,
+            req.label.as_deref(),
+        )
+        .map(block_rule_row_to_dto)
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remove_block_rule(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let db = state.db();
+    tokio::task::spawn_blocking(move || {
+        ideadig_core::FeedPoolAndFeedback::remove_block_rule(&db, &id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub async fn hydrate_feed_item(
     state: &Arc<AppState>,
     req: HydrateItemRequest,
 ) -> Result<HydrateItemResult, String> {
@@ -2156,7 +3008,7 @@ pub async fn hydrate_item(
     req: HydrateItemRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<HydrateItemResult, String> {
-    hydrate_item_for_state(state.inner(), req).await
+    hydrate_feed_item(state.inner(), req).await
 }
 
 // 7. load_comments
@@ -2197,10 +3049,10 @@ pub async fn wiki_list(
     req: WikiListRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<WikiPageSummaryDto>, String> {
-    wiki_list_for_state(state.inner(), req).await
+    list_wiki_pages(state.inner(), req).await
 }
 
-pub async fn wiki_list_for_state(
+pub async fn list_wiki_pages(
     state: &Arc<AppState>,
     req: WikiListRequest,
 ) -> Result<Vec<WikiPageSummaryDto>, String> {
@@ -2814,10 +3666,10 @@ pub async fn pi_list_sessions(
     preview_only: Option<bool>,
     session_id: Option<String>,
 ) -> Result<Vec<PiSessionSummary>, String> {
-    pi_list_sessions_for_state(state.inner(), preview_only.unwrap_or(false), session_id.as_deref()).await
+    list_pi_sessions(state.inner(), preview_only.unwrap_or(false), session_id.as_deref()).await
 }
 
-pub async fn pi_list_sessions_for_state(
+pub async fn list_pi_sessions(
     state: &Arc<AppState>,
     preview_only: bool,
     session_id: Option<&str>,
@@ -2970,10 +3822,10 @@ pub async fn studio_list_projects(
     state: State<'_, Arc<AppState>>,
     detail_ids: Option<Vec<String>>,
 ) -> Result<Vec<StudioProject>, String> {
-    studio_projects_for_state(state.inner(), detail_ids).await
+    list_studio_projects(state.inner(), detail_ids).await
 }
 
-pub async fn studio_projects_for_state(
+pub async fn list_studio_projects(
     state: &Arc<AppState>,
     detail_ids: Option<Vec<String>>,
 ) -> Result<Vec<StudioProject>, String> {
@@ -3628,79 +4480,303 @@ pub async fn resolve_profile_suggestion(
 pub async fn get_interests(state: State<'_, Arc<AppState>>) -> Result<InterestsConfigDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let paths = state.paths();
-        let db = state.db();
-        let cfg = load_interests(&paths).map_err(|e| e.to_string())?;
-        Ok(core_to_dto_interests(&cfg, &db))
+        let skeleton = state.interest_domain().skeleton().map_err(|e| e.to_string())?;
+        Ok(skeleton_to_dto_interests(&skeleton, &state.db()))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-// 30. save_interests
 #[tauri::command(rename_all = "snake_case")]
 pub async fn save_interests(
     interests: InterestsConfigDto,
     state: State<'_, Arc<AppState>>,
 ) -> Result<InterestsConfigDto, String> {
-    let paths = state.paths();
-    let db = state.db();
-    let core_cfg = ideadig_core::update_interests(&paths, |existing| {
-        let next = dto_to_core_interests(&interests, existing);
-        *existing = next.clone();
-        (true, next)
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let domain = state.interest_domain();
+        let existing = domain.skeleton().map_err(|e| e.to_string())?;
+        let next = dto_to_skeleton_interests(&interests, &existing);
+        let saved = domain.replace_skeleton(next).map_err(|e| e.to_string())?;
+        Ok(skeleton_to_dto_interests(&saved, &state.db()))
     })
-    .map_err(|e| e.to_string())?;
-    Ok(core_to_dto_interests(&core_cfg, &db))
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-// 31. accept_interest_candidate
 #[tauri::command(rename_all = "snake_case")]
 pub async fn accept_interest_candidate(
     req: AcceptInterestCandidateRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<InterestsConfigDto, String> {
-    let paths = state.paths();
-    let db = state.db();
-    let cfg = ideadig_core::update_interests(&paths, |cfg| {
-        let Some(pos) = cfg
-            .pending_candidates
-            .iter()
-            .position(|c| c.id == req.candidate_id)
-        else {
-            return (false, cfg.clone());
-        };
-        let cand = cfg.pending_candidates.remove(pos);
-        if req.accept {
-            let target_dir_id = req.direction_id.or(cand.suggested_direction_id.clone());
-            let target_idx = target_dir_id
-                .as_deref()
-                .and_then(|id| cfg.directions.iter().position(|d| d.id == id))
-                .or_else(|| (!cfg.directions.is_empty()).then_some(0));
-            let new_node = InterestNode {
-                id: format!("node_{}", Uuid::new_v4().simple()),
-                name: cand.name,
-                description: cand.description,
-                weight: 0.72,
-                source: "discovered".to_owned(),
-            };
-            if let Some(idx) = target_idx {
-                cfg.directions[idx].nodes.push(new_node);
-            } else {
-                cfg.directions.push(Direction {
-                    id: "dir_general".to_owned(),
-                    name: "新发现方向".to_owned(),
-                    description: String::new(),
-                    weight: 0.75,
-                    nodes: vec![new_node],
-                });
-            }
-        }
-        (true, cfg.clone())
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let saved = state
+            .interest_domain()
+            .accept_candidate(
+                &req.candidate_id,
+                req.accept,
+                req.direction_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(skeleton_to_dto_interests(&saved, &state.db()))
     })
-    .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    Ok(core_to_dto_interests(&cfg, &db))
+fn persona_row_to_dto(row: InterestPersonaVersionRow) -> InterestPersonaVersionDto {
+    InterestPersonaVersionDto {
+        version: clamp_i64_to_i32(row.version),
+        content_md: row.content_md,
+        structured_json: row.structured_json,
+        effective_n_baseline: clamp_u64_to_u32(row.effective_n_baseline),
+        trigger_reason: row.trigger_reason,
+        is_active: row.is_active,
+        created_at: row.created_at,
+    }
+}
+
+fn profile_rule_row_to_dto(row: ProfileScoringRuleVersionRow) -> ProfileScoringRuleVersionDto {
+    ProfileScoringRuleVersionDto {
+        profile_id: row.profile_id,
+        version: clamp_i64_to_i32(row.version),
+        rules_md: row.rules_md,
+        effective_n_baseline: clamp_u64_to_u32(row.effective_n_baseline),
+        trigger_reason: row.trigger_reason,
+        is_active: row.is_active,
+        created_at: row.created_at,
+    }
+}
+
+fn version_diff_to_dto(diff: VersionDiff) -> VersionDiffDto {
+    VersionDiffDto {
+        from_version: clamp_i64_to_i32(diff.from_version),
+        to_version: clamp_i64_to_i32(diff.to_version),
+        lines: diff
+            .lines
+            .into_iter()
+            .map(|l| TextDiffLineDto {
+                kind: match l.kind {
+                    DiffLineKind::Unchanged => DiffLineKindDto::Unchanged,
+                    DiffLineKind::Added => DiffLineKindDto::Added,
+                    DiffLineKind::Removed => DiffLineKindDto::Removed,
+                },
+                text: l.text,
+            })
+            .collect(),
+    }
+}
+
+fn persona_report_to_dto(report: PersonaEvolutionReport) -> PersonaEvolutionResultDto {
+    PersonaEvolutionResultDto {
+        persona: persona_row_to_dto(report.persona),
+        profile_rules: report
+            .profile_rules
+            .into_iter()
+            .map(profile_rule_row_to_dto)
+            .collect(),
+        effective_n_baseline: clamp_u64_to_u32(report.effective_n_baseline),
+        feedback_items_count: report.feedback_items_count.min(u32::MAX as usize) as u32,
+    }
+}
+
+fn daily_metrics_row_to_dto(row: DailyMetricsRow) -> DailyMetricsDto {
+    DailyMetricsDto {
+        metric_date: row.metric_date,
+        pool_size: clamp_u64_to_u32(row.pool_size),
+        exposures: clamp_u64_to_u32(row.exposures),
+        clicks: clamp_u64_to_u32(row.clicks),
+        effective_reads: clamp_u64_to_u32(row.effective_reads),
+        likes: clamp_u64_to_u32(row.likes),
+        dislikes: clamp_u64_to_u32(row.dislikes),
+        not_interested: clamp_u64_to_u32(row.not_interested),
+        disagrees: clamp_u64_to_u32(row.disagrees),
+        bookmarks: clamp_u64_to_u32(row.bookmarks),
+        topic_dedup_ratio: row.topic_dedup_ratio,
+        avg_pairwise_cosine_distance: row.avg_pairwise_cosine_distance,
+        updated_at: row.updated_at,
+    }
+}
+
+fn effectiveness_summary_to_dto(s: EffectivenessSummary) -> EffectivenessSummaryDto {
+    EffectivenessSummaryDto {
+        days: s.days,
+        start_date: s.start_date,
+        end_date: s.end_date,
+        pool_size: clamp_u64_to_u32(s.pool_size),
+        exposures: clamp_u64_to_u32(s.exposures),
+        clicks: clamp_u64_to_u32(s.clicks),
+        effective_reads: clamp_u64_to_u32(s.effective_reads),
+        likes: clamp_u64_to_u32(s.likes),
+        dislikes: clamp_u64_to_u32(s.dislikes),
+        not_interested: clamp_u64_to_u32(s.not_interested),
+        disagrees: clamp_u64_to_u32(s.disagrees),
+        bookmarks: clamp_u64_to_u32(s.bookmarks),
+        like_rate: s.like_rate,
+        dislike_rate: s.dislike_rate,
+        effective_read_rate: s.effective_read_rate,
+        avg_topic_dedup_ratio: s.avg_topic_dedup_ratio,
+        avg_pairwise_cosine_distance: s.avg_pairwise_cosine_distance,
+        daily: s.daily.into_iter().map(daily_metrics_row_to_dto).collect(),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_persona_versions(
+    limit: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<InterestPersonaVersionDto>, String> {
+    let state = Arc::clone(state.inner());
+    let capped = limit.unwrap_or(30).clamp(1, 30) as usize;
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .list_persona_versions(capped)
+            .map(|rows| rows.into_iter().map(persona_row_to_dto).collect())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn diff_persona_versions(
+    from_version: i32,
+    to_version: i32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<VersionDiffDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .diff_persona_versions(i64::from(from_version), i64::from(to_version))
+            .map(version_diff_to_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn rollback_persona_version(
+    version: i32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<InterestPersonaVersionDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .rollback_persona(i64::from(version))
+            .map(persona_row_to_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_profile_rule_versions(
+    profile_id: String,
+    limit: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ProfileScoringRuleVersionDto>, String> {
+    let state = Arc::clone(state.inner());
+    let capped = limit.unwrap_or(30).clamp(1, 30) as usize;
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .list_profile_rule_versions(&profile_id, capped)
+            .map(|rows| rows.into_iter().map(profile_rule_row_to_dto).collect())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn diff_profile_rule_versions(
+    profile_id: String,
+    from_version: i32,
+    to_version: i32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<VersionDiffDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .diff_profile_rule_versions(
+                &profile_id,
+                i64::from(from_version),
+                i64::from(to_version),
+            )
+            .map(version_diff_to_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn rollback_profile_rule_version(
+    profile_id: String,
+    version: i32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ProfileScoringRuleVersionDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .interest_domain()
+            .rollback_profile_rule(&profile_id, i64::from(version))
+            .map(profile_rule_row_to_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn trigger_persona_evolution(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PersonaEvolutionResultDto, String> {
+    let report = state
+        .task_coordinator()
+        .evolve_persona_now("manual_refresh")
+        .await?;
+    Ok(persona_report_to_dto(report))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_recommender_effectiveness(
+    end_date: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RecommenderEffectivenessResponse, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let effective_end = end_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&today);
+        if effective_end == today {
+            let _ = state.feed_pool().refresh_daily_metrics(effective_end);
+        }
+        let last_7 = state
+            .feed_pool()
+            .effectiveness(7, effective_end)
+            .map_err(|e| e.to_string())?;
+        let last_30 = state
+            .feed_pool()
+            .effectiveness(30, effective_end)
+            .map_err(|e| e.to_string())?;
+        Ok(RecommenderEffectivenessResponse {
+            last_7_days: effectiveness_summary_to_dto(last_7),
+            last_30_days: effectiveness_summary_to_dto(last_30),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // 32. get_methodology
@@ -3835,7 +4911,7 @@ pub async fn theme_preference(
             .update_ui_prefs(|p| p.theme = theme.preference())
             .map_err(|e| e.to_string())?;
         if let Some(app) = state.app_handle() {
-            let latest = get_ui_appearance_for_state(state.inner());
+            let latest = read_ui_appearance(state.inner());
             let _ = app.emit("ui_prefs_updated", latest);
         }
         updated
@@ -3849,7 +4925,7 @@ pub async fn theme_preference(
     Ok(ThemeMode::from_preference(&prefs.theme))
 }
 
-pub fn get_ui_appearance_for_state(state: &AppState) -> UiPrefsDto {
+pub fn read_ui_appearance(state: &AppState) -> UiPrefsDto {
     let prefs = state
         .ui_prefs
         .lock()
@@ -3862,10 +4938,10 @@ pub fn get_ui_appearance_for_state(state: &AppState) -> UiPrefsDto {
 pub async fn get_ui_appearance(
     state: State<'_, Arc<AppState>>,
 ) -> Result<UiPrefsDto, String> {
-    Ok(get_ui_appearance_for_state(state.inner()))
+    Ok(read_ui_appearance(state.inner()))
 }
 
-pub fn update_ui_appearance_for_state(
+pub fn apply_ui_appearance(
     state: &AppState,
     req: UiAppearanceUpdateRequest,
 ) -> Result<UiPrefsDto, String> {
@@ -3912,7 +4988,7 @@ pub fn update_ui_appearance_for_state(
         .map_err(|e| e.to_string())?;
     if let Some(app) = state.app_handle() {
         crate::widget::sync_desktop_widget_window_with_opts(&app, restore_position);
-        let latest = get_ui_appearance_for_state(state);
+        let latest = read_ui_appearance(state);
         let _ = app.emit("ui_prefs_updated", latest.clone());
         return Ok(latest);
     }
@@ -3924,7 +5000,7 @@ pub async fn update_ui_appearance(
     req: UiAppearanceUpdateRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<UiPrefsDto, String> {
-    update_ui_appearance_for_state(state.inner(), req)
+    apply_ui_appearance(state.inner(), req)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3962,7 +5038,7 @@ pub async fn move_desktop_widget(
     Ok(ui_prefs_to_dto(&prefs))
 }
 
-pub fn mark_feed_item_read_quiet_for_state(
+pub fn mark_item_read_quiet(
     state: &AppState,
     item_id: String,
 ) -> Result<bool, String> {
@@ -3978,16 +5054,6 @@ pub fn mark_feed_item_read_quiet_for_state(
     Ok(changed)
 }
 
-pub fn mark_widget_item_clicked_for_state(
-    state: &AppState,
-    item_id: String,
-) -> Result<bool, String> {
-    state
-        .db()
-        .mark_feed_item_widget_clicked(&item_id)
-        .map_err(|e| e.to_string())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct WidgetOpenItemEvent {
     pub item_id: String,
@@ -3996,20 +5062,25 @@ pub struct WidgetOpenItemEvent {
     pub platform: String,
 }
 
-pub fn resolve_widget_open_item_for_state(
+pub fn resolve_widget_open_item(
     state: &AppState,
     item_id: String,
 ) -> Result<WidgetOpenItemEvent, String> {
     let row = state
         .db()
-        .get_feed_item(&item_id)
+        .get_article(&item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到对应条目".to_owned())?;
-    let _ = state.db().mark_feed_item_widget_clicked(&item_id);
+    let _ = state.feed_pool().record_feedback(
+        &item_id,
+        PoolFeedbackEvent::WidgetClick,
+        Utc::now(),
+        row.feed_date.as_deref(),
+    );
 
     let target_tab = if row.is_bookmark {
         FeedTabFilter::Bookmarks
-    } else if row.is_recommended {
+    } else if row.in_pool {
         FeedTabFilter::Recommended
     } else if row.platform.eq_ignore_ascii_case("rss") {
         FeedTabFilter::All
@@ -4040,9 +5111,7 @@ pub async fn open_widget_item_in_main(
     state: State<'_, Arc<AppState>>,
 ) -> Result<WidgetOpenItemEvent, String> {
     let state = Arc::clone(state.inner());
-    let ev = tokio::task::spawn_blocking(move || {
-        resolve_widget_open_item_for_state(&state, item_id)
-    })
+    let ev = tokio::task::spawn_blocking(move || resolve_widget_open_item(&state, item_id))
     .await
     .map_err(|e| e.to_string())??;
 
@@ -4061,9 +5130,13 @@ pub async fn mark_feed_item_read_quiet(
     let widget_only = widget_only.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         if widget_only {
-            mark_widget_item_clicked_for_state(&state, item_id)
+            state
+                .feed_pool()
+                .record_feedback(&item_id, PoolFeedbackEvent::WidgetClick, Utc::now(), None)
+                .map(|o| o.recorded)
+                .map_err(|e| e.to_string())
         } else {
-            mark_feed_item_read_quiet_for_state(&state, item_id)
+            mark_item_read_quiet(&state, item_id)
         }
     })
     .await
@@ -4079,9 +5152,7 @@ pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsCon
         .map_err(|e| e.to_string())?
 }
 
-// 35. save_settings
-#[tauri::command(rename_all = "snake_case")]
-pub async fn save_settings_for_state(
+pub async fn apply_settings(
     state: &Arc<AppState>,
     settings: SettingsConfig,
 ) -> Result<SettingsConfig, String> {
@@ -4089,6 +5160,25 @@ pub async fn save_settings_for_state(
     let secrets = state.secrets();
     let db = state.db();
     let mut core_settings = load_settings(&paths).map_err(|e| e.to_string())?;
+    let catalog = state.profile_catalog();
+    for feed in &settings.rss_feeds {
+        if let Some(ref route_id) = feed.profile_route {
+            catalog
+                .validate_route(Some(route_id.as_str()))
+                .map_err(|e| format!("RSS 源「{}」的内容 Profile 路由无效：{e}", feed.title))?;
+        }
+    }
+    let mut next_search_platform_profiles = BTreeMap::new();
+    for plat in &settings.active_search_platforms {
+        if let Some(ref route_id) = plat.profile_route {
+            catalog
+                .validate_route(Some(route_id.as_str()))
+                .map_err(|e| format!("搜索平台「{}」的内容 Profile 路由无效：{e}", plat.platform))?;
+            next_search_platform_profiles
+                .insert(normalize_search_platform(&plat.platform), route_id.trim().to_owned());
+        }
+    }
+    core_settings.search_platform_profiles = next_search_platform_profiles;
     core_settings.schedule_cron = settings.schedule_cron.clone();
     if let Some(hhmm) = extract_hhmm(&settings.schedule_time_label) {
         core_settings.daily_time = hhmm;
@@ -4096,6 +5186,8 @@ pub async fn save_settings_for_state(
     core_settings.rss_interval_mins = settings.rss_interval_mins;
     core_settings.bookmark_interval_mins = settings.bookmark_interval_mins;
     core_settings.active_search_schedule_mins = settings.active_search_schedule_mins;
+    core_settings.diting_auto_update = settings.diting_auto_update;
+    core_settings.debug_recommendation_log = settings.debug_recommendation_log;
     let prev_llm_base_url = core_settings.llm_base_url.clone();
     let prev_llm_model = core_settings.llm_model.clone();
     let prev_translate_base_url = core_settings.translate_base_url.clone();
@@ -4107,56 +5199,19 @@ pub async fn save_settings_for_state(
     let prev_local_translate_model = core_settings.local_translate_model.clone();
     let prev_local_asr_base_url = core_settings.local_asr_base_url.clone();
     let prev_local_asr_model = core_settings.local_asr_model.clone();
-    let prev_local_jev_mode = core_settings.local_jev_mode.clone();
-    let prev_local_jev_base_url = match &prev_local_jev_mode {
-        Some(JevMode::OpenRouterDecisions { base_url, .. })
-        | Some(JevMode::TypeSafeDirect { base_url }) => base_url.clone(),
-        _ => String::new(),
-    };
     core_settings.llm_base_url = settings.llm_base_url.clone();
     core_settings.llm_model = settings.llm_model.clone();
     core_settings.translate_base_url = settings.translate_base_url.clone();
     core_settings.translate_model = settings.translate_model.clone();
     core_settings.asr_base_url = settings.asr_base_url.clone();
     core_settings.asr_model = settings.asr_model.clone();
-    core_settings.jev_mode = match settings.jev_mode {
-        JevProviderMode::LocalCpu => JevMode::LocalCpu {
-            model_name: BUNDLED_MODEL_NAME.to_owned(),
-        },
-        JevProviderMode::OpenrouterDecisions => JevMode::OpenRouterDecisions {
-            base_url: settings.jev_base_url.clone(),
-            model: settings.jev_model.clone(),
-        },
-        JevProviderMode::TypesafeDirect => JevMode::TypeSafeDirect {
-            base_url: settings.jev_base_url.clone(),
-        },
-    };
     core_settings.local_llm_base_url = settings.local_llm_base_url.clone();
     core_settings.local_llm_model = settings.local_llm_model.clone();
     core_settings.local_translate_base_url = settings.local_translate_base_url.clone();
     core_settings.local_translate_model = settings.local_translate_model.clone();
     core_settings.local_asr_base_url = settings.local_asr_base_url.clone();
     core_settings.local_asr_model = settings.local_asr_model.clone();
-    core_settings.local_jev_mode = match settings.local_jev_mode {
-        JevProviderMode::LocalCpu if settings.local_jev_enabled => Some(JevMode::LocalCpu {
-            model_name: BUNDLED_MODEL_NAME.to_owned(),
-        }),
-        JevProviderMode::OpenrouterDecisions
-            if !settings.local_jev_base_url.trim().is_empty()
-                && !settings.local_jev_model.trim().is_empty() =>
-        {
-            Some(JevMode::OpenRouterDecisions {
-                base_url: settings.local_jev_base_url.clone(),
-                model: settings.local_jev_model.clone(),
-            })
-        }
-        JevProviderMode::TypesafeDirect if !settings.local_jev_base_url.trim().is_empty() => {
-            Some(JevMode::TypeSafeDirect {
-                base_url: settings.local_jev_base_url.clone(),
-            })
-        }
-        _ => None,
-    };
+    core_settings.recommendation = RecommendationConfig::from(settings.recommendation.clone());
     core_settings.max_bookmarks_per_platform =
         (settings.max_bookmarks_per_platform as usize).clamp(1, MAX_BOOKMARKS_HARD_CAP);
     core_settings.active_search_max_per_hour = settings.active_search_max_per_hour.clamp(1, 500);
@@ -4180,6 +5235,9 @@ pub async fn save_settings_for_state(
 
     core_settings.normalize();
     core_save_settings(&paths, &core_settings).map_err(|e| e.to_string())?;
+    state
+        .social()
+        .set_diting_auto_update(core_settings.diting_auto_update);
 
     // Persist secrets in local AES-256-GCM encrypted file (never in settings.toml or models.json).
     if let Some(token) = settings
@@ -4223,22 +5281,6 @@ pub async fn save_settings_for_state(
         secrets
             .delete_asr_api_key()
             .map_err(|e| e.to_string())?;
-    }
-    if let Some(jev_key) = settings
-        .jev_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match settings.jev_mode {
-            JevProviderMode::LocalCpu => {}
-            JevProviderMode::TypesafeDirect => secrets
-                .set_typesafe_api_key(jev_key)
-                .map_err(|e| e.to_string())?,
-            JevProviderMode::OpenrouterDecisions => secrets
-                .set_jev_api_key(jev_key)
-                .map_err(|e| e.to_string())?,
-        }
     }
 
     let mut local_llm_key_changed = false;
@@ -4298,34 +5340,6 @@ pub async fn save_settings_for_state(
             .delete_local_asr_api_key()
             .map_err(|e| e.to_string())?;
     }
-    let next_local_jev_base_url = match &core_settings.local_jev_mode {
-        Some(JevMode::OpenRouterDecisions { base_url, .. })
-        | Some(JevMode::TypeSafeDirect { base_url }) => base_url.as_str(),
-        _ => "",
-    };
-    let mut local_jev_key_changed = false;
-    if let Some(jev_key) = settings
-        .local_jev_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if matches!(
-            core_settings.local_jev_mode,
-            Some(JevMode::OpenRouterDecisions { .. } | JevMode::TypeSafeDirect { .. })
-        ) {
-            secrets
-                .set_local_jev_api_key(jev_key)
-                .map_err(|e| e.to_string())?;
-            local_jev_key_changed = true;
-        }
-    } else if next_local_jev_base_url.is_empty()
-        || !same_url_origin(&prev_local_jev_base_url, next_local_jev_base_url)
-    {
-        secrets
-            .delete_local_jev_api_key()
-            .map_err(|e| e.to_string())?;
-    }
 
     // Reset health state for any local slot whose endpoint, model, or key changed.
     if prev_local_llm_base_url.trim() != core_settings.local_llm_base_url.trim()
@@ -4346,21 +5360,20 @@ pub async fn save_settings_for_state(
     {
         state.local_model_health.asr.mark_available();
     }
-    if prev_local_jev_mode != core_settings.local_jev_mode || local_jev_key_changed {
-        state.local_model_health.jev.mark_available();
-    }
 
     // Persist RSS feed enabled flags, entries, and deletions into SQLite sources table.
     // Pass None for last_sync_at/last_error so ON CONFLICT atomically preserves DB runtime state.
     let mut keep_ids: HashSet<String> = HashSet::with_capacity(settings.rss_feeds.len());
     for feed in &settings.rss_feeds {
         keep_ids.insert(feed.id.clone());
-        let cfg_json = json!({
-            "title": feed.title,
-            "xml_url": feed.xml_url,
-            "category": feed.category,
-        })
-        .to_string();
+        let mut cfg_obj = serde_json::Map::new();
+        cfg_obj.insert("title".to_owned(), json!(feed.title));
+        cfg_obj.insert("xml_url".to_owned(), json!(feed.xml_url));
+        cfg_obj.insert("category".to_owned(), json!(feed.category));
+        if let Some(ref route_id) = feed.profile_route {
+            cfg_obj.insert("profile_route".to_owned(), json!(route_id.trim()));
+        }
+        let cfg_json = Value::Object(cfg_obj).to_string();
         let _ = db.upsert_source(&SourceRow {
             id: feed.id.clone(),
             kind: "rss".to_owned(),
@@ -4456,7 +5469,7 @@ pub async fn save_settings(
     settings: SettingsConfig,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SettingsConfig, String> {
-    save_settings_for_state(state.inner(), settings).await
+    apply_settings(state.inner(), settings).await
 }
 
 // 36. import_opml
@@ -4525,7 +5538,7 @@ pub async fn import_opml(
     })
 }
 
-/// Runs primary LLM, translation LLM, OpenRouter ASR (when key is configured), and BM25/JEV
+/// Runs primary LLM, translation LLM, OpenRouter ASR (when key is configured), and local embedder
 /// connectivity probes concurrently using optional unsaved draft overrides
 /// (falling back to persisted settings and secrets when a field or API key is omitted).
 pub async fn run_api_connectivity_test(
@@ -4554,28 +5567,7 @@ pub async fn run_api_connectivity_test(
     let asr_cfg = state
         .resolve_asr_config_with_overrides(req_ref)
         .map_err(|e| e.to_string())?;
-
     let paths = state.paths();
-    let saved_settings = load_settings(&paths).map_err(|e| e.to_string())?;
-    let effective_jev_mode = req_ref.and_then(|r| r.jev_mode).unwrap_or(match saved_settings.jev_mode {
-        JevMode::LocalCpu { .. } => JevProviderMode::LocalCpu,
-        JevMode::OpenRouterDecisions { .. } => JevProviderMode::OpenrouterDecisions,
-        JevMode::TypeSafeDirect { .. } => JevProviderMode::TypesafeDirect,
-    });
-    let jev_client = if matches!(effective_jev_mode, JevProviderMode::LocalCpu) {
-        None
-    } else {
-        Some(
-            state
-                .build_jev_client_with_overrides(
-                    Some(matches!(effective_jev_mode, JevProviderMode::TypesafeDirect)),
-                    req_ref.and_then(|r| r.jev_base_url.as_deref()),
-                    req_ref.and_then(|r| r.jev_model.as_deref()),
-                    req_ref.and_then(|r| r.jev_api_key_input.as_deref()),
-                )
-                .map_err(|e| e.to_string())?,
-        )
-    };
 
     let llm_fut = async {
         let start = Instant::now();
@@ -4650,59 +5642,27 @@ pub async fn run_api_connectivity_test(
 
     let res_dir = state.resource_dir.clone();
     let data_dir = paths.root.clone();
-    let jev_fut = async move {
-        if let Some(jev) = jev_client {
-            let jev_start = Instant::now();
-            let probe = JevInput {
-                item_id: "probe_1".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("probe".to_owned()),
-                title: "Local-first AI knowledge management systems".to_owned(),
-                content:
-                    "A concise technical note on local-first SQLite and Markdown knowledge bases."
-                        .to_owned(),
-                user_criteria: vec!["Prefer concise engineering notes".to_owned()],
-                nodes: vec![JevNodeSpec {
-                    id: "node_probe".to_owned(),
-                    name: "AI Tools".to_owned(),
-                    description: "Local AI tools".to_owned(),
-                }],
-            };
-            match jev.evaluate(&probe, None).await {
-                Ok(eval) => (
-                    true,
-                    Some(jev_start.elapsed().as_millis() as u32),
-                    format!(
-                        "JEV 响应正常 (rel={:.2}, gain={:.2})",
-                        eval.is_relevant, eval.info_gain
-                    ),
-                    eval.degraded,
-                ),
-                Err(err) => (false, None, format!("JEV 不可用（将自动降级 LLM）：{err}"), true),
-            }
-        } else {
-            let start = Instant::now();
-            let probe_res = tokio::task::spawn_blocking(move || {
-                let embedder =
-                    LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
-                let (dim, sim) = embedder.probe();
-                Ok::<(String, usize, f64), ideadig_core::CoreError>((
-                    embedder.model_id().to_owned(),
-                    dim,
-                    sim,
-                ))
-            })
-            .await;
-            match probe_res {
-                Ok(Ok((model_id, dim, sim))) => (
-                    true,
-                    Some(start.elapsed().as_millis() as u32),
-                    format!("本地 CPU 排序引擎就绪：{model_id}（{dim}维，跨语言语义校验 {sim:.2}）"),
-                    false,
-                ),
-                Ok(Err(err)) => (false, None, format!("本地 CPU 模型加载失败：{err}"), true),
-                Err(err) => (false, None, format!("本地 CPU 模型检测异常：{err}"), true),
-            }
+    let embedder_fut = async move {
+        let start = Instant::now();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            let embedder =
+                LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
+            let (dim, sim) = embedder.probe();
+            Ok::<(String, usize, f64), ideadig_core::CoreError>((
+                embedder.model_id().to_owned(),
+                dim,
+                sim,
+            ))
+        })
+        .await;
+        match probe_res {
+            Ok(Ok((model_id, dim, sim))) => (
+                true,
+                Some(start.elapsed().as_millis() as u32),
+                format!("本地 CPU 向量模型就绪：{model_id}（{dim}维，跨语言语义校验 {sim:.2}）"),
+            ),
+            Ok(Err(err)) => (false, None, format!("本地 CPU 向量模型加载失败：{err}")),
+            Err(err) => (false, None, format!("本地 CPU 向量模型检测异常：{err}")),
         }
     };
 
@@ -4710,8 +5670,8 @@ pub async fn run_api_connectivity_test(
         (llm_ok, llm_latency_ms, llm_message),
         (translate_ok, translate_latency_ms, translate_message),
         (asr_ok, asr_latency_ms, asr_message),
-        (jev_ok, jev_latency_ms, jev_message, jev_degraded),
-    ) = tokio::join!(llm_fut, translate_fut, asr_fut, jev_fut);
+        (embedder_ok, embedder_latency_ms, embedder_message),
+    ) = tokio::join!(llm_fut, translate_fut, asr_fut, embedder_fut);
 
     Ok(ApiConnectivityResult {
         llm_ok,
@@ -4723,10 +5683,9 @@ pub async fn run_api_connectivity_test(
         asr_ok,
         asr_latency_ms,
         asr_message,
-        jev_ok,
-        jev_latency_ms,
-        jev_message,
-        jev_degraded,
+        embedder_ok,
+        embedder_latency_ms,
+        embedder_message,
     })
 }
 
@@ -4833,65 +5792,6 @@ async fn run_local_api_connectivity_test(
             }
         });
 
-    let (saved_jev_base, saved_jev_model) = match &saved.local_jev_mode {
-        Some(JevMode::OpenRouterDecisions { base_url, model }) => {
-            (base_url.as_str(), model.as_str())
-        }
-        Some(JevMode::TypeSafeDirect { base_url }) => (base_url.as_str(), ""),
-        _ => ("", ""),
-    };
-    let req_jev_mode = req_ref.and_then(|r| r.jev_mode);
-    let effective_local_jev: Option<JevMode> = match req_jev_mode {
-        Some(JevProviderMode::LocalCpu) => Some(JevMode::LocalCpu {
-            model_name: BUNDLED_MODEL_NAME.to_owned(),
-        }),
-        Some(JevProviderMode::OpenrouterDecisions) => {
-            let b = req_ref
-                .and_then(|r| r.jev_base_url.as_deref())
-                .map(str::trim)
-                .unwrap_or(saved_jev_base);
-            let m = req_ref
-                .and_then(|r| r.jev_model.as_deref())
-                .map(str::trim)
-                .unwrap_or(saved_jev_model);
-            (!b.is_empty() && !m.is_empty()).then(|| JevMode::OpenRouterDecisions {
-                base_url: b.trim_end_matches('/').to_owned(),
-                model: m.to_owned(),
-            })
-        }
-        Some(JevProviderMode::TypesafeDirect) => {
-            let b = req_ref
-                .and_then(|r| r.jev_base_url.as_deref())
-                .map(str::trim)
-                .unwrap_or(saved_jev_base);
-            (!b.is_empty()).then(|| JevMode::TypeSafeDirect {
-                base_url: b.trim_end_matches('/').to_owned(),
-            })
-        }
-        None => {
-            let has_jev_override =
-                req_ref.is_some_and(|r| r.jev_base_url.is_some() || r.jev_model.is_some());
-            let draft_jev_base = req_ref
-                .and_then(|r| r.jev_base_url.as_deref())
-                .map(str::trim)
-                .unwrap_or("");
-            let draft_jev_model = req_ref
-                .and_then(|r| r.jev_model.as_deref())
-                .map(str::trim)
-                .unwrap_or("");
-            if !draft_jev_base.is_empty() && !draft_jev_model.is_empty() {
-                Some(JevMode::OpenRouterDecisions {
-                    base_url: draft_jev_base.trim_end_matches('/').to_owned(),
-                    model: draft_jev_model.to_owned(),
-                })
-            } else if has_jev_override {
-                None
-            } else {
-                saved.local_jev_mode.clone()
-            }
-        }
-    };
-
     let llm_matches_saved = llm_base == saved.local_llm_base_url.trim_end_matches('/')
         && llm_model == saved.local_llm_model
         && req_ref
@@ -4910,14 +5810,6 @@ async fn run_local_api_connectivity_test(
         && asr_model == saved.local_asr_model
         && req_ref
             .and_then(|r| r.asr_api_key_input.as_deref())
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-    let jev_matches_saved = effective_local_jev
-        .as_ref()
-        .is_some_and(|m| saved.local_jev_mode.as_ref() == Some(m))
-        && req_ref
-            .and_then(|r| r.jev_api_key_input.as_deref())
             .map(str::trim)
             .unwrap_or("")
             .is_empty();
@@ -5047,108 +5939,27 @@ async fn run_local_api_connectivity_test(
 
     let res_dir = state.resource_dir.clone();
     let data_dir = paths.root.clone();
-    let jev_fut = async move {
-        let Some(local_mode) = effective_local_jev else {
-            return (
-                false,
-                None,
-                "未配置本地 JEV / BM25（运行时自动使用外部模型）".to_owned(),
-                false,
-            );
-        };
-        match local_mode {
-            JevMode::LocalCpu { .. } => {
-                let start = Instant::now();
-                let probe_res = tokio::task::spawn_blocking(move || {
-                    let embedder =
-                        LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
-                    let (dim, sim) = embedder.probe();
-                    Ok::<(String, usize, f64), ideadig_core::CoreError>((
-                        embedder.model_id().to_owned(),
-                        dim,
-                        sim,
-                    ))
-                })
-                .await;
-                match probe_res {
-                    Ok(Ok((model_id, dim, sim))) => {
-                        if jev_matches_saved {
-                            state.local_model_health.jev.mark_available();
-                        }
-                        (
-                            true,
-                            Some(start.elapsed().as_millis() as u32),
-                            format!(
-                                "本地 CPU 排序引擎就绪：{model_id}（{dim}维，跨语言语义校验 {sim:.2}）"
-                            ),
-                            false,
-                        )
-                    }
-                    Ok(Err(err)) => (false, None, format!("本地 CPU 模型加载失败：{err}"), true),
-                    Err(err) => (false, None, format!("本地 CPU 模型检测异常：{err}"), true),
-                }
-            }
-            JevMode::OpenRouterDecisions { ref base_url, .. }
-            | JevMode::TypeSafeDirect { ref base_url } => {
-                let jev_base_override = req_ref
-                    .and_then(|r| r.jev_base_url.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let allow_saved_jev_key = jev_base_override.is_none()
-                    || same_url_origin(base_url, saved_jev_base);
-                let jev_key = req_ref
-                    .and_then(|r| r.jev_api_key_input.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        allow_saved_jev_key
-                            .then(|| secrets.get_local_jev_api_key())
-                            .flatten()
-                    });
-                let jev = match JevClient::new(local_mode, jev_key) {
-                    Ok(c) => c,
-                    Err(err) => return (false, None, format!("本地 JEV 初始化失败：{err}"), true),
-                };
-                let jev_start = Instant::now();
-                let probe = JevInput {
-                    item_id: "probe_1".to_owned(),
-                    platform: "rss".to_owned(),
-                    author: Some("probe".to_owned()),
-                    title: "Local-first AI knowledge management systems".to_owned(),
-                    content:
-                        "A concise technical note on local-first SQLite and Markdown knowledge bases."
-                            .to_owned(),
-                    user_criteria: vec!["Prefer concise engineering notes".to_owned()],
-                    nodes: vec![JevNodeSpec {
-                        id: "node_probe".to_owned(),
-                        name: "AI Tools".to_owned(),
-                        description: "Local AI tools".to_owned(),
-                    }],
-                };
-                match jev.evaluate(&probe, None).await {
-                    Ok(eval) => {
-                        if !eval.degraded && jev_matches_saved {
-                            state.local_model_health.jev.mark_available();
-                        }
-                        (
-                            !eval.degraded,
-                            Some(jev_start.elapsed().as_millis() as u32),
-                            format!(
-                                "本地 JEV 响应正常 (rel={:.2}, gain={:.2})",
-                                eval.is_relevant, eval.info_gain
-                            ),
-                            eval.degraded,
-                        )
-                    }
-                    Err(err) => (
-                        false,
-                        None,
-                        format!("本地 JEV 不可用（运行时将自动回退外部模型）：{err}"),
-                        true,
-                    ),
-                }
-            }
+    let embedder_fut = async move {
+        let start = Instant::now();
+        let probe_res = tokio::task::spawn_blocking(move || {
+            let embedder =
+                LocalEmbedder::load_bundled(res_dir.as_deref(), Some(data_dir.as_path()))?;
+            let (dim, sim) = embedder.probe();
+            Ok::<(String, usize, f64), ideadig_core::CoreError>((
+                embedder.model_id().to_owned(),
+                dim,
+                sim,
+            ))
+        })
+        .await;
+        match probe_res {
+            Ok(Ok((model_id, dim, sim))) => (
+                true,
+                Some(start.elapsed().as_millis() as u32),
+                format!("本地 CPU 向量模型就绪：{model_id}（{dim}维，跨语言语义校验 {sim:.2}）"),
+            ),
+            Ok(Err(err)) => (false, None, format!("本地 CPU 向量模型加载失败：{err}")),
+            Err(err) => (false, None, format!("本地 CPU 向量模型检测异常：{err}")),
         }
     };
 
@@ -5156,8 +5967,8 @@ async fn run_local_api_connectivity_test(
         (llm_ok, llm_latency_ms, llm_message),
         (translate_ok, translate_latency_ms, translate_message),
         (asr_ok, asr_latency_ms, asr_message),
-        (jev_ok, jev_latency_ms, jev_message, jev_degraded),
-    ) = tokio::join!(llm_fut, translate_fut, asr_fut, jev_fut);
+        (embedder_ok, embedder_latency_ms, embedder_message),
+    ) = tokio::join!(llm_fut, translate_fut, asr_fut, embedder_fut);
 
     Ok(ApiConnectivityResult {
         llm_ok,
@@ -5169,10 +5980,9 @@ async fn run_local_api_connectivity_test(
         asr_ok,
         asr_latency_ms,
         asr_message,
-        jev_ok,
-        jev_latency_ms,
-        jev_message,
-        jev_degraded,
+        embedder_ok,
+        embedder_latency_ms,
+        embedder_message,
     })
 }
 
@@ -5190,12 +6000,19 @@ pub async fn check_chrome_bridge(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ChromeBridgeDiagnostics, String> {
     let social = state.social();
-    let bridge = social.bridge_status().await;
+    // Bind L2 embedded bridge (19825) and warm up L1 diting sidecar concurrently so a cold start
+    // does not fast-fail before diting launches or Chrome extension reconnects.
+    let (_, _) = tokio::join!(
+        social.bridge_status(),
+        social.webcli().ensure_diting_running(),
+    );
+    let mut bridge = social.bridge_status().await;
+    let bridge_connected = bridge.connected || bridge.diting_running || bridge.extension_connected;
     let endpoint = format!("http://127.0.0.1:{}", bridge.port);
     let targets = ["twitter", "zhihu", "weibo", "reddit"];
 
-    // Fast-fail when the Chrome Extension is not connected instead of blocking on auth_status().
-    let platforms = if !bridge.connected {
+    // Fast-fail when neither L1 diting nor L2 Chrome Extension is connected.
+    let platforms = if !bridge_connected {
         targets
             .iter()
             .map(|p| PlatformAuthStatus {
@@ -5208,7 +6025,7 @@ pub async fn check_chrome_bridge(
             .collect()
     } else {
         state.mark_chrome_bridge_connected();
-        match social.auth_status(&targets).await {
+        let rows = match social.auth_status(&targets).await {
             Ok(rows) => {
                 let enabled_social: HashSet<String> = load_settings(&state.paths())
                     .map(|s| {
@@ -5257,16 +6074,54 @@ pub async fn check_chrome_bridge(
                     message: err.to_string(),
                 })
                 .collect(),
-        }
+        };
+        bridge = social.bridge_status().await;
+        rows
     };
 
+    let connected = bridge.connected || bridge.diting_running || bridge.extension_connected;
     Ok(ChromeBridgeDiagnostics {
-        connected: bridge.connected,
+        connected,
         endpoint,
-        extension_version: bridge.daemon_version,
+        extension_version: bridge.extension_version.or(bridge.daemon_version),
+        diting_running: bridge.diting_running,
+        diting_version: bridge.diting_version,
+        diting_source: bridge.diting_source.map(diting_source_string),
+        extension_connected: bridge.extension_connected,
+        diting_auto_update: social.webcli().diting_auto_update(),
         platforms,
         checked_at: Utc::now().to_rfc3339(),
     })
+}
+
+// 53. check_diting_update
+#[tauri::command(rename_all = "snake_case")]
+pub async fn check_diting_update(
+    req: CheckDitingUpdateRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DitingUpdateResult, String> {
+    let report = state
+        .social()
+        .check_diting_update(req.apply)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(DitingUpdateResult {
+        current_version: report.current_version,
+        latest_version: report.latest_version,
+        update_available: report.update_available,
+        applied: report.applied,
+        hot_swapped: report.hot_swapped,
+        message: report.message,
+    })
+}
+
+fn diting_source_string(source: ideadig_connectors::social::DitingBinarySource) -> String {
+    match source {
+        ideadig_connectors::social::DitingBinarySource::EnvOverride => "env_override".to_owned(),
+        ideadig_connectors::social::DitingBinarySource::AutoUpdated => "auto_updated".to_owned(),
+        ideadig_connectors::social::DitingBinarySource::Bundled => "bundled".to_owned(),
+        ideadig_connectors::social::DitingBinarySource::Path => "path".to_owned(),
+    }
 }
 
 // 39. trigger_platform_login
@@ -5494,9 +6349,10 @@ pub async fn pick_directory(
         .map_err(|_| "folder picker dialog closed unexpectedly".to_owned())
 }
 
-pub fn sync_social_bookmarks_for_state(
-    state: &Arc<AppState>,
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_social_bookmarks(
     req: Option<SyncBookmarksRequest>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<SyncBookmarksResult, String> {
     let reset_existing = req.is_some_and(|r| r.reset_existing);
     let (_job_id, start_detail) =
@@ -5514,15 +6370,6 @@ pub fn sync_social_bookmarks_for_state(
         interest_gen_queued_behind_active: false,
         message: start_detail,
     })
-}
-
-// 43. sync_social_bookmarks
-#[tauri::command(rename_all = "snake_case")]
-pub async fn sync_social_bookmarks(
-    req: Option<SyncBookmarksRequest>,
-    state: State<'_, Arc<AppState>>,
-) -> Result<SyncBookmarksResult, String> {
-    sync_social_bookmarks_for_state(state.inner(), req)
 }
 
 /// Builds a snapshot of the main data root directory and all read-only subdirectories derived from it.
@@ -5579,6 +6426,12 @@ pub fn build_storage_directories_status(
             label: "Pi Agent 会话".to_owned(),
             description: "对话与文稿工作室的 Pi Agent 会话索引与运行记录".to_owned(),
             path: paths.sessions_dir().display().to_string(),
+        },
+        StorageSubdirectoryEntry {
+            name: "filter-logs".to_owned(),
+            label: "推荐筛选日志".to_owned(),
+            description: "调试推荐系统时记录的逐篇去重、评分、模型提示词与原始输出".to_owned(),
+            path: paths.filter_logs_dir().display().to_string(),
         },
     ];
 
@@ -5983,7 +6836,7 @@ pub async fn apply_storage_directory_update(
         let new_exports_move = new_exports_dir.clone();
 
         let copy_res = tokio::task::spawn_blocking(move || -> Result<MigrationCopyManifest, String> {
-            const MANAGED_SUBDIRS: [(&str, bool); 11] = [
+            const MANAGED_SUBDIRS: [(&str, bool); 12] = [
                 ("config", false),
                 ("db", true),
                 ("wiki", false),
@@ -5995,6 +6848,7 @@ pub async fn apply_storage_directory_update(
                 ("skills", false),
                 ("pi-agent", false),
                 ("adapters", false),
+                ("filter-logs", false),
             ];
 
             let mut pairs: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
@@ -6101,7 +6955,7 @@ pub async fn apply_storage_directory_update(
 
     if let Some(app) = state.app_handle() {
         crate::widget::sync_desktop_widget_window_with_opts(&app, true);
-        let latest = get_ui_appearance_for_state(state);
+        let latest = read_ui_appearance(state);
         let _ = app.emit("ui_prefs_updated", latest);
         let _ = app.emit("rss_feed_cleared", ());
     }
@@ -6177,7 +7031,7 @@ pub async fn restart_app(
     Ok(())
 }
 
-pub async fn list_bookmark_tree_for_state(
+pub async fn query_bookmark_tree(
     state: &Arc<AppState>,
     req: BookmarkTreeRequest,
 ) -> Result<Vec<BookmarkTreeEntryDto>, String> {
@@ -6211,38 +7065,183 @@ pub async fn list_bookmark_tree(
     req: BookmarkTreeRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<BookmarkTreeEntryDto>, String> {
-    list_bookmark_tree_for_state(state.inner(), req).await
+    query_bookmark_tree(state.inner(), req).await
 }
 
-pub async fn get_feed_item_detail_for_state(
+pub async fn load_feed_item_detail(
     state: &Arc<AppState>,
     req: GetFeedItemDetailRequest,
 ) -> Result<FeedItemDto, String> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let row = state
-            .db()
-            .get_feed_item(&req.item_id)
+        let db = state.db();
+        let row = db
+            .get_article(&req.item_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "未找到对应条目".to_owned())?;
-        let interests = load_interests(&state.paths()).unwrap_or_default();
-        let node_to_dir = build_node_to_dir_map(&interests);
-        Ok(map_feed_row_to_dto(row, &node_to_dir))
+        let bookmarked_in_app = db
+            .get_feedback_item_state(&row.id)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|s| s.bookmarked_in_app);
+        let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
+        let related_rows = db
+            .list_cluster_related_articles(primary_id)
+            .unwrap_or_default();
+        let need_rss_titles = row.platform.eq_ignore_ascii_case("rss")
+            || related_rows
+                .iter()
+                .any(|r| r.platform.eq_ignore_ascii_case("rss"));
+        let rss_source_titles = if need_rss_titles {
+            build_rss_source_title_map(&db)
+        } else {
+            HashMap::new()
+        };
+        let cluster_related = build_cluster_related_dtos(&related_rows, &row.id, &rss_source_titles);
+        Ok(map_article_to_dto(
+            row,
+            bookmarked_in_app,
+            cluster_related,
+            &rss_source_titles,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-// 48. get_feed_item_detail
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_feed_item_detail(
     req: GetFeedItemDetailRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<FeedItemDto, String> {
-    get_feed_item_detail_for_state(state.inner(), req).await
+    load_feed_item_detail(state.inner(), req).await
 }
 
-pub async fn clear_fetched_feed_for_state(
+pub fn resolve_item_filter_log(
+    state: &Arc<AppState>,
+    req: GetItemFilterLogRequest,
+) -> Result<ItemFilterLogResponse, String> {
+    let mut canonical_url = req
+        .canonical_url
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut platform = req
+        .platform
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let mut is_bookmark = req.is_bookmark.unwrap_or(false);
+    let mut feed_date = req
+        .feed_date
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut item_title: Option<String> = None;
+
+    if let Some(item_id) = req
+        .item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(row) = state.db().get_feed_item(item_id).map_err(|e| e.to_string())?
+    {
+        let row_url = row.canonical_url.trim();
+        if !row_url.is_empty() {
+            canonical_url = Some(row_url.to_owned());
+        }
+        platform = row.platform;
+        is_bookmark = row.is_bookmark;
+        feed_date = row
+            .feed_date
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or(feed_date);
+        if !row.title.is_empty() {
+            item_title = Some(row.title);
+        }
+    }
+
+    let Some(url) = canonical_url else {
+        return Ok(ItemFilterLogResponse {
+            found: false,
+            log_file_path: None,
+            item_title,
+            canonical_url: None,
+            runs: Vec::new(),
+        });
+    };
+
+    let loaded = ideadig_core::load_item_filter_log(
+        &state.paths(),
+        &url,
+        &platform,
+        is_bookmark,
+        feed_date.as_deref(),
+    );
+    Ok(ItemFilterLogResponse {
+        found: loaded.found,
+        log_file_path: loaded.log_file_path,
+        item_title: loaded.item_title.or(item_title),
+        canonical_url: loaded.canonical_url,
+        runs: loaded
+            .runs
+            .into_iter()
+            .map(|run| ResolvedFilterRunDto {
+                run_id: run.run_id,
+                track: run.track,
+                started_at: run.started_at,
+                feed_date: run.feed_date,
+                item_id: run.item_id,
+                final_outcome: run.final_outcome,
+                final_reason: run.final_reason,
+                final_profile_id: run.final_profile_id,
+                final_rank_score: run.final_rank_score,
+                log_file_path: run.log_file_path,
+                steps: run
+                    .steps
+                    .into_iter()
+                    .map(|step| ResolvedFilterStepDto {
+                        stage: step.stage,
+                        stage_label: step.stage_label,
+                        outcome: step.outcome,
+                        algorithm: step.algorithm,
+                        model: step.model,
+                        scores: step
+                            .scores
+                            .into_iter()
+                            .map(|s| FilterScoreEntryDto {
+                                key: s.key,
+                                label: s.label,
+                                value: s.value,
+                            })
+                            .collect(),
+                        reason: step.reason,
+                        prompt_system: step.prompt_system,
+                        prompt_user: step.prompt_user,
+                        raw_output: step.raw_output,
+                        batch_ref: step.batch_ref,
+                        retried: step.retried,
+                        batch_error: step.batch_error,
+                        duration_ms: step.duration_ms,
+                        recorded_at: step.recorded_at,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+// 63. get_item_filter_log
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_item_filter_log(
+    req: GetItemFilterLogRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ItemFilterLogResponse, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || resolve_item_filter_log(&state, req))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub async fn clear_rss_feed(
     state: &Arc<AppState>,
 ) -> Result<ClearFetchedFeedResult, String> {
     let state = Arc::clone(state);
@@ -6266,6 +7265,7 @@ pub async fn clear_fetched_feed_for_state(
             let _ = fs::remove_dir_all(&rss_dir);
         }
         let _ = fs::create_dir_all(&rss_dir);
+        ideadig_core::clear_track_filter_logs(&state.paths(), ideadig_core::FilterTrack::Rss);
         drop(rss_st);
         if let Some(app) = state.app_handle() {
             let _ = app.emit("rss_feed_cleared", ());
@@ -6284,10 +7284,10 @@ pub async fn clear_fetched_feed_for_state(
 pub async fn clear_fetched_feed(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ClearFetchedFeedResult, String> {
-    clear_fetched_feed_for_state(state.inner()).await
+    clear_rss_feed(state.inner()).await
 }
 
-pub async fn clear_fetched_active_search_for_state(
+pub async fn clear_active_search_feed(
     state: &Arc<AppState>,
 ) -> Result<ClearFetchedActiveSearchResult, String> {
     let state = Arc::clone(state);
@@ -6306,6 +7306,10 @@ pub async fn clear_fetched_active_search_for_state(
             .db()
             .clear_fetched_active_search_items()
             .map_err(|e| e.to_string())?;
+        ideadig_core::clear_track_filter_logs(
+            &state.paths(),
+            ideadig_core::FilterTrack::ActiveSearch,
+        );
         drop(search_st);
         if let Some(app) = state.app_handle() {
             let _ = app.emit("rss_feed_cleared", ());
@@ -6323,10 +7327,10 @@ pub async fn clear_fetched_active_search_for_state(
 pub async fn clear_fetched_active_search(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ClearFetchedActiveSearchResult, String> {
-    clear_fetched_active_search_for_state(state.inner()).await
+    clear_active_search_feed(state.inner()).await
 }
 
-pub async fn list_rss_directory_tree_for_state(
+pub async fn query_rss_directory_tree(
     state: &Arc<AppState>,
     req: RssDirectoryRequest,
 ) -> Result<Vec<RssDirectoryEntryDto>, String> {
@@ -6367,10 +7371,10 @@ pub async fn list_rss_directory_tree(
     req: RssDirectoryRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<RssDirectoryEntryDto>, String> {
-    list_rss_directory_tree_for_state(state.inner(), req).await
+    query_rss_directory_tree(state.inner(), req).await
 }
 
-pub async fn translate_item_for_state(
+pub async fn translate_feed_item(
     state: &Arc<AppState>,
     req: TranslateItemRequest,
 ) -> Result<TranslateItemResult, String> {
@@ -6471,12 +7475,13 @@ pub async fn translate_item(
     req: TranslateItemRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<TranslateItemResult, String> {
-    translate_item_for_state(state.inner(), req).await
+    translate_feed_item(state.inner(), req).await
 }
 
-pub fn cancel_collection_task_for_state(
-    state: &AppState,
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_collection_task(
     req: CancelCollectionTaskRequest,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<CancelCollectionTaskResult, String> {
     let (cancelled, message) = state.cancel_collection_task(req.task);
     Ok(CancelCollectionTaskResult {
@@ -6486,17 +7491,9 @@ pub fn cancel_collection_task_for_state(
     })
 }
 
-// 54. cancel_collection_task
 #[tauri::command(rename_all = "snake_case")]
-pub async fn cancel_collection_task(
-    req: CancelCollectionTaskRequest,
+pub async fn clear_generated_profile_and_wiki(
     state: State<'_, Arc<AppState>>,
-) -> Result<CancelCollectionTaskResult, String> {
-    cancel_collection_task_for_state(state.inner(), req)
-}
-
-pub async fn clear_generated_profile_and_wiki_for_state(
-    state: &Arc<AppState>,
 ) -> Result<ClearGeneratedProfileResult, String> {
     let (cleared_watched_docs, preserved_custom_keywords) = state
         .clear_generated_profile_and_wiki()
@@ -6508,26 +7505,179 @@ pub async fn clear_generated_profile_and_wiki_for_state(
     })
 }
 
-// 55. clear_generated_profile_and_wiki
 #[tauri::command(rename_all = "snake_case")]
-pub async fn clear_generated_profile_and_wiki(
+pub async fn dismiss_chrome_disconnect_dialog(
     state: State<'_, Arc<AppState>>,
-) -> Result<ClearGeneratedProfileResult, String> {
-    clear_generated_profile_and_wiki_for_state(state.inner()).await
-}
-
-pub fn dismiss_chrome_disconnect_dialog_for_state(state: &Arc<AppState>) -> Result<(), String> {
+) -> Result<(), String> {
     state
         .dismiss_chrome_disconnect_dialog()
         .map_err(|e| e.to_string())
 }
 
-// 56. dismiss_chrome_disconnect_dialog
+// ---------------------------------------------------------------------------
+// Content Profiles (delegated directly to C5 `ContentProfileCatalog`)
+// ---------------------------------------------------------------------------
+
+fn snapshot_to_content_profiles_dto(
+    snap: ContentProfileCatalogSnapshot,
+) -> ContentProfilesStateDto {
+    let mut items: Vec<_> = snap
+        .profiles
+        .into_iter()
+        .map(|loaded| {
+            let id = loaded.definition.id.clone();
+            let name = loaded.definition.name.clone();
+            let display_name = loaded.definition.display_name().to_owned();
+            let origin_enum = loaded.origin;
+            let definition_json = fs::read_to_string(loaded.dir.join("profile.json"))
+                .unwrap_or_else(|_| {
+                    serde_json::to_string_pretty(&loaded.definition).unwrap_or_default()
+                });
+            let rules = ContentProfileRulesDto::from(snap.config.policy_for(&id));
+            (
+                origin_enum,
+                id.clone(),
+                ContentProfileDto {
+                    id,
+                    name,
+                    display_name,
+                    origin: origin_enum.as_str().to_owned(),
+                    definition_json,
+                    match_md: loaded.match_md,
+                    analysis_md: loaded.analysis_md,
+                    enrichment_md: loaded.enrichment_md,
+                    rules,
+                },
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    ContentProfilesStateDto {
+        default_profile: snap.config.default_profile,
+        daily_max_items: snap.config.daily_max_items.min(u32::MAX as usize) as u32,
+        max_topic_ratio: snap.config.max_topic_ratio,
+        profiles: items.into_iter().map(|(_, _, dto)| dto).collect(),
+        load_errors: snap
+            .load_errors
+            .into_iter()
+            .map(|(dir, err)| format!("{dir}: {err}"))
+            .collect(),
+    }
+}
+
+/// Thin DTO projection over `ContentProfileCatalog::snapshot`.
+pub fn content_profiles_state_dto(state: &AppState) -> ContentProfilesStateDto {
+    snapshot_to_content_profiles_dto(state.profile_catalog().snapshot())
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub async fn dismiss_chrome_disconnect_dialog(
+pub async fn list_content_profiles(
     state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
-    dismiss_chrome_disconnect_dialog_for_state(state.inner())
+) -> Result<ContentProfilesStateDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || Ok(content_profiles_state_dto(&state)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_content_profile(
+    req: SaveContentProfileRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentProfilesStateDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .profile_catalog()
+            .save_profile(&req.id, &req.match_md, &req.analysis_md, &req.enrichment_md)
+            .map(snapshot_to_content_profiles_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clone_content_profile(
+    source_id: String,
+    new_id: String,
+    new_name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentProfilesStateDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .profile_catalog()
+            .clone_profile(&source_id, &new_id, &new_name)
+            .map(snapshot_to_content_profiles_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_content_profile(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentProfilesStateDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .profile_catalog()
+            .delete_profile(&id, &state.db())
+            .map(snapshot_to_content_profiles_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn import_content_profile(
+    dir: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentProfilesStateDto, String> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        state
+            .profile_catalog()
+            .import_profile(Path::new(dir.trim()))
+            .map(snapshot_to_content_profiles_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_content_profiles_config(
+    state: ContentProfilesStateDto,
+    app_state: State<'_, Arc<AppState>>,
+) -> Result<ContentProfilesStateDto, String> {
+    let app_state = Arc::clone(app_state.inner());
+    tokio::task::spawn_blocking(move || {
+        let catalog = app_state.profile_catalog();
+        let existing = catalog.config();
+        let mut profiles_map = BTreeMap::new();
+        for p in state.profiles {
+            profiles_map.insert(p.id, ContentProfilePolicy::try_from(p.rules)?);
+        }
+        let next = ContentProfileCatalogConfig {
+            default_profile: state.default_profile,
+            daily_max_items: state.daily_max_items as usize,
+            max_topic_ratio: state.max_topic_ratio,
+            deleted_builtins: existing.deleted_builtins,
+            profiles: profiles_map,
+        };
+        catalog
+            .save_config(next)
+            .map(snapshot_to_content_profiles_dto)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -6541,7 +7691,13 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         run_cold_start,
         trigger_daily_sync,
         list_feed,
+        record_feed_exposure,
+        record_widget_click,
+        record_reading_progress,
         submit_feedback,
+        list_block_rules,
+        add_block_rule,
+        remove_block_rule,
         hydrate_item,
         load_comments,
         wiki_list,
@@ -6568,6 +7724,14 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         get_interests,
         save_interests,
         accept_interest_candidate,
+        list_persona_versions,
+        diff_persona_versions,
+        rollback_persona_version,
+        list_profile_rule_versions,
+        diff_profile_rule_versions,
+        rollback_profile_rule_version,
+        trigger_persona_evolution,
+        get_recommender_effectiveness,
         get_methodology,
         save_methodology,
         get_settings,
@@ -6582,6 +7746,7 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         import_opml,
         test_api_connectivity,
         check_chrome_bridge,
+        check_diting_update,
         trigger_platform_login,
         list_job_runs,
         open_external_path,
@@ -6592,6 +7757,7 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         restart_app,
         list_bookmark_tree,
         get_feed_item_detail,
+        get_item_filter_log,
         clear_fetched_feed,
         clear_fetched_active_search,
         trigger_active_search,
@@ -6600,6 +7766,12 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         cancel_collection_task,
         clear_generated_profile_and_wiki,
         dismiss_chrome_disconnect_dialog,
+        list_content_profiles,
+        save_content_profile,
+        clone_content_profile,
+        delete_content_profile,
+        import_content_profile,
+        save_content_profiles_config,
     ])
 }
 
@@ -6997,7 +8169,10 @@ fn dto_to_core_profile(dto: &ProfileConfigDto, existing: &ProfileConfig) -> Prof
     }
 }
 
-fn core_to_dto_interests(cfg: &InterestsConfig, db: &ideadig_core::Database) -> InterestsConfigDto {
+fn skeleton_to_dto_interests(
+    cfg: &InterestsSkeleton,
+    db: &ideadig_core::Database,
+) -> InterestsConfigDto {
     let default_dir_id = cfg
         .directions
         .first()
@@ -7047,7 +8222,7 @@ fn core_to_dto_interests(cfg: &InterestsConfig, db: &ideadig_core::Database) -> 
                 let source_title = c
                     .source_item_id
                     .as_deref()
-                    .and_then(|id| db.get_feed_item(id).ok().flatten())
+                    .and_then(|id| db.get_article(id).ok().flatten())
                     .map(|it| it.title)
                     .unwrap_or_else(|| c.name.clone());
                 PendingInterestCandidateDto {
@@ -7071,22 +8246,19 @@ fn core_to_dto_interests(cfg: &InterestsConfig, db: &ideadig_core::Database) -> 
     }
 }
 
-pub fn dto_to_core_interests(
+pub fn dto_to_skeleton_interests(
     dto: &InterestsConfigDto,
-    existing: &InterestsConfig,
-) -> InterestsConfig {
-    let dir_weights: HashMap<&str, f64> = existing
+    existing: &InterestsSkeleton,
+) -> InterestsSkeleton {
+    let existing_nodes: HashMap<&str, &InterestNodeSkeleton> = existing
         .directions
         .iter()
-        .map(|d| (d.id.as_str(), d.weight))
-        .collect();
-    let existing_nodes: HashMap<&str, &InterestNode> = existing
-        .all_nodes()
-        .into_iter()
+        .flat_map(|d| d.nodes.iter())
+        .chain(existing.custom_keywords.iter())
         .map(|n| (n.id.as_str(), n))
         .collect();
 
-    let map_node = |n: &InterestNodeDto, default_weight: f64, force_user: bool| -> InterestNode {
+    let map_node = |n: &InterestNodeDto, force_user: bool| -> InterestNodeSkeleton {
         let prev = existing_nodes.get(n.id.as_str()).copied();
         let is_new_or_renamed = match prev {
             None => true,
@@ -7101,40 +8273,31 @@ pub fn dto_to_core_interests(
                 InterestNodeOrigin::Discovered => "discovered".to_owned(),
             }
         };
-        InterestNode {
+        InterestNodeSkeleton {
             id: n.id.clone(),
             name: n.name.clone(),
             description: prev
                 .map(|old| old.description.clone())
                 .unwrap_or_default(),
-            weight: prev
-                .map(|old| old.weight)
-                .unwrap_or(default_weight)
-                .clamp(0.05, 1.0),
             source,
         }
     };
 
-    InterestsConfig {
+    InterestsSkeleton {
         directions: dto
             .directions
             .iter()
-            .map(|d| Direction {
+            .map(|d| DirectionSkeleton {
                 id: d.id.clone(),
                 name: d.name.clone(),
                 description: d.description.clone(),
-                weight: dir_weights.get(d.id.as_str()).copied().unwrap_or(0.75),
-                nodes: d
-                    .nodes
-                    .iter()
-                    .map(|n| map_node(n, 0.75, false))
-                    .collect(),
+                nodes: d.nodes.iter().map(|n| map_node(n, false)).collect(),
             })
             .collect(),
         custom_keywords: dto
             .custom_keywords
             .iter()
-            .map(|n| map_node(n, 0.85, true))
+            .map(|n| map_node(n, true))
             .collect(),
         pending_candidates: existing.pending_candidates.clone(),
     }
@@ -7150,6 +8313,8 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+
+    let catalog = state.profile_catalog();
 
     let rss_sources = db
         .list_sources(Some("rss"))
@@ -7174,6 +8339,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
                 .get("category")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let profile_route = catalog.resolve_route(parsed.get("profile_route"));
             RssFeedSource {
                 id: s.id,
                 title,
@@ -7182,6 +8348,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
                 enabled: s.enabled,
                 last_sync_at: s.last_sync_at,
                 last_error: s.last_error,
+                profile_route,
             }
         })
         .collect();
@@ -7189,9 +8356,18 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
     let all_search = ["twitter", "zhihu", "reddit", "hn", "arxiv", "youtube"];
     let active_search_platforms = all_search
         .iter()
-        .map(|p| PlatformToggleConfig {
-            platform: (*p).to_owned(),
-            enabled: settings.enabled_search_platforms.iter().any(|e| e == p),
+        .map(|p| {
+            let norm = normalize_search_platform(p);
+            let profile_route = settings
+                .search_platform_profiles
+                .get(&norm)
+                .filter(|id| catalog.get(id).is_some())
+                .cloned();
+            PlatformToggleConfig {
+                platform: (*p).to_owned(),
+                enabled: settings.enabled_search_platforms.iter().any(|e| e == p),
+                profile_route,
+            }
         })
         .collect();
 
@@ -7201,6 +8377,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         .map(|p| PlatformToggleConfig {
             platform: (*p).to_owned(),
             enabled: settings.enabled_bookmark_platforms.iter().any(|e| e == p),
+            profile_route: None,
         })
         .collect();
     let fetched_bm_counts = db.count_bookmarks_by_platform().unwrap_or_default();
@@ -7224,66 +8401,15 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
     let llm_api_key_configured = secrets.get_openrouter_token().is_some();
     let translate_api_key_configured = secrets.get_translate_api_key().is_some();
     let asr_api_key_configured = secrets.get_asr_api_key().is_some();
-    let (jev_mode, jev_base_url, jev_model, jev_api_key_configured) = match &settings.jev_mode {
-        JevMode::LocalCpu { model_name } => (
-            JevProviderMode::LocalCpu,
-            default_openrouter_base_url(),
-            model_name.clone(),
-            secrets.get_jev_api_key().is_some(),
-        ),
-        JevMode::OpenRouterDecisions { base_url, model } => (
-            JevProviderMode::OpenrouterDecisions,
-            base_url.clone(),
-            model.clone(),
-            secrets.get_jev_api_key().is_some(),
-        ),
-        JevMode::TypeSafeDirect { base_url } => (
-            JevProviderMode::TypesafeDirect,
-            base_url.clone(),
-            "typesafe-systemone".to_owned(),
-            secrets.get_typesafe_api_key().is_some(),
-        ),
-    };
-
     let local_llm_api_key_configured = secrets.get_local_llm_api_key().is_some();
     let local_translate_api_key_configured = secrets.get_local_translate_api_key().is_some();
     let local_asr_api_key_configured = secrets.get_local_asr_api_key().is_some();
-    let local_jev_api_key_configured = secrets.get_local_jev_api_key().is_some();
-    let (local_jev_enabled, local_jev_mode, local_jev_base_url, local_jev_model) =
-        match &settings.local_jev_mode {
-            None => (
-                false,
-                JevProviderMode::OpenrouterDecisions,
-                String::new(),
-                String::new(),
-            ),
-            Some(JevMode::LocalCpu { model_name }) => (
-                true,
-                JevProviderMode::LocalCpu,
-                String::new(),
-                model_name.clone(),
-            ),
-            Some(JevMode::OpenRouterDecisions { base_url, model }) => (
-                !base_url.trim().is_empty() && !model.trim().is_empty(),
-                JevProviderMode::OpenrouterDecisions,
-                base_url.clone(),
-                model.clone(),
-            ),
-            Some(JevMode::TypeSafeDirect { base_url }) => (
-                !base_url.trim().is_empty(),
-                JevProviderMode::TypesafeDirect,
-                base_url.clone(),
-                "typesafe-systemone".to_owned(),
-            ),
-        };
     let local_llm_available = state.local_model_health.llm.is_available();
     let local_llm_last_error = state.local_model_health.llm.last_error();
     let local_translate_available = state.local_model_health.translate.is_available();
     let local_translate_last_error = state.local_model_health.translate.last_error();
     let local_asr_available = state.local_model_health.asr.is_available();
     let local_asr_last_error = state.local_model_health.asr.last_error();
-    let local_jev_available = state.local_model_health.jev.is_available();
-    let local_jev_last_error = state.local_model_health.jev.last_error();
 
     let skill_dirs = collect_skill_dirs(&paths.skills_dir(), &settings.extra_skill_dirs);
 
@@ -7313,11 +8439,6 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         asr_model: settings.asr_model,
         asr_api_key_configured,
         asr_api_key_input: None,
-        jev_mode,
-        jev_base_url,
-        jev_model,
-        jev_api_key_configured,
-        jev_api_key_input: None,
         local_llm_base_url: settings.local_llm_base_url,
         local_llm_model: settings.local_llm_model,
         local_llm_api_key_configured,
@@ -7336,19 +8457,14 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         local_asr_api_key_input: None,
         local_asr_available,
         local_asr_last_error,
-        local_jev_enabled,
-        local_jev_mode,
-        local_jev_base_url,
-        local_jev_model,
-        local_jev_api_key_configured,
-        local_jev_api_key_input: None,
-        local_jev_available,
-        local_jev_last_error,
+        recommendation: RecommendationConfigDto::from(settings.recommendation),
         schedule_cron: settings.schedule_cron,
         schedule_time_label: prefs.schedule_time_label,
         rss_interval_mins: settings.rss_interval_mins,
         bookmark_interval_mins: settings.bookmark_interval_mins,
         active_search_schedule_mins: settings.active_search_schedule_mins,
+        diting_auto_update: settings.diting_auto_update,
+        debug_recommendation_log: settings.debug_recommendation_log,
         tray_enabled: prefs.tray_enabled,
         catch_up_on_start: prefs.catch_up_on_start,
         theme: ThemeMode::from_preference(&prefs.theme),
@@ -7508,6 +8624,18 @@ async fn fetch_and_parse_arxiv_pdf(cache_dir: &Path, url: &str) -> Result<String
     parsed.map(|doc| doc.extracted_text)
 }
 
+fn parse_tags_json(raw: Option<&str>) -> Vec<String> {
+    let Some(json_str) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(json_str).unwrap_or_default()
+}
+
+fn parse_enrichment_json(raw: Option<&str>) -> Option<EnrichmentDto> {
+    let json_str = raw.filter(|s| !s.trim().is_empty())?;
+    serde_json::from_str::<EnrichmentDto>(json_str).ok()
+}
+
 fn parse_methodology_notes(raw: Option<&str>) -> Vec<MethodologyNoteDto> {
     let Some(json_str) = raw.filter(|s| !s.trim().is_empty()) else {
         return Vec::new();
@@ -7538,9 +8666,10 @@ fn parse_methodology_notes(raw: Option<&str>) -> Vec<MethodologyNoteDto> {
 fn parse_read_state(raw: &str) -> ReadState {
     match raw {
         "read" => ReadState::Read,
-        "agreed" => ReadState::Agreed,
-        "disagreed" => ReadState::Disagreed,
-        "useless" => ReadState::Useless,
+        "like" | "agreed" => ReadState::Like,
+        "dislike" | "useless" => ReadState::Dislike,
+        "not_interested" => ReadState::NotInterested,
+        "disagree" | "disagreed" => ReadState::Disagree,
         _ => ReadState::Unread,
     }
 }

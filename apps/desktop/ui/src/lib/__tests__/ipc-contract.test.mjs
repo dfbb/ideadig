@@ -1,0 +1,401 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const libDir = path.resolve(__dirname, "..");
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      (specifier.startsWith("./") || specifier.startsWith("../")) &&
+      context.parentURL?.startsWith("file://")
+    ) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const candidate = path.resolve(parentDir, specifier);
+      if (!path.extname(candidate) && fs.existsSync(`${candidate}.ts`)) {
+        return { url: pathToFileURL(`${candidate}.ts`).href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const ipc = await import(pathToFileURL(path.join(libDir, "ipc.ts")).href);
+
+function withTauriMock(fn) {
+  const calls = [];
+  const prevWindow = globalThis.window;
+  const mockWindow = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        calls.push({ cmd, args });
+        return { mocked: cmd };
+      },
+      transformCallback: () => 1,
+      unregisterCallback: () => {},
+    },
+  };
+  globalThis.window = mockWindow;
+  return Promise.resolve()
+    .then(() => fn(calls))
+    .finally(() => {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    });
+}
+
+test("Slice 1: ipc dispatches getAppStatus, recordWidgetClick, and all 14 new commands directly to bindings command names in Tauri runtime", async () => {
+  await withTauriMock(async (calls) => {
+    await ipc.getAppStatus();
+    await ipc.recordFeedExposure({ item_id: "a1", visible_secs: 2.5, date: "2026-12-25" });
+    await ipc.recordWidgetClick("a1");
+    await ipc.recordReadingProgress({
+      item_id: "a1",
+      dwell_secs: 20,
+      scroll_progress: 0.7,
+      estimated_read_secs: 60,
+      window_focused: true,
+      page_visible: true,
+    });
+    await ipc.listBlockRules("source");
+    await ipc.addBlockRule({ kind: "topic", value: "crypto", label: "Crypto" });
+    await ipc.removeBlockRule("rule-1");
+    await ipc.listPersonaVersions(30);
+    await ipc.diffPersonaVersions(1, 2);
+    await ipc.rollbackPersonaVersion(1);
+    await ipc.listProfileRuleVersions("tech-news", 10);
+    await ipc.diffProfileRuleVersions("tech-news", 1, 2);
+    await ipc.rollbackProfileRuleVersion("tech-news", 1);
+    await ipc.triggerPersonaEvolution();
+    await ipc.getRecommenderEffectiveness("2026-12-25");
+
+    assert.deepEqual(calls, [
+      { cmd: "get_app_status", args: {} },
+      {
+        cmd: "record_feed_exposure",
+        args: { req: { item_id: "a1", visible_secs: 2.5, date: "2026-12-25" } },
+      },
+      { cmd: "record_widget_click", args: { item_id: "a1" } },
+      {
+        cmd: "record_reading_progress",
+        args: {
+          req: {
+            item_id: "a1",
+            dwell_secs: 20,
+            scroll_progress: 0.7,
+            estimated_read_secs: 60,
+            window_focused: true,
+            page_visible: true,
+          },
+        },
+      },
+      { cmd: "list_block_rules", args: { kind: "source" } },
+      {
+        cmd: "add_block_rule",
+        args: { req: { kind: "topic", value: "crypto", label: "Crypto" } },
+      },
+      { cmd: "remove_block_rule", args: { id: "rule-1" } },
+      { cmd: "list_persona_versions", args: { limit: 30 } },
+      { cmd: "diff_persona_versions", args: { from_version: 1, to_version: 2 } },
+      { cmd: "rollback_persona_version", args: { version: 1 } },
+      {
+        cmd: "list_profile_rule_versions",
+        args: { profile_id: "tech-news", limit: 10 },
+      },
+      {
+        cmd: "diff_profile_rule_versions",
+        args: { profile_id: "tech-news", from_version: 1, to_version: 2 },
+      },
+      {
+        cmd: "rollback_profile_rule_version",
+        args: { profile_id: "tech-news", version: 1 },
+      },
+      { cmd: "trigger_persona_evolution", args: {} },
+      { cmd: "get_recommender_effectiveness", args: { end_date: "2026-12-25" } },
+    ]);
+  });
+});
+
+const { createPreviewAdapter } = await import(
+  pathToFileURL(path.join(libDir, "previewAdapter.ts")).href
+);
+
+function collectKeys(obj, prefix = "", out = []) {
+  if (!obj || typeof obj !== "object") return out;
+  if (Array.isArray(obj)) {
+    obj.forEach((v, i) => collectKeys(v, `${prefix}[${i}]`, out));
+    return out;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    const p = prefix ? `${prefix}.${k}` : k;
+    out.push(p);
+    collectKeys(v, p, out);
+  }
+  return out;
+}
+
+test("Slice 2: previewAdapter enforces pool membership invariance, 5 feedbacks, widget isolation, effective-read gate, exposure dedupe, and block rules", async () => {
+  const events = [];
+  const adapter = createPreviewAdapter((event, payload) => events.push({ event, payload }));
+
+  const initialPool = await adapter.listFeed({ tab: "recommended" });
+  assert.equal(initialPool.length, 3);
+  assert.ok(initialPool.every((item) => item.in_pool && !item.is_bookmark));
+  const initialIds = initialPool.map((i) => i.id).sort();
+
+  const bookmarksOnly = await adapter.listFeed({ tab: "bookmarks" });
+  assert.equal(bookmarksOnly.length, 1);
+  assert.equal(bookmarksOnly[0].is_bookmark, true);
+
+  const highGain = await adapter.listFeed({ tab: "high_gain" });
+  assert.ok(highGain.every((i) => (i.score_info_gain ?? 0) >= 0.75));
+
+  // Widget click isolates widget_clicked from main-window read_state.
+  const firstClick = await adapter.recordWidgetClick("feed-2");
+  const secondClick = await adapter.recordWidgetClick("feed-2");
+  assert.equal(firstClick, true);
+  assert.equal(secondClick, false);
+  const feed2AfterWidget = await adapter.getFeedItemDetail({ item_id: "feed-2" });
+  assert.equal(feed2AfterWidget.widget_clicked, true);
+  assert.equal(feed2AfterWidget.read_state, "unread");
+  assert.equal(events.filter((e) => e.event === "gui_feed_read_state").length, 0);
+
+  // Exposure requires >= 1s visible and deduplicates per day/item.
+  assert.equal(
+    (await adapter.recordFeedExposure({ item_id: "feed-1", visible_secs: 0.5, date: "2026-12-25" }))
+      .recorded,
+    false
+  );
+  assert.equal(
+    (await adapter.recordFeedExposure({ item_id: "feed-1", visible_secs: 1.2, date: "2026-12-25" }))
+      .recorded,
+    true
+  );
+  assert.equal(
+    (await adapter.recordFeedExposure({ item_id: "feed-1", visible_secs: 2.0, date: "2026-12-25" }))
+      .recorded,
+    false
+  );
+
+  // Effective read requires focused+visible AND dwell >= max(15, est*0.3) or scroll >= 60.
+  const unfocused = await adapter.recordReadingProgress({
+    item_id: "feed-3",
+    dwell_secs: 120,
+    scroll_progress: 0.9,
+    estimated_read_secs: 60,
+    window_focused: false,
+    page_visible: true,
+  });
+  assert.equal(unfocused.recorded, false);
+  assert.equal(unfocused.effective_read, false);
+
+  const tooShort = await adapter.recordReadingProgress({
+    item_id: "feed-3",
+    dwell_secs: 10,
+    scroll_progress: 0.3,
+    estimated_read_secs: 60,
+    window_focused: true,
+    page_visible: true,
+  });
+  assert.equal(tooShort.recorded, true);
+  assert.equal(tooShort.effective_read, false);
+
+  const effective = await adapter.recordReadingProgress({
+    item_id: "feed-3",
+    dwell_secs: 12,
+    scroll_progress: 0.6,
+    estimated_read_secs: 60,
+    window_focused: true,
+    page_visible: true,
+  });
+  assert.equal(effective.effective_read, true);
+  assert.equal(effective.model_updated, true);
+  assert.equal(effective.reordered, true);
+  assert.deepEqual(
+    effective.pool_order?.map((i) => i.id).sort(),
+    initialIds
+  );
+
+  // Explicit feedbacks preserve exact pool membership and wiki routing.
+  const likeRes = await adapter.submitFeedback({ item_id: "feed-1", action: "like" });
+  assert.equal(likeRes.vote_state, "like");
+  assert.equal(likeRes.wiki_enqueued, true);
+  assert.deepEqual(
+    likeRes.pool_order?.map((i) => i.id).sort(),
+    initialIds
+  );
+
+  const disagreeRes = await adapter.submitFeedback({ item_id: "feed-1", action: "disagree" });
+  assert.equal(disagreeRes.vote_state, "disagree");
+  assert.equal(disagreeRes.wiki_enqueued, true);
+
+  const dislikeRes = await adapter.submitFeedback({ item_id: "feed-1", action: "dislike" });
+  assert.equal(dislikeRes.vote_state, "dislike");
+  assert.equal(dislikeRes.wiki_enqueued, false);
+  assert.equal(dislikeRes.pool_order?.[0].id, "feed-2");
+  assert.deepEqual(
+    dislikeRes.pool_order?.map((i) => i.id).sort(),
+    initialIds
+  );
+
+  const notInterestedRes = await adapter.submitFeedback({
+    item_id: "feed-2",
+    action: "not_interested",
+  });
+  assert.equal(notInterestedRes.vote_state, "not_interested");
+  assert.equal(notInterestedRes.wiki_enqueued, false);
+
+  const clearedRes = await adapter.submitFeedback({ item_id: "feed-2", action: "clear_vote" });
+  assert.equal(clearedRes.vote_state, null);
+
+  await adapter.submitFeedback({ item_id: "feed-1", action: "bookmark" });
+  assert.equal((await adapter.listFeed({ tab: "bookmarks" })).length, 2);
+  await adapter.submitFeedback({ item_id: "feed-1", action: "unbookmark" });
+  assert.equal((await adapter.listFeed({ tab: "bookmarks" })).length, 1);
+
+  // Block rules hard-filter listFeed and restore once removed.
+  const srcRule = await adapter.addBlockRule({ kind: "source", value: "src-hn", label: "HN" });
+  const topicRule = await adapter.addBlockRule({
+    kind: "topic",
+    value: "online-learning",
+    label: "Online Learning",
+  });
+  assert.equal((await adapter.listBlockRules("source")).length, 1);
+  assert.equal((await adapter.listBlockRules("topic")).length, 1);
+  const afterBlock = await adapter.listFeed({ tab: "all" });
+  assert.deepEqual(
+    afterBlock.map((i) => i.id),
+    ["feed-1"]
+  );
+  assert.equal(await adapter.removeBlockRule(srcRule.id), true);
+  assert.equal(await adapter.removeBlockRule(topicRule.id), true);
+  assert.equal((await adapter.listFeed({ tab: "all" })).length, 3);
+});
+
+test("Slice 3: previewAdapter retains 30 persona/rule versions, computes diffs/rollbacks, reports 7d/30d effectiveness, and emits zero jev_* fields", async () => {
+  const adapter = createPreviewAdapter(() => {});
+
+  const diff = await adapter.diffPersonaVersions(1, 2);
+  assert.equal(diff.from_version, 1);
+  assert.equal(diff.to_version, 2);
+  assert.ok(diff.lines.some((l) => l.kind === "added"));
+
+  const rolled = await adapter.rollbackPersonaVersion(1);
+  assert.equal(rolled.version, 1);
+  assert.equal(rolled.is_active, true);
+  assert.equal((await adapter.getAppStatus()).active_persona_version, 1);
+
+  const ruleDiff = await adapter.diffProfileRuleVersions("tech-news", 1, 2);
+  assert.ok(ruleDiff.lines.some((l) => l.kind === "added"));
+  const rolledRule = await adapter.rollbackProfileRuleVersion("tech-news", 1);
+  assert.equal(rolledRule.is_active, true);
+
+  for (let i = 0; i < 32; i += 1) {
+    await adapter.triggerPersonaEvolution();
+  }
+  const personaVersions = await adapter.listPersonaVersions(50);
+  const ruleVersions = await adapter.listProfileRuleVersions("tech-news", 50);
+  assert.equal(personaVersions.length, 30);
+  assert.equal(ruleVersions.length, 30);
+  assert.equal(personaVersions[0].is_active, true);
+  assert.equal(ruleVersions[0].is_active, true);
+
+  const eff = await adapter.getRecommenderEffectiveness("2026-12-25");
+  assert.equal(eff.last_7_days.days, 7);
+  assert.equal(eff.last_7_days.daily.length, 7);
+  assert.equal(eff.last_7_days.end_date, "2026-12-25");
+  assert.equal(eff.last_30_days.days, 30);
+  assert.equal(eff.last_30_days.daily.length, 30);
+  assert.equal(eff.last_7_days.like_rate, eff.last_7_days.likes / eff.last_7_days.exposures);
+  assert.equal(
+    eff.last_7_days.dislike_rate,
+    (eff.last_7_days.dislikes + eff.last_7_days.not_interested) / eff.last_7_days.exposures
+  );
+  assert.equal(
+    eff.last_7_days.effective_read_rate,
+    eff.last_7_days.effective_reads / eff.last_7_days.exposures
+  );
+
+  const snapshots = [
+    await adapter.getAppStatus(),
+    await adapter.listFeed({ tab: "recommended" }),
+    await adapter.testApiConnectivity(null),
+    await adapter.getSettings(),
+    await adapter.listContentProfiles(),
+    await adapter.getItemFilterLog({ item_id: "feed-1" }),
+  ];
+  const jevKeys = snapshots.flatMap((s) => collectKeys(s)).filter((k) => /jev/i.test(k));
+  assert.deepEqual(jevKeys, []);
+});
+
+test("Slice 4: ipc exposes and dispatches all 85 bindings.ts commands with exact Rust invoke names", async () => {
+  const bindingsSrc = fs.readFileSync(path.join(libDir, "bindings.ts"), "utf8");
+  const start = bindingsSrc.indexOf("export const commands = {");
+  const end = bindingsSrc.indexOf("\n};", start);
+  const block = bindingsSrc.slice(start, end);
+  const entries = [...block.matchAll(/^\t(\w+): .*?__TAURI_INVOKE<[^>]+>\("([^"]+)"/gm)].map(
+    (m) => ({ fnName: m[1], rustCmd: m[2] })
+  );
+  assert.equal(entries.length, 85);
+  assert.equal("markWidgetItemClicked" in ipc, false);
+
+  await withTauriMock(async (calls) => {
+    for (const { fnName } of entries) {
+      assert.equal(typeof ipc[fnName], "function", `ipc.${fnName} must be exported`);
+      // Supply minimal benign arguments for functions that inspect or spread parameters.
+      if (fnName === "saveSettings") {
+        await ipc.saveSettings({ max_bookmarks_per_platform: 50 });
+      } else if (fnName === "cloneContentProfile") {
+        await ipc.cloneContentProfile("a", "b", "B");
+      } else if (fnName === "diffPersonaVersions") {
+        await ipc.diffPersonaVersions(1, 2);
+      } else if (fnName === "diffProfileRuleVersions") {
+        await ipc.diffProfileRuleVersions("p", 1, 2);
+      } else if (fnName === "rollbackProfileRuleVersion") {
+        await ipc.rollbackProfileRuleVersion("p", 1);
+      } else if (fnName === "listProfileRuleVersions") {
+        await ipc.listProfileRuleVersions("p", 10);
+      } else {
+        await ipc[fnName]({});
+      }
+    }
+    assert.deepEqual(
+      calls.map((c) => c.cmd),
+      entries.map((e) => e.rustCmd)
+    );
+  });
+});
+
+test("Slice 5: previewAdapter effective_read triggers at scroll_progress >= 0.6 (not 60) matching [0, 1] backend contract", async () => {
+  const { createPreviewAdapter } = await import(
+    pathToFileURL(path.join(libDir, "previewAdapter.ts")).href
+  );
+  const adapter = createPreviewAdapter(() => {});
+  const items = await adapter.listFeed({ tab: "recommended" });
+  const target = items.find((i) => !i.effective_read);
+  assert.ok(target, "expected an unread non-effective-read preview item");
+
+  const below = await adapter.recordReadingProgress({
+    item_id: target.id,
+    dwell_secs: 2,
+    scroll_progress: 0.59,
+    estimated_read_secs: 120,
+    window_focused: true,
+    page_visible: true,
+  });
+  assert.equal(below.effective_read, false);
+
+  const atThreshold = await adapter.recordReadingProgress({
+    item_id: target.id,
+    dwell_secs: 2,
+    scroll_progress: 0.6,
+    estimated_read_secs: 120,
+    window_focused: true,
+    page_visible: true,
+  });
+  assert.equal(atThreshold.effective_read, true);
+});

@@ -19,7 +19,6 @@ import {
   getUiAppearance,
   listFeed,
   listRssDirectoryTree,
-  markWidgetItemClicked,
   moveDesktopWidget,
   onActiveSearchProgress,
   onFeedTitlesTranslated,
@@ -29,6 +28,7 @@ import {
   onUiPrefsUpdated,
   openExternalPath,
   openWidgetItemInMain,
+  recordWidgetClick,
   resizeDesktopWidget,
 } from "../lib/ipc";
 import type { ReadState, UiPrefsConfig, WidgetFeedMode } from "../lib/types";
@@ -438,10 +438,7 @@ export default function RssWidgetApp() {
           tab: "recommended",
           date: today,
           platform: null,
-          strict_feed_date: true,
-          direction_id: null,
           query: null,
-          preview_only: true,
           limit: 500,
         });
         mapped = rows
@@ -469,14 +466,10 @@ export default function RssWidgetApp() {
         const [rssRows, activeRows] = await Promise.all([
           listRssDirectoryTree({ date: today, query: null }),
           listFeed({
-            tab: "all",
+            tab: "active_search",
             date: today,
             platform: null,
-            active_search_only: true,
-            strict_feed_date: true,
-            direction_id: null,
             query: null,
-            preview_only: true,
             limit: 500,
           }),
         ]);
@@ -568,7 +561,7 @@ export default function RssWidgetApp() {
       setTheme(prefs.theme);
       applyTheme(prefs.theme);
       setWidgetFontFamily(prefs.widget_font_family);
-      setWidgetFontSize(prefs.widget_font_size);
+      setWidgetFontSize(prefs.widget_font_size ?? 14);
       const nextInterval = Number.isFinite(prefs.widget_page_interval_secs)
         ? Math.min(300, Math.max(2, Math.round(prefs.widget_page_interval_secs)))
         : DEFAULT_PAGE_INTERVAL_SECS;
@@ -650,7 +643,7 @@ export default function RssWidgetApp() {
         (ev.stage === "同步完成" ||
           ev.stage === "done" ||
           ev.stage === "rss_fetched" ||
-          ((ev.stage === "jev" || ev.stage === "translate") &&
+          ((ev.stage === "select_pool" || ev.stage === "rerank" || ev.stage === "translate") &&
             ev.total > 0 &&
             ev.completed >= ev.total))
       ) {
@@ -665,7 +658,7 @@ export default function RssWidgetApp() {
         (ev.stage === "同步完成" ||
           ev.stage === "done" ||
           ev.stage === "completed" ||
-          ((ev.stage === "jev" || ev.stage === "translate") &&
+          ((ev.stage === "select_pool" || ev.stage === "rerank" || ev.stage === "translate") &&
             ev.total > 0 &&
             ev.completed >= ev.total))
       ) {
@@ -901,7 +894,7 @@ export default function RssWidgetApp() {
       const alreadyClicked = entry.clickedInWidget;
       markEntryClickedInWidget(entry);
       if (!alreadyClicked) {
-        void markWidgetItemClicked(entry.id);
+        void recordWidgetClick(entry.id);
       }
     },
     [markEntryClickedInWidget]

@@ -5,7 +5,8 @@ use ideadig_core::{AppPaths, NewFeedItem, SecretStore, StudioProjectRow};
 use ideadig_desktop_lib::{
     commands::{
         FeedFilterRequest, GetFeedItemDetailRequest, WikiListRequest, build_app_status,
-        get_feed_item_detail_for_state, list_feed_for_state, pi_list_sessions_for_state, studio_projects_for_state, wiki_list_for_state,
+        list_pi_sessions, list_studio_projects, list_wiki_pages, load_feed_item_detail,
+        query_feed_items,
     },
     state::{AppState, PiSessionRecord},
 };
@@ -54,11 +55,11 @@ async fn reading_performance() {
         assert_eq!(bookmarks.len(), 2000);
 
         let start = Instant::now();
-        let rows = list_feed_for_state(&state, filter.clone()).await.unwrap();
+        let rows = query_feed_items(&state, filter.clone()).await.unwrap();
         let bytes = serde_json::to_vec(&rows).unwrap();
         samples[2].push(start.elapsed());
         assert_eq!(rows.len(), 100);
-        let detail = get_feed_item_detail_for_state(
+        let detail = load_feed_item_detail(
             &state,
             GetFeedItemDetailRequest { item_id: rows[0].id.clone() },
         )
@@ -109,7 +110,7 @@ async fn wiki_directory_performance() {
         let mut samples = Vec::new();
         for _ in 0..12 {
             let start = Instant::now();
-            let pages = wiki_list_for_state(&state, WikiListRequest {
+            let pages = list_wiki_pages(&state, WikiListRequest {
                 preview_only, ..Default::default()
             }).await.unwrap();
             let _bytes = serde_json::to_vec(&pages).unwrap();
@@ -154,10 +155,10 @@ async fn chat_history_performance() {
         let mut samples = Vec::new();
         for _ in 0..12 {
             let start = Instant::now();
-            let rows = pi_list_sessions_for_state(&state, preview_only, None).await.unwrap();
+            let rows = list_pi_sessions(&state, preview_only, None).await.unwrap();
             let mut bytes = serde_json::to_vec(&rows).unwrap().len();
             let selected = if preview_only {
-                let selection = pi_list_sessions_for_state(&state, false, Some("sess_5")).await.unwrap();
+                let selection = list_pi_sessions(&state, false, Some("sess_5")).await.unwrap();
                 bytes += serde_json::to_vec(&selection).unwrap().len();
                 selection.into_iter().next().unwrap()
             } else {
@@ -194,7 +195,7 @@ async fn studio_list_performance() {
         let mut samples = Vec::new();
         for _ in 0..12 {
             let start = Instant::now();
-            let projects = studio_projects_for_state(&state, preview_only.then(Vec::new)).await.unwrap();
+            let projects = list_studio_projects(&state, preview_only.then(Vec::new)).await.unwrap();
             let bytes = serde_json::to_vec(&projects).unwrap();
             samples.push(start.elapsed());
             assert_eq!(projects.len(), 250);
@@ -205,7 +206,7 @@ async fn studio_list_performance() {
         samples[1..].sort();
         println!("创作台目录与最新项目 preview_only={preview_only} 含序列化预热后中位数 {:?}", samples[6]);
     }
-    let list = studio_projects_for_state(&state, Some(vec!["doc_5".into()])).await.unwrap();
+    let list = list_studio_projects(&state, Some(vec!["doc_5".into()])).await.unwrap();
     assert!(list[0].draft_md.is_empty());
     assert!(list.iter().find(|p| p.id == "doc_5").unwrap().draft_md.starts_with("文稿 5 "));
 }

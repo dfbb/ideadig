@@ -14,12 +14,12 @@ use ideadig_connectors::RssConnector;
 use ideadig_core::{
     AppPaths, BlueprintRequest, ColdStartCheckpoint, ColdStartOptions, ColdStartService,
     DailyScheduler, DailySyncService, Database, Direction, DocStudioService, FeedbackAction,
-    FeedbackService, InterestNode, InterestsConfig, JevClient, JevMode, LlmClient, NewFeedItem,
-    ProfileConfig, RankInput, RankedFeedItem, SECTION_AI_INFERENCE, SECTION_EVOLUTION,
+    FeedbackService, InterestNode, InterestsConfig, LlmClient, NewFeedItem,
+    ProfileConfig, RankedFeedItem, SECTION_AI_INFERENCE, SECTION_EVOLUTION,
     SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE, Settings, SourceRow, StanceItem,
     StudioExportFormat, SyncOptions, SyncTrigger, WikiEvolveJob, WikiSourcePayload, WikiStore,
-    WikiTriggerKind, WikiUpdater, compute_rank_score, ensure_default_configs, load_interests,
-    mmr_rerank, save_interests, save_settings,
+    WikiTriggerKind, WikiUpdater, compute_time_decay_multiplier, ensure_default_configs,
+    load_interests, mmr_rerank, save_interests, save_settings,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -73,46 +73,14 @@ async fn spawn_router(app: Router) -> String {
 
 #[test]
 fn ranking_formula_and_mmr_diversity() {
-    let today_input = RankInput {
-        jev_relevant: 0.8,
-        node_weight: 0.9,
-        age_hours: 0.0,
-        platform: "rss".to_owned(),
-        is_long_form: false,
-        jev_info_gain: 0.8,
-        wiki_max_similarity: 0.2,
-        history_score: 0.5,
-    };
-
-    let expected_r = 0.8 * 0.9;
-    let expected_g = 0.7 * 0.8 + 0.3 * (1.0 - 0.2);
-    let expected_f = 0.5;
-    let expected_today = (0.35 * expected_r + 0.25 * expected_g + 0.20 * expected_f) / 0.80;
-
-    let actual_today = compute_rank_score(&today_input);
+    assert!((compute_time_decay_multiplier(0.0) - 1.0).abs() < 1e-9);
     assert!(
-        (actual_today - expected_today).abs() < 1e-9,
-        "expected {expected_today}, got {actual_today}"
+        (compute_time_decay_multiplier(7.0 * 24.0) - 0.50).abs() < 1e-9,
+        "7-day-old multiplier must be 0.50"
     );
-
-    // 7 days old -> demoted by 50% (0.50x of today's score).
-    let seven_days = compute_rank_score(&RankInput {
-        age_hours: 7.0 * 24.0,
-        ..today_input.clone()
-    });
     assert!(
-        (seven_days - expected_today * 0.50).abs() < 1e-9,
-        "7-day-old score ({seven_days}) must be 50% of today ({expected_today})"
-    );
-
-    // 1 month (30 days) old -> demoted to 20% (0.20x of today's score).
-    let one_month = compute_rank_score(&RankInput {
-        age_hours: 30.0 * 24.0,
-        ..today_input
-    });
-    assert!(
-        (one_month - expected_today * 0.20).abs() < 1e-9,
-        "30-day-old score ({one_month}) must be 20% of today ({expected_today})"
+        (compute_time_decay_multiplier(30.0 * 24.0) - 0.20).abs() < 1e-9,
+        "30-day-old multiplier must be 0.20"
     );
 
     // MMR should demote near-duplicate cluster member out of #2 slot in favor of a distinct topic.
@@ -246,8 +214,8 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
             author: Some("alice".to_owned()),
             platform: "hn".to_owned(),
             raw_text: "Engineering benchmark details.".to_owned(),
-            jev_matched_node: Some("node_agent".to_owned()),
-            jev_info_gain: Some(gain),
+            matched_node: Some("node_agent".to_owned()),
+            score_info_gain: Some(gain),
             ..Default::default()
         })
         .expect("insert item")
@@ -261,42 +229,33 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
     let id_read_low = mk_item("4", "https://example.com/4", 0.50);
     let id_bm = mk_item("5", "https://example.com/5", 0.80);
 
-    // 1. agree: +0.08 -> 0.58, entity +1.0, writes Wiki
+    // 1. agree: node.weight adjustment retired, writes Wiki
     let res_agree = feedback
         .apply_feedback(&id_agree, FeedbackAction::Agree { note: None })
         .await
         .expect("agree");
-    assert!((res_agree.updated_node_weight.unwrap() - 0.58).abs() < 1e-9);
     assert!(res_agree.wiki_report.is_some());
     assert_eq!(db.get_feed_item(&id_agree).unwrap().unwrap().read_state, "agreed");
 
-    // 2. disagree: +0.03 -> 0.61, NO source penalty, writes Wiki
-    let weights_before_disagree = db.get_entity_weight_map().unwrap();
-    let src_delta_before = weights_before_disagree["source:src_hn"].weight_delta;
+    // 2. disagree: node.weight adjustment retired, writes Wiki
     let res_disagree = feedback
         .apply_feedback(&id_disagree, FeedbackAction::Disagree { note: Some("反例存在".to_owned()) })
         .await
         .expect("disagree");
-    assert!((res_disagree.updated_node_weight.unwrap() - 0.61).abs() < 1e-9);
     assert!(res_disagree.wiki_report.is_some());
-    let src_delta_after_disagree = db.get_entity_weight_map().unwrap()["source:src_hn"].weight_delta;
-    assert!((src_delta_after_disagree - src_delta_before).abs() < 1e-9);
 
-    // 3. useless: -0.04 -> 0.57, entity -1.5, MUST NEVER invoke WikiUpdater!
+    // 3. useless: MUST NEVER invoke WikiUpdater!
     let calls_before_useless = wiki_calls.load(Ordering::SeqCst);
     let res_useless = feedback
         .apply_feedback(&id_useless, FeedbackAction::Useless)
         .await
         .expect("useless");
-    assert!((res_useless.updated_node_weight.unwrap() - 0.57).abs() < 1e-9);
     assert!(res_useless.wiki_report.is_none());
     assert_eq!(
         wiki_calls.load(Ordering::SeqCst),
         calls_before_useless,
         "useless must NEVER call WikiUpdater"
     );
-    let src_delta_after_useless = db.get_entity_weight_map().unwrap()["source:src_hn"].weight_delta;
-    assert!((src_delta_after_useless - (src_delta_before - 1.5)).abs() < 1e-9);
 
     // 4. low-gain read (< 0.75): marks read, does NOT write Wiki
     let calls_before_read = wiki_calls.load(Ordering::SeqCst);
@@ -308,7 +267,7 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
     assert_eq!(wiki_calls.load(Ordering::SeqCst), calls_before_read);
     assert_eq!(db.get_feed_item(&id_read_low).unwrap().unwrap().read_state, "read");
 
-    // 5. external_bookmark: weight +0.06 -> 0.63, entity +0.5, AND hard-blocks `[MY_STANCE]` edit!
+    // 5. external_bookmark: node.weight remains untouched (0.50), AND hard-blocks `[MY_STANCE]` edit!
     let bm_err = feedback
         .apply_feedback(&id_bm, FeedbackAction::ExternalBookmark)
         .await
@@ -318,9 +277,7 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
         "unexpected error: {bm_err}"
     );
     let reloaded = load_interests(&paths).expect("reload interests");
-    assert!((reloaded.find_node("node_agent").unwrap().weight - 0.63).abs() < 1e-9);
-    let src_delta_after_bm = db.get_entity_weight_map().unwrap()["source:src_hn"].weight_delta;
-    assert!((src_delta_after_bm - (src_delta_after_useless + 0.5)).abs() < 1e-9);
+    assert!((reloaded.find_node("node_agent").unwrap().weight - 0.50).abs() < 1e-9);
 }
 
 #[tokio::test]
@@ -945,13 +902,80 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
                         return Json(json!({ "choices": [{ "message": { "content": reduce_json.to_string() } }] })).into_response();
                     }
 
+                    // P27 Interest persona evolution (v1 bootstrap during sync)
+                    if sys.contains("兴趣画像与个性化评分规则") {
+                        let p27_json = json!({
+                            "interest_profile": {
+                                "long_term_interests": "本地优先 Agent 与检索系统",
+                                "short_term_interests": "Rust 零拷贝索引",
+                                "positive_preferences": "重一手实测基准",
+                                "negative_preferences": "排斥空泛炒作",
+                                "quality_depth_innovation": "注重深度与工程创新",
+                                "emerging_interests": "SIMD 检索加速"
+                            },
+                            "profile_rules": [{
+                                "profile_id": "tech-news",
+                                "custom_rules": "优先包含基准数据的技术新闻。"
+                            }]
+                        });
+                        return Json(json!({ "choices": [{ "message": { "content": p27_json.to_string() } }] })).into_response();
+                    }
+
+                    // P25 Understand & score batch
+                    if sys.contains("理解与评分") {
+                        let p25_json = json!({
+                            "results": [{
+                                "index": 0,
+                                "item_id": "",
+                                "profile_id": "tech-news",
+                                "zh_title": "Rust 零拷贝内嵌索引基准",
+                                "topics": ["Rust", "Tantivy", "SIMD"],
+                                "keywords": ["zero-copy", "SIMD"],
+                                "claims": ["零拷贝索引降低延迟"],
+                                "innovation": "SIMD 零拷贝全文检索",
+                                "scores": {
+                                    "quality": 8.5,
+                                    "importance": 8.5,
+                                    "originality": 9.0,
+                                    "info_gain": 9.5
+                                }
+                            }]
+                        });
+                        return Json(json!({ "choices": [{ "message": { "content": p25_json.to_string() } }] })).into_response();
+                    }
+
+                    // P26 LLM rerank batch
+                    if sys.contains("精排") {
+                        let p26_json = json!({
+                            "results": [{
+                                "index": 0,
+                                "item_id": "",
+                                "semantic": 0.92,
+                                "recommend_reason": "命中「本地优先 Agent」，包含一手零拷贝索引基准数据。"
+                            }]
+                        });
+                        return Json(json!({ "choices": [{ "message": { "content": p26_json.to_string() } }] })).into_response();
+                    }
+
+                    // P24 Content enrichment tool plan
+                    if sys.contains("# Tool planning") {
+                        return Json(json!({ "choices": [{ "message": { "content": json!({ "tool_requests": [] }).to_string() } }] })).into_response();
+                    }
+
                     // P06 Daily item summarize & novel interest candidate
                     if sys.contains("精读分析器") {
                         let p06_json = json!({
                             "summary_one_liner": "Rust 零拷贝内嵌索引结合 SIMD 显著降低桌面端检索延迟。",
-                            "summary_md": "本文展示了 Tantivy 零拷贝索引与中文分词在桌面端的一手性能数据。",
                             "recommend_reason": "命中「本地优先 Agent」，包含一手零拷贝索引基准数据。",
                             "entities": ["Tantivy", "SIMD"],
+                            "blocks": [
+                                {
+                                    "id": "summary",
+                                    "title": "摘要",
+                                    "content": "本文展示了 Tantivy 零拷贝索引与中文分词在桌面端的一手性能数据。",
+                                    "source_refs": []
+                                }
+                            ],
                             "methodology_notes": [{
                                 "method": "第一性原理 First Principles",
                                 "insight": "内存映射减少序列化拷贝，直接消除检索瓶颈。"
@@ -1024,14 +1048,6 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
     let llm = LlmClient::new(base_url.clone(), "test-token", "qwen/qwen4-35b-a3b")
         .expect("llm")
         .with_initial_concurrency(1);
-    let jev = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: "cloudflare/clef-flash".to_owned(),
-        },
-        Some("test-token".to_owned()),
-    )
-    .expect("jev");
 
     let settings = Settings {
         llm_base_url: base_url.clone(),
@@ -1128,16 +1144,23 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
     .expect("insert rss source");
 
     let feedback = FeedbackService::new(paths.clone(), Arc::clone(&db), Some(updater));
+    let test_model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new("test-cs-sync")),
+            &db,
+        )
+        .expect("test model"),
+    );
     let daily_sync = DailySyncService::new(
         paths.clone(),
         Arc::clone(&db),
         llm.clone(),
-        jev,
         RssConnector::new().expect("rss"),
         None,
         Some(Arc::clone(&store)),
         Some(feedback),
-    );
+    )
+    .with_interest_model(test_model);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let sync_stats = daily_sync
@@ -1146,8 +1169,7 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
         .expect("daily sync");
 
     assert_eq!(sync_stats.rss_fetched, 1);
-    assert_eq!(sync_stats.jev_passed, 1);
-    assert!(!sync_stats.jev_degraded);
+    assert_eq!(sync_stats.recommended, 1);
     assert_eq!(sync_stats.summarized, 1);
     assert_eq!(sync_stats.novel_candidates_added, 1);
     assert_eq!(
@@ -1575,9 +1597,9 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
     )
     .expect("save interests");
 
-    let jev_calls = Arc::new(AtomicUsize::new(0));
+    let p25_calls = Arc::new(AtomicUsize::new(0));
     let llm_calls = Arc::new(AtomicUsize::new(0));
-    let jev_c = Arc::clone(&jev_calls);
+    let p25_c = Arc::clone(&p25_calls);
     let llm_c = Arc::clone(&llm_calls);
 
     let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1605,36 +1627,68 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
             }),
         )
         .route(
-            "/decisions",
-            post(move || {
-                let c = Arc::clone(&jev_c);
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({
-                        "answers": {
-                            "is_relevant": { "noul": 0.90 },
-                            "matched_node": { "choice": "node_local_ai" },
-                            "info_gain": { "score": 3.4 },
-                            "novel_topic_signal": { "noul": 0.20 }
-                        }
-                    }))
-                }
-            }),
-        )
-        .route(
             "/chat/completions",
-            post(move |_body: Json<Value>| {
+            post(move |Json(body): Json<Value>| {
+                let p25_c = Arc::clone(&p25_c);
                 let c = Arc::clone(&llm_c);
                 async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    let content = json!({
-                        "summary_one_liner": "Short summary",
-                        "summary_md": "Short markdown summary",
-                        "recommend_reason": "Relevant",
-                        "methodology_notes": [],
-                        "novel_interest_candidate": null
-                    })
-                    .to_string();
+                    let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                    let content = if sys.contains("兴趣画像与个性化评分规则") {
+                        json!({
+                            "interest_profile": {
+                                "long_term_interests": "Local AI",
+                                "short_term_interests": "SQLite",
+                                "positive_preferences": "benchmarks",
+                                "negative_preferences": "spam",
+                                "quality_depth_innovation": "high",
+                                "emerging_interests": "dedup"
+                            },
+                            "profile_rules": [{ "profile_id": "tech-news", "custom_rules": "prefer benchmarks" }]
+                        })
+                        .to_string()
+                    } else if sys.contains("理解与评分") {
+                        p25_c.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "results": [{
+                                "index": 0,
+                                "item_id": "",
+                                "profile_id": "tech-news",
+                                "zh_title": "本地 AI 去重验证",
+                                "topics": ["local-ai"],
+                                "keywords": ["dedup"],
+                                "claims": ["wal fast"],
+                                "innovation": "simhash",
+                                "scores": { "quality": 8.5, "importance": 8.5, "originality": 8.5, "info_gain": 8.5 }
+                            }]
+                        })
+                        .to_string()
+                    } else if sys.contains("精排") {
+                        json!({
+                            "results": [{
+                                "index": 0,
+                                "item_id": "",
+                                "semantic": 0.9,
+                                "recommend_reason": "命中本地 AI 去重方向"
+                            }]
+                        })
+                        .to_string()
+                    } else if sys.contains("# Tool planning") {
+                        json!({ "tool_requests": [] }).to_string()
+                    } else {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "summary_one_liner": "Short summary",
+                            "blocks": [{
+                                "id": "summary",
+                                "title": "摘要",
+                                "content": "Short markdown summary",
+                                "source_refs": []
+                            }],
+                            "methodology_notes": [],
+                            "novel_interest_candidate": null
+                        })
+                        .to_string()
+                    };
                     Json(json!({
                         "choices": [{ "message": { "content": content } }]
                     }))
@@ -1658,26 +1712,25 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
     .expect("upsert rss source");
 
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model").expect("llm");
-    let jev = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: "cloudflare/clef-flash".to_owned(),
-        },
-        Some("test-token".to_owned()),
-    )
-    .expect("jev");
+    let test_model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new("test-dup")),
+            &db,
+        )
+        .expect("model"),
+    );
     let sync = DailySyncService::new(
         paths,
         Arc::clone(&db),
         llm,
-        jev,
         RssConnector::new().expect("rss"),
         None,
         None,
         None,
-    );
+    )
+    .with_interest_model(test_model);
 
-    // Run 1: fetches, runs JEV + P06 once, persists item + ETag.
+    // Run 1: fetches, runs P25 + P26 + P06 once, persists item + ETag.
     let s1 = sync
         .run_daily_sync_with_options(
             SyncTrigger::Manual,
@@ -1690,13 +1743,13 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
         .await
         .expect("run 1");
     assert_eq!(s1.rss_fetched, 1);
-    assert_eq!(s1.jev_passed, 1);
+    assert_eq!(s1.recommended, 1);
     assert_eq!(s1.summarized, 1);
-    assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p25_calls.load(Ordering::SeqCst), 1);
     assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
 
-    // Run 2 with force=true: bypasses ETag 304 so RSS refetches item, but DB duplicate short-circuit
-    // MUST skip JEV and P06 completely!
+    // Run 2 with force=true: bypasses ETag 304 so RSS refetches item, but cross-day L1 dedupe
+    // MUST skip P25, P26, and P06 completely!
     let s2 = sync
         .run_daily_sync_with_options(
             SyncTrigger::Manual,
@@ -1709,12 +1762,12 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
         .await
         .expect("run 2");
     assert_eq!(s2.rss_fetched, 1, "force=true must ignore ETag 304");
-    assert_eq!(s2.jev_passed, 0, "duplicate non-bookmark must not pass again");
+    assert_eq!(s2.recommended, 0, "duplicate non-bookmark must not enter pool again");
     assert_eq!(s2.summarized, 0, "duplicate must not re-run P06");
     assert_eq!(
-        jev_calls.load(Ordering::SeqCst),
+        p25_calls.load(Ordering::SeqCst),
         1,
-        "duplicate must short-circuit BEFORE JEV"
+        "duplicate must short-circuit BEFORE P25"
     );
     assert_eq!(
         llm_calls.load(Ordering::SeqCst),
@@ -1787,19 +1840,10 @@ async fn daily_sync_blocks_when_no_interest_nodes_exist() {
     .expect("upsert rss source");
 
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model").expect("llm");
-    let jev = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: "cloudflare/clef-flash".to_owned(),
-        },
-        Some("test-token".to_owned()),
-    )
-    .expect("jev");
     let sync = DailySyncService::new(
         paths,
         Arc::clone(&db),
         llm,
-        jev,
         RssConnector::new().expect("rss"),
         None,
         None,
@@ -1916,18 +1960,81 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
         )
         .route(
             "/chat/completions",
-            post(move |Json(_body): Json<Value>| {
+            post(move |Json(body): Json<Value>| {
                 let llm_calls = Arc::clone(&llm_calls_c);
                 async move {
-                    llm_calls.fetch_add(1, Ordering::SeqCst);
-                    let content = json!({
-                        "summary_one_liner": "核心摘要",
-                        "summary_md": "## 要点\n- 本地 CPU 排序放行",
-                        "recommend_reason": "命中核心关注点",
-                        "methodology_notes": [],
-                        "novel_interest_candidate": null
-                    })
-                    .to_string();
+                    let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                    let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                    let content = if sys.contains("兴趣画像与个性化评分规则") {
+                        json!({
+                            "interest_profile": {
+                                "long_term_interests": "端侧大模型推理与出海定价",
+                                "short_term_interests": "MLX 量化",
+                                "positive_preferences": "实测基准与区域定价数据",
+                                "negative_preferences": "菜谱与生活娱乐",
+                                "quality_depth_innovation": "高信噪比",
+                                "emerging_interests": "KV Cache"
+                            },
+                            "profile_rules": [{ "profile_id": "tech-news", "custom_rules": "过滤非技术内容" }]
+                        })
+                        .to_string()
+                    } else if sys.contains("理解与评分") {
+                        let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                        let end = usr.find("</untrusted_items>").unwrap();
+                        let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                        let results: Vec<Value> = arr
+                            .iter()
+                            .map(|it| {
+                                let title = it["title"].as_str().unwrap_or("");
+                                let q = if title.contains("排骨") { 1.5 } else { 8.5 };
+                                json!({
+                                    "index": it["index"],
+                                    "item_id": it["item_id"],
+                                    "profile_id": "tech-news",
+                                    "zh_title": title,
+                                    "topics": [if title.contains("排骨") { "cooking" } else if title.contains("MLX") { "local-ai" } else { "saas" }],
+                                    "keywords": ["kw"],
+                                    "claims": ["claim"],
+                                    "innovation": "innov",
+                                    "scores": { "quality": q, "importance": q, "originality": q, "info_gain": q }
+                                })
+                            })
+                            .collect();
+                        json!({ "results": results }).to_string()
+                    } else if sys.contains("精排") {
+                        let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                        let end = usr.find("</untrusted_items>").unwrap();
+                        let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                        let results: Vec<Value> = arr
+                            .iter()
+                            .map(|it| {
+                                let title = it["title"].as_str().unwrap_or("");
+                                json!({
+                                    "index": it["index"],
+                                    "item_id": it["item_id"],
+                                    "semantic": if title.contains("排骨") { 0.05 } else { 0.90 },
+                                    "recommend_reason": "命中核心关注点"
+                                })
+                            })
+                            .collect();
+                        json!({ "results": results }).to_string()
+                    } else if sys.contains("# Tool planning") {
+                        json!({ "tool_requests": [] }).to_string()
+                    } else {
+                        llm_calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "summary_one_liner": "核心摘要",
+                            "blocks": [{
+                                "id": "summary",
+                                "title": "摘要",
+                                "content": "本地 CPU 排序放行",
+                                "source_refs": []
+                            }],
+                            "methodology_notes": [],
+                            "novel_interest_candidate": null
+                        })
+                        .to_string()
+                    };
                     Json(json!({
                         "choices": [{ "message": { "content": content } }]
                     }))
@@ -1953,17 +2060,23 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model")
         .expect("llm")
         .with_initial_concurrency(4);
-    let jev = JevClient::local_cpu().expect("local_cpu client");
+    let test_model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new(ideadig_core::BUNDLED_MODEL_NAME)),
+            &db,
+        )
+        .expect("model"),
+    );
     let sync = DailySyncService::new(
         paths,
         Arc::clone(&db),
         llm,
-        jev,
         RssConnector::new().expect("rss"),
         None,
         None,
         None,
-    );
+    )
+    .with_interest_model(test_model);
 
     let stats = sync
         .run_daily_sync_with_options(
@@ -1979,9 +2092,8 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
 
     assert_eq!(stats.rss_fetched, 3);
     assert_eq!(jev_calls.load(Ordering::SeqCst), 0, "LocalCpu must make ZERO cloud JEV requests");
-    assert!(!stats.jev_degraded, "LocalCpu must not mark jev_degraded");
     assert_eq!(
-        stats.jev_passed, 2,
+        stats.recommended, 2,
         "relevant ZH + cross-lingual EN items should pass while cooking recipe is filtered out"
     );
     assert_eq!(stats.summarized, 2);
@@ -2173,24 +2285,24 @@ async fn unreachable_rss_host_sets_24h_cooldown_and_skips_next_sync() {
     .expect("upsert dead rss");
 
     let llm = LlmClient::new("http://127.0.0.1:1/v1", "tok", "mock").expect("llm");
-    let jev = JevClient::new(
-        JevMode::LocalCpu {
-            model_name: ideadig_core::BUNDLED_MODEL_NAME.to_owned(),
-        },
-        None,
-    )
-    .expect("jev");
 
+    let test_model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new("test-unreachable")),
+            &db,
+        )
+        .expect("model"),
+    );
     let daily_sync = DailySyncService::new(
         paths.clone(),
         Arc::clone(&db),
         llm,
-        jev,
         RssConnector::new().expect("rss"),
         None,
         None,
         None,
-    );
+    )
+    .with_interest_model(test_model);
 
     // 1. First sync hits TCP connect refused -> sets skip_until ~24h ahead.
     let stats1 = daily_sync
@@ -2247,4 +2359,1845 @@ async fn unreachable_rss_host_sets_24h_cooldown_and_skips_next_sync() {
         saw_skip_msg,
         "progress log must report skipped unreachable RSS source"
     );
+}
+
+struct HashTestEncoder {
+    model_id: String,
+    overrides: Mutex<std::collections::HashMap<String, Vec<f32>>>,
+}
+
+impl HashTestEncoder {
+    fn new(model_id: &str) -> Self {
+        Self {
+            model_id: model_id.to_owned(),
+            overrides: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn set_override(&self, needle: &str, vec: Vec<f32>) {
+        self.overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(needle.to_owned(), vec);
+    }
+}
+
+impl ideadig_core::local_ranker::TextEncoder for HashTestEncoder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn dim(&self) -> usize {
+        ideadig_core::local_ranker::INTEREST_EMBED_DIM
+    }
+
+    fn encode_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        let overrides = self.overrides.lock().unwrap_or_else(|p| p.into_inner());
+        texts
+            .iter()
+            .map(|text| {
+                for (needle, vec) in overrides.iter() {
+                    if text.contains(needle) {
+                        return vec.clone();
+                    }
+                }
+                let dim = ideadig_core::local_ranker::INTEREST_EMBED_DIM;
+                let mut vec = vec![0.0_f32; dim];
+                for token in text.to_ascii_lowercase().split_whitespace() {
+                    let mut h = 2166136261_u32;
+                    for b in token.bytes() {
+                        h ^= u32::from(b);
+                        h = h.wrapping_mul(16777619);
+                    }
+                    let idx = (h as usize) % dim;
+                    vec[idx] += if (h >> 8) & 1 == 0 { 1.0 } else { -1.0 };
+                }
+                let norm: f64 = vec
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>()
+                    .sqrt();
+                if norm > f64::EPSILON {
+                    for x in &mut vec {
+                        *x = (f64::from(*x) / norm) as f32;
+                    }
+                } else {
+                    vec[0] = 1.0;
+                }
+                vec
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn local_model_persist_preserves_db_topic_penalties() {
+    use ideadig_core::config::FeedbackSignalWeights;
+    use ideadig_core::db::{FeedbackSignal, NewArticle};
+    use ideadig_core::local_ranker::{ArticleFeatureInput, LocalInterestModel};
+
+    let db = Database::open_in_memory().expect("open db");
+    let encoder = Arc::new(HashTestEncoder::new("test-encoder-v1"));
+    let model = LocalInterestModel::with_encoder(encoder, &db).expect("model");
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "local llm".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "local llm".to_owned(),
+                description: "inference".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+
+    model.bootstrap_prior(&db, &interests).expect("bootstrap");
+
+    // Simulate C3 writing an authoritative topic penalty straight to SQLite while model cache is stale.
+    let sentinel_penalties =
+        r#"{"crypto":[{"item_id":"item_x","ts":"2026-12-25T00:00:00Z"}]}"#;
+    let mut state = db.load_local_model_state().expect("load").expect("row");
+    state.topic_penalties_json = sentinel_penalties.to_owned();
+    db.save_local_model_state(&state).expect("save penalties");
+
+    let weights = FeedbackSignalWeights::default();
+    let now = Utc::now();
+
+    model
+        .full_retrain(&db, &interests, &weights, now)
+        .expect("full_retrain");
+    assert_eq!(
+        db.load_local_model_state()
+            .expect("load after retrain")
+            .expect("row")
+            .topic_penalties_json,
+        sentinel_penalties
+    );
+
+    let outcome = db
+        .upsert_article(&NewArticle {
+            external_id: "ext_bm".to_owned(),
+            canonical_url: "https://example.com/bm".to_owned(),
+            title: "Rust async runtime".to_owned(),
+            platform: "twitter".to_owned(),
+            raw_text: "zero copy futures".to_owned(),
+            is_bookmark: true,
+            ..Default::default()
+        })
+        .expect("upsert bm");
+    let bm_id = match outcome {
+        ideadig_core::UpsertOutcome::Inserted(id)
+        | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+        | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+    };
+    let bm_article = db.get_article(&bm_id).expect("get").expect("row");
+    model
+        .apply_external_bookmark(
+            &db,
+            &ArticleFeatureInput::from_article_row(&bm_article),
+            &weights,
+            &bm_article.fetched_at,
+            now,
+        )
+        .expect("apply_external_bookmark");
+    assert_eq!(
+        db.load_local_model_state()
+            .expect("load after bookmark")
+            .expect("row")
+            .topic_penalties_json,
+        sentinel_penalties
+    );
+
+    let rss_outcome = db
+        .upsert_article(&NewArticle {
+            external_id: "ext_rss".to_owned(),
+            canonical_url: "https://example.com/rss".to_owned(),
+            title: "Local llm guide".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "quantization notes".to_owned(),
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .expect("upsert rss");
+    let rss_id = match rss_outcome {
+        ideadig_core::UpsertOutcome::Inserted(id)
+        | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+        | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+    };
+    let rss_article = db.get_article(&rss_id).expect("get").expect("row");
+    let transition = db
+        .apply_feedback_event(
+            &rss_id,
+            FeedbackSignal::Vote {
+                vote: "like".to_owned(),
+            },
+            None,
+            None,
+            &now.to_rfc3339(),
+        )
+        .expect("like");
+    model
+        .apply_feedback_transition(
+            &db,
+            &transition,
+            &ArticleFeatureInput::from_article_row(&rss_article),
+            &weights,
+            now,
+        )
+        .expect("apply_feedback_transition");
+    assert_eq!(
+        db.load_local_model_state()
+            .expect("load after transition")
+            .expect("row")
+            .topic_penalties_json,
+        sentinel_penalties
+    );
+}
+
+#[tokio::test]
+async fn pipeline_three_layer_dedupe_and_pool_full_skips_all_llm() {
+    use ideadig_connectors::RawFeedItem;
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, LocalInterestModel, NewArticle,
+        PipelineCandidate, PipelineInput, RecommenderPipeline,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    // Seed interests & local model.
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "local inference quantization".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "local inference".to_owned(),
+                description: "mlx quantization kv cache".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let encoder = Arc::new(HashTestEncoder::new("test-pipe-v1"));
+    // Force two semantically distinct articles (title + body) to share a >=0.88 cosine unit vector for L3 clustering.
+    let mut event_a = vec![0.0_f32; 256];
+    event_a[0] = 1.0;
+    let mut event_b = vec![0.0_f32; 256];
+    event_b[0] = 0.94;
+    event_b[1] = (1.0_f32 - 0.94_f32 * 0.94_f32).sqrt();
+    encoder.set_override("Alpha Launch Main", event_a.clone());
+    encoder.set_override("alpha-main-body", event_a.clone());
+    encoder.set_override("Alpha Launch Secondary", event_b.clone());
+    encoder.set_override("alpha-secondary-body", event_b);
+    let local_model = Arc::new(LocalInterestModel::with_encoder(encoder, &db).expect("model"));
+    local_model
+        .bootstrap_prior(&db, &interests)
+        .expect("bootstrap");
+
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 2,
+            ..catalog.config()
+        })
+        .expect("set daily_max=2");
+
+    // Pre-fill today's pool with 2 items so remaining_today == 0.
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let now = Utc::now();
+    for i in 0..2 {
+        db.upsert_article(&NewArticle {
+            external_id: format!("pool_full_{i}"),
+            canonical_url: format!("https://example.com/pool-full-{i}"),
+            title: format!("Already Pooled {i}"),
+            platform: "rss".to_owned(),
+            raw_text: "existing pool member".to_owned(),
+            feed_date: Some(today.clone()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("seed pool");
+    }
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = Arc::clone(&llm_calls);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let c = Arc::clone(&llm_calls_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model").expect("llm");
+
+    let pipeline = RecommenderPipeline::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        local_model,
+        catalog,
+        None,
+        None,
+    );
+
+    let published = now.to_rfc3339();
+    let candidates = vec![
+        // L1 duplicate pair (same canonical URL after tracking param strip).
+        PipelineCandidate {
+            source_id: Some("src_1".to_owned()),
+            source_title: Some("Feed 1".to_owned()),
+            raw: RawFeedItem {
+                external_id: "u1".to_owned(),
+                url: "https://example.com/l1?utm_source=twitter".to_owned(),
+                title: "Rust Compiler Internals".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: "Deep dive into borrow checker region inference.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        PipelineCandidate {
+            source_id: Some("src_1".to_owned()),
+            source_title: Some("Feed 1".to_owned()),
+            raw: RawFeedItem {
+                external_id: "u2".to_owned(),
+                url: "https://example.com/l1".to_owned(),
+                title: "Rust Compiler Internals".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: "Deep dive into borrow checker region inference.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        // L2 SimHash duplicate pair (identical body with trivial punctuation difference).
+        PipelineCandidate {
+            source_id: Some("src_1".to_owned()),
+            source_title: Some("Feed 1".to_owned()),
+            raw: RawFeedItem {
+                external_id: "s1".to_owned(),
+                url: "https://example.com/simhash-a".to_owned(),
+                title: "Distributed SQLite Replication Benchmark Report".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: "Detailed benchmark comparing WAL streaming latency throughput recovery time across three regions with identical hardware nodes and workloads.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        PipelineCandidate {
+            source_id: Some("src_2".to_owned()),
+            source_title: Some("Feed 2".to_owned()),
+            raw: RawFeedItem {
+                external_id: "s2".to_owned(),
+                url: "https://example.com/simhash-b".to_owned(),
+                title: "Distributed SQLite Replication Benchmark Report".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: "Detailed benchmark comparing WAL streaming latency throughput recovery time across three regions with identical hardware nodes and workloads!".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        // L3 same-event cluster (cosine 0.94 >= 0.88 within 72h).
+        PipelineCandidate {
+            source_id: Some("src_1".to_owned()),
+            source_title: Some("Feed 1".to_owned()),
+            raw: RawFeedItem {
+                external_id: "e1".to_owned(),
+                url: "https://example.com/event-primary".to_owned(),
+                title: "Alpha Launch Main".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: "alpha-main-body detailed launch analysis".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        PipelineCandidate {
+            source_id: Some("src_2".to_owned()),
+            source_title: Some("Feed 2".to_owned()),
+            raw: RawFeedItem {
+                external_id: "e2".to_owned(),
+                url: "https://example.com/event-secondary".to_owned(),
+                title: "Alpha Launch Secondary".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some((now - ChronoDuration::hours(24)).to_rfc3339()),
+                content: "alpha-secondary-body brief recap".to_owned(),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+    ];
+
+    let stats = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now,
+                candidates,
+                run_id: "run_pool_full".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("pipeline run");
+
+    assert_eq!(stats.remaining_today, 0);
+    assert!(stats.llm_skipped_pool_full);
+    assert_eq!(stats.k_round, 0);
+    assert_eq!(stats.m_round, 0);
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 0, "pool full must make ZERO LLM calls");
+    assert_eq!(stats.clusters_total, 3, "L1 + L2 + L3 pairs collapse to 3 event clusters");
+
+    // Verify L3 secondary report is persisted with cluster_primary_id pointing to the primary.
+    let all_non_bm = db
+        .query_feed(&ideadig_core::FeedFilter {
+            is_bookmark: Some(false),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .expect("query feed");
+    assert!(
+        all_non_bm.iter().any(|r| r.canonical_url == "https://example.com/event-primary" && !r.is_recommended),
+        "primary must be persisted with in_pool=0"
+    );
+    let primary_row = all_non_bm
+        .iter()
+        .find(|r| r.canonical_url == "https://example.com/event-primary")
+        .expect("primary");
+    let related = db
+        .list_cluster_related_articles(&primary_row.id)
+        .expect("list related");
+    assert_eq!(related.len(), 1, "L3 secondary must link to primary via cluster_primary_id");
+    assert_eq!(related[0].canonical_url, "https://example.com/event-secondary");
+}
+
+#[tokio::test]
+async fn pipeline_p25_p26_quota_mmr_and_topic_block() {
+    use ideadig_connectors::RawFeedItem;
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, LocalInterestModel, NewArticle,
+        PipelineCandidate, PipelineInput, RecommendationConfig, RecommenderPipeline,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "systems engineering".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "systems".to_owned(),
+                description: "rust local inference".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let encoder = Arc::new(HashTestEncoder::new("test-pipe-s3"));
+    let local_model = Arc::new(LocalInterestModel::with_encoder(encoder, &db).expect("model"));
+    local_model
+        .bootstrap_prior(&db, &interests)
+        .expect("bootstrap");
+
+    // Seed active persona & custom profile scoring rule to verify prompt injection.
+    db.save_interest_persona_version(
+        "## 长期兴趣\n关注本地推理内核与 Rust 运行时，排斥炒作。",
+        None,
+        0,
+        "test",
+    )
+    .expect("seed persona");
+    db.save_profile_scoring_rule_version(
+        "tech-news",
+        "对包含实测基准数据的技术新闻额外加分。",
+        0,
+        "test",
+    )
+    .expect("seed profile rule");
+
+    // Block 1 source (pre-LLM) and 1 topic (post-P25).
+    db.add_block_rule("source", "src_blocked", Some("Spam Feed"))
+        .expect("block source");
+    db.add_block_rule("topic", "crypto-hype", Some("Crypto"))
+        .expect("block topic");
+
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 4,
+            ..catalog.config()
+        })
+        .expect("set daily_max=4");
+
+    // Pre-commit 1 pool member today so remaining_today == 3 (append-only invariant).
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let existing_outcome = db
+        .upsert_article(&NewArticle {
+            external_id: "kept_today".to_owned(),
+            canonical_url: "https://example.com/kept-today".to_owned(),
+            title: "Kept Today".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "already pooled".to_owned(),
+            feed_date: Some(today.clone()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("seed existing pool");
+    let kept_today_id = match existing_outcome {
+        ideadig_core::UpsertOutcome::Inserted(id)
+        | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+        | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+    };
+
+    let p25_batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let p25_saw_custom_rule = Arc::new(AtomicUsize::new(0));
+    let p26_batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let p26_saw_persona = Arc::new(AtomicUsize::new(0));
+    let p26_saw_blocked_topic = Arc::new(AtomicUsize::new(0));
+    let p25_bs_c = Arc::clone(&p25_batch_sizes);
+    let p25_cr_c = Arc::clone(&p25_saw_custom_rule);
+    let p26_bs_c = Arc::clone(&p26_batch_sizes);
+    let p26_ps_c = Arc::clone(&p26_saw_persona);
+    let p26_bt_c = Arc::clone(&p26_saw_blocked_topic);
+
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let p25_bs = Arc::clone(&p25_bs_c);
+            let p25_cr = Arc::clone(&p25_cr_c);
+            let p26_bs = Arc::clone(&p26_bs_c);
+            let p26_ps = Arc::clone(&p26_ps_c);
+            let p26_bt = Arc::clone(&p26_bt_c);
+            async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                if sys.contains("理解与评分") {
+                    if usr.contains("对包含实测基准数据的技术新闻额外加分") {
+                        p25_cr.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> =
+                        serde_json::from_str(usr[start..end].trim()).expect("p25 items json");
+                    p25_bs.lock().unwrap().push(arr.len());
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let idx = it["index"].as_u64().unwrap();
+                            let title = it["title"].as_str().unwrap_or("");
+                            let item_id = it["item_id"].as_str().unwrap_or("");
+                            // Intentionally return a different profile_id for locked item to verify hard lock!
+                            let (profile_id, topics, q, imp, orig, gain) =
+                                if title.contains("BlockedTopic") {
+                                    ("tech-news", vec!["crypto-hype"], 9.0, 9.0, 9.0, 9.0)
+                                } else if title.contains("LowQuality") {
+                                    ("tech-news", vec!["misc"], 2.0, 2.0, 2.0, 2.0)
+                                } else if title.contains("StaticLocked") {
+                                    ("tech-news", vec!["locked-topic"], 8.5, 8.5, 8.5, 8.0)
+                                } else {
+                                    ("tech-news", vec![title], 8.0, 8.0, 8.0, 7.5)
+                                };
+                            json!({
+                                "index": idx,
+                                "item_id": item_id,
+                                "profile_id": profile_id,
+                                "zh_title": format!("中文:{title}"),
+                                "topics": topics,
+                                "keywords": ["kw"],
+                                "claims": ["claim"],
+                                "innovation": "innov",
+                                "scores": {
+                                    "quality": q,
+                                    "importance": imp,
+                                    "originality": orig,
+                                    "info_gain": gain
+                                }
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "choices": [{
+                            "message": { "content": json!({ "results": results }).to_string() }
+                        }]
+                    }))
+                } else if sys.contains("精排") {
+                    if usr.contains("关注本地推理内核与 Rust 运行时") {
+                        p26_ps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if usr.contains("BlockedTopic") {
+                        p26_bt.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> =
+                        serde_json::from_str(usr[start..end].trim()).expect("p26 items json");
+                    p26_bs.lock().unwrap().push(arr.len());
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let idx = it["index"].as_u64().unwrap();
+                            let item_id = it["item_id"].as_str().unwrap_or("");
+                            let title = it["title"].as_str().unwrap_or("");
+                            json!({
+                                "index": idx,
+                                "item_id": item_id,
+                                "semantic": if title.contains("StaticLocked") { 0.95 } else { 0.80 },
+                                "recommend_reason": format!("精排理由:{title}")
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "choices": [{
+                            "message": { "content": json!({ "results": results }).to_string() }
+                        }]
+                    }))
+                } else {
+                    Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                }
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model").expect("llm");
+
+    let pipeline = RecommenderPipeline::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        local_model,
+        catalog,
+        None,
+        None,
+    )
+    .with_recommendation(RecommendationConfig {
+        prefilter_budget_k: Some(14), // ceil(14 * 3 / 4) = 11
+        rerank_budget_m: 8,           // min(ceil(8 * 3 / 4), 11) = 6
+        ..RecommendationConfig::default()
+    });
+
+    let now = Utc::now();
+    let published = now.to_rfc3339();
+    let titles = [
+        "StaticLocked Article",
+        "BlockedTopic Article",
+        "LowQuality Article",
+        "TopicA Article",
+        "TopicB Article",
+        "TopicC Article",
+        "TopicD Article",
+        "TopicE Article",
+        "TopicF Article",
+        "TopicG Article",
+        "TopicH Article",
+    ];
+    let mut candidates: Vec<PipelineCandidate> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| PipelineCandidate {
+            source_id: Some(format!("src_{i}")),
+            source_title: Some(format!("Feed {i}")),
+            raw: RawFeedItem {
+                external_id: format!("s3_{i}"),
+                url: format!("https://example.com/s3/{i}"),
+                title: (*title).to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(published.clone()),
+                content: format!("unique systems benchmark body number {i}"),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: if i == 0 {
+                Some("deep-dive".to_owned())
+            } else {
+                None
+            },
+            is_just_persisted_rss: false,
+        })
+        .collect();
+    // Add blocked source item (must be dropped before P25).
+    candidates.push(PipelineCandidate {
+        source_id: Some("src_blocked".to_owned()),
+        source_title: Some("Spam Feed".to_owned()),
+        raw: RawFeedItem {
+            external_id: "s3_blocked".to_owned(),
+            url: "https://example.com/s3/blocked".to_owned(),
+            title: "BlockedSource Article".to_owned(),
+            author: None,
+            platform: "rss".to_owned(),
+            published_at: Some(published),
+            content: "spam content".to_owned(),
+            is_bookmark: false,
+            needs_full_text: false,
+        },
+        static_route_profile_id: None,
+        is_just_persisted_rss: false,
+    });
+
+    let stats = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now,
+                candidates,
+                run_id: "run_s3".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("pipeline run");
+
+    assert_eq!(stats.remaining_today, 3);
+    assert_eq!(stats.k_round, 11);
+    assert_eq!(stats.m_round, 6);
+    assert_eq!(stats.prefilter_kept, 11);
+    let mut bs = p25_batch_sizes.lock().unwrap().clone();
+    bs.sort_unstable();
+    assert_eq!(bs, vec![3, 8], "11 candidates must batch into P25 sizes [8, 3]");
+    assert!(p25_saw_custom_rule.load(Ordering::SeqCst) >= 1, "P25 must inject custom rules");
+    assert_eq!(stats.blocked_topic_filtered, 1);
+    assert_eq!(p26_saw_blocked_topic.load(Ordering::SeqCst), 0, "blocked topic must NOT enter P26");
+    assert!(p26_saw_persona.load(Ordering::SeqCst) >= 1, "P26 must inject active persona");
+    assert_eq!(*p26_batch_sizes.lock().unwrap(), vec![6], "coarse rank must truncate to M_round=6");
+    assert_eq!(stats.selected_count, 3, "pool must accept at most remaining_today=3 new items");
+
+    let pool_rows = db.list_pool_articles(&today).expect("pool rows");
+    assert_eq!(pool_rows.len(), 4, "1 existing + 3 new = daily_max 4");
+    assert!(
+        pool_rows.iter().any(|r| r.id == kept_today_id),
+        "existing pool member must never be evicted"
+    );
+
+    // Check locked profile_id persisted despite LLM returning tech-news.
+    let locked_row = db
+        .query_feed(&ideadig_core::FeedFilter {
+            is_bookmark: Some(false),
+            search_query: Some("StaticLocked".to_owned()),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .expect("query locked")
+        .into_iter()
+        .next()
+        .expect("locked row");
+    let locked_art = db.get_article(&locked_row.id).expect("get").expect("row");
+    assert_eq!(locked_art.profile_id.as_deref(), Some("deep-dive"));
+    assert_eq!(
+        locked_art.recommend_reason.as_deref(),
+        Some("精排理由:StaticLocked Article")
+    );
+    assert!(locked_art.score_llm_semantic.is_some());
+    assert!(locked_art.translated_title.as_deref() == Some("中文:StaticLocked Article"));
+    assert!(
+        !pool_rows.iter().any(|r| r.title.contains("LowQuality")),
+        "LowQuality item must be rejected by quality_10 >= min_score"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_pool_only_deep_analysis_no_profile_leak_and_7_stage_filter_logs() {
+    use ideadig_connectors::RawFeedItem;
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, FilterTrack, LocalInterestModel,
+        PIPELINE_FILTER_STAGES, PipelineCandidate, PipelineInput, RecommenderPipeline,
+        WorldviewItem, load_item_filter_log, save_profile,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    // Plant distinctive ProfileConfig sentinels (用户立场) that MUST NEVER leak into any recommender prompt.
+    save_profile(
+        &paths,
+        &ProfileConfig {
+            worldview: vec![WorldviewItem {
+                id: "wv_s4".to_owned(),
+                statement: "SENTINEL_WORLDVIEW_DO_NOT_LEAK".to_owned(),
+                source_doc_ids: Vec::new(),
+            }],
+            stances: vec![StanceItem {
+                id: "st_s4".to_owned(),
+                position: "SENTINEL_STANCE_DO_NOT_LEAK".to_owned(),
+                confidence: 0.99,
+                source_doc_ids: Vec::new(),
+            }],
+            criteria: vec![ideadig_core::CriterionItem {
+                id: "cr_s4".to_owned(),
+                name: "SENTINEL_CRITERIA_DO_NOT_LEAK".to_owned(),
+                description: "must never reach recommender".to_owned(),
+                source_doc_ids: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("save profile");
+
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "local agents".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "local agents".to_owned(),
+                description: "tool use".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let encoder = Arc::new(HashTestEncoder::new("test-pipe-s4"));
+    let local_model = Arc::new(LocalInterestModel::with_encoder(encoder, &db).expect("model"));
+    local_model
+        .bootstrap_prior(&db, &interests)
+        .expect("bootstrap");
+
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 1,
+            ..catalog.config()
+        })
+        .expect("set daily_max=1");
+
+    let leaked_sentinel = Arc::new(AtomicUsize::new(0));
+    let p24_titles = Arc::new(Mutex::new(Vec::<String>::new()));
+    let p06_titles = Arc::new(Mutex::new(Vec::<String>::new()));
+    let leaked_c = Arc::clone(&leaked_sentinel);
+    let p24_c = Arc::clone(&p24_titles);
+    let p06_c = Arc::clone(&p06_titles);
+
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let leaked = Arc::clone(&leaked_c);
+            let p24_t = Arc::clone(&p24_c);
+            let p06_t = Arc::clone(&p06_c);
+            async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                if usr.contains("SENTINEL_WORLDVIEW_DO_NOT_LEAK")
+                    || usr.contains("SENTINEL_STANCE_DO_NOT_LEAK")
+                    || usr.contains("SENTINEL_CRITERIA_DO_NOT_LEAK")
+                    || sys.contains("SENTINEL_")
+                {
+                    leaked.fetch_add(1, Ordering::SeqCst);
+                }
+                if sys.contains("理解与评分") {
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let title = it["title"].as_str().unwrap_or("");
+                            let q = if title.contains("Winner") { 9.0 } else { 7.5 };
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "profile_id": "tech-news",
+                                "zh_title": title,
+                                "topics": ["agents"],
+                                "keywords": ["tool-use"],
+                                "claims": ["deterministic tools improve reliability"],
+                                "innovation": "typed schema",
+                                "scores": {
+                                    "quality": q,
+                                    "importance": q,
+                                    "originality": q,
+                                    "info_gain": if title.contains("Winner") { 9.5 } else { 6.0 }
+                                }
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }]
+                    }))
+                } else if sys.contains("精排") {
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let title = it["title"].as_str().unwrap_or("");
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "semantic": if title.contains("Winner") { 0.95 } else { 0.40 },
+                                "recommend_reason": "来自 P26 的唯一推荐理由"
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }]
+                    }))
+                } else if usr.contains("Tool planning") || sys.contains("tool_requests") {
+                    p24_t.lock().unwrap().push(usr.to_owned());
+                    Json(json!({
+                        "choices": [{ "message": { "content": json!({ "tool_requests": [] }).to_string() } }]
+                    }))
+                } else {
+                    p06_t.lock().unwrap().push(usr.to_owned());
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": json!({
+                                    "summary_one_liner": "一句精选摘要",
+                                    "recommend_reason": "SHOULD_BE_IGNORED_FROM_P06",
+                                    "blocks": [{
+                                        "id": "summary",
+                                        "title": "核心摘要",
+                                        "content": "P06 深度分析内容",
+                                        "source_refs": []
+                                    }],
+                                    "methodology_notes": [],
+                                    "novel_interest_candidate": {
+                                        "suggested_direction_id": "dir_ai",
+                                        "name": "确定性工具协议",
+                                        "description": "强类型工具调用协议",
+                                        "reason": "高信息增量"
+                                    }
+                                }).to_string()
+                            }
+                        }]
+                    }))
+                }
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model").expect("llm");
+
+    let pipeline = RecommenderPipeline::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        local_model,
+        catalog,
+        None,
+        None,
+    );
+
+    let now = Utc::now();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let published = now.to_rfc3339();
+    let stats = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now,
+                candidates: vec![
+                    PipelineCandidate {
+                        source_id: Some("rss_1".to_owned()),
+                        source_title: Some("Feed 1".to_owned()),
+                        raw: RawFeedItem {
+                            external_id: "win".to_owned(),
+                            url: "https://example.com/s4/winner".to_owned(),
+                            title: "Winner Article".to_owned(),
+                            author: None,
+                            platform: "rss".to_owned(),
+                            published_at: Some(published.clone()),
+                            content: "local agents deterministic tool execution benchmark".to_owned(),
+                            is_bookmark: false,
+                            needs_full_text: false,
+                        },
+                        static_route_profile_id: None,
+                        is_just_persisted_rss: false,
+                    },
+                    PipelineCandidate {
+                        source_id: Some("rss_2".to_owned()),
+                        source_title: Some("Feed 2".to_owned()),
+                        raw: RawFeedItem {
+                            external_id: "lose".to_owned(),
+                            url: "https://example.com/s4/runner-up".to_owned(),
+                            title: "RunnerUp Article".to_owned(),
+                            author: None,
+                            platform: "rss".to_owned(),
+                            published_at: Some(published),
+                            content: "general commentary without benchmarks".to_owned(),
+                            is_bookmark: false,
+                            needs_full_text: false,
+                        },
+                        static_route_profile_id: None,
+                        is_just_persisted_rss: false,
+                    },
+                ],
+                run_id: "run_s4".to_owned(),
+                debug_log: true,
+            },
+            None,
+        )
+        .await
+        .expect("pipeline run");
+
+    assert_eq!(leaked_sentinel.load(Ordering::SeqCst), 0, "ProfileConfig MUST NEVER leak into recommender prompts");
+    assert_eq!(stats.selected_count, 1);
+    assert_eq!(stats.deep_analyzed_count, 1);
+    assert_eq!(stats.novel_candidates_added, 1);
+
+    let p06_calls = p06_titles.lock().unwrap();
+    assert_eq!(p06_calls.len(), 1, "P06 must run ONLY on the single pooled winner");
+    assert!(p06_calls[0].contains("Winner Article"));
+    assert!(!p06_calls[0].contains("RunnerUp Article"));
+    assert!(
+        p24_titles.lock().unwrap().iter().all(|t| !t.contains("RunnerUp Article")),
+        "P24 must run ONLY on pool winners"
+    );
+
+    let winner = db.list_pool_articles(&today).expect("pool").pop().expect("winner");
+    assert_eq!(
+        winner.recommend_reason.as_deref(),
+        Some("来自 P26 的唯一推荐理由"),
+        "P06 must NOT overwrite P26 recommend_reason"
+    );
+    assert_eq!(winner.summary_one_liner.as_deref(), Some("一句精选摘要"));
+    assert!(winner.enrichment_blocks_json.is_some());
+
+    let updated_interests = load_interests(&paths).expect("load interests");
+    assert!(
+        updated_interests
+            .pending_candidates
+            .iter()
+            .any(|c| c.name == "确定性工具协议")
+    );
+
+    // Verify daily metrics refreshed.
+    let metrics = db
+        .list_daily_metrics(&today, &today)
+        .expect("daily metrics");
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].pool_size, 1);
+
+    // Verify all 7 canonical filter-log stages recorded on the rss track for the winner.
+    let log = load_item_filter_log(
+        &paths,
+        "https://example.com/s4/winner",
+        "rss",
+        false,
+        Some(&today),
+    );
+    assert!(log.found);
+    assert_eq!(log.runs[0].track, FilterTrack::Rss.dir_name());
+    let recorded_stages: Vec<&str> = log.runs[0].steps.iter().map(|s| s.stage.as_str()).collect();
+    for expected in PIPELINE_FILTER_STAGES {
+        assert!(
+            recorded_stages.contains(&expected.as_str()),
+            "missing filter-log stage `{}` in {:?}",
+            expected.as_str(),
+            recorded_stages
+        );
+    }
+}
+
+#[tokio::test]
+async fn daily_sync_upgrade_bootstrap_retrain_persona_evolve_and_bookmark_isolation() {
+    use ideadig_core::{
+        BOOKMARK_FILTER_STAGES, FilterTrack, LocalInterestModel, NewArticle, load_item_filter_log,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    // Existing interests.yaml without local_model_state or persona (upgraded user).
+    save_interests(
+        &paths,
+        &InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI Infra".to_owned(),
+                description: "local agents".to_owned(),
+                weight: 0.0,
+                nodes: vec![InterestNode {
+                    id: "node_ai".to_owned(),
+                    name: "Local Agents".to_owned(),
+                    description: "tool calling".to_owned(),
+                    weight: 0.0,
+                    source: "user".to_owned(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("save interests");
+
+    // Seed a legacy filter-logs file + pending cleanup flag (as v1->v2 upgrade does).
+    let legacy_file = paths.filter_logs_dir().join("rss").join("2025-01-01").join("old.json");
+    fs::create_dir_all(legacy_file.parent().unwrap()).expect("mkdir");
+    fs::write(&legacy_file, "{}").expect("write legacy");
+    // Simulate pending flag via v2 meta key through raw sqlite check? Check via direct test helper:
+    let legacy_conn = rusqlite::Connection::open(paths.db_path()).expect("open raw");
+    legacy_conn
+        .execute(
+            "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES ('filter_logs_cleanup_pending', '1', '2026-12-25T00:00:00Z')",
+            [],
+        )
+        .expect("set flag");
+    drop(legacy_conn);
+
+    // Seed 10 distinct effective interactions so after v1 bootstrap, next sync triggers v2 evolution.
+    let now = Utc::now();
+    for i in 0..10 {
+        let out = db
+            .upsert_article(&NewArticle {
+                external_id: format!("ev_{i}"),
+                canonical_url: format!("https://example.com/ev/{i}"),
+                title: format!("Interaction Article {i}"),
+                platform: "rss".to_owned(),
+                raw_text: format!("body {i}"),
+                in_pool: true,
+                ..Default::default()
+            })
+            .expect("upsert ev");
+        let id = match out {
+            ideadig_core::UpsertOutcome::Inserted(id)
+            | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+            | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+        };
+        db.apply_feedback_event(
+            &id,
+            ideadig_core::FeedbackSignal::Vote {
+                vote: "like".to_owned(),
+            },
+            None,
+            None,
+            &now.to_rfc3339(),
+        )
+        .expect("like");
+    }
+
+    let p27_calls = Arc::new(AtomicUsize::new(0));
+    let p27_c = Arc::clone(&p27_calls);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let p27_c = Arc::clone(&p27_c);
+            async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                if sys.contains("兴趣画像与个性化评分规则") {
+                    let n = p27_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": json!({
+                                    "interest_profile": {
+                                        "long_term_interests": format!("Persona v{n}"),
+                                        "short_term_interests": "Local Agents",
+                                        "positive_preferences": "benchmarks",
+                                        "negative_preferences": "hype",
+                                        "quality_depth_innovation": "high",
+                                        "emerging_interests": "evals"
+                                    },
+                                    "profile_rules": [{ "profile_id": "tech-news", "custom_rules": format!("rule v{n}") }]
+                                }).to_string()
+                            }
+                        }]
+                    }))
+                } else {
+                    Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                }
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model").expect("llm");
+    let model = Arc::new(
+        LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new("test-upgrade")),
+            &db,
+        )
+        .expect("model"),
+    );
+    let sync = DailySyncService::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        RssConnector::new().expect("rss"),
+        None,
+        None,
+        None,
+    )
+    .with_interest_model(Arc::clone(&model));
+
+    // Sync 1: clears legacy filter-logs, auto-bootstraps Rocchio prior + v1 persona.
+    sync.run_daily_sync_with_options(
+        SyncTrigger::Manual,
+        SyncOptions {
+            force: true,
+            platforms: Some(vec!["rss".to_owned()]),
+        },
+        None,
+    )
+    .await
+    .expect("sync 1");
+    assert!(!legacy_file.exists(), "legacy filter-logs must be cleaned on first sync");
+    let state = db.load_local_model_state().expect("load state").expect("state");
+    assert!(state.last_full_retrain_at.is_some());
+    assert_eq!(state.effective_n, 10);
+    let v1 = db.get_active_interest_persona().expect("get").expect("v1");
+    assert_eq!(v1.version, 1);
+
+    // Add 10 more effective interactions, run Sync 2 -> auto-evolves persona to v2!
+    for i in 10..20 {
+        let out = db
+            .upsert_article(&NewArticle {
+                external_id: format!("ev_{i}"),
+                canonical_url: format!("https://example.com/ev/{i}"),
+                title: format!("Interaction Article {i}"),
+                platform: "rss".to_owned(),
+                raw_text: format!("body {i}"),
+                in_pool: true,
+                ..Default::default()
+            })
+            .expect("upsert ev");
+        let id = match out {
+            ideadig_core::UpsertOutcome::Inserted(id)
+            | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+            | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+        };
+        db.apply_feedback_event(
+            &id,
+            ideadig_core::FeedbackSignal::Vote {
+                vote: "like".to_owned(),
+            },
+            None,
+            None,
+            &Utc::now().to_rfc3339(),
+        )
+        .expect("like");
+    }
+    sync.run_daily_sync_with_options(
+        SyncTrigger::Manual,
+        SyncOptions {
+            force: true,
+            platforms: Some(vec!["rss".to_owned()]),
+        },
+        None,
+    )
+    .await
+    .expect("sync 2");
+    let v2 = db.get_active_interest_persona().expect("get").expect("v2");
+    assert_eq!(v2.version, 2, "10 new effective interactions must trigger v2 persona");
+    assert_eq!(p27_calls.load(Ordering::SeqCst), 2);
+
+    // Verify external bookmark isolation: NEVER in pool, effective_n unchanged, bookmarks filter-log written.
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let before_n = db.count_effective_interactions_since(None).expect("n");
+    save_settings(
+        &paths,
+        &Settings {
+            debug_recommendation_log: true,
+            ..Settings::default()
+        },
+    )
+    .expect("enable debug log");
+    // Verify bookmark ingestion isolation: never enters pool, effective_n unchanged, bookmarks filter-log written.
+    let bm_item = ideadig_connectors::RawFeedItem {
+        external_id: "tw_bm_1".to_owned(),
+        url: "https://x.com/user/status/999".to_owned(),
+        title: "Bookmarked Local LLM Note".to_owned(),
+        author: Some("alice".to_owned()),
+        platform: "twitter".to_owned(),
+        published_at: Some(now.to_rfc3339()),
+        content: "external bookmark content".to_owned(),
+        is_bookmark: true,
+        needs_full_text: false,
+    };
+    let bm_id = match db
+        .upsert_article(&NewArticle {
+            external_id: bm_item.external_id.clone(),
+            canonical_url: ideadig_core::canonicalize_url(&bm_item.url),
+            title: bm_item.title.clone(),
+            author: bm_item.author.clone(),
+            platform: bm_item.platform.clone(),
+            published_at: bm_item.published_at.clone(),
+            fetched_at: Some(now.to_rfc3339()),
+            raw_text: bm_item.content.clone(),
+            full_text_fetched: true,
+            feed_date: Some(today.clone()),
+            is_bookmark: true,
+            in_pool: false,
+            ..Default::default()
+        })
+        .expect("upsert bm")
+    {
+        ideadig_core::UpsertOutcome::Inserted(id)
+        | ideadig_core::UpsertOutcome::BookmarkMerged(id)
+        | ideadig_core::UpsertOutcome::DuplicateSkipped(id) => id,
+    };
+    let bm_row = db.get_article(&bm_id).expect("get").expect("row");
+    model
+        .apply_external_bookmark(
+            &db,
+            &ideadig_core::ArticleFeatureInput::from_article_row(&bm_row),
+            &ideadig_core::FeedbackSignalWeights::default(),
+            &bm_row.fetched_at,
+            now,
+        )
+        .expect("apply bm");
+    let after_n = db.count_effective_interactions_since(None).expect("n after");
+    assert_eq!(after_n, before_n, "external bookmark must NOT increment effective_n");
+    assert!(db.list_pool_articles(&today).expect("pool").iter().all(|r| !r.is_bookmark));
+    // Verify bookmark track filter-logs helper works cleanly via public Bookmark track.
+    let mut fl = ideadig_core::FilterLogSession::new(&paths, true, "run_bm", &today);
+    fl.ensure_item(&bm_row.canonical_url, FilterTrack::Bookmarks, &bm_row.title, "twitter", None);
+    for stage in BOOKMARK_FILTER_STAGES {
+        fl.record_stage_step(&bm_row.canonical_url, stage, "passed", "bookmark", None, Vec::new(), "ok", None, None);
+    }
+    fl.flush();
+    let bm_log = load_item_filter_log(&paths, &bm_row.canonical_url, "twitter", true, Some(&today));
+    assert!(bm_log.found);
+    assert_eq!(bm_log.runs[0].track, FilterTrack::Bookmarks.dir_name());
+}
+
+#[derive(Clone)]
+struct CountingTruncateEncoder {
+    model_id: String,
+    calls: Arc<AtomicUsize>,
+    max_text_chars: Arc<AtomicUsize>,
+}
+
+impl CountingTruncateEncoder {
+    fn new(model_id: &str) -> Self {
+        Self {
+            model_id: model_id.to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            max_text_chars: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn max_text_chars(&self) -> usize {
+        self.max_text_chars.load(Ordering::SeqCst)
+    }
+}
+
+impl ideadig_core::local_ranker::TextEncoder for CountingTruncateEncoder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn dim(&self) -> usize {
+        ideadig_core::local_ranker::INTEREST_EMBED_DIM
+    }
+
+    fn encode_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        let dim = ideadig_core::local_ranker::INTEREST_EMBED_DIM;
+        texts
+            .iter()
+            .map(|text| {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let len = text.chars().count();
+                self.max_text_chars.fetch_max(len, Ordering::SeqCst);
+                let mut vec = vec![0.0_f32; dim];
+                for tok in text.split_whitespace() {
+                    let mut h: u64 = 1469598103934665603;
+                    for b in tok.bytes() {
+                        h ^= u64::from(b);
+                        h = h.wrapping_mul(1099511628211);
+                    }
+                    vec[(h as usize) % dim] += 1.0;
+                }
+                let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if norm > 0.0 {
+                    for v in &mut vec {
+                        *v /= norm;
+                    }
+                } else {
+                    vec[0] = 1.0;
+                }
+                vec
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn pipeline_embedding_cache_truncates_at_500_avoids_cand_orphans_and_syncs_stage7_hydration() {
+    use ideadig_connectors::{RawFeedItem, SocialConnector};
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, FeedPoolAndFeedback,
+        FeedbackSignalWeights, LocalInterestModel, PipelineCandidate, PipelineInput,
+        PoolFeedbackEvent, RecommendationConfig, RecommenderPipeline,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI Systems".to_owned(),
+            description: "local inference rust".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "quantization".to_owned(),
+                description: "fast cpu search".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let encoder = Arc::new(CountingTruncateEncoder::new("count-mf1-v1"));
+    let local_model =
+        Arc::new(LocalInterestModel::with_encoder(encoder.clone(), &db).expect("model"));
+    local_model
+        .bootstrap_prior(&db, &interests)
+        .expect("bootstrap");
+
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 5,
+            ..catalog.config()
+        })
+        .expect("catalog config");
+
+    let hydrated_body = "Full hydrated methodology paragraph with local inference benchmarks. ".repeat(20);
+    let html_body = hydrated_body.clone();
+    let app = Router::new()
+        .route(
+            "/html/2612.20001v1",
+            get(move || {
+                let body_text = html_body.clone();
+                async move {
+                    let html = format!(
+                        r#"<!DOCTYPE html><html><body>
+<article class="ltx_document">
+  <h1 class="ltx_title ltx_title_document">Hydrated Paper Title</h1>
+  <div class="ltx_abstract">
+    <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+    <p class="ltx_p">{body_text}</p>
+  </div>
+</article></body></html>"#
+                    );
+                    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+                }
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                if sys.contains("理解与评分") {
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "profile_id": "tech-news",
+                                "zh_title": format!("中文:{}", it["title"].as_str().unwrap_or("")),
+                                "topics": ["systems"],
+                                "keywords": ["rust"],
+                                "claims": ["fast"],
+                                "innovation": "quant",
+                                "scores": { "quality": 8.5, "importance": 8.0, "originality": 8.0, "info_gain": 8.0 }
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else if sys.contains("精排") {
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "semantic": 0.9,
+                                "recommend_reason": "推荐"
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else {
+                    Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                }
+            }),
+        );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url.clone(), "tok", "mock-model").expect("llm");
+    let social = SocialConnector::new(paths.cache_dir().join("webcli"), paths.adapters_dir())
+        .expect("social");
+    let pipeline = RecommenderPipeline::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm,
+        Arc::clone(&local_model),
+        catalog,
+        Some(social),
+        None,
+    )
+    .with_recommendation(RecommendationConfig::default());
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let now = Utc::now();
+    let hydrated_url = format!("{base_url}/abs/2612.20001v1");
+    let long_rss_body = "Long RSS article content discussing distributed vector indexes and quantization. ".repeat(15);
+    let candidates = vec![
+        PipelineCandidate {
+            source_id: Some("src_arxiv".to_owned()),
+            source_title: Some("arXiv".to_owned()),
+            raw: RawFeedItem {
+                external_id: "ax1".to_owned(),
+                url: hydrated_url.clone(),
+                title: hydrated_url.clone(),
+                author: None,
+                platform: "arxiv".to_owned(),
+                published_at: Some(now.to_rfc3339()),
+                content: "Short abstract snippet pending full hydration.".to_owned(),
+                is_bookmark: false,
+                needs_full_text: true,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+        PipelineCandidate {
+            source_id: Some("src_rss".to_owned()),
+            source_title: Some("RSS".to_owned()),
+            raw: RawFeedItem {
+                external_id: "rss1".to_owned(),
+                url: "https://example.com/long-rss-mf1".to_owned(),
+                title: "Long RSS Article".to_owned(),
+                author: None,
+                platform: "rss".to_owned(),
+                published_at: Some(now.to_rfc3339()),
+                content: long_rss_body,
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        },
+    ];
+
+    let stats = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now,
+                candidates,
+                run_id: "run_mf1".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("pipeline run");
+    assert_eq!(stats.selected_count, 2);
+    assert_eq!(stats.hydrated_count, 1);
+    assert!(
+        encoder.max_text_chars() <= 500,
+        "encoder must only see <=500 chars per EmbedCacheItem::article, got {}",
+        encoder.max_text_chars()
+    );
+
+    let conn = rusqlite::Connection::open(paths.db_path()).expect("open sqlite");
+    let cand_keys: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM text_embeddings WHERE key LIKE 'cand:%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count cand keys");
+    assert_eq!(cand_keys, 0, "pipeline must not persist orphan cand: embedding keys");
+
+    let calls_after_pipeline = encoder.calls();
+    let pool = FeedPoolAndFeedback::new(Arc::clone(&db), Arc::clone(&local_model), None);
+    for id in &stats.selected_ids {
+        pool.record_feedback(
+            id,
+            PoolFeedbackEvent::Like { note: None },
+            now,
+            Some(&today),
+        )
+        .expect("like feedback");
+    }
+    local_model
+        .full_retrain(&db, &interests, &FeedbackSignalWeights::default(), now)
+        .expect("full retrain");
+
+    assert_eq!(
+        encoder.calls(),
+        calls_after_pipeline,
+        "feedback rerank and full_retrain must incur ZERO additional TextEncoder calls"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_cross_round_l3_event_cluster_mounts_secondary_without_llm_or_reentry() {
+    use ideadig_connectors::RawFeedItem;
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, LocalInterestModel, PipelineCandidate,
+        PipelineInput, RecommendationConfig, RecommenderPipeline,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    let interests = InterestsConfig {
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI".to_owned(),
+            description: "alpha launch event".to_owned(),
+            weight: 0.0,
+            nodes: vec![InterestNode {
+                id: "node_ai".to_owned(),
+                name: "alpha launch".to_owned(),
+                description: "release benchmarks".to_owned(),
+                weight: 0.0,
+                source: "user".to_owned(),
+            }],
+        }],
+        ..Default::default()
+    };
+    save_interests(&paths, &interests).expect("save interests");
+
+    let encoder = Arc::new(HashTestEncoder::new("test-mf2-v1"));
+    let mut event_a = vec![0.0_f32; 256];
+    event_a[0] = 1.0;
+    let mut event_b = vec![0.0_f32; 256];
+    event_b[0] = 0.94;
+    event_b[1] = (1.0_f32 - 0.94_f32 * 0.94_f32).sqrt();
+    encoder.set_override("Alpha Launch Primary", event_a.clone());
+    encoder.set_override("alpha-primary-body", event_a);
+    encoder.set_override("Alpha Launch Followup", event_b.clone());
+    encoder.set_override("alpha-followup-body", event_b);
+    let local_model = Arc::new(LocalInterestModel::with_encoder(encoder, &db).expect("model"));
+    local_model
+        .bootstrap_prior(&db, &interests)
+        .expect("bootstrap");
+
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 4,
+            ..catalog.config()
+        })
+        .expect("set daily_max=4");
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = Arc::clone(&llm_calls);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = Arc::clone(&llm_calls_c);
+            async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                if sys.contains("理解与评分") {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "profile_id": "tech-news",
+                                "zh_title": "中文标题",
+                                "topics": ["alpha-launch"],
+                                "keywords": ["alpha"],
+                                "claims": ["launched"],
+                                "innovation": "fast",
+                                "scores": { "quality": 8.5, "importance": 8.5, "originality": 8.0, "info_gain": 8.0 }
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else if sys.contains("精排") {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "semantic": 0.9,
+                                "recommend_reason": "推荐"
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else {
+                    Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                }
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model").expect("llm");
+    let pipeline = RecommenderPipeline::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        local_model,
+        catalog,
+        None,
+        None,
+    )
+    .with_recommendation(RecommendationConfig::default());
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let now = Utc::now();
+
+    // Round 1: primary enters pool and remains unexposed (exposed_at IS NULL).
+    let round1 = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now,
+                candidates: vec![PipelineCandidate {
+                    source_id: Some("src_1".to_owned()),
+                    source_title: Some("Feed 1".to_owned()),
+                    raw: RawFeedItem {
+                        external_id: "mf2_p1".to_owned(),
+                        url: "https://example.com/mf2-primary".to_owned(),
+                        title: "Alpha Launch Primary".to_owned(),
+                        author: None,
+                        platform: "rss".to_owned(),
+                        published_at: Some(now.to_rfc3339()),
+                        content: "alpha-primary-body detailed launch analysis".to_owned(),
+                        is_bookmark: false,
+                        needs_full_text: false,
+                    },
+                    static_route_profile_id: None,
+                    is_just_persisted_rss: false,
+                }],
+                run_id: "run_mf2_r1".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("round 1");
+    assert_eq!(round1.selected_count, 1);
+    let primary_id = round1.selected_ids[0].clone();
+    let primary_row = db.get_article(&primary_id).expect("get").expect("primary");
+    assert!(primary_row.exposed_at.is_none(), "primary must start unexposed");
+
+    // Round 2 (within 72h, remaining quota == 3): same-event report must attach and skip LLM.
+    llm_calls.store(0, Ordering::SeqCst);
+    let round2 = pipeline
+        .run(
+            PipelineInput {
+                feed_date: today.clone(),
+                now: now + ChronoDuration::hours(6),
+                candidates: vec![PipelineCandidate {
+                    source_id: Some("src_2".to_owned()),
+                    source_title: Some("Feed 2".to_owned()),
+                    raw: RawFeedItem {
+                        external_id: "mf2_s1".to_owned(),
+                        url: "https://other.example.com/mf2-followup".to_owned(),
+                        title: "Alpha Launch Followup".to_owned(),
+                        author: None,
+                        platform: "hn".to_owned(),
+                        published_at: Some((now + ChronoDuration::hours(5)).to_rfc3339()),
+                        content: "alpha-followup-body independent coverage".to_owned(),
+                        is_bookmark: false,
+                        needs_full_text: false,
+                    },
+                    static_route_profile_id: None,
+                    is_just_persisted_rss: false,
+                }],
+                run_id: "run_mf2_r2".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("round 2");
+
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 0, "cross-round L3 secondary must make ZERO P25/P26 calls");
+    assert_eq!(round2.selected_count, 0, "cross-round L3 secondary must not re-enter pool");
+    let pool = db.list_pool_articles(&today).expect("pool");
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].id, primary_id);
+    let related = db
+        .list_cluster_related_articles(&primary_id)
+        .expect("related");
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].canonical_url, "https://other.example.com/mf2-followup");
+    assert!(!related[0].in_pool);
+    assert_eq!(related[0].cluster_primary_id.as_deref(), Some(primary_id.as_str()));
 }

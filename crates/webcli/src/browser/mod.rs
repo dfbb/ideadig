@@ -2,6 +2,10 @@
 
 pub mod bridge;
 pub mod cdp;
+pub mod cookies;
+pub mod diting;
+pub mod diting_updater;
+pub mod extension_prompt;
 pub mod leases;
 pub mod protocol;
 pub mod slots;
@@ -9,6 +13,13 @@ pub mod transport;
 
 pub use bridge::{EmbeddedBridge, LogEntry};
 pub use cdp::DirectCdpTransport;
+pub use cookies::{domains_for_site, CanonicalCookie, Channel2Importer, CookieStore};
+pub use diting::{resolve_diting_binary, DitingManager, L1CdpBridge, RunningSidecar};
+pub use diting_updater::{CurrentPointer, DitingUpdater, UpdateCheckOutcome, UpdateState};
+pub use extension_prompt::{
+    is_opencli_extension_installed, is_opencli_extension_installed_in,
+    maybe_open_extension_store_if_uninstalled, OPENCLI_EXTENSION_ID, OPENCLI_EXTENSION_STORE_URL,
+};
 pub use leases::{
     build_session_busy_failure, is_session_lease_command, parse_pid_from_run_id, session_lease_key,
     LeaseTouchResult, SessionBusyFailure, SessionLeaseHolder, SessionLeaseRegistry,

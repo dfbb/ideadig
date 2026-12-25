@@ -104,6 +104,15 @@ jobs:
       - name: Fetch embedded local ranker model
         run: bash scripts/fetch-local-model.sh
 
+      - name: Cache bundled diting sidecar
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/src-tauri/binaries
+          key: diting-bin-${{ hashFiles('scripts/fetch-diting.sh') }}
+
+      - name: Fetch bundled diting sidecar
+        run: bash scripts/fetch-diting.sh aarch64-apple-darwin
+
       - name: Install and build frontend
         run: |
           pnpm --dir apps/desktop/ui install --frozen-lockfile
@@ -136,6 +145,10 @@ jobs:
           APP_DIR="$BUNDLE_DIR/macos/IdeaDig.app"
           if [ ! -d "$APP_DIR" ]; then
             echo "error: built IdeaDig.app not found at $APP_DIR" >&2
+            exit 1
+          fi
+          if [ ! -x "$APP_DIR/Contents/MacOS/diting" ]; then
+            echo "error: bundled diting sidecar not executable at $APP_DIR/Contents/MacOS/diting" >&2
             exit 1
           fi
           tar -C "$BUNDLE_DIR/macos" -czf "$OUT_DIR/IdeaDig_${VERSION}_aarch64.app.tar.gz" IdeaDig.app

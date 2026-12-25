@@ -17,13 +17,13 @@ use ideadig_agent::{
 use ideadig_connectors::{RssConnector, SocialConnector, parse_opml};
 use ideadig_core::prompts::p06_daily_item_summarize_analyze;
 use ideadig_core::{
-    AppPaths, BlueprintRequest, ColdStartOptions, ColdStartService, DEFAULT_JEV_MODEL,
+    AppPaths, BlueprintRequest, ColdStartOptions, ColdStartService, ContentProfileCatalog,
     DEFAULT_LLM_MODEL, Database, DocStudioService, FeedEnrichmentUpdate, FeedbackAction,
-    FeedbackService, JevClient, JevInput, JevMode, JevNodeSpec, LlmClient, NewCorpusDoc,
-    NewFeedItem, SECTION_AI_INFERENCE, SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE,
-    Settings, StudioExportFormat, WikiStore, WikiUpdater, dedupe_and_cluster,
-    default_openrouter_base_url, ensure_default_configs, load_interests, load_methodology,
-    load_profile, save_settings,
+    FeedbackService, LlmClient, LocalInterestModel, NewCorpusDoc, NewFeedItem,
+    PipelineCandidate, PipelineInput, RecommenderPipeline, SECTION_AI_INFERENCE,
+    SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE, Settings, StudioExportFormat, WikiStore,
+    WikiUpdater, dedupe_and_cluster, default_openrouter_base_url, ensure_default_configs,
+    load_interests, load_methodology, load_profile, save_settings,
 };
 use ideadig_desktop_lib::backend_impl::CoreToolBackend;
 use ideadig_ingest::{DocFormat, scan_directory};
@@ -125,10 +125,6 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     let settings = Settings {
         llm_base_url: base_url.clone(),
         llm_model: DEFAULT_LLM_MODEL.to_owned(),
-        jev_mode: JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: DEFAULT_JEV_MODEL.to_owned(),
-        },
         ..Settings::default()
     };
     save_settings(&paths, &settings).expect("save_settings");
@@ -139,14 +135,23 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     let wiki_store = Arc::new(WikiStore::open(&paths).expect("open WikiStore"));
     let llm = LlmClient::new(base_url.clone(), token.clone(), DEFAULT_LLM_MODEL)
         .expect("create LlmClient");
-    let jev = JevClient::new(
-        JevMode::OpenRouterDecisions {
-            base_url: base_url.clone(),
-            model: DEFAULT_JEV_MODEL.to_owned(),
-        },
-        Some(token.clone()),
-    )
-    .expect("create JevClient");
+    let interest_model = Arc::new(
+        LocalInterestModel::load_bundled(&db, None, Some(&paths.root))
+            .expect("load bundled LocalInterestModel"),
+    );
+    let profile_catalog = Arc::new(
+        ContentProfileCatalog::load(paths.clone(), None)
+            .expect("load ContentProfileCatalog"),
+    );
+    let recommender = RecommenderPipeline::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm.clone(),
+        Arc::clone(&interest_model),
+        Arc::clone(&profile_catalog),
+        None,
+        Some(Arc::clone(&wiki_store)),
+    );
     let wiki_updater = WikiUpdater::spawn(
         Arc::clone(&wiki_store),
         Arc::clone(&db),
@@ -286,53 +291,39 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
         .iter()
         .map(|c| format!("{}: {}", c.name, c.description))
         .collect();
-    let jev_nodes: Vec<JevNodeSpec> = interests
-        .all_nodes()
-        .into_iter()
-        .map(|n| JevNodeSpec {
-            id: n.id.clone(),
-            name: n.name.clone(),
-            description: n.description.clone(),
-        })
-        .collect();
-
     let eval_clusters: Vec<_> = clusters.into_iter().take(5).collect();
-    let jev_inputs: Vec<JevInput> = eval_clusters
+    let feed_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let candidates: Vec<PipelineCandidate> = eval_clusters
         .iter()
-        .map(|c| JevInput {
-            item_id: c.cluster_id.clone(),
-            platform: c.primary.platform.clone(),
-            author: c.primary.author.clone(),
-            title: c.primary.title.clone(),
-            content: c.primary.content.clone(),
-            user_criteria: user_criteria.clone(),
-            nodes: jev_nodes.clone(),
+        .map(|c| PipelineCandidate {
+            source_id: None,
+            source_title: None,
+            raw: c.primary.clone(),
+            static_route_profile_id: None,
+            is_just_persisted_rss: true,
         })
         .collect();
-
-    // Call real cloudflare/clef-flash `/decisions` WITHOUT fallback to prove degraded == false.
-    eprintln!("[e2e] Phase 2: RSS fetched {reachable_feeds} feeds ({} items); calling real cloudflare/clef-flash /decisions...", raw_rss_items.len());
-    let jev_results = jev
-        .evaluate_batch(&jev_inputs, None)
+    eprintln!(
+        "[e2e] Phase 2: RSS fetched {reachable_feeds} feeds ({} items); running RecommenderPipeline...",
+        raw_rss_items.len()
+    );
+    let _pipe_stats = recommender
+        .run(
+            PipelineInput {
+                feed_date,
+                now: chrono::Utc::now(),
+                candidates,
+                run_id: "e2e-live".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
         .await
-        .expect("real cloudflare/clef-flash /decisions must succeed");
-    assert_eq!(jev_results.len(), eval_clusters.len());
-    let mut eval_by_cid = HashMap::new();
-    for (cid, ev) in jev_results {
-        assert!(!ev.degraded, "JEV must not be degraded for {cid}");
-        assert!(
-            (0.0..=1.0).contains(&ev.info_gain),
-            "info_gain out of [0,1]: {}",
-            ev.info_gain
-        );
-        assert!((0.0..=1.0).contains(&ev.is_relevant));
-        eval_by_cid.insert(cid, ev);
-    }
+        .expect("RecommenderPipeline::run must succeed");
 
     let methodology_md = load_methodology(&paths).expect("load_methodology");
     let mut stored_item_ids = Vec::new();
     for (idx, cluster) in eval_clusters.iter().take(3).enumerate() {
-        let ev = &eval_by_cid[&cluster.cluster_id];
         let is_bm = idx == 2;
         let outcome = db
             .upsert_feed_item(&NewFeedItem {
@@ -345,11 +336,8 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
                 published_at: cluster.primary.published_at.clone(),
                 raw_text: cluster.primary.content.clone(),
                 full_text_fetched: true,
-                jev_relevant: Some(ev.is_relevant),
-                jev_info_gain: Some(ev.info_gain),
-                jev_matched_node: Some(ev.matched_node.clone()),
-                jev_novel_signal: Some(ev.novel_topic_signal),
-                jev_degraded: ev.degraded,
+                score_info_gain: Some(0.75),
+                matched_node: interests.all_nodes().first().map(|n| n.id.clone()),
                 rank_score: 0.85 - (idx as f64) * 0.05,
                 is_bookmark: is_bm,
                 ..Default::default()
@@ -369,10 +357,13 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
                 "is_bookmark": is_bm,
             });
             let p06 = p06_daily_item_summarize_analyze(
-                &json!({ "id": ev.matched_node }).to_string(),
-                &serde_json::to_string(ev).expect("serialize eval"),
+                "只写已验证事实。",
+                "- `summary` required",
+                "{}",
+                &json!({ "novel_topic_signal": 0.2 }).to_string(),
                 &serde_json::to_string(&user_criteria).expect("serialize criteria"),
                 &methodology_md,
+                "",
                 &serde_json::to_string_pretty(&item_payload).expect("serialize item"),
             );
             let summary_val: Value = llm
@@ -380,9 +371,13 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
                 .await
                 .expect("P06 LLM summarize must succeed");
             let summary_md = summary_val
-                .get("summary_md")
-                .or_else(|| summary_val.get("summary_one_liner"))
+                .get("blocks")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|b| b.get("content"))
                 .and_then(Value::as_str)
+                .or_else(|| summary_val.get("summary_one_liner").and_then(Value::as_str))
+                .or_else(|| summary_val.get("summary_md").and_then(Value::as_str))
                 .unwrap_or("摘要已生成")
                 .to_owned();
             db.update_feed_item_enrichment(
@@ -402,7 +397,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     }
 
     // Apply Agree, Disagree, and ExternalBookmark feedback signals.
-    eprintln!("[e2e] Phase 2b: JEV + P06 passed; applying agree/disagree/bookmark feedback -> Wiki git2...");
+    eprintln!("[e2e] Phase 2b: RecommenderPipeline + P06 passed; applying agree/disagree/bookmark feedback -> Wiki git2...");
     let fb_agree = feedback_svc
         .apply_feedback(
             &stored_item_ids[0],

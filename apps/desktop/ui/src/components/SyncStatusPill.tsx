@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Clock,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { getTodayLocalDate, shiftLocalDate } from "../lib/ipc";
@@ -46,7 +45,13 @@ const STAGE_LABELS: Record<string, string> = {
   active_search: "主动搜索",
   bookmarks: "平台收藏",
   dedupe: "去重聚类",
-  jev: "智能筛选",
+  prefilter: "向量初筛",
+  understand: "理解与评分",
+  coarse_rank: "粗排",
+  rerank: "精排",
+  select_pool: "筛选入池",
+  enrich: "深度分析",
+  persona_evolve: "画像演化",
   hydrate: "全文抓取",
   translate: "英文翻译",
   summarize: "LLM 摘要",
@@ -79,15 +84,13 @@ export function SyncStatusPill({
   onOpenSyncProgress,
   onOpenInterestSetup,
 }: SyncStatusPillProps) {
-  const jevDegraded = !!(status?.jev_degraded || (syncing && liveProgress?.jev_degraded) ||
-    (activeSearchRunning && liveActiveSearchProgress?.jev_degraded));
   const allTracksRunning = syncing && activeSearchRunning && bookmarkSyncRunning;
   const tracks = [
     { running: syncing, name: "RSS", progress: liveProgress, stage: status?.sync_stage },
     { running: activeSearchRunning, name: "搜索", progress: liveActiveSearchProgress, stage: status?.active_search_stage },
     { running: bookmarkSyncRunning, name: "收藏", progress: liveBookmarkProgress, stage: status?.bookmark_sync_stage },
   ].filter((track) => track.running);
-  const running = tracks.length > 0 || status?.interest_gen_running;
+  const running = tracks.length > 0 || status?.interest_gen_running || status?.persona_evolve_running;
   const scheduled = status?.next_scheduled_sync;
   const date = scheduled && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(scheduled)
     ? new Date(scheduled.replace(" ", "T").replace(" UTC", ":00Z")) : null;
@@ -224,30 +227,27 @@ export function SyncStatusPill({
           </button>
         )}
 
-        <div
-          className={`model-status max-w-[185px] items-center gap-1.5 rounded-[5px] border px-2 py-0.5 tabular-nums ${running && !jevDegraded ? "hidden" : "flex"}`}
-          style={{
-            borderColor: jevDegraded ? "var(--warning)" : "var(--border)",
-            backgroundColor: jevDegraded ? "var(--warning-soft)" : "var(--bg-canvas)",
-            color: jevDegraded ? "var(--warning)" : "var(--ink-secondary)",
-          }}
-          title={
-            jevDegraded
-              ? "筛选端点不可用或限流，已自动降级至主 LLM 批量初筛"
-              : status?.jev_mode === "local_cpu"
-                ? `BM25 本地混合排序模式（默认）：BM25F + ${status.jev_model} + Rocchio（零 API 消耗）`
-                : `JEV 模型：${status?.jev_model ?? "cloudflare/clef-flash"}`
-          }
-        >
-          {jevDegraded ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
-          <span className="truncate">
-            {jevDegraded
-              ? "筛选已降级"
-              : status?.jev_mode === "local_cpu"
-                ? "BM25 · blink-64M"
-                : status?.jev_model ?? "载入中…"}
-          </span>
-        </div>
+        {status?.persona_evolve_running && (
+          <div
+            title={
+              `正在演化兴趣画像与个性化评分规则` +
+              (status.active_persona_version != null ? `（当前 v${status.active_persona_version}` : "（首版生成中") +
+              ` · 新增有效交互 ${status.effective_interactions_since_persona} 篇）`
+            }
+            className="flex items-center gap-1.5 rounded-[5px] border px-2 py-0.5 tabular-nums"
+            style={{
+              borderColor: "var(--accent)",
+              backgroundColor: "var(--accent-soft)",
+              color: "var(--accent)",
+            }}
+          >
+            <Sparkles size={12} className="animate-pulse" />
+            <span>
+              演化兴趣画像中
+              {status.active_persona_version != null ? ` · v${status.active_persona_version}` : ""}
+            </span>
+          </div>
+        )}
 
         {!running && nextRun && (
         <div

@@ -745,6 +745,63 @@ async fn asupersync_tokio_bridge_session_and_abort() {
     let recorded_queries = backend.wiki_search_queries.lock().unwrap().clone();
     assert_eq!(recorded_queries, vec!["local-first".to_string()]);
 
+    // Verify WikiChat system prompt and `feed_query` wire schema align with C3 & GLOSSARY vocabulary.
+    let first_req = server_state.requests.lock().unwrap()[0].clone();
+    let sys_prompt = first_req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"].as_str() == Some("system"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    for term in ["点赞", "点踩", "不感兴趣", "反对", "收藏"] {
+        assert!(
+            sys_prompt.contains(term),
+            "system prompt must use glossary term '{term}': {sys_prompt}"
+        );
+    }
+    for legacy in ["赞同", "没用"] {
+        assert!(
+            !sys_prompt.contains(legacy),
+            "system prompt must not contain legacy term '{legacy}': {sys_prompt}"
+        );
+    }
+    let feed_tool = first_req["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"].as_str() == Some("feed_query"))
+        .expect("feed_query tool in wire payload");
+    let feed_props = &feed_tool["function"]["parameters"]["properties"];
+    assert!(
+        feed_props.get("direction").is_none(),
+        "feed_query schema must remove deprecated 'direction': {feed_props}"
+    );
+    assert!(
+        feed_props.get("view").is_some(),
+        "feed_query schema must expose 'view': {feed_props}"
+    );
+    let fb_enum: Vec<&str> = feed_props["feedback"]["enum"]
+        .as_array()
+        .expect("feedback enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for required_fb in ["like", "dislike", "not_interested", "disagree", "bookmark", "effective_read"] {
+        assert!(
+            fb_enum.contains(&required_fb),
+            "feed_query feedback enum missing '{required_fb}': {fb_enum:?}"
+        );
+    }
+    let parsed_params: FeedQueryParams = serde_json::from_value(json!({
+        "view": "high_gain",
+        "feedback": "not_interested",
+        "limit": 15
+    }))
+    .expect("deserialize FeedQueryParams");
+    assert_eq!(parsed_params.view.as_deref(), Some("high_gain"));
+    assert_eq!(parsed_params.feedback.as_deref(), Some("not_interested"));
+
     // Verify session was persisted under <data_dir>/sessions/.
     let persisted = collect_files_recursive(&sessions_dir);
     assert!(

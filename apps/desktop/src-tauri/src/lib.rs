@@ -2,8 +2,10 @@
 
 pub mod backend_impl;
 pub mod commands;
+pub mod host_event;
 pub mod notify_os;
 pub mod state;
+pub mod task_coordinator;
 pub mod tray;
 pub mod watcher;
 pub mod widget;
@@ -187,7 +189,6 @@ pub fn run(paths: AppPaths) {
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);
             state.restart_scheduler();
-            state.spawn_active_search_title_backfill();
 
             app.manage(state);
             widget::sync_desktop_widget_window(app.handle());

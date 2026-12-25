@@ -183,6 +183,14 @@ impl AppPaths {
         self.config_dir().join("methodology.md")
     }
 
+    pub fn content_profiles_dir(&self) -> PathBuf {
+        self.config_dir().join("profiles")
+    }
+
+    pub fn content_profiles_config_path(&self) -> PathBuf {
+        self.config_dir().join("content_profiles.toml")
+    }
+
     pub fn skills_dir(&self) -> PathBuf {
         self.root.join("skills")
     }
@@ -235,11 +243,16 @@ impl AppPaths {
         self.root.join("rss")
     }
 
+    pub fn filter_logs_dir(&self) -> PathBuf {
+        self.root.join("filter-logs")
+    }
+
     /// Creates all required directories rooted at `self.root`.
     pub fn ensure_dirs(&self) -> Result<()> {
         let dirs = [
             self.root.clone(),
             self.config_dir(),
+            self.content_profiles_dir(),
             self.skills_dir(),
             self.adapters_dir(),
             self.pi_agent_dir(),
@@ -252,6 +265,7 @@ impl AppPaths {
             self.cache_dir(),
             self.cache_dir().join("llm-wiki"),
             self.rss_dir(),
+            self.filter_logs_dir(),
         ];
         for dir in dirs {
             fs::create_dir_all(dir)?;

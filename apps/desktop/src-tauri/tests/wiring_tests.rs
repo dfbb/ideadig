@@ -143,7 +143,7 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
             query: Some("Local-First".to_owned()),
             status: None,
             feedback: None,
-            direction: None,
+            view: None,
             limit: Some(10),
         })
         .await
@@ -169,7 +169,7 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
 }
 
 #[test]
-fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
+fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
     let dir = tempdir().expect("tempdir");
     let out_path = dir.path().join("bindings.ts");
 
@@ -177,12 +177,18 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
     let content = fs::read_to_string(&out_path).expect("read generated bindings.ts");
     assert!(!content.trim().is_empty(), "bindings.ts must not be empty");
 
-    for cmd in [
+    let expected_commands = [
         "get_app_status",
         "run_cold_start",
         "trigger_daily_sync",
         "list_feed",
+        "record_feed_exposure",
+        "record_widget_click",
+        "record_reading_progress",
         "submit_feedback",
+        "list_block_rules",
+        "add_block_rule",
+        "remove_block_rule",
         "hydrate_item",
         "load_comments",
         "wiki_list",
@@ -209,6 +215,14 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "get_interests",
         "save_interests",
         "accept_interest_candidate",
+        "list_persona_versions",
+        "diff_persona_versions",
+        "rollback_persona_version",
+        "list_profile_rule_versions",
+        "diff_profile_rule_versions",
+        "rollback_profile_rule_version",
+        "trigger_persona_evolution",
+        "get_recommender_effectiveness",
         "get_methodology",
         "save_methodology",
         "get_settings",
@@ -217,11 +231,13 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "update_ui_appearance",
         "resize_desktop_widget",
         "move_desktop_widget",
+        "open_widget_item_in_main",
         "mark_feed_item_read_quiet",
         "save_settings",
         "import_opml",
         "test_api_connectivity",
         "check_chrome_bridge",
+        "check_diting_update",
         "trigger_platform_login",
         "list_job_runs",
         "open_external_path",
@@ -232,6 +248,7 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "restart_app",
         "list_bookmark_tree",
         "get_feed_item_detail",
+        "get_item_filter_log",
         "clear_fetched_feed",
         "clear_fetched_active_search",
         "trigger_active_search",
@@ -240,12 +257,79 @@ fn tauri_specta_exports_valid_typescript_for_all_41_commands() {
         "cancel_collection_task",
         "clear_generated_profile_and_wiki",
         "dismiss_chrome_disconnect_dialog",
-    ] {
+        "list_content_profiles",
+        "save_content_profile",
+        "clone_content_profile",
+        "delete_content_profile",
+        "import_content_profile",
+        "save_content_profiles_config",
+    ];
+    for cmd in expected_commands {
         assert!(
             content.contains(&format!("\"{cmd}\"")),
             "generated TypeScript bindings missing command '{cmd}'"
         );
     }
+
+    // Legacy JEV, entity weights, and profile override weights/dedupe must stay purged from DTOs.
+    for forbidden in [
+        "JevProviderMode",
+        "jev_mode",
+        "jev_relevant",
+        "jev_info_gain",
+        "jev_matched_node",
+        "jev_matched_direction",
+        "jev_novel_signal",
+        "jev_degraded",
+        "passed_jev",
+        "local_jev",
+        "updated_node_weight",
+        "weight_interest",
+        "dedupe_topic_llm",
+        "entity_weights",
+        "export type RankWeights",
+        "ProfileDedupeRules",
+        "active_search_only",
+        "strict_feed_date",
+    ] {
+        assert!(
+            !content.contains(forbidden),
+            "generated bindings.ts must not contain retired symbol '{forbidden}'"
+        );
+    }
+    assert!(
+        !content.contains("bigint"),
+        "generated bindings.ts must not expose 64-bit integer / bigint fields"
+    );
+    let feed_filter_section = content
+        .split("export type FeedFilterRequest =")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("FeedFilterRequest must be exported");
+    for retired_flag in ["direction_id", "preview_only", "active_search_only", "strict_feed_date"] {
+        assert!(
+            !feed_filter_section.contains(retired_flag),
+            "FeedFilterRequest must not expose legacy {retired_flag}: {feed_filter_section}"
+        );
+    }
+    let feed_tab_section = content
+        .split("export type FeedTabFilter =")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .expect("FeedTabFilter must be exported");
+    assert!(
+        !feed_tab_section.contains("\"direction\""),
+        "FeedTabFilter must not expose legacy direction tab: {feed_tab_section}"
+    );
+
+    let repo_bindings_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/lib/bindings.ts");
+    let committed = fs::read_to_string(&repo_bindings_path)
+        .expect("apps/desktop/ui/src/lib/bindings.ts must exist and match build_specta_builder()");
+    assert_eq!(
+        content, committed,
+        "apps/desktop/ui/src/lib/bindings.ts has drifted from build_specta_builder()"
+    );
 }
 
 #[tokio::test]
@@ -325,7 +409,23 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
                 let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
                 max.fetch_max(cur, Ordering::SeqCst);
 
-                let reply_content = if body_str.contains("Reduce 阶段") {
+                let reply_content = if body_str.contains("<interest_directions>") {
+                    serde_json::json!({
+                        "interest_profile": {
+                            "long_term_interests": "Local-first AI knowledge engines",
+                            "short_term_interests": "Rust agent orchestration",
+                            "positive_preferences": "Concise technical deep dives",
+                            "negative_preferences": "Hype announcements",
+                            "quality_depth_innovation": "High engineering rigor",
+                            "emerging_interests": "Online preference learning"
+                        },
+                        "profile_rules": [{
+                            "profile_id": "tech-news",
+                            "custom_rules": "Prefer concrete Rust benchmarks."
+                        }]
+                    })
+                    .to_string()
+                } else if body_str.contains("Reduce 阶段") {
                     let call_n = red.fetch_add(1, Ordering::SeqCst) + 1;
                     if call_n == 1 {
                         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -542,10 +642,8 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
 #[tokio::test]
 async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting() {
     use std::sync::{Arc, Mutex};
-    use ideadig_core::{JevMode, load_settings, save_settings};
-    use ideadig_desktop_lib::commands::{
-        JevProviderMode, TestApiConnectivityRequest, run_api_connectivity_test,
-    };
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{TestApiConnectivityRequest, run_api_connectivity_test};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -563,9 +661,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     secrets
         .set_asr_api_key("saved-asr-secret")
         .expect("set saved asr key");
-    secrets
-        .set_jev_api_key("saved-jev-secret")
-        .expect("set saved jev key");
 
     // Persist intentionally unreachable saved endpoints so testing must use draft overrides.
     let mut saved = load_settings(&paths).expect("load_settings");
@@ -575,10 +670,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     saved.translate_model = "saved-translate-model".to_owned();
     saved.asr_base_url = "http://127.0.0.1:1/v1".to_owned();
     saved.asr_model = "saved-asr-model".to_owned();
-    saved.jev_mode = JevMode::OpenRouterDecisions {
-        base_url: "http://127.0.0.1:1/v1".to_owned(),
-        model: "saved-jev-model".to_owned(),
-    };
     save_settings(&paths, &saved).expect("save_settings");
 
     let state = AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
@@ -685,10 +776,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             asr_base_url: Some(mock_base.clone()),
             asr_model: Some("draft-asr-model".to_owned()),
             asr_api_key_input: Some("draft-asr-key".to_owned()),
-            jev_mode: Some(JevProviderMode::OpenrouterDecisions),
-            jev_base_url: Some(mock_base.clone()),
-            jev_model: Some("draft-jev-model".to_owned()),
-            jev_api_key_input: Some("draft-jev-key".to_owned()),
         }),
     )
     .await
@@ -711,7 +798,11 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         res1.translate_message
     );
     assert!(res1.asr_ok, "expected asr_ok, got: {}", res1.asr_message);
-    assert!(res1.jev_ok, "expected jev_ok, got: {}", res1.jev_message);
+    assert!(
+        res1.embedder_ok,
+        "expected embedder_ok, got: {}",
+        res1.embedder_message
+    );
 
     // 2. Cross-origin draft URL override with blank API keys must NOT leak saved secrets.
     let res2 = run_api_connectivity_test(
@@ -727,10 +818,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             asr_base_url: Some(mock_base.clone()),
             asr_model: Some("draft-asr-2".to_owned()),
             asr_api_key_input: Some("   ".to_owned()),
-            jev_mode: Some(JevProviderMode::OpenrouterDecisions),
-            jev_base_url: Some(mock_base),
-            jev_model: Some("draft-jev-2".to_owned()),
-            jev_api_key_input: None,
         }),
     )
     .await
@@ -746,10 +833,14 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         "expected asr_ok == false when cross-origin ASR has no key: {}",
         res2.asr_message
     );
-    assert!(res2.jev_ok, "expected jev_ok without leaked key: {}", res2.jev_message);
+    assert!(
+        res2.embedder_ok,
+        "expected embedder_ok, got: {}",
+        res2.embedder_message
+    );
 
     let recorded = seen.lock().expect("lock seen").clone();
-    assert_eq!(recorded.len(), 7, "expected 7 mock requests: {recorded:?}");
+    assert_eq!(recorded.len(), 5, "expected 5 mock requests: {recorded:?}");
     for expected in [
         (
             "/v1/chat/completions".to_owned(),
@@ -767,11 +858,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             None,
         ),
         (
-            "/v1/decisions".to_owned(),
-            Some("Bearer draft-jev-key".to_owned()),
-            Some("draft-jev-model".to_owned()),
-        ),
-        (
             "/v1/chat/completions".to_owned(),
             None,
             Some("draft-llm-2".to_owned()),
@@ -780,11 +866,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             "/v1/chat/completions".to_owned(),
             None,
             Some("draft-translate-2".to_owned()),
-        ),
-        (
-            "/v1/decisions".to_owned(),
-            None,
-            Some("draft-jev-2".to_owned()),
         ),
     ] {
         assert!(
@@ -812,10 +893,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     assert_eq!(
         state.secrets().get_asr_api_key().as_deref(),
         Some("saved-asr-secret")
-    );
-    assert_eq!(
-        state.secrets().get_jev_api_key().as_deref(),
-        Some("saved-jev-secret")
     );
 
     server.abort();
@@ -898,23 +975,13 @@ fn profile_suggestions_format_and_apply_criteria_without_leaking_json() {
 
 #[tokio::test]
 async fn connectivity_test_local_cpu_loads_bundled_model() {
-    use ideadig_desktop_lib::commands::{
-        JevProviderMode, TestApiConnectivityRequest, run_api_connectivity_test,
-    };
+    use ideadig_desktop_lib::commands::{TestApiConnectivityRequest, run_api_connectivity_test};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path().join("ideadig"));
     let secrets = SecretStore::encrypted_file(paths.secrets_path());
     let state = AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
         .expect("bootstrap");
-
-    // Fresh config must default to BM25 / LocalCpu mode.
-    let initial_settings = ideadig_core::config::load_settings(&paths).expect("load default settings");
-    assert!(
-        matches!(initial_settings.jev_mode, ideadig_core::jev::JevMode::LocalCpu { .. }),
-        "expected default jev_mode to be LocalCpu, got: {:?}",
-        initial_settings.jev_mode
-    );
 
     let res = run_api_connectivity_test(
         &state,
@@ -929,31 +996,28 @@ async fn connectivity_test_local_cpu_loads_bundled_model() {
             asr_base_url: Some("http://127.0.0.1:9".to_owned()),
             asr_model: None,
             asr_api_key_input: None,
-            jev_mode: Some(JevProviderMode::LocalCpu),
-            jev_base_url: None,
-            jev_model: None,
-            jev_api_key_input: None,
         }),
     )
     .await
     .expect("run local cpu connectivity test");
 
-    assert!(res.jev_ok, "expected local CPU engine ok, got: {}", res.jev_message);
-    assert!(!res.jev_degraded, "local CPU engine must not be degraded");
     assert!(
-        res.jev_message.contains("blink-multilingual-64M-int8"),
+        res.embedder_ok,
+        "expected local CPU embedder ok, got: {}",
+        res.embedder_message
+    );
+    assert!(
+        res.embedder_message.contains("blink-multilingual-64M-int8"),
         "expected bundled model name in message: {}",
-        res.jev_message
+        res.embedder_message
     );
 }
 
 #[tokio::test]
 async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     use std::sync::{Arc, Mutex};
-    use ideadig_core::{JevMode, load_settings, save_settings};
-    use ideadig_desktop_lib::commands::{
-        JevProviderMode, TestApiConnectivityRequest, run_api_connectivity_test,
-    };
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{TestApiConnectivityRequest, run_api_connectivity_test};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1055,21 +1119,11 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     secrets
         .set_asr_api_key("saved-asr-secret")
         .expect("set asr key");
-    secrets
-        .set_jev_api_key("saved-jev-secret")
-        .expect("set jev key");
-    secrets
-        .set_typesafe_api_key("saved-typesafe-secret")
-        .expect("set typesafe key");
 
     let mut cfg = load_settings(&paths).expect("load_settings");
     cfg.llm_base_url = format!("http://127.0.0.1:{saved_port}/v1");
     cfg.translate_base_url = format!("http://127.0.0.1:{saved_port}/v1");
     cfg.asr_base_url = format!("http://127.0.0.1:{saved_port}/v1");
-    cfg.jev_mode = JevMode::OpenRouterDecisions {
-        base_url: format!("http://127.0.0.1:{saved_port}/v1"),
-        model: "saved-jev-model".to_owned(),
-    };
     save_settings(&paths, &cfg).expect("save_settings");
 
     let state = AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
@@ -1088,13 +1142,9 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             translate_base_url: Some(same_origin_override.clone()),
             translate_model: Some("draft-translate".to_owned()),
             translate_api_key_input: Some("  ".to_owned()),
-            asr_base_url: Some(same_origin_override.clone()),
+            asr_base_url: Some(same_origin_override),
             asr_model: Some("draft-asr".to_owned()),
             asr_api_key_input: None,
-            jev_mode: Some(JevProviderMode::OpenrouterDecisions),
-            jev_base_url: Some(same_origin_override),
-            jev_model: Some("draft-jev".to_owned()),
-            jev_api_key_input: None,
         }),
     )
     .await
@@ -1106,7 +1156,11 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
         res_same.translate_message
     );
     assert!(res_same.asr_ok, "expected asr_ok: {}", res_same.asr_message);
-    assert!(res_same.jev_ok, "expected jev_ok: {}", res_same.jev_message);
+    assert!(
+        res_same.embedder_ok,
+        "expected embedder_ok: {}",
+        res_same.embedder_message
+    );
 
     // 2. Cross-origin base_url override with empty keys must NOT send saved secrets.
     let cross_origin_override = format!("http://127.0.0.1:{other_port}/v1");
@@ -1120,13 +1174,9 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             translate_base_url: Some(cross_origin_override.clone()),
             translate_model: Some("draft-translate".to_owned()),
             translate_api_key_input: Some(String::new()),
-            asr_base_url: Some(cross_origin_override.clone()),
+            asr_base_url: Some(cross_origin_override),
             asr_model: Some("draft-asr".to_owned()),
             asr_api_key_input: Some(String::new()),
-            jev_mode: Some(JevProviderMode::OpenrouterDecisions),
-            jev_base_url: Some(cross_origin_override),
-            jev_model: Some("draft-jev".to_owned()),
-            jev_api_key_input: None,
         }),
     )
     .await
@@ -1141,34 +1191,9 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
         !res_cross.asr_ok,
         "cross-origin ASR without key must not leak saved key"
     );
-    assert!(res_cross.jev_ok, "expected jev_ok: {}", res_cross.jev_message);
-
-    // 3. Switching JEV provider mode (OpenRouter -> TypeSafeDirect) with empty key must NOT send
-    //    saved secrets even when hitting the same origin.
-    let _ = run_api_connectivity_test(
-        &state,
-        Some(TestApiConnectivityRequest {
-            target_tier: None,
-            llm_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
-            llm_model: None,
-            llm_api_key_input: None,
-            translate_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
-            translate_model: None,
-            translate_api_key_input: None,
-            asr_base_url: Some(format!("http://127.0.0.1:{saved_port}/v1")),
-            asr_model: None,
-            asr_api_key_input: None,
-            jev_mode: Some(JevProviderMode::TypesafeDirect),
-            jev_base_url: Some(format!("http://127.0.0.1:{saved_port}")),
-            jev_model: None,
-            jev_api_key_input: None,
-        }),
-    )
-    .await
-    .expect("provider switch connectivity test");
 
     let saved_reqs = saved_seen.lock().expect("lock saved_seen").clone();
-    assert_eq!(saved_reqs.len(), 8, "expected 8 saved_reqs: {saved_reqs:?}");
+    assert_eq!(saved_reqs.len(), 3, "expected 3 saved_reqs: {saved_reqs:?}");
     for expected in [
         (
             "/v2/chat/completions".to_owned(),
@@ -1182,23 +1207,6 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             "/v2/models".to_owned(),
             Some("Bearer saved-asr-secret".to_owned()),
         ),
-        (
-            "/v2/decisions".to_owned(),
-            Some("Bearer saved-jev-secret".to_owned()),
-        ),
-        (
-            "/v1/chat/completions".to_owned(),
-            Some("Bearer saved-llm-secret".to_owned()),
-        ),
-        (
-            "/v1/chat/completions".to_owned(),
-            Some("Bearer saved-translate-secret".to_owned()),
-        ),
-        (
-            "/v1/models".to_owned(),
-            Some("Bearer saved-asr-secret".to_owned()),
-        ),
-        ("/v1/systemone".to_owned(), None),
     ] {
         assert!(
             saved_reqs.contains(&expected),
@@ -1207,7 +1215,7 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     }
 
     let other_reqs = other_seen.lock().expect("lock other_seen").clone();
-    assert_eq!(other_reqs.len(), 3, "expected 3 other_reqs: {other_reqs:?}");
+    assert_eq!(other_reqs.len(), 2, "expected 2 other_reqs: {other_reqs:?}");
     assert_eq!(
         other_reqs
             .iter()
@@ -1215,7 +1223,6 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             .count(),
         2
     );
-    assert!(other_reqs.contains(&("/v1/decisions".to_owned(), None)));
 
     saved_server.abort();
     other_server.abort();
@@ -1702,15 +1709,15 @@ async fn storage_directory_switch_migration_and_live_reload() {
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     use std::sync::Arc;
-    use ideadig_core::{Direction, InterestNode, InterestsConfig, SourceRow, save_interests};
+    use ideadig_core::{Direction, InterestNode, InterestsConfig, NewArticle, SourceRow, save_interests};
     use ideadig_desktop_lib::commands::{
-        BookmarkTreeRequest, FeedFilterRequest, FeedTabFilter, GetFeedItemDetailRequest,
-        ReadState, build_app_status, clear_fetched_active_search_for_state,
-        clear_fetched_feed_for_state, get_feed_item_detail_for_state,
-        list_bookmark_tree_for_state, list_feed_for_state,
+        BookmarkTreeRequest, FeedFilterRequest, FeedTabFilter, ReadState, build_app_status,
+        clear_active_search_feed, clear_rss_feed, load_feed_item_detail, query_bookmark_tree,
+        query_feed_items, GetFeedItemDetailRequest,
     };
 
     let tmp = tempdir().expect("tempdir");
@@ -1745,10 +1752,10 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     )
     .expect("save_interests");
 
-    // Seed 1 unread high-gain RSS item + 1 unread high-gain bookmark (both matched to node_agents).
+    // Seed 1 unread high-gain in-pool RSS item + 1 unread high-gain external bookmark.
     let rss_id = state
         .db()
-        .upsert_feed_item(&NewFeedItem {
+        .upsert_article(&NewArticle {
             external_id: "rss-iso-1".to_owned(),
             canonical_url: "https://example.org/rss-iso-1".to_owned(),
             title: "Daily RSS High Gain".to_owned(),
@@ -1756,20 +1763,28 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             platform: "rss".to_owned(),
             published_at: Some("2026-12-20T08:00:00Z".to_owned()),
             raw_text: "Daily RSS body".to_owned(),
-            jev_info_gain: Some(0.92),
-            jev_matched_node: Some("node_agents".to_owned()),
-            rank_score: 0.9,
+            in_pool: true,
             is_bookmark: false,
-            read_state: Some("unread".to_owned()),
             ..Default::default()
         })
         .expect("insert rss item")
         .item_id()
         .to_owned();
+    state
+        .db()
+        .update_article_rerank(
+            &rss_id,
+            &ideadig_core::ArticleRerankUpdate {
+                score_info_gain: 0.92,
+                rank_score: 0.9,
+                ..Default::default()
+            },
+        )
+        .expect("update rss rerank");
 
     let bm_id = state
         .db()
-        .upsert_feed_item(&NewFeedItem {
+        .upsert_article(&NewArticle {
             external_id: "zh-iso-1".to_owned(),
             canonical_url: "https://zhuanlan.zhihu.com/p/iso-1".to_owned(),
             title: "External Zhihu Bookmark".to_owned(),
@@ -1777,16 +1792,24 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             platform: "zhihu".to_owned(),
             published_at: Some("2026-12-20T07:00:00Z".to_owned()),
             raw_text: "Full bookmark body text".to_owned(),
-            jev_info_gain: Some(0.95),
-            jev_matched_node: Some("node_agents".to_owned()),
-            rank_score: 0.95,
             is_bookmark: true,
-            read_state: Some("unread".to_owned()),
+            in_pool: false,
             ..Default::default()
         })
         .expect("insert bookmark item")
         .item_id()
         .to_owned();
+    state
+        .db()
+        .update_article_rerank(
+            &bm_id,
+            &ideadig_core::ArticleRerankUpdate {
+                score_info_gain: 0.95,
+                rank_score: 0.95,
+                ..Default::default()
+            },
+        )
+        .expect("update bm rerank");
 
     state
         .db()
@@ -1813,60 +1836,58 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     let status = build_app_status(&state).await.expect("build_app_status");
     assert_eq!(status.unread_feed_count, 1);
 
-    // 2. list_feed_for_state on Recommended / All / Unread / HighGain / Direction must exclude bookmarks.
-    for (tab, direction_id) in [
-        (FeedTabFilter::Recommended, None),
-        (FeedTabFilter::All, None),
-        (FeedTabFilter::Unread, None),
-        (FeedTabFilter::HighGain, None),
-        (FeedTabFilter::Direction, Some("dir_ai".to_owned())),
+    // 2. query_feed_items on Recommended / All / Unread / HighGain must exclude bookmarks.
+    for tab in [
+        FeedTabFilter::Recommended,
+        FeedTabFilter::All,
+        FeedTabFilter::Unread,
+        FeedTabFilter::HighGain,
     ] {
-        let items = list_feed_for_state(
+        let items = query_feed_items(
             &state,
             FeedFilterRequest {
                 tab,
-                preview_only: false,
                 date: None,
-                direction_id,
                 platform: None,
-                active_search_only: false,
-                strict_feed_date: false,
+                feedback: None,
+                unread_only: false,
                 query: None,
                 limit: Some(50),
                 offset: Some(0),
             },
         )
         .await
-        .expect("list_feed_for_state");
+        .expect("query_feed_items");
         assert_eq!(items.len(), 1, "tab {tab:?} must only contain non-bookmark item");
         assert_eq!(items[0].id, rss_id);
         assert_eq!(items[0].raw_text, "Daily RSS body");
         assert!(!items[0].is_bookmark);
+        assert!(items[0].in_pool);
     }
 
-    // 3. list_bookmark_tree_for_state + get_feed_item_detail_for_state.
-    let tree = list_bookmark_tree_for_state(&state, BookmarkTreeRequest { query: None })
+    // 3. query_bookmark_tree + load_feed_item_detail.
+    let tree = query_bookmark_tree(&state, BookmarkTreeRequest { query: None })
         .await
-        .expect("list_bookmark_tree_for_state");
+        .expect("query_bookmark_tree");
     assert_eq!(tree.len(), 1);
     assert_eq!(tree[0].id, bm_id);
     assert_eq!(tree[0].platform, "zhihu");
     assert_eq!(tree[0].read_state, ReadState::Unread);
 
-    let detail = get_feed_item_detail_for_state(
+    let detail = load_feed_item_detail(
         &state,
         GetFeedItemDetailRequest {
             item_id: bm_id.clone(),
         },
     )
     .await
-    .expect("get_feed_item_detail_for_state");
+    .expect("load_feed_item_detail");
     assert_eq!(detail.id, bm_id);
     assert_eq!(detail.raw_text, "Full bookmark body text");
-    assert_eq!(detail.jev_matched_direction.as_deref(), Some("dir_ai"));
     assert!(detail.is_bookmark);
+    assert!(!detail.in_pool);
 
-    let missing_err = get_feed_item_detail_for_state(
+    let missing_err = load_feed_item_detail(
         &state,
         GetFeedItemDetailRequest {
             item_id: "nonexistent_item_id".to_owned(),
@@ -1878,7 +1899,7 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     // 4a. RSS clear and Active Search clear guard independently on their own background tracks.
     let active_search_id = state
         .db()
-        .upsert_feed_item(&NewFeedItem {
+        .upsert_article(&NewArticle {
             external_id: "tw-search-dir-1".to_owned(),
             canonical_url: "https://x.com/agent_lab/status/9001".to_owned(),
             title: "Active Search Agent Thread".to_owned(),
@@ -1886,39 +1907,31 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             platform: "twitter".to_owned(),
             published_at: Some("2026-12-20T09:00:00Z".to_owned()),
             raw_text: "Active search hit outside top-N RSS".to_owned(),
-            jev_info_gain: Some(0.58),
-            jev_matched_node: Some("node_agents".to_owned()),
-            rank_score: 0.72,
             is_bookmark: false,
-            is_recommended: Some(false),
-            read_state: Some("unread".to_owned()),
+            in_pool: false,
             ..Default::default()
         })
         .expect("insert active search item")
         .item_id()
         .to_owned();
 
-    // Active search items (even is_recommended = false) must appear in 今日阅读流 -> 按方向.
-    let dir_items = list_feed_for_state(
+    let as_items = query_feed_items(
         &state,
         FeedFilterRequest {
-            tab: FeedTabFilter::Direction,
-            preview_only: false,
+            tab: FeedTabFilter::ActiveSearch,
             date: None,
-            direction_id: Some("dir_ai".to_owned()),
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("list_feed_for_state Direction with active search");
-    assert_eq!(dir_items.len(), 2);
-    assert!(dir_items.iter().any(|i| i.id == rss_id));
-    assert!(dir_items.iter().any(|i| i.id == active_search_id));
+    .expect("query ActiveSearch");
+    assert_eq!(as_items.len(), 1);
+    assert_eq!(as_items[0].id, active_search_id);
 
     {
         let mut st = state
@@ -1927,10 +1940,10 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             .unwrap_or_else(|p| p.into_inner());
         st.syncing = true;
     }
-    let syncing_err = clear_fetched_feed_for_state(&state).await;
+    let syncing_err = clear_rss_feed(&state).await;
     assert!(
         syncing_err.is_err(),
-        "clear_fetched_feed must reject while syncing == true"
+        "clear_rss_feed must reject while syncing == true"
     );
     {
         let mut st = state
@@ -1947,10 +1960,10 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             .unwrap_or_else(|p| p.into_inner());
         st.syncing = true;
     }
-    let search_err = clear_fetched_active_search_for_state(&state).await;
+    let search_err = clear_active_search_feed(&state).await;
     assert!(
         search_err.is_err(),
-        "clear_fetched_active_search must reject while active_search_running == true"
+        "clear_active_search_feed must reject while active_search_running == true"
     );
     let search_mig_err = state.try_acquire_storage_migration();
     assert!(
@@ -1997,81 +2010,77 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
         st.syncing = false;
     }
 
-    // 4b. clear_fetched_feed_for_state & clear_fetched_active_search_for_state reject while storage migration is active.
+    // 4b. clear_rss_feed & clear_active_search_feed reject while storage migration is active.
     {
         let _mig_guard = state
             .try_acquire_storage_migration()
             .expect("acquire storage migration guard");
-        let mig_err = clear_fetched_feed_for_state(&state).await;
+        let mig_err = clear_rss_feed(&state).await;
         assert!(
             mig_err.is_err(),
-            "clear_fetched_feed must reject while storage migration is active"
+            "clear_rss_feed must reject while storage migration is active"
         );
-        let search_mig_clear_err = clear_fetched_active_search_for_state(&state).await;
+        let search_mig_clear_err = clear_active_search_feed(&state).await;
         assert!(
             search_mig_clear_err.is_err(),
-            "clear_fetched_active_search must reject while storage migration is active"
+            "clear_active_search_feed must reject while storage migration is active"
         );
     }
 
-    // 4c. clear_fetched_feed_for_state clears ONLY RSS, preserving active search & bookmarks.
-    let cleared = clear_fetched_feed_for_state(&state)
+    // 4c. clear_rss_feed clears ONLY RSS, preserving active search & bookmarks.
+    let cleared = clear_rss_feed(&state)
         .await
-        .expect("clear_fetched_feed_for_state when idle");
+        .expect("clear_rss_feed when idle");
     assert_eq!(cleared.deleted_items, 1);
     assert_eq!(cleared.reset_rss_sources, 1);
 
-    let dir_after_rss_clear = list_feed_for_state(
+    let after_rss_clear = query_feed_items(
         &state,
         FeedFilterRequest {
-            tab: FeedTabFilter::Direction,
-            preview_only: false,
+            tab: FeedTabFilter::All,
             date: None,
-            direction_id: Some("dir_ai".to_owned()),
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("direction after rss clear");
-    assert_eq!(dir_after_rss_clear.len(), 1);
-    assert_eq!(dir_after_rss_clear[0].id, active_search_id);
+    .expect("all after rss clear");
+    assert_eq!(after_rss_clear.len(), 1);
+    assert_eq!(after_rss_clear[0].id, active_search_id);
 
-    // 4d. clear_fetched_active_search_for_state clears ONLY active search, preserving bookmarks.
-    let cleared_search = clear_fetched_active_search_for_state(&state)
+    // 4d. clear_active_search_feed clears ONLY active search, preserving bookmarks.
+    let cleared_search = clear_active_search_feed(&state)
         .await
-        .expect("clear_fetched_active_search_for_state when idle");
+        .expect("clear_active_search_feed when idle");
     assert_eq!(cleared_search.deleted_items, 1);
 
-    let dir_after_search_clear = list_feed_for_state(
+    let after_search_clear = query_feed_items(
         &state,
         FeedFilterRequest {
-            tab: FeedTabFilter::Direction,
-            preview_only: false,
+            tab: FeedTabFilter::All,
             date: None,
-            direction_id: Some("dir_ai".to_owned()),
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("direction after active search clear");
-    assert!(dir_after_search_clear.is_empty());
+    .expect("all after active search clear");
+    assert!(after_search_clear.is_empty());
 
     let status_after = build_app_status(&state)
         .await
         .expect("build_app_status after clear");
     assert_eq!(status_after.unread_feed_count, 0);
 
-    let tree_after = list_bookmark_tree_for_state(&state, BookmarkTreeRequest { query: None })
+    let tree_after = query_bookmark_tree(&state, BookmarkTreeRequest { query: None })
         .await
         .expect("bookmark tree after clear");
     assert_eq!(tree_after.len(), 1);
@@ -2097,6 +2106,7 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
     use std::sync::Arc;
@@ -2104,7 +2114,6 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
         Direction, InterestNode, InterestsConfig, PendingInterestCandidate, ProfileConfig,
         StanceItem, load_interests, load_profile, save_interests, save_profile,
     };
-    use ideadig_desktop_lib::commands::clear_generated_profile_and_wiki_for_state;
 
     let tmp = tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path());
@@ -2252,9 +2261,7 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
         st.syncing = true;
     }
     assert!(
-        clear_generated_profile_and_wiki_for_state(&state)
-            .await
-            .is_err(),
+        state.clear_generated_profile_and_wiki().await.is_err(),
         "clear_generated_profile_and_wiki must reject when syncing"
     );
     {
@@ -2288,7 +2295,8 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
     let clear_started = std::time::Instant::now();
-    let cleared = clear_generated_profile_and_wiki_for_state(&state)
+    let (cleared_watched_docs, preserved_custom_keywords) = state
+        .clear_generated_profile_and_wiki()
         .await
         .expect("clear_generated_profile_and_wiki");
     assert!(
@@ -2299,8 +2307,8 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
         !state.is_storage_migration_running(),
         "storage_migration_running lock must be released immediately after clear"
     );
-    assert_eq!(cleared.cleared_watched_docs, 1);
-    assert_eq!(cleared.preserved_custom_keywords, 1);
+    assert_eq!(cleared_watched_docs, 1);
+    assert_eq!(preserved_custom_keywords, 1);
 
     let interests_after = load_interests(&paths).expect("load_interests after");
     assert!(interests_after.directions.is_empty());
@@ -2337,42 +2345,39 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
     state.shutdown_background_tasks();
 }
 
+
 #[test]
-fn test_dto_to_core_interests_marks_edited_seed_as_user_and_preserves_custom_keywords() {
-    use ideadig_core::{Direction, InterestNode, InterestsConfig};
+fn test_dto_to_skeleton_interests_marks_edited_seed_as_user_and_has_no_weights() {
+    use ideadig_core::{DirectionSkeleton, InterestNodeSkeleton, InterestsSkeleton};
     use ideadig_desktop_lib::commands::{
         InterestDirectionDto, InterestNodeDto, InterestNodeOrigin, InterestsConfigDto,
-        dto_to_core_interests,
+        dto_to_skeleton_interests,
     };
 
-    let existing = InterestsConfig {
-        directions: vec![Direction {
+    let existing = InterestsSkeleton {
+        directions: vec![DirectionSkeleton {
             id: "dir_1".to_owned(),
             name: "AI Infra".to_owned(),
             description: "Systems".to_owned(),
-            weight: 0.9,
             nodes: vec![
-                InterestNode {
+                InterestNodeSkeleton {
                     id: "n_edit".to_owned(),
                     name: "Original Seed".to_owned(),
                     description: "original seed desc".to_owned(),
-                    weight: 0.62,
                     source: "seed".to_owned(),
                 },
-                InterestNode {
+                InterestNodeSkeleton {
                     id: "n_same".to_owned(),
                     name: "Unchanged Seed".to_owned(),
                     description: "unchanged desc".to_owned(),
-                    weight: 0.55,
                     source: "seed".to_owned(),
                 },
             ],
         }],
-        custom_keywords: vec![InterestNode {
+        custom_keywords: vec![InterestNodeSkeleton {
             id: "ck_existing".to_owned(),
             name: "Rust Async".to_owned(),
             description: "custom desc".to_owned(),
-            weight: 0.91,
             source: "user".to_owned(),
         }],
         pending_candidates: Vec::new(),
@@ -2416,43 +2421,36 @@ fn test_dto_to_core_interests_marks_edited_seed_as_user_and_preserves_custom_key
         pending_candidates: Vec::new(),
     };
 
-    let converted = dto_to_core_interests(&dto, &existing);
+    let converted = dto_to_skeleton_interests(&dto, &existing);
     let nodes = &converted.directions[0].nodes;
     assert_eq!(nodes[0].id, "n_edit");
     assert_eq!(nodes[0].source, "user");
     assert_eq!(nodes[0].description, "original seed desc");
-    assert!((nodes[0].weight - 0.62).abs() < 1e-6);
 
     assert_eq!(nodes[1].id, "n_same");
     assert_eq!(nodes[1].source, "seed");
-    assert!((nodes[1].weight - 0.55).abs() < 1e-6);
 
     assert_eq!(nodes[2].id, "n_brand_new");
     assert_eq!(nodes[2].source, "user");
-    assert!((nodes[2].weight - 0.75).abs() < 1e-6);
 
     assert_eq!(converted.custom_keywords.len(), 2);
     assert_eq!(converted.custom_keywords[0].id, "ck_existing");
     assert_eq!(converted.custom_keywords[0].source, "user");
     assert_eq!(converted.custom_keywords[0].description, "custom desc");
-    assert!((converted.custom_keywords[0].weight - 0.91).abs() < 1e-6);
 
     assert_eq!(converted.custom_keywords[1].id, "ck_new");
     assert_eq!(converted.custom_keywords[1].source, "user");
-    assert!((converted.custom_keywords[1].weight - 0.85).abs() < 1e-6);
 }
 
 #[tokio::test]
-async fn test_translate_item_and_custom_keywords_direction_filter() {
+async fn test_translate_item_and_idle_task_cancellation() {
     use std::sync::Arc;
-    use ideadig_core::config::CUSTOM_KEYWORDS_DIRECTION_ID;
     use ideadig_core::{
         InterestNode, InterestsConfig, load_settings, save_interests, save_settings,
     };
     use ideadig_desktop_lib::commands::{
-        CancelCollectionTaskRequest, CollectionTaskKind, FeedFilterRequest, FeedTabFilter,
-        GetFeedItemDetailRequest, TranslateItemRequest, cancel_collection_task_for_state,
-        get_feed_item_detail_for_state, list_feed_for_state, translate_item_for_state,
+        CollectionTaskKind, GetFeedItemDetailRequest, TranslateItemRequest,
+        load_feed_item_detail, translate_feed_item,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2559,7 +2557,7 @@ async fn test_translate_item_and_custom_keywords_direction_filter() {
             platform: "twitter".to_owned(),
             raw_text: "Deep dive into async Rust executors, epoll polling, and zero-copy buffer management in production services.".to_owned(),
             full_text_fetched: true,
-            jev_matched_node: Some("ck_rust".to_owned()),
+            matched_node: Some("ck_rust".to_owned()),
             is_recommended: Some(true),
             rank_score: 0.9,
             ..Default::default()
@@ -2568,44 +2566,20 @@ async fn test_translate_item_and_custom_keywords_direction_filter() {
         .item_id()
         .to_owned();
 
-    let dir_items = list_feed_for_state(
-        &state,
-        FeedFilterRequest {
-            tab: FeedTabFilter::Direction,
-            preview_only: false,
-            date: None,
-            direction_id: Some(CUSTOM_KEYWORDS_DIRECTION_ID.to_owned()),
-            platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
-            query: None,
-            limit: Some(50),
-            offset: Some(0),
-        },
-    )
-    .await
-    .expect("list custom keywords direction");
-    assert_eq!(dir_items.len(), 1);
-    assert_eq!(
-        dir_items[0].jev_matched_direction.as_deref(),
-        Some(CUSTOM_KEYWORDS_DIRECTION_ID)
-    );
-    assert!(dir_items[0].can_translate);
-
-    let translated = translate_item_for_state(
+    let translated = translate_feed_item(
         &state,
         TranslateItemRequest {
             item_id: item_id.clone(),
         },
     )
     .await
-    .expect("translate_item_for_state");
+    .expect("translate_feed_item");
     assert_eq!(translated.translated_title.as_deref(), Some("测试中文标题"));
     assert!(translated.translated_text.contains("这是完整的中文译文内容"));
 
-    let detail = get_feed_item_detail_for_state(&state, GetFeedItemDetailRequest { item_id })
+    let detail = load_feed_item_detail(&state, GetFeedItemDetailRequest { item_id })
         .await
-        .expect("get_feed_item_detail");
+        .expect("load_feed_item_detail");
     assert_eq!(detail.translated_title.as_deref(), Some("测试中文标题"));
     assert!(
         detail
@@ -2623,14 +2597,14 @@ async fn test_translate_item_and_custom_keywords_direction_filter() {
         CollectionTaskKind::RssSync,
         CollectionTaskKind::ActiveSearch,
     ] {
-        let res = cancel_collection_task_for_state(&state, CancelCollectionTaskRequest { task })
-            .expect("cancel idle task");
-        assert!(!res.cancelled);
+        let (cancelled, _) = state.cancel_collection_task(task);
+        assert!(!cancelled);
     }
 
     server.abort();
     state.shutdown_background_tasks();
 }
+
 
 #[tokio::test]
 async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
@@ -2638,8 +2612,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
     use ideadig_core::{AppPaths, NewFeedItem, SecretStore};
     use ideadig_desktop_lib::commands::{
         RssDirectoryRequest, ThemeMode, UiAppearanceUpdateRequest, WidgetFeedMode,
-        get_ui_appearance_for_state, list_rss_directory_tree_for_state,
-        mark_feed_item_read_quiet_for_state, update_ui_appearance_for_state,
+        apply_ui_appearance, mark_item_read_quiet, query_rss_directory_tree, read_ui_appearance,
     };
     use ideadig_desktop_lib::state::AppState;
     use ideadig_desktop_lib::widget::widget_min_size;
@@ -2661,7 +2634,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
             .expect("bootstrap"),
     );
 
-    let initial = get_ui_appearance_for_state(&state);
+    let initial = read_ui_appearance(&state);
     assert_eq!(initial.theme, ThemeMode::Dark);
     assert!(!initial.desktop_widget_enabled);
     assert_eq!(initial.ui_font_size, 13.0);
@@ -2672,7 +2645,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
     assert_eq!(initial.widget_height, 438.0);
 
     // 2. Out-of-bounds font sizes, page intervals, and undersized widget dimensions clamp to legal bounds.
-    let clamped = update_ui_appearance_for_state(
+    let clamped = apply_ui_appearance(
         &state,
         UiAppearanceUpdateRequest {
             theme: Some(ThemeMode::Light),
@@ -2711,7 +2684,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
     ] {
         assert_eq!(ThemeMode::from_preference(ropad_name), mode);
         assert_eq!(ThemeMode::from_preference(canonical), mode);
-        let saved_theme = update_ui_appearance_for_state(
+        let saved_theme = apply_ui_appearance(
             &state,
             UiAppearanceUpdateRequest {
                 theme: Some(mode),
@@ -2728,7 +2701,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
             "expected canonical theme {canonical} in {raw_json}"
         );
     }
-    update_ui_appearance_for_state(
+    apply_ui_appearance(
         &state,
         UiAppearanceUpdateRequest {
             theme: Some(ThemeMode::Light),
@@ -2785,7 +2758,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         .item_id()
         .to_owned();
 
-    let entries = list_rss_directory_tree_for_state(
+    let entries = query_rss_directory_tree(
         &state,
         RssDirectoryRequest {
             date: "2026-12-21".to_owned(),
@@ -2793,31 +2766,28 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         },
     )
     .await
-    .expect("list_rss_directory_tree");
+    .expect("query_rss_directory_tree");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].url, "https://example.com/widget-article");
 
-    assert!(
-        mark_feed_item_read_quiet_for_state(&state, item_id.clone()).expect("first quiet read")
-    );
-    assert!(
-        !mark_feed_item_read_quiet_for_state(&state, item_id.clone()).expect("second quiet read")
-    );
+    assert!(mark_item_read_quiet(&state, item_id.clone()).expect("first quiet read"));
+    assert!(!mark_item_read_quiet(&state, item_id.clone()).expect("second quiet read"));
     state
         .db()
-        .update_feed_item_read_state(&item_id, "agreed")
-        .expect("mark agreed");
+        .update_feed_item_read_state(&item_id, "like")
+        .expect("mark like");
     assert!(
-        !mark_feed_item_read_quiet_for_state(&state, item_id.clone())
-            .expect("quiet read must not overwrite agreed")
+        !mark_item_read_quiet(&state, item_id.clone())
+            .expect("quiet read must not overwrite like")
     );
     assert_eq!(
-        state.db().get_feed_item(&item_id).unwrap().unwrap().read_state,
-        "agreed"
+        state.db().get_article(&item_id).unwrap().unwrap().read_state,
+        "like"
     );
 
     state.shutdown_background_tasks();
 }
+
 
 #[tokio::test]
 async fn local_model_fallback_and_probe_recovery() {
@@ -2888,7 +2858,23 @@ async fn local_model_fallback_and_probe_recovery() {
                     let body_str = header_end
                         .map(|end| String::from_utf8_lossy(&buf[end..]).into_owned())
                         .unwrap_or_default();
-                    let reply_content = if body_str.contains("Reduce 阶段") {
+                    let reply_content = if body_str.contains("<interest_directions>") {
+                    serde_json::json!({
+                        "interest_profile": {
+                            "long_term_interests": "Local-first AI knowledge engines",
+                            "short_term_interests": "Rust agent orchestration",
+                            "positive_preferences": "Concise technical deep dives",
+                            "negative_preferences": "Hype announcements",
+                            "quality_depth_innovation": "High engineering rigor",
+                            "emerging_interests": "Online preference learning"
+                        },
+                        "profile_rules": [{
+                            "profile_id": "tech-news",
+                            "custom_rules": "Prefer concrete Rust benchmarks."
+                        }]
+                    })
+                    .to_string()
+                } else if body_str.contains("Reduce 阶段") {
                         serde_json::json!({
                             "interests": {
                                 "directions": [{
@@ -3079,7 +3065,6 @@ async fn local_model_fallback_and_probe_recovery() {
     assert!(!local_fail_probe.llm_ok);
     assert!(!local_fail_probe.translate_ok);
     assert!(!local_fail_probe.asr_ok);
-    assert!(!local_fail_probe.jev_ok);
 
     // 2. Local server recovers 200 -> background single-pass probe restores availability.
     local_healthy.store(true, Ordering::SeqCst);
@@ -3116,7 +3101,7 @@ async fn local_model_fallback_and_probe_recovery() {
 async fn list_feed_date_merging_and_widget_strict_filters() {
     use std::sync::Arc;
     use ideadig_core::{Direction, InterestNode, InterestsConfig, save_interests};
-    use ideadig_desktop_lib::commands::{FeedFilterRequest, FeedTabFilter, list_feed_for_state};
+    use ideadig_desktop_lib::commands::{FeedFilterRequest, FeedTabFilter, query_feed_items};
 
     let tmp = tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path());
@@ -3163,7 +3148,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-22T08:00:00Z".to_owned()),
             feed_date: Some(today.to_owned()),
             raw_text: "Today RSS body".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.9,
             is_recommended: Some(true),
             read_state: Some("unread".to_owned()),
@@ -3183,7 +3168,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-21T08:00:00Z".to_owned()),
             feed_date: Some(yesterday.to_owned()),
             raw_text: "Yesterday RSS body".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.9,
             is_recommended: Some(true),
             read_state: Some("unread".to_owned()),
@@ -3204,7 +3189,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-20T06:00:00Z".to_owned()),
             feed_date: Some(today.to_owned()),
             raw_text: "Today active search rec".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.85,
             is_recommended: Some(true),
             read_state: Some("unread".to_owned()),
@@ -3225,7 +3210,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-20T05:00:00Z".to_owned()),
             feed_date: Some(today.to_owned()),
             raw_text: "Today active search non-rec".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.6,
             is_recommended: Some(false),
             read_state: Some("unread".to_owned()),
@@ -3246,7 +3231,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-20T04:00:00Z".to_owned()),
             feed_date: Some(yesterday.to_owned()),
             raw_text: "Earlier retained active search rec".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.88,
             is_recommended: Some(true),
             read_state: Some("unread".to_owned()),
@@ -3267,7 +3252,7 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
             published_at: Some("2026-12-19T04:00:00Z".to_owned()),
             feed_date: Some(yesterday.to_owned()),
             raw_text: "Earlier retained active search non-rec".to_owned(),
-            jev_matched_node: Some("node_agents".to_owned()),
+            matched_node: Some("node_agents".to_owned()),
             rank_score: 0.55,
             is_recommended: Some(false),
             read_state: Some("unread".to_owned()),
@@ -3277,70 +3262,38 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
         .item_id()
         .to_owned();
 
-    // 1. Default (strict_feed_date: false) Recommended merges earlier retained active-search items,
-    //    while keeping RSS strictly scoped to today.
-    let rec_merged = list_feed_for_state(
+    // 1. Recommended scoped to today returns only today's in-pool articles (excludes yesterday).
+    let rec_today = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::Recommended,
-            preview_only: false,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("recommended merged");
-    let rec_merged_ids: Vec<&str> = rec_merged.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(rec_merged_ids.len(), 3);
-    assert!(rec_merged_ids.contains(&rss_today.as_str()));
-    assert!(rec_merged_ids.contains(&as_today_rec.as_str()));
-    assert!(rec_merged_ids.contains(&as_prev_rec.as_str()));
-    assert!(!rec_merged_ids.contains(&rss_yesterday.as_str()));
+    .expect("recommended today");
+    let rec_today_ids: Vec<&str> = rec_today.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(rec_today_ids.len(), 2);
+    assert!(rec_today_ids.contains(&rss_today.as_str()));
+    assert!(rec_today_ids.contains(&as_today_rec.as_str()));
+    assert!(!rec_today_ids.contains(&as_prev_rec.as_str()));
+    assert!(!rec_today_ids.contains(&rss_yesterday.as_str()));
 
-    // 2. Default (strict_feed_date: false) Direction returns today's RSS + today's & earlier retained active-search.
-    let dir_merged = list_feed_for_state(
-        &state,
-        FeedFilterRequest {
-            tab: FeedTabFilter::Direction,
-            preview_only: false,
-            date: Some(today.to_owned()),
-            direction_id: Some("dir_ai".to_owned()),
-            platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
-            query: None,
-            limit: Some(50),
-            offset: Some(0),
-        },
-    )
-    .await
-    .expect("direction merged");
-    let dir_merged_ids: Vec<&str> = dir_merged.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(dir_merged_ids.len(), 5);
-    assert!(dir_merged_ids.contains(&rss_today.as_str()));
-    assert!(dir_merged_ids.contains(&as_today_rec.as_str()));
-    assert!(dir_merged_ids.contains(&as_today_nonrec.as_str()));
-    assert!(dir_merged_ids.contains(&as_prev_rec.as_str()));
-    assert!(dir_merged_ids.contains(&as_prev_nonrec.as_str()));
-    assert!(!dir_merged_ids.contains(&rss_yesterday.as_str()));
-
-    // 3. All (active_search_only: false) still returns ONLY today's RSS.
-    let all_rss = list_feed_for_state(
+    // 2. All scoped to today returns ONLY today's RSS.
+    let all_rss = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::All,
-            preview_only: false,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
@@ -3351,67 +3304,41 @@ async fn list_feed_date_merging_and_widget_strict_filters() {
     assert_eq!(all_rss.len(), 1);
     assert_eq!(all_rss[0].id, rss_today);
 
-    // 4. Widget Recommended (strict_feed_date: true, platform: None) returns ONLY today's recommended RSS & active search.
-    let widget_rec = list_feed_for_state(
+    // 3. ActiveSearch scoped to today returns ONLY today's active search items.
+    let today_active = query_feed_items(
         &state,
         FeedFilterRequest {
-            tab: FeedTabFilter::Recommended,
-            preview_only: true,
+            tab: FeedTabFilter::ActiveSearch,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: true,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("widget recommended strict");
-    let widget_rec_ids: Vec<&str> = widget_rec.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(widget_rec_ids.len(), 2);
-    assert!(widget_rec_ids.contains(&rss_today.as_str()));
-    assert!(widget_rec_ids.contains(&as_today_rec.as_str()));
-    assert!(!widget_rec_ids.contains(&as_prev_rec.as_str()));
-
-    // 5. Widget All active search (strict_feed_date: true, active_search_only: true) returns ONLY today's active search.
-    let widget_active = list_feed_for_state(
-        &state,
-        FeedFilterRequest {
-            tab: FeedTabFilter::All,
-            preview_only: true,
-            date: Some(today.to_owned()),
-            direction_id: None,
-            platform: None,
-            active_search_only: true,
-            strict_feed_date: true,
-            query: None,
-            limit: Some(50),
-            offset: Some(0),
-        },
-    )
-    .await
-    .expect("widget all active search strict");
-    let widget_active_ids: Vec<&str> = widget_active.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(widget_active_ids.len(), 2);
-    assert!(widget_active_ids.contains(&as_today_rec.as_str()));
-    assert!(widget_active_ids.contains(&as_today_nonrec.as_str()));
-    assert!(!widget_active_ids.contains(&rss_today.as_str()));
-    assert!(!widget_active_ids.contains(&as_prev_rec.as_str()));
-    assert!(!widget_active_ids.contains(&as_prev_nonrec.as_str()));
+    .expect("today active search");
+    let today_active_ids: Vec<&str> = today_active.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(today_active_ids.len(), 2);
+    assert!(today_active_ids.contains(&as_today_rec.as_str()));
+    assert!(today_active_ids.contains(&as_today_nonrec.as_str()));
+    assert!(!today_active_ids.contains(&rss_today.as_str()));
+    assert!(!today_active_ids.contains(&as_prev_rec.as_str()));
+    assert!(!today_active_ids.contains(&as_prev_nonrec.as_str()));
 
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn widget_clicked_is_isolated_from_gui_read_state() {
     use std::sync::Arc;
-    use ideadig_core::SourceRow;
+    use ideadig_core::{PoolFeedbackEvent, SourceRow};
     use ideadig_desktop_lib::commands::{
-        FeedFilterRequest, FeedTabFilter, ReadState, RssDirectoryRequest,
-        list_feed_for_state, list_rss_directory_tree_for_state,
-        mark_widget_item_clicked_for_state,
+        FeedFilterRequest, FeedTabFilter, ReadState, RssDirectoryRequest, apply_pool_feedback,
+        query_feed_items, query_rss_directory_tree,
     };
 
     let tmp = tempdir().expect("tempdir");
@@ -3484,27 +3411,25 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
         .to_owned();
 
     // Initially neither item is widget_clicked and both are unread.
-    let before_feed = list_feed_for_state(
+    let before_feed = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::Recommended,
-            preview_only: true,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: true,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("list_feed before click");
+    .expect("query_feed_items before click");
     assert_eq!(before_feed.len(), 2);
     assert!(before_feed.iter().all(|i| !i.widget_clicked && i.read_state == ReadState::Unread));
 
-    let before_rss = list_rss_directory_tree_for_state(
+    let before_rss = query_rss_directory_tree(
         &state,
         RssDirectoryRequest {
             date: today.to_owned(),
@@ -3512,43 +3437,42 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
         },
     )
     .await
-    .expect("list_rss_directory before click");
+    .expect("query_rss_directory before click");
     assert_eq!(before_rss.len(), 1);
     assert!(!before_rss[0].widget_clicked);
     assert_eq!(before_rss[0].read_state, ReadState::Unread);
 
-    // Marking widget clicked is idempotent and preserves ReadState::Unread.
+    // Marking widget clicked via FeedPoolAndFeedback preserves ReadState::Unread.
+    let first = apply_pool_feedback(&state, rss_id.clone(), PoolFeedbackEvent::WidgetClick)
+        .await
+        .expect("first rss widget click");
+    assert!(first.recorded);
+    assert_eq!(first.read_state, ReadState::Unread);
+    let second = apply_pool_feedback(&state, active_id.clone(), PoolFeedbackEvent::WidgetClick)
+        .await
+        .expect("active search widget click");
+    assert!(second.recorded);
     assert!(
-        mark_widget_item_clicked_for_state(&state, rss_id.clone())
-            .expect("first rss widget click")
+        apply_pool_feedback(&state, "nonexistent-id".to_owned(), PoolFeedbackEvent::WidgetClick)
+            .await
+            .is_err()
     );
-    assert!(
-        !mark_widget_item_clicked_for_state(&state, rss_id.clone())
-            .expect("second rss widget click")
-    );
-    assert!(
-        mark_widget_item_clicked_for_state(&state, active_id.clone())
-            .expect("active search widget click")
-    );
-    assert!(mark_widget_item_clicked_for_state(&state, "nonexistent-id".to_owned()).is_err());
 
-    let after_feed = list_feed_for_state(
+    let after_feed = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::Recommended,
-            preview_only: true,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: true,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
         },
     )
     .await
-    .expect("list_feed after click");
+    .expect("query_feed_items after click");
     assert_eq!(after_feed.len(), 2);
     for item in &after_feed {
         assert!(item.widget_clicked, "item {} must have widget_clicked=true", item.id);
@@ -3560,7 +3484,7 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
         );
     }
 
-    let after_rss = list_rss_directory_tree_for_state(
+    let after_rss = query_rss_directory_tree(
         &state,
         RssDirectoryRequest {
             date: today.to_owned(),
@@ -3568,7 +3492,7 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
         },
     )
     .await
-    .expect("list_rss_directory after click");
+    .expect("query_rss_directory after click");
     assert_eq!(after_rss.len(), 1);
     assert_eq!(after_rss[0].id, rss_id);
     assert!(after_rss[0].widget_clicked);
@@ -3577,13 +3501,12 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn save_settings_persists_interval_tiers_and_formats_next_scheduled_sync_utc() {
     use std::sync::Arc;
     use ideadig_core::load_settings;
-    use ideadig_desktop_lib::commands::{
-        build_app_status, build_settings_dto, save_settings_for_state,
-    };
+    use ideadig_desktop_lib::commands::{apply_settings, build_app_status, build_settings_dto};
 
     let tmp = tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path());
@@ -3606,9 +3529,9 @@ async fn save_settings_persists_interval_tiers_and_formats_next_scheduled_sync_u
     dto.bookmark_interval_mins = 120;
     dto.active_search_schedule_mins = 0;
 
-    let saved_dto = save_settings_for_state(&state, dto)
+    let saved_dto = apply_settings(&state, dto)
         .await
-        .expect("save_settings_for_state");
+        .expect("apply_settings");
     assert_eq!(saved_dto.rss_interval_mins, 30);
     assert_eq!(saved_dto.bookmark_interval_mins, 120);
     assert_eq!(saved_dto.active_search_schedule_mins, 0);
@@ -3657,6 +3580,7 @@ async fn save_settings_persists_interval_tiers_and_formats_next_scheduled_sync_u
 
     state.shutdown_background_tasks();
 }
+
 
 #[tokio::test]
 async fn personal_doc_increment_when_interests_ready_marks_dirty_without_cold_start() {
@@ -3729,11 +3653,11 @@ async fn personal_doc_increment_when_interests_ready_marks_dirty_without_cold_st
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
     use std::sync::Arc;
     use chrono::Local;
-    use ideadig_desktop_lib::commands::dismiss_chrome_disconnect_dialog_for_state;
 
     let tmp = tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path());
@@ -3750,7 +3674,7 @@ async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
     state.record_chrome_bridge_offline_skip("测试轨道");
     assert!(state.chrome_alert_snapshot().pending_disconnect_dialog);
 
-    dismiss_chrome_disconnect_dialog_for_state(&state).expect("dismiss dialog");
+    state.dismiss_chrome_disconnect_dialog().expect("dismiss dialog");
     assert!(!state.chrome_alert_snapshot().pending_disconnect_dialog);
 
     let today = Local::now().format("%Y-%m-%d").to_string();
@@ -3771,13 +3695,13 @@ async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
     state.shutdown_background_tasks();
 }
 
+
 #[tokio::test]
 async fn active_search_tab_and_widget_open_in_main_routing_work() {
     use std::sync::Arc;
     use ideadig_core::SourceRow;
     use ideadig_desktop_lib::commands::{
-        FeedFilterRequest, FeedTabFilter, ReadState, list_feed_for_state,
-        resolve_widget_open_item_for_state,
+        FeedFilterRequest, FeedTabFilter, ReadState, query_feed_items, resolve_widget_open_item,
     };
 
     let tmp = tempdir().expect("tempdir");
@@ -3871,7 +3795,7 @@ async fn active_search_tab_and_widget_open_in_main_routing_work() {
         .item_id()
         .to_owned();
 
-    let as_prev_rec_id = state
+    let _as_prev_rec_id = state
         .db()
         .upsert_feed_item(&NewFeedItem {
             external_id: "hn-prev-rec-2".to_owned(),
@@ -3908,18 +3832,15 @@ async fn active_search_tab_and_widget_open_in_main_routing_work() {
         .item_id()
         .to_owned();
 
-    // 1. FeedTabFilter::ActiveSearch returns today's + retained active search (rec & non-rec),
-    //    excluding RSS and external bookmarks.
-    let active_tab_items = list_feed_for_state(
+    // 1. FeedTabFilter::ActiveSearch scoped to today returns today's active search items only.
+    let active_tab_items = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::ActiveSearch,
-            preview_only: true,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: false,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
@@ -3928,46 +3849,40 @@ async fn active_search_tab_and_widget_open_in_main_routing_work() {
     .await
     .expect("list ActiveSearch tab");
     let active_ids: Vec<&str> = active_tab_items.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(active_ids.len(), 2);
+    assert_eq!(active_ids.len(), 1);
     assert!(active_ids.contains(&as_today_nonrec_id.as_str()));
-    assert!(active_ids.contains(&as_prev_rec_id.as_str()));
-    assert!(!active_ids.contains(&rss_rec_id.as_str()));
-    assert!(!active_ids.contains(&rss_nonrec_id.as_str()));
-    assert!(!active_ids.contains(&bm_id.as_str()));
 
     // 2. Right-click routing from widget resolves the exact target tab & date and marks widget_clicked
     //    while keeping read_state untouched until FeedReader opens the item.
-    let ev_rec = resolve_widget_open_item_for_state(&state, rss_rec_id.clone())
+    let ev_rec = resolve_widget_open_item(&state, rss_rec_id.clone())
         .expect("resolve recommended rss");
     assert_eq!(ev_rec.target_tab, FeedTabFilter::Recommended);
     assert_eq!(ev_rec.feed_date, today);
     assert_eq!(ev_rec.platform, "rss");
 
-    let ev_rss = resolve_widget_open_item_for_state(&state, rss_nonrec_id.clone())
+    let ev_rss = resolve_widget_open_item(&state, rss_nonrec_id.clone())
         .expect("resolve nonrec rss");
     assert_eq!(ev_rss.target_tab, FeedTabFilter::All);
     assert_eq!(ev_rss.feed_date, today);
 
-    let ev_as = resolve_widget_open_item_for_state(&state, as_today_nonrec_id.clone())
+    let ev_as = resolve_widget_open_item(&state, as_today_nonrec_id.clone())
         .expect("resolve nonrec active search");
     assert_eq!(ev_as.target_tab, FeedTabFilter::ActiveSearch);
     assert_eq!(ev_as.feed_date, today);
     assert_eq!(ev_as.platform, "twitter");
 
-    let ev_bm = resolve_widget_open_item_for_state(&state, bm_id.clone())
+    let ev_bm = resolve_widget_open_item(&state, bm_id.clone())
         .expect("resolve bookmark");
     assert_eq!(ev_bm.target_tab, FeedTabFilter::Bookmarks);
 
-    let refreshed_as = list_feed_for_state(
+    let refreshed_as = query_feed_items(
         &state,
         FeedFilterRequest {
             tab: FeedTabFilter::ActiveSearch,
-            preview_only: true,
             date: Some(today.to_owned()),
-            direction_id: None,
             platform: None,
-            active_search_only: false,
-            strict_feed_date: true,
+            feedback: None,
+            unread_only: false,
             query: None,
             limit: Some(50),
             offset: Some(0),
@@ -3979,6 +3894,819 @@ async fn active_search_tab_and_widget_open_in_main_routing_work() {
     assert_eq!(refreshed_as[0].id, as_today_nonrec_id);
     assert!(refreshed_as[0].widget_clicked);
     assert_eq!(refreshed_as[0].read_state, ReadState::Unread);
+
+    state.shutdown_background_tasks();
+}
+
+
+#[tokio::test]
+async fn settings_roundtrips_diting_auto_update() {
+    use std::sync::Arc;
+    use ideadig_core::load_settings;
+    use ideadig_desktop_lib::commands::{apply_settings, build_settings_dto};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let mut dto = build_settings_dto(&state).expect("initial settings dto");
+    assert!(dto.diting_auto_update, "desktop default must be true");
+    assert!(state.social().webcli().diting_auto_update());
+
+    dto.diting_auto_update = false;
+    let saved = apply_settings(&state, dto)
+        .await
+        .expect("apply_settings");
+    assert!(!saved.diting_auto_update);
+    assert!(!load_settings(&state.paths()).expect("load").diting_auto_update);
+    assert!(
+        !state.social().webcli().diting_auto_update(),
+        "save_settings must propagate diting_auto_update live to WebCli"
+    );
+
+    let reloaded = build_settings_dto(&state).expect("reloaded settings dto");
+    assert!(!reloaded.diting_auto_update);
+
+    state.shutdown_background_tasks();
+}
+
+
+#[tokio::test]
+async fn switch_storage_directory_shuts_down_old_sidecar_only_after_swap_succeeds() {
+    use std::sync::Arc;
+    use ideadig_core::{load_settings, save_settings};
+
+    let old_dir = tempdir().expect("old tempdir");
+    let old_paths = AppPaths::new(old_dir.path());
+    old_paths.ensure_dirs().expect("old ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            old_paths.clone(),
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let old_social = state.social();
+    let old_pid_path = old_paths.cache_dir().join("webcli/diting/sidecar.pid");
+    // Wait briefly for constructor prewarm() cleanup_orphan_pid to settle before placing marker.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if !old_pid_path.exists() {
+        fs::create_dir_all(old_pid_path.parent().expect("pid parent")).expect("mkdir diting");
+        fs::write(&old_pid_path, "999999999").expect("write marker sidecar.pid");
+    }
+    assert!(old_pid_path.exists(), "marker sidecar.pid must exist before reload");
+
+    // 1. Failing storage reload must keep the existing SocialConnector and sidecar intact.
+    let bad_root = old_dir.path().join("not-a-directory");
+    fs::write(&bad_root, "blocker").expect("write blocker file");
+    let err = state.reload_storage_paths(AppPaths::new(&bad_root)).await;
+    assert!(err.is_err(), "reload onto regular file must fail");
+    assert!(Arc::ptr_eq(&old_social, &state.social()));
+    assert!(
+        old_pid_path.exists(),
+        "failed storage switch must not shut down existing sidecar"
+    );
+
+    // 2. Successful reload swaps SocialConnector, applies new diting_auto_update, and shuts down old sidecar.
+    let new_dir = tempdir().expect("new tempdir");
+    let new_paths = AppPaths::new(new_dir.path());
+    new_paths.ensure_dirs().expect("new ensure_dirs");
+    ideadig_core::ensure_default_configs(&new_paths).expect("new default configs");
+    let mut new_cfg = load_settings(&new_paths).expect("new settings");
+    new_cfg.diting_auto_update = false;
+    save_settings(&new_paths, &new_cfg).expect("save new settings");
+
+    state
+        .reload_storage_paths(new_paths)
+        .await
+        .expect("reload onto valid dir");
+    assert!(!Arc::ptr_eq(&old_social, &state.social()));
+    assert!(!state.social().webcli().diting_auto_update());
+    assert!(
+        !old_pid_path.exists(),
+        "successful storage switch must call shutdown_nonblocking() on old sidecar"
+    );
+
+    state.shutdown_background_tasks();
+}
+
+
+#[test]
+fn tauri_conf_bundles_all_builtin_content_profile_files() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let conf_path = manifest_dir.join("tauri.conf.json");
+    let conf_raw = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(&conf_raw).expect("parse tauri.conf.json");
+    let resources = conf
+        .pointer("/bundle/resources")
+        .and_then(serde_json::Value::as_object)
+        .expect("bundle.resources must be an object map");
+
+    let repo_root = manifest_dir
+        .ancestors()
+        .nth(3)
+        .expect("repo root 3 levels above src-tauri");
+    let profile_root = repo_root.join("docs/profile");
+    let mut found_files = Vec::new();
+    for entry in fs::read_dir(&profile_root).expect("read docs/profile") {
+        let profile_dir = entry.expect("profile dir entry").path();
+        if !profile_dir.is_dir() {
+            continue;
+        }
+        let profile_id = profile_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("utf8 profile dir name")
+            .to_owned();
+        if profile_id.starts_with('.') {
+            continue;
+        }
+        for file_entry in fs::read_dir(&profile_dir).expect("read profile subdir") {
+            let file_path = file_entry.expect("file entry").path();
+            if !file_path.is_file() {
+                continue;
+            }
+            let file_name = file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("utf8 file name")
+                .to_owned();
+            found_files.push((profile_id.clone(), file_name));
+        }
+    }
+    found_files.sort();
+    assert_eq!(
+        found_files.len(),
+        20,
+        "expected 20 built-in files under docs/profile/*/*, found {found_files:?}"
+    );
+    for (profile_id, file_name) in found_files {
+        let key = format!("../../../docs/profile/{profile_id}/{file_name}");
+        let expected_dest = format!("profiles/{profile_id}/{file_name}");
+        let actual = resources.get(&key).and_then(serde_json::Value::as_str);
+        assert_eq!(
+            actual,
+            Some(expected_dest.as_str()),
+            "bundle.resources missing or mismatched mapping for {key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn content_profile_commands_crud_and_route_purge() {
+    use std::sync::Arc;
+    use ideadig_core::{ContentProfileCatalogConfig, ContentProfilePolicy, load_settings, parse_profile_route};
+    use ideadig_desktop_lib::commands::{
+        RssFeedSource, apply_settings, build_settings_dto, content_profiles_state_dto,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let catalog = state.profile_catalog();
+    let initial = content_profiles_state_dto(&state);
+    assert_eq!(initial.profiles.len(), 5);
+    assert!(initial.load_errors.is_empty());
+
+    // Cannot delete default builtin profile, but can delete non-default builtin profile.
+    assert!(catalog.delete_profile("tech-news", &state.db()).is_err());
+    catalog
+        .delete_profile("flightsim-news", &state.db())
+        .expect("delete non-default builtin profile");
+    let after_del_builtin = content_profiles_state_dto(&state);
+    assert!(!after_del_builtin.profiles.iter().any(|p| p.id == "flightsim-news"));
+
+    let existing_cfg = catalog.config();
+    let mut profiles_map = std::collections::BTreeMap::new();
+    for p in after_del_builtin.profiles {
+        profiles_map.insert(p.id, ContentProfilePolicy::try_from(p.rules).expect("rules"));
+    }
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            default_profile: after_del_builtin.default_profile,
+            daily_max_items: after_del_builtin.daily_max_items as usize,
+            max_topic_ratio: after_del_builtin.max_topic_ratio,
+            deleted_builtins: existing_cfg.deleted_builtins,
+            profiles: profiles_map,
+        })
+        .expect("save config preserves deleted builtins");
+    let after_save_cfg = content_profiles_state_dto(&state);
+    assert!(!after_save_cfg.profiles.iter().any(|p| p.id == "flightsim-news"));
+
+    // Clone into a custom profile.
+    catalog
+        .clone_profile("tech-news", "custom-brief", "自定义简报")
+        .expect("clone profile");
+    let cloned = content_profiles_state_dto(&state);
+    assert!(
+        cloned
+            .profiles
+            .iter()
+            .any(|p| p.id == "custom-brief" && p.origin == "custom")
+    );
+
+    // Route both RSS and active search platform to custom profile.
+    let mut dto = build_settings_dto(&state).expect("settings dto");
+    dto.rss_feeds.push(RssFeedSource {
+        id: "rss_custom_1".to_owned(),
+        title: "测试源".to_owned(),
+        xml_url: "https://example.com/feed.xml".to_owned(),
+        category: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+        profile_route: Some("custom-brief".to_owned()),
+    });
+    if let Some(p) = dto
+        .active_search_platforms
+        .iter_mut()
+        .find(|p| p.platform == "hn")
+    {
+        p.profile_route = Some("custom-brief".to_owned());
+    }
+    let saved = apply_settings(&state, dto.clone())
+        .await
+        .expect("apply settings with valid route");
+    assert_eq!(saved.rss_feeds[0].profile_route.as_deref(), Some("custom-brief"));
+    assert_eq!(
+        saved
+            .active_search_platforms
+            .iter()
+            .find(|p| p.platform == "hn")
+            .and_then(|p| p.profile_route.as_deref()),
+        Some("custom-brief")
+    );
+
+    // Reject unknown profile_route.
+    let mut bad_dto = saved;
+    bad_dto.rss_feeds[0].profile_route = Some("does-not-exist".to_owned());
+    assert!(apply_settings(&state, bad_dto).await.is_err());
+
+    // Delete custom profile and verify dangling routes are purged.
+    catalog
+        .delete_profile("custom-brief", &state.db())
+        .expect("delete custom profile");
+    let after_del = content_profiles_state_dto(&state);
+    assert!(!after_del.profiles.iter().any(|p| p.id == "custom-brief"));
+    assert!(
+        !state
+            .paths()
+            .content_profiles_dir()
+            .join("custom-brief")
+            .exists()
+    );
+
+    let core_settings = load_settings(&state.paths()).expect("load settings");
+    assert!(
+        !core_settings
+            .search_platform_profiles
+            .values()
+            .any(|v| v == "custom-brief")
+    );
+    let rss_sources = state.db().list_sources(Some("rss")).expect("list rss");
+    let cfg_val: serde_json::Value =
+        serde_json::from_str(&rss_sources[0].config_json).expect("parse rss config_json");
+    assert_eq!(parse_profile_route(cfg_val.get("profile_route")), None);
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn item_filter_log_resolves_batches_merges_bookmark_tracks_and_clears_by_track() {
+    use std::sync::Arc;
+    use ideadig_core::{
+        FilterBatchArtifact, FilterLogSession, FilterScoreEntry, FilterStepRecord, FilterTrack,
+        filter_item_key,
+    };
+    use ideadig_desktop_lib::commands::{
+        GetItemFilterLogRequest, clear_active_search_feed, clear_rss_feed,
+        resolve_item_filter_log,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths.clone(),
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let feed_date = "2026-12-24";
+    let rss_url = "https://example.org/rss-flog-1";
+    let merged_url = "https://example.org/hn-flog-merged";
+
+    // Seed RSS track log.
+    let mut rss_session = FilterLogSession::new(&paths, true, "run_rss_1", feed_date);
+    rss_session.ensure_item(rss_url, FilterTrack::Rss, "RSS Article", "rss", Some("Feed"));
+    rss_session.record_step(
+        rss_url,
+        FilterStepRecord {
+            stage: "cluster_dedupe".to_owned(),
+            stage_label: "批内去重聚类".to_owned(),
+            outcome: "passed".to_owned(),
+            algorithm: "URL".to_owned(),
+            model: None,
+            scores: vec![FilterScoreEntry::new("cluster_size", "聚类篇数", "1")],
+            reason: "kept".to_owned(),
+            prompt_system: None,
+            prompt_user: None,
+            raw_output: None,
+            batch_ref: None,
+            duration_ms: Some(3),
+            recorded_at: "2026-12-24T08:00:00Z".to_owned(),
+        },
+    );
+    rss_session.set_final(rss_url, "recommended", "ok", Some("tech-news"), Some(0.8));
+    rss_session.flush();
+
+    // Seed active-search run with shared batch artifact for an item that was later bookmarked.
+    let mut search_session = FilterLogSession::new(&paths, true, "run_search_1", feed_date);
+    search_session.ensure_item(merged_url, FilterTrack::ActiveSearch, "HN Merged", "hn", None);
+    search_session.write_batch_artifact(
+        &[FilterTrack::ActiveSearch],
+        &FilterBatchArtifact {
+            batch_id: "p21_b0".to_owned(),
+            stage: "profile_classify".to_owned(),
+            model: Some("qwen/test".to_owned()),
+            algorithm: "LLM P21".to_owned(),
+            prompt_system: Some("sys p21".to_owned()),
+            prompt_user: Some("usr p21".to_owned()),
+            raw_output: Some("{\"ok\":true}".to_owned()),
+            retried: true,
+            error: Some("retry-note".to_owned()),
+            created_at: "2026-12-24T08:05:00Z".to_owned(),
+        },
+    );
+    search_session.record_step(
+        merged_url,
+        FilterStepRecord {
+            stage: "profile_classify".to_owned(),
+            stage_label: "内容 Profile 分类".to_owned(),
+            outcome: "passed".to_owned(),
+            algorithm: "LLM P21".to_owned(),
+            model: None,
+            scores: vec![FilterScoreEntry::new("profile", "分类", "tech-news")],
+            reason: "classified".to_owned(),
+            prompt_system: None,
+            prompt_user: None,
+            raw_output: None,
+            batch_ref: Some("p21_b0".to_owned()),
+            duration_ms: Some(150),
+            recorded_at: "2026-12-24T08:05:01Z".to_owned(),
+        },
+    );
+    search_session.set_final(merged_url, "recommended", "ok", Some("tech-news"), Some(0.91));
+    search_session.flush();
+
+    // Later bookmark merge: DB row has platform="hn" and is_bookmark=true, plus bookmarks/ log.
+    let merged_item_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "hn-flog-merged".to_owned(),
+            canonical_url: merged_url.to_owned(),
+            title: "HN Merged".to_owned(),
+            platform: "hn".to_owned(),
+            raw_text: "body".to_owned(),
+            is_bookmark: true,
+            feed_date: Some(feed_date.to_owned()),
+            rank_score: 0.91,
+            ..Default::default()
+        })
+        .expect("upsert merged bookmark")
+        .item_id()
+        .to_owned();
+
+    let mut bm_session = FilterLogSession::new(&paths, true, "run_bm_1", feed_date);
+    bm_session.ensure_item(merged_url, FilterTrack::Bookmarks, "HN Merged", "hn", None);
+    bm_session.set_item_id(merged_url, &merged_item_id);
+    bm_session.record_step(
+        merged_url,
+        FilterStepRecord {
+            stage: "bookmark_ingest".to_owned(),
+            stage_label: "外部收藏入库".to_owned(),
+            outcome: "passed".to_owned(),
+            algorithm: "bookmark".to_owned(),
+            model: None,
+            scores: Vec::new(),
+            reason: "bookmarked".to_owned(),
+            prompt_system: None,
+            prompt_user: None,
+            raw_output: None,
+            batch_ref: None,
+            duration_ms: Some(1),
+            recorded_at: "2026-12-24T09:00:00Z".to_owned(),
+        },
+    );
+    bm_session.set_final(merged_url, "bookmarked", "saved", None, None);
+    bm_session.flush();
+
+    // Lookup by item_id resolves batch_ref inline and merges active-search + bookmarks runs.
+    let resp = resolve_item_filter_log(
+        &state,
+        GetItemFilterLogRequest {
+            item_id: Some(merged_item_id),
+            canonical_url: None,
+            platform: None,
+            is_bookmark: None,
+            feed_date: None,
+        },
+    )
+    .expect("resolve_item_filter_log");
+    assert!(resp.found);
+    assert_eq!(resp.canonical_url.as_deref(), Some(merged_url));
+    assert_eq!(resp.runs.len(), 2);
+    let search_run = resp
+        .runs
+        .iter()
+        .find(|r| r.track == "active-search")
+        .expect("active-search run merged");
+    assert_eq!(search_run.steps[0].model.as_deref(), Some("qwen/test"));
+    assert_eq!(search_run.steps[0].prompt_system.as_deref(), Some("sys p21"));
+    assert_eq!(search_run.steps[0].prompt_user.as_deref(), Some("usr p21"));
+    assert_eq!(
+        search_run.steps[0].raw_output.as_deref(),
+        Some("{\"ok\":true}")
+    );
+    assert!(search_run.steps[0].retried);
+    assert_eq!(search_run.steps[0].batch_error.as_deref(), Some("retry-note"));
+    assert!(resp.runs.iter().any(|r| r.track == "bookmarks"));
+
+    let rss_log_path = paths
+        .filter_logs_dir()
+        .join("rss")
+        .join(feed_date)
+        .join(format!("{}.json", filter_item_key(rss_url)));
+    let search_log_path = paths
+        .filter_logs_dir()
+        .join("active-search")
+        .join(feed_date)
+        .join(format!("{}.json", filter_item_key(merged_url)));
+    let bm_log_path = paths
+        .filter_logs_dir()
+        .join("bookmarks")
+        .join(feed_date)
+        .join(format!("{}.json", filter_item_key(merged_url)));
+    assert!(rss_log_path.is_file());
+    assert!(search_log_path.is_file());
+    assert!(bm_log_path.is_file());
+
+    // Clearing RSS wipes ONLY filter-logs/rss/.
+    clear_rss_feed(&state).await.expect("clear rss");
+    assert!(!rss_log_path.exists());
+    assert!(paths.filter_logs_dir().join("rss").is_dir());
+    assert!(search_log_path.is_file());
+    assert!(bm_log_path.is_file());
+
+    // Clearing active search wipes ONLY filter-logs/active-search/.
+    clear_active_search_feed(&state)
+        .await
+        .expect("clear active search");
+    assert!(!search_log_path.exists());
+    assert!(paths.filter_logs_dir().join("active-search").is_dir());
+    assert!(bm_log_path.is_file());
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn ticket10_feedback_blocks_detail_settings_and_effectiveness_wiring() {
+    use std::sync::Arc;
+    use ideadig_core::{NewArticle, PoolFeedbackEvent};
+    use ideadig_desktop_lib::commands::{
+        FeedFilterRequest, FeedTabFilter, GetFeedItemDetailRequest, ReadState, VoteStateDto,
+        apply_pool_feedback, apply_settings, build_app_status, build_settings_dto,
+        load_feed_item_detail, query_feed_items,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+    // 1. Settings recommendation config (K/M, global weights, feedback weights) roundtrips & validates.
+    let mut cfg_dto = build_settings_dto(&state).expect("initial settings");
+    assert_eq!(cfg_dto.recommendation.rerank_budget_m, 60);
+    assert!((cfg_dto.recommendation.rank_weights.local_interest - 0.30).abs() < 1e-6);
+    cfg_dto.recommendation.prefilter_budget_k = Some(120);
+    cfg_dto.recommendation.rerank_budget_m = 45;
+    cfg_dto.recommendation.rank_weights.quality = 0.30;
+    cfg_dto.recommendation.feedback_weights.not_interested = 1.8;
+    let saved = apply_settings(&state, cfg_dto)
+        .await
+        .expect("save recommendation config");
+    assert_eq!(saved.recommendation.prefilter_budget_k, Some(120));
+    assert_eq!(saved.recommendation.rerank_budget_m, 45);
+    assert!((saved.recommendation.rank_weights.quality - 0.30).abs() < 1e-6);
+    assert!((saved.recommendation.feedback_weights.not_interested - 1.8).abs() < 1e-6);
+
+    let mut invalid = saved;
+    invalid.recommendation.rank_weights.quality = -0.1;
+    assert!(apply_settings(&state, invalid).await.is_err());
+
+    // 2. Unified article DTO exposes simhash_hex, features, 0-10 scores, and cluster_related.
+    let primary_id = state
+        .db()
+        .upsert_article(&NewArticle {
+            external_id: "pool-1".to_owned(),
+            source_id: Some("src_keep".to_owned()),
+            canonical_url: "https://example.org/pool-1".to_owned(),
+            title: "Rust Vector Search Deep Dive".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Detailed architecture of local HNSW and SimHash deduplication.".to_owned(),
+            feed_date: Some(today.clone()),
+            simhash: Some(0x0123_4567_89ab_cdef),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("insert primary")
+        .item_id()
+        .to_owned();
+    state
+        .db()
+        .update_article_understanding(
+            &primary_id,
+            &ideadig_core::ArticleUnderstandingUpdate {
+                profile_id: Some("tech-news".to_owned()),
+                translated_title: None,
+                features_json: Some(
+                    r#"{"topics":["rust","vector-search"],"keywords":["hnsw"],"claims":["Fast CPU search"],"innovation":"quantized index"}"#
+                        .to_owned(),
+                ),
+                tags_json: Some(r#"["rust","vector-search"]"#.to_owned()),
+                quality_score_10: Some(8.5),
+                importance_score_10: Some(8.0),
+                originality_score_10: Some(9.0),
+                info_gain_score_10: Some(7.5),
+                quality_10: Some(8.5),
+            },
+        )
+        .expect("update primary understanding");
+    state
+        .db()
+        .update_article_rerank(
+            &primary_id,
+            &ideadig_core::ArticleRerankUpdate {
+                score_quality: 0.85,
+                score_local_interest: 0.70,
+                score_llm_semantic: 0.90,
+                score_info_gain: 0.80,
+                score_explore: 0.50,
+                score_freshness: 0.95,
+                score_penalty: 0.0,
+                rank_score: 0.88,
+                recommend_reason: Some("高信噪比本地向量检索解析".to_owned()),
+            },
+        )
+        .expect("update primary rerank");
+
+    let _related_id = state
+        .db()
+        .upsert_article(&NewArticle {
+            external_id: "pool-1-dup".to_owned(),
+            source_id: Some("src_dup".to_owned()),
+            canonical_url: "https://other.example.org/pool-1-dup".to_owned(),
+            title: "Related Coverage of Vector Search".to_owned(),
+            platform: "hn".to_owned(),
+            raw_text: "Follow-up report.".to_owned(),
+            cluster_primary_id: Some(primary_id.clone()),
+            feed_date: Some(today.clone()),
+            in_pool: false,
+            ..Default::default()
+        })
+        .expect("insert related")
+        .item_id()
+        .to_owned();
+
+    let blocked_item_id = state
+        .db()
+        .upsert_article(&NewArticle {
+            external_id: "pool-2".to_owned(),
+            source_id: Some("src_noisy".to_owned()),
+            canonical_url: "https://example.org/pool-2".to_owned(),
+            title: "Noisy Promo Post".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Promo text.".to_owned(),
+            feed_date: Some(today.clone()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("insert noisy")
+        .item_id()
+        .to_owned();
+    state
+        .db()
+        .update_article_understanding(
+            &blocked_item_id,
+            &ideadig_core::ArticleUnderstandingUpdate {
+                tags_json: Some(r#"["promo"]"#.to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("update noisy understanding");
+    state
+        .db()
+        .update_article_rerank(
+            &blocked_item_id,
+            &ideadig_core::ArticleRerankUpdate {
+                rank_score: 0.65,
+                ..Default::default()
+            },
+        )
+        .expect("update noisy rerank");
+
+    let detail = load_feed_item_detail(
+        &state,
+        GetFeedItemDetailRequest {
+            item_id: primary_id.clone(),
+        },
+    )
+    .await
+    .expect("detail");
+    assert_eq!(detail.simhash_hex.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(detail.topics, vec!["rust", "vector-search"]);
+    assert_eq!(detail.keywords, vec!["hnsw"]);
+    assert_eq!(detail.claims, vec!["Fast CPU search"]);
+    assert_eq!(detail.innovation.as_deref(), Some("quantized index"));
+    assert_eq!(detail.quality_10, Some(8.5));
+    assert_eq!(detail.cluster_related.len(), 1);
+    assert_eq!(detail.cluster_related[0].title, "Related Coverage of Vector Search");
+    assert_eq!(detail.cluster_sources, vec!["rss", "hn"]);
+
+    // 3. Block rule hard-filters feed queries.
+    let rule = ideadig_core::FeedPoolAndFeedback::add_block_rule(
+        &state.db(),
+        ideadig_core::BlockRuleKind::Source,
+        "src_noisy",
+        Some("噪音源"),
+    )
+    .expect("add block rule");
+    let visible = query_feed_items(
+        &state,
+        FeedFilterRequest {
+            tab: FeedTabFilter::Recommended,
+            date: Some(today.clone()),
+            platform: None,
+            feedback: None,
+            unread_only: false,
+            query: None,
+            limit: Some(20),
+            offset: Some(0),
+        },
+    )
+    .await
+    .expect("query after block");
+    let primary_visible = visible
+        .iter()
+        .find(|i| i.id == primary_id)
+        .expect("primary visible");
+    assert_eq!(primary_visible.cluster_related.len(), 1);
+    assert_eq!(
+        primary_visible.cluster_related[0].title,
+        "Related Coverage of Vector Search"
+    );
+    assert_eq!(primary_visible.cluster_sources, vec!["rss", "hn"]);
+    assert!(!visible.iter().any(|i| i.id == blocked_item_id));
+    assert!(
+        ideadig_core::FeedPoolAndFeedback::remove_block_rule(&state.db(), &rule.id)
+            .expect("remove block rule")
+    );
+
+    // 4. Exposure (<1s ignored, >=1s recorded once), focused reading progress, and explicit vote + pool_order.
+    let ignored_exp = apply_pool_feedback(
+        &state,
+        primary_id.clone(),
+        PoolFeedbackEvent::Exposure {
+            date: Some(today.clone()),
+            visible_secs: 0.4,
+        },
+    )
+    .await
+    .expect("short exposure");
+    assert!(!ignored_exp.recorded);
+
+    let ok_exp = apply_pool_feedback(
+        &state,
+        primary_id.clone(),
+        PoolFeedbackEvent::Exposure {
+            date: Some(today.clone()),
+            visible_secs: 1.5,
+        },
+    )
+    .await
+    .expect("valid exposure");
+    assert!(ok_exp.recorded);
+
+    let prog = apply_pool_feedback(
+        &state,
+        primary_id.clone(),
+        PoolFeedbackEvent::ReadingProgress {
+            dwell_secs: 20.0,
+            scroll_progress: 0.65,
+            estimated_read_secs: Some(40.0),
+            window_focused: true,
+            page_visible: true,
+        },
+    )
+    .await
+    .expect("focused effective read");
+    assert!(prog.effective_read);
+    assert!((prog.scroll_progress - 0.65).abs() < 1e-6);
+
+    let liked = apply_pool_feedback(
+        &state,
+        primary_id.clone(),
+        PoolFeedbackEvent::Like { note: None },
+    )
+    .await
+    .expect("like");
+    assert_eq!(liked.read_state, ReadState::Like);
+    assert_eq!(liked.vote_state, Some(VoteStateDto::Like));
+    assert!(liked.wiki_enqueued);
+    let pool_order = liked.pool_order.as_ref().expect("pool_order present");
+    let pool_primary = pool_order
+        .iter()
+        .find(|i| i.id == primary_id)
+        .expect("primary in pool_order");
+    assert_eq!(pool_primary.cluster_related.len(), 1);
+    assert_eq!(
+        pool_primary.cluster_related[0].title,
+        "Related Coverage of Vector Search"
+    );
+    assert_eq!(pool_primary.cluster_sources, vec!["rss", "hn"]);
+
+    let status = build_app_status(&state).await.expect("app status");
+    assert!(status.effective_interactions_since_persona >= 1);
+
+    // 5. Effectiveness metrics aggregate the recorded exposure/read/like.
+    state
+        .feed_pool()
+        .refresh_daily_metrics(&today)
+        .expect("refresh daily metrics");
+    let eff7 = state
+        .feed_pool()
+        .effectiveness(7, &today)
+        .expect("7d effectiveness");
+    assert_eq!(eff7.likes, 1);
+    assert_eq!(eff7.effective_reads, 1);
+    assert_eq!(eff7.exposures, 1);
+
+    // 6. Persona & profile rule versions: save, diff, rollback (via InterestDomain).
+    state
+        .db()
+        .save_interest_persona_version("line a\nline b", None, 10, "auto_threshold")
+        .expect("persona v1");
+    state
+        .db()
+        .save_interest_persona_version("line a\nline c", None, 20, "manual_refresh")
+        .expect("persona v2");
+    let versions = state
+        .interest_domain()
+        .list_persona_versions(30)
+        .expect("list persona versions");
+    assert_eq!(versions.len(), 2);
+    let diff = state
+        .interest_domain()
+        .diff_persona_versions(1, 2)
+        .expect("diff persona");
+    assert!(!diff.lines.is_empty());
+    let rolled = state
+        .interest_domain()
+        .rollback_persona(1)
+        .expect("rollback persona");
+    assert_eq!(rolled.version, 1);
+    assert!(rolled.is_active);
 
     state.shutdown_background_tasks();
 }

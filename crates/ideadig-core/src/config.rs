@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
-use crate::jev::JevMode;
 use crate::paths::AppPaths;
 
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -21,8 +20,6 @@ pub const DEFAULT_LLM_BASE_MODEL: &str = "qwen/qwen4-35b-a3b";
 pub const DEFAULT_LLM_MODEL: &str = "qwen/qwen4-35b-a3b:floor";
 pub const DEFAULT_ASR_BASE_MODEL: &str = "cohere/transcribe-2-nano";
 pub const DEFAULT_ASR_MODEL: &str = "cohere/transcribe-2-nano:floor";
-pub const DEFAULT_JEV_MODEL: &str = "cloudflare/clef-flash";
-pub const DEFAULT_TYPESAFE_BASE_URL: &str = "https://api.typesafe.ai";
 pub const CUSTOM_KEYWORDS_DIRECTION_ID: &str = "__custom_keywords__";
 pub const CUSTOM_KEYWORDS_DIRECTION_NAME: &str = "自定义关键词";
 pub const MAX_BOOKMARKS_HARD_CAP: usize = 500;
@@ -32,6 +29,8 @@ pub const ALLOWED_SCHEDULE_INTERVAL_MINS: [u32; 8] = [0, 30, 60, 120, 240, 360, 
 pub const DEFAULT_RSS_INTERVAL_MINS: u32 = 60;
 pub const DEFAULT_BOOKMARK_INTERVAL_MINS: u32 = 240;
 pub const DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS: u32 = 720;
+pub const DEFAULT_PREFILTER_MULTIPLIER: usize = 5;
+pub const DEFAULT_RERANK_BUDGET_M: usize = 60;
 pub const NO_INTERESTS_ERROR: &str =
     "尚未生成关注点，请先选择本地个人文档目录、上传写作内容或抓取社媒收藏，待关注点生成后再开始抓取";
 
@@ -42,12 +41,9 @@ const SECRETS_DOMAIN: &[u8] = b"ai.ideadig.desktop.secrets";
 const SECRET_OPENROUTER_TOKEN: &str = "openrouter_token";
 const SECRET_TRANSLATE_API_KEY: &str = "translate_api_key";
 const SECRET_ASR_API_KEY: &str = "asr_api_key";
-const SECRET_JEV_API_KEY: &str = "jev_api_key";
-const SECRET_TYPESAFE_API_KEY: &str = "typesafe_api_key";
 const SECRET_LOCAL_LLM_API_KEY: &str = "local_llm_api_key";
 const SECRET_LOCAL_TRANSLATE_API_KEY: &str = "local_translate_api_key";
 const SECRET_LOCAL_ASR_API_KEY: &str = "local_asr_api_key";
-const SECRET_LOCAL_JEV_API_KEY: &str = "local_jev_api_key";
 
 /// Default 8 thinking methodologies from Spec §2, editable by the user at `config/methodology.md`.
 pub const DEFAULT_METHODOLOGY_MD: &str = r#"# 个人思维方法论（Methodology）
@@ -140,6 +136,10 @@ fn default_fetch_timeout_secs() -> u64 {
     60
 }
 
+fn default_diting_auto_update() -> bool {
+    true
+}
+
 fn default_active_search_max_per_hour() -> u32 {
     DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR
 }
@@ -160,6 +160,216 @@ fn default_active_search_schedule_mins() -> u32 {
     DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS
 }
 
+fn default_rerank_budget_m() -> usize {
+    DEFAULT_RERANK_BUDGET_M
+}
+
+fn default_rank_quality() -> f64 {
+    0.25
+}
+
+fn default_rank_local_interest() -> f64 {
+    0.30
+}
+
+fn default_rank_llm_semantic() -> f64 {
+    0.25
+}
+
+fn default_rank_info_gain() -> f64 {
+    0.10
+}
+
+fn default_rank_exploration() -> f64 {
+    0.10
+}
+
+fn default_fb_strong() -> f64 {
+    1.0
+}
+
+fn default_fb_effective_read() -> f64 {
+    0.6
+}
+
+fn default_fb_weak() -> f64 {
+    0.2
+}
+
+fn default_fb_not_interested() -> f64 {
+    1.5
+}
+
+fn default_fb_ignored_impression() -> f64 {
+    0.05
+}
+
+/// Global five-factor recommendation score weights (Spec §二.4).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct GlobalRankWeights {
+    #[serde(default = "default_rank_quality")]
+    pub quality: f64,
+    #[serde(default = "default_rank_local_interest")]
+    pub local_interest: f64,
+    #[serde(default = "default_rank_llm_semantic")]
+    pub llm_semantic: f64,
+    #[serde(default = "default_rank_info_gain")]
+    pub info_gain: f64,
+    #[serde(default = "default_rank_exploration")]
+    pub exploration: f64,
+}
+
+impl Default for GlobalRankWeights {
+    fn default() -> Self {
+        Self {
+            quality: default_rank_quality(),
+            local_interest: default_rank_local_interest(),
+            llm_semantic: default_rank_llm_semantic(),
+            info_gain: default_rank_info_gain(),
+            exploration: default_rank_exploration(),
+        }
+    }
+}
+
+impl GlobalRankWeights {
+    pub fn validate(&self) -> Result<()> {
+        let values = [
+            self.quality,
+            self.local_interest,
+            self.llm_semantic,
+            self.info_gain,
+            self.exploration,
+        ];
+        if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(CoreError::InvalidInput(
+                "全局推荐分权重各项必须为非负有限数".to_owned(),
+            ));
+        }
+        let sum: f64 = values.iter().sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(CoreError::InvalidInput(
+                "全局推荐分权重之和必须大于 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Configurable training weights for user feedback signals (Spec §三.2).
+/// Source/topic blocking is a hard filter rule and carries no training weight.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct FeedbackSignalWeights {
+    #[serde(default = "default_fb_strong")]
+    pub like: f64,
+    #[serde(default = "default_fb_strong")]
+    pub favorite: f64,
+    #[serde(default = "default_fb_strong")]
+    pub external_bookmark: f64,
+    #[serde(default = "default_fb_effective_read")]
+    pub effective_read: f64,
+    #[serde(default = "default_fb_weak")]
+    pub click: f64,
+    #[serde(default = "default_fb_weak")]
+    pub disagree: f64,
+    #[serde(default = "default_fb_strong")]
+    pub dislike: f64,
+    #[serde(default = "default_fb_not_interested")]
+    pub not_interested: f64,
+    #[serde(default = "default_fb_ignored_impression")]
+    pub ignored_impression: f64,
+}
+
+impl Default for FeedbackSignalWeights {
+    fn default() -> Self {
+        Self {
+            like: default_fb_strong(),
+            favorite: default_fb_strong(),
+            external_bookmark: default_fb_strong(),
+            effective_read: default_fb_effective_read(),
+            click: default_fb_weak(),
+            disagree: default_fb_weak(),
+            dislike: default_fb_strong(),
+            not_interested: default_fb_not_interested(),
+            ignored_impression: default_fb_ignored_impression(),
+        }
+    }
+}
+
+impl FeedbackSignalWeights {
+    pub fn validate(&self) -> Result<()> {
+        let values = [
+            self.like,
+            self.favorite,
+            self.external_bookmark,
+            self.effective_read,
+            self.click,
+            self.disagree,
+            self.dislike,
+            self.not_interested,
+            self.ignored_impression,
+        ];
+        if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(CoreError::InvalidInput(
+                "反馈信号权重各项必须为非负有限数".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Global recommendation budget (`K`, `M`), score weights, and feedback weights.
+/// Scalar fields precede table fields for TOML serialization.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecommendationConfig {
+    /// Daily vector prefilter budget ceiling `K`. `None` derives `daily_max_items * 5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefilter_budget_k: Option<usize>,
+    /// Daily LLM rerank candidate ceiling `M` (default `60`).
+    #[serde(default = "default_rerank_budget_m")]
+    pub rerank_budget_m: usize,
+    // Table-serialized fields must come last for TOML serialization.
+    #[serde(default)]
+    pub rank_weights: GlobalRankWeights,
+    #[serde(default)]
+    pub feedback_weights: FeedbackSignalWeights,
+}
+
+impl Default for RecommendationConfig {
+    fn default() -> Self {
+        Self {
+            prefilter_budget_k: None,
+            rerank_budget_m: default_rerank_budget_m(),
+            rank_weights: GlobalRankWeights::default(),
+            feedback_weights: FeedbackSignalWeights::default(),
+        }
+    }
+}
+
+impl RecommendationConfig {
+    pub fn effective_prefilter_budget_k(&self, daily_max_items: usize) -> usize {
+        self.prefilter_budget_k
+            .unwrap_or_else(|| daily_max_items.saturating_mul(DEFAULT_PREFILTER_MULTIPLIER))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(k) = self.prefilter_budget_k
+            && k == 0
+        {
+            return Err(CoreError::InvalidInput(
+                "prefilter_budget_k 必须大于 0".to_owned(),
+            ));
+        }
+        if self.rerank_budget_m == 0 {
+            return Err(CoreError::InvalidInput(
+                "rerank_budget_m 必须大于 0".to_owned(),
+            ));
+        }
+        self.rank_weights.validate()?;
+        self.feedback_weights.validate()?;
+        Ok(())
+    }
+}
+
 fn normalize_schedule_interval_mins(value: u32, fallback: u32) -> u32 {
     if ALLOWED_SCHEDULE_INTERVAL_MINS.contains(&value) {
         value
@@ -170,7 +380,7 @@ fn normalize_schedule_interval_mins(value: u32, fallback: u32) -> u32 {
 
 /// Application settings stored in `<data_dir>/config/settings.toml`.
 /// Strictly contains NO API keys or secrets.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default = "default_schedule_cron")]
     pub schedule_cron: String,
@@ -224,11 +434,15 @@ pub struct Settings {
     pub local_asr_base_url: String,
     #[serde(default)]
     pub local_asr_model: String,
-    // Table-serialized fields must come last for TOML serialization.
+    #[serde(default = "default_diting_auto_update")]
+    pub diting_auto_update: bool,
     #[serde(default)]
-    pub jev_mode: JevMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_jev_mode: Option<JevMode>,
+    pub debug_recommendation_log: bool,
+    // Table-serialized fields must come last for TOML serialization.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub search_platform_profiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub recommendation: RecommendationConfig,
 }
 
 impl Default for Settings {
@@ -248,8 +462,10 @@ impl Default for Settings {
             local_translate_model: String::new(),
             local_asr_base_url: String::new(),
             local_asr_model: String::new(),
-            jev_mode: JevMode::default(),
-            local_jev_mode: None,
+            diting_auto_update: true,
+            debug_recommendation_log: false,
+            search_platform_profiles: BTreeMap::new(),
+            recommendation: RecommendationConfig::default(),
             max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
             active_search_max_per_hour: DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
             active_search_interval_mins: DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS,
@@ -345,30 +561,6 @@ impl Settings {
                 ensure_openrouter_floor_asr_model(&self.local_asr_base_url, &self.local_asr_model);
         }
 
-        self.local_jev_mode = self.local_jev_mode.take().and_then(|mode| match mode {
-            JevMode::OpenRouterDecisions { base_url, model } => {
-                let b = base_url.trim().trim_end_matches('/').to_owned();
-                let m = model.trim().to_owned();
-                if b.is_empty() || m.is_empty() {
-                    None
-                } else {
-                    Some(JevMode::OpenRouterDecisions {
-                        base_url: b,
-                        model: m,
-                    })
-                }
-            }
-            JevMode::TypeSafeDirect { base_url } => {
-                let b = base_url.trim().trim_end_matches('/').to_owned();
-                if b.is_empty() {
-                    None
-                } else {
-                    Some(JevMode::TypeSafeDirect { base_url: b })
-                }
-            }
-            JevMode::LocalCpu { model_name } => Some(JevMode::LocalCpu { model_name }),
-        });
-
         if self.fetch_timeout_secs == 0 {
             self.fetch_timeout_secs = default_fetch_timeout_secs();
         }
@@ -385,17 +577,6 @@ impl Settings {
 
     pub fn has_local_asr(&self) -> bool {
         !self.local_asr_base_url.trim().is_empty() && !self.local_asr_model.trim().is_empty()
-    }
-
-    pub fn has_local_jev(&self) -> bool {
-        match &self.local_jev_mode {
-            Some(JevMode::LocalCpu { .. }) => true,
-            Some(JevMode::OpenRouterDecisions { base_url, model }) => {
-                !base_url.trim().is_empty() && !model.trim().is_empty()
-            }
-            Some(JevMode::TypeSafeDirect { base_url }) => !base_url.trim().is_empty(),
-            None => false,
-        }
     }
 }
 
@@ -553,19 +734,21 @@ impl InterestsConfig {
             .find(|node| node.id == node_id)
     }
 
-    /// Adjusts an interest node's weight, clamping to `[0.05, 1.0]`.
-    pub fn adjust_node_weight(&mut self, node_id: &str, delta: f64) -> Option<f64> {
-        let node = self.find_node_mut(node_id)?;
-        node.weight = (node.weight + delta).clamp(0.05, 1.0);
-        Some(node.weight)
-    }
-
     /// Returns up to `limit` highest-weight interest nodes sorted descending by weight.
     pub fn top_nodes(&self, limit: usize) -> Vec<&InterestNode> {
         let mut nodes = self.all_nodes();
         nodes.sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
         nodes.truncate(limit);
         nodes
+    }
+}
+
+/// Normalizes search platform aliases to canonical configuration keys.
+pub fn normalize_search_platform(platform: &str) -> String {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "x" => "twitter".to_owned(),
+        "hn" | "hacker_news" => "hackernews".to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -603,6 +786,7 @@ pub fn load_settings(paths: &AppPaths) -> Result<Settings> {
 pub fn save_settings(paths: &AppPaths, settings: &Settings) -> Result<()> {
     let mut normalized = settings.clone();
     normalized.normalize();
+    normalized.recommendation.validate()?;
     let encoded = toml::to_string_pretty(&normalized)?;
     write_file_atomic(&paths.settings_path(), &encoded)
 }
@@ -848,7 +1032,7 @@ impl Default for SecretStore {
 
 impl SecretStore {
     /// Uses a local AES-256-GCM encrypted file at `path` with environment-variable fallback
-    /// (`OPENROUTER_TOKEN`, `JEV_API_KEY`, `TYPESAFE_API_KEY`).
+    /// (`OPENROUTER_TOKEN`, `TRANSLATE_API_KEY`, `OPENROUTER_ASR_API_KEY`).
     pub fn encrypted_file(path: impl Into<PathBuf>) -> Self {
         Self {
             backend: SecretBackend::EncryptedFile {
@@ -1007,30 +1191,6 @@ impl SecretStore {
         self.delete_secret(SECRET_ASR_API_KEY)
     }
 
-    pub fn get_jev_api_key(&self) -> Option<String> {
-        self.get_secret(SECRET_JEV_API_KEY, "JEV_API_KEY")
-    }
-
-    pub fn set_jev_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(SECRET_JEV_API_KEY, api_key)
-    }
-
-    pub fn delete_jev_api_key(&self) -> Result<()> {
-        self.delete_secret(SECRET_JEV_API_KEY)
-    }
-
-    pub fn get_typesafe_api_key(&self) -> Option<String> {
-        self.get_secret(SECRET_TYPESAFE_API_KEY, "TYPESAFE_API_KEY")
-    }
-
-    pub fn set_typesafe_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(SECRET_TYPESAFE_API_KEY, api_key)
-    }
-
-    pub fn delete_typesafe_api_key(&self) -> Result<()> {
-        self.delete_secret(SECRET_TYPESAFE_API_KEY)
-    }
-
     pub fn get_local_llm_api_key(&self) -> Option<String> {
         self.get_secret(SECRET_LOCAL_LLM_API_KEY, "LOCAL_LLM_API_KEY")
     }
@@ -1065,18 +1225,6 @@ impl SecretStore {
 
     pub fn delete_local_asr_api_key(&self) -> Result<()> {
         self.delete_secret(SECRET_LOCAL_ASR_API_KEY)
-    }
-
-    pub fn get_local_jev_api_key(&self) -> Option<String> {
-        self.get_secret(SECRET_LOCAL_JEV_API_KEY, "LOCAL_JEV_API_KEY")
-    }
-
-    pub fn set_local_jev_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(SECRET_LOCAL_JEV_API_KEY, api_key)
-    }
-
-    pub fn delete_local_jev_api_key(&self) -> Result<()> {
-        self.delete_secret(SECRET_LOCAL_JEV_API_KEY)
     }
 
     /// Resolves OpenRouter base URL from configured setting or `OPENROUTER_BASE_URL` env fallback.
@@ -1239,7 +1387,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_settings_toml_roundtrip_with_translate_and_asr_before_jev_mode() {
+    fn test_settings_toml_roundtrip_and_ignores_legacy_jev_tables() {
         let mut settings = Settings {
             llm_base_url: "http://127.0.0.1:30000/v1/".to_owned(),
             llm_model: "local-main".to_owned(),
@@ -1247,10 +1395,6 @@ mod tests {
             translate_model: "qwen/qwen-translate".to_owned(),
             asr_base_url: "https://openrouter.ai/api/v1/".to_owned(),
             asr_model: DEFAULT_ASR_MODEL.to_owned(),
-            jev_mode: JevMode::OpenRouterDecisions {
-                base_url: DEFAULT_OPENROUTER_BASE_URL.to_owned(),
-                model: DEFAULT_JEV_MODEL.to_owned(),
-            },
             ..Settings::default()
         };
         settings.normalize();
@@ -1262,6 +1406,12 @@ mod tests {
         let encoded = toml::to_string_pretty(&settings).expect("toml serialize must succeed");
         let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
         assert_eq!(decoded, settings);
+
+        let legacy = format!(
+            "{encoded}\n[jev_mode]\nkind = \"open_router_decisions\"\nbase_url = \"https://openrouter.ai/api/v1\"\nmodel = \"cloudflare/clef-flash\"\n\n[local_jev_mode]\nkind = \"local_cpu\"\nmodel_name = \"blink\"\n"
+        );
+        let from_legacy: Settings = toml::from_str(&legacy).expect("legacy TOML must deserialize");
+        assert_eq!(from_legacy, settings);
     }
 
     #[test]
@@ -1352,7 +1502,7 @@ mod tests {
 
     #[test]
     fn test_interests_config_custom_keywords_methods() {
-        let mut cfg = InterestsConfig {
+        let cfg = InterestsConfig {
             custom_keywords: vec![InterestNode {
                 id: "kw_custom_1".to_owned(),
                 name: "端侧推理".to_owned(),
@@ -1369,10 +1519,7 @@ mod tests {
             cfg.find_node("kw_custom_1").map(|n| n.name.as_str()),
             Some("端侧推理")
         );
-        let adjusted = cfg
-            .adjust_node_weight("kw_custom_1", 0.05)
-            .expect("custom keyword adjusted");
-        assert!((adjusted - 0.95).abs() < 1e-9);
+        assert!((cfg.find_node("kw_custom_1").unwrap().weight - 0.9).abs() < 1e-9);
         assert_eq!(cfg.top_nodes(5).len(), 1);
         assert_eq!(cfg.top_nodes(5)[0].id, "kw_custom_1");
 
@@ -1409,5 +1556,50 @@ active_search_schedule_mins = 1440
         assert_eq!(custom.rss_interval_mins, 0);
         assert_eq!(custom.bookmark_interval_mins, 240);
         assert_eq!(custom.active_search_schedule_mins, 1440);
+    }
+
+    #[test]
+    fn settings_diting_auto_update_defaults_true_and_roundtrips() {
+        assert!(Settings::default().diting_auto_update);
+
+        let legacy_toml = r#"
+schedule_cron = "0 0 7 * * *"
+daily_time = "07:00"
+"#;
+        let legacy: Settings = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert!(legacy.diting_auto_update);
+
+        let tmp_dir = std::env::temp_dir().join(format!("ideadig-config-test-{}", Uuid::new_v4()));
+        let paths = AppPaths::new(&tmp_dir);
+        let settings = Settings {
+            diting_auto_update: false,
+            ..Settings::default()
+        };
+        save_settings(&paths, &settings).expect("save settings");
+        let reloaded = load_settings(&paths).expect("load settings");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(!reloaded.diting_auto_update);
+    }
+
+    #[test]
+    fn settings_debug_recommendation_log_defaults_false_and_serializes_before_tables() {
+        assert!(!Settings::default().debug_recommendation_log);
+
+        let legacy_toml = r#"
+schedule_cron = "0 0 7 * * *"
+daily_time = "07:00"
+"#;
+        let legacy: Settings = toml::from_str(legacy_toml).expect("parse legacy toml");
+        assert!(!legacy.debug_recommendation_log);
+
+        let settings = Settings {
+            debug_recommendation_log: true,
+            ..Settings::default()
+        };
+        let encoded = toml::to_string_pretty(&settings).expect("toml serialize must succeed");
+        let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
+        assert!(decoded.debug_recommendation_log);
+        assert_eq!(decoded, settings);
     }
 }

@@ -13,8 +13,9 @@ use ideadig_agent::{
     WikiSearchParams,
 };
 use ideadig_connectors::SocialConnector;
+use ideadig_core::feedback::{FeedPoolAndFeedback, FeedView, FeedViewQuery};
 use ideadig_core::{
-    AppPaths, BlueprintRequest, Database, DocStudioService, FeedFilter, StudioProjectRow,
+    AppPaths, BlueprintRequest, Database, DocStudioService, StudioProjectRow,
     WikiStore, WikiUpdater, load_interests, load_methodology, load_profile, load_settings,
 };
 use serde::{Deserialize, Serialize};
@@ -195,14 +196,14 @@ fn page_matches_direction(store: &WikiStore, slug: &str, direction: &str) -> boo
     false
 }
 
-fn normalize_read_state_filter(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "agree" | "agreed" => "agreed".to_owned(),
-        "disagree" | "disagreed" => "disagreed".to_owned(),
-        "useless" => "useless".to_owned(),
-        "read" => "read".to_owned(),
-        "unread" => "unread".to_owned(),
-        other => other.to_owned(),
+fn parse_feed_view(raw: Option<&str>) -> FeedView {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "recommended" => FeedView::Recommended,
+        "all_rss" => FeedView::AllRss,
+        "active_search" => FeedView::ActiveSearch,
+        "high_gain" => FeedView::HighGain,
+        "bookmarks" => FeedView::Bookmarks,
+        _ => FeedView::AllNonBookmark,
     }
 }
 
@@ -408,45 +409,25 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn feed_query(&self, req: FeedQueryParams) -> Result<Value, AgentError> {
         let limit = req.limit.unwrap_or(20).clamp(1, 100);
-        let paths = self.paths();
         let db = self.db();
-        let read_state = req
+        let feedback = req
             .feedback
             .as_deref()
             .or(req.status.as_deref())
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("all"))
-            .map(normalize_read_state_filter);
-
-        let matched_nodes = if let Some(dir_filter) =
-            req.direction.as_deref().filter(|s| !s.trim().is_empty())
-        {
-            let interests = load_interests(&paths).map_err(map_core_err)?;
-            let needle = dir_filter.trim().to_lowercase();
-            let mut nodes: Vec<String> = interests
-                .directions
-                .iter()
-                .filter(|d| {
-                    d.id.to_lowercase() == needle || d.name.to_lowercase().contains(&needle)
-                })
-                .flat_map(|d| d.nodes.iter().map(|n| n.id.clone()))
-                .collect();
-            nodes.sort();
-            nodes.dedup();
-            Some(nodes)
-        } else {
-            None
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_owned);
+        let query = FeedViewQuery {
+            view: parse_feed_view(req.view.as_deref()),
+            feed_date: None,
+            platform: None,
+            feedback,
+            unread_only: false,
+            search_query: req.query,
+            limit,
+            offset: 0,
         };
-
-        let filter = FeedFilter {
-            read_state: read_state.clone(),
-            exclude_useless: read_state.as_deref() != Some("useless"),
-            matched_nodes,
-            search_query: req.query.clone(),
-            limit: Some(limit),
-            ..Default::default()
-        };
-
-        let rows = db.query_feed(&filter).map_err(map_core_err)?;
+        let rows = FeedPoolAndFeedback::query_view(&db, &query).map_err(map_core_err)?;
 
         let items: Vec<Value> = rows
             .into_iter()
@@ -454,17 +435,24 @@ impl IdeaDigToolBackend for CoreToolBackend {
                 json!({
                     "id": r.id,
                     "title": r.title,
+                    "translated_title": r.translated_title,
                     "platform": r.platform,
                     "author": r.author,
                     "canonical_url": r.canonical_url,
                     "published_at": r.published_at,
+                    "feed_date": r.feed_date,
                     "summary_md": r.summary_md,
                     "recommend_reason": r.recommend_reason,
-                    "jev_info_gain": r.jev_info_gain,
-                    "jev_matched_node": r.jev_matched_node,
-                    "is_bookmark": r.is_bookmark,
-                    "read_state": r.read_state,
+                    "profile_id": r.profile_id,
+                    "topics": r.topics,
+                    "info_gain": r.info_gain,
                     "rank_score": r.rank_score,
+                    "in_pool": r.in_pool,
+                    "is_bookmark": r.is_bookmark,
+                    "bookmarked_in_app": r.bookmarked_in_app,
+                    "read_state": r.read_state,
+                    "vote_state": r.vote_state,
+                    "effective_read": r.effective_read,
                 })
             })
             .collect();

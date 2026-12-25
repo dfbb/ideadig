@@ -27,7 +27,6 @@ pub enum ModelSlotKind {
     Llm,
     Translate,
     Asr,
-    Jev,
 }
 
 type HealthChangeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -126,13 +125,12 @@ impl LocalHealthSlot {
     }
 }
 
-/// Shared health registry for all four local model slots (`llm`, `translate`, `asr`, `jev`).
+/// Shared health registry for all three local model slots (`llm`, `translate`, `asr`).
 #[derive(Debug, Clone)]
 pub struct LocalModelHealthRegistry {
     pub llm: LocalHealthSlot,
     pub translate: LocalHealthSlot,
     pub asr: LocalHealthSlot,
-    pub jev: LocalHealthSlot,
     notify: Arc<Notify>,
 }
 
@@ -149,7 +147,6 @@ impl LocalModelHealthRegistry {
             llm: LocalHealthSlot::new(Arc::clone(&notify)),
             translate: LocalHealthSlot::new(Arc::clone(&notify)),
             asr: LocalHealthSlot::new(Arc::clone(&notify)),
-            jev: LocalHealthSlot::new(Arc::clone(&notify)),
             notify,
         }
     }
@@ -159,7 +156,6 @@ impl LocalModelHealthRegistry {
             ModelSlotKind::Llm => &self.llm,
             ModelSlotKind::Translate => &self.translate,
             ModelSlotKind::Asr => &self.asr,
-            ModelSlotKind::Jev => &self.jev,
         }
     }
 
@@ -170,8 +166,7 @@ impl LocalModelHealthRegistry {
     pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.llm.set_on_change(cb.clone());
         self.translate.set_on_change(cb.clone());
-        self.asr.set_on_change(cb.clone());
-        self.jev.set_on_change(cb);
+        self.asr.set_on_change(cb);
     }
 }
 
@@ -1103,7 +1098,7 @@ impl LlmClient {
     }
 
     pub async fn chat_messages(&self, messages: &[ChatMessage]) -> Result<String> {
-        let completion = self.chat_messages_raw(messages).await?;
+        let completion = self.chat_messages_raw(messages, 0.2).await?;
         if completion.cleaned.trim().is_empty() {
             return Err(CoreError::Llm(completion.empty_content_error()));
         }
@@ -1188,6 +1183,7 @@ impl LlmClient {
                 &local.model,
                 "llm.chat.local",
                 &local_messages,
+                0.2,
             )
             .await
             {
@@ -1226,7 +1222,7 @@ impl LlmClient {
         }
         let external_messages = build_messages(&self.model);
         let completion = self
-            .send_external_chat_with_retries(&external_messages)
+            .send_external_chat_with_retries(&external_messages, 0.2)
             .await?;
         if completion.cleaned.trim().is_empty() {
             return Err(CoreError::Llm(completion.empty_content_error()));
@@ -1234,7 +1230,11 @@ impl LlmClient {
         Ok(completion.cleaned)
     }
 
-    async fn chat_messages_raw(&self, messages: &[ChatMessage]) -> Result<RawChatCompletion> {
+    async fn chat_messages_raw(
+        &self,
+        messages: &[ChatMessage],
+        temperature: f64,
+    ) -> Result<RawChatCompletion> {
         let active_local = self.active_local();
         let used_local_pool = match active_local {
             Some(local) => is_loopback_url(&local.base_url),
@@ -1250,6 +1250,7 @@ impl LlmClient {
                 &local.model,
                 "llm.chat.local",
                 messages,
+                temperature,
             )
             .await
             {
@@ -1286,17 +1287,19 @@ impl LlmClient {
                     .await;
             }
         }
-        self.send_external_chat_with_retries(messages).await
+        self.send_external_chat_with_retries(messages, temperature)
+            .await
     }
 
     async fn send_external_chat_with_retries(
         &self,
         messages: &[ChatMessage],
+        temperature: f64,
     ) -> Result<RawChatCompletion> {
         let body = json!({
             "model": self.model,
             "messages": messages,
-            "temperature": 0.2,
+            "temperature": temperature,
             "stream": false,
         });
         let body_json = serde_json::to_string(&body)?;
@@ -1420,7 +1423,7 @@ impl LlmClient {
                     CoreError::Llm("LLM request failed after retries".to_owned())
                 }));
             };
-            parse_chat_completion_response(status, &raw_text)
+            parse_chat_completion_response(status, &raw_text, &self.model)
         }
         .await;
         if self.report_total_failure
@@ -1436,11 +1439,30 @@ impl LlmClient {
     /// Retries once with a compact JSON-only repair prompt if the first response fails to parse
     /// or was truncated (`finish_reason == "length"`).
     pub async fn chat_json<T: DeserializeOwned>(&self, system: &str, user: &str) -> Result<T> {
+        self.chat_json_with_trace(system, user)
+            .await
+            .map(|(v, _)| v)
+    }
+
+    /// Same as [`Self::chat_json`], returning the winning attempt's model name, cleaned raw
+    /// output, and whether a repair retry was required.
+    pub async fn chat_json_with_trace<T: DeserializeOwned>(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Result<(T, LlmJsonTrace)> {
         let initial_messages = [ChatMessage::system(system), ChatMessage::user(user)];
-        let first = self.chat_messages_raw(&initial_messages).await?;
+        let first = self.chat_messages_raw(&initial_messages, 0.2).await?;
 
         let first_err = match try_deserialize_json_response::<T>(&first) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                let trace = LlmJsonTrace {
+                    model: first.model,
+                    raw_output: first.cleaned,
+                    retried: false,
+                };
+                return Ok((value, trace));
+            }
             Err(err) => err,
         };
 
@@ -1465,8 +1487,14 @@ impl LlmClient {
             ]
         };
 
-        let second = self.chat_messages_raw(&retry_messages).await?;
-        try_deserialize_json_response::<T>(&second).map_err(CoreError::Llm)
+        let second = self.chat_messages_raw(&retry_messages, 0.0).await?;
+        let value = try_deserialize_json_response::<T>(&second).map_err(CoreError::Llm)?;
+        let trace = LlmJsonTrace {
+            model: second.model,
+            raw_output: second.cleaned,
+            retried: true,
+        };
+        Ok((value, trace))
     }
 
     /// Streams assistant text chunks via SSE over a bounded Tokio channel.
@@ -1632,11 +1660,12 @@ async fn send_chat_once(
     model: &str,
     kind: &str,
     messages: &[ChatMessage],
+    temperature: f64,
 ) -> Result<RawChatCompletion> {
     let body = json!({
         "model": model,
         "messages": messages,
-        "temperature": 0.2,
+        "temperature": temperature,
         "stream": false,
     });
     let body_json = serde_json::to_string(&body)?;
@@ -1688,12 +1717,13 @@ async fn send_chat_once(
         started.elapsed().as_millis(),
         &raw_text,
     );
-    parse_chat_completion_response(status, &raw_text)
+    parse_chat_completion_response(status, &raw_text, model)
 }
 
 fn parse_chat_completion_response(
     status: reqwest::StatusCode,
     raw_text: &str,
+    model: &str,
 ) -> Result<RawChatCompletion> {
     if !status.is_success() {
         return Err(CoreError::Llm(format!(
@@ -1730,6 +1760,7 @@ fn parse_chat_completion_response(
         .unwrap_or_default();
     let cleaned = strip_think_tags(&content);
     Ok(RawChatCompletion {
+        model: model.to_owned(),
         cleaned,
         finish_reason: choice.finish_reason,
         has_reasoning,
@@ -1804,8 +1835,17 @@ async fn open_stream_request(
     Ok((resp, req_id, started, kind))
 }
 
+/// Trace metadata captured from the winning attempt of [`LlmClient::chat_json_with_trace`].
+#[derive(Debug, Clone)]
+pub struct LlmJsonTrace {
+    pub model: String,
+    pub raw_output: String,
+    pub retried: bool,
+}
+
 #[derive(Debug)]
 struct RawChatCompletion {
+    pub model: String,
     cleaned: String,
     finish_reason: Option<String>,
     has_reasoning: bool,

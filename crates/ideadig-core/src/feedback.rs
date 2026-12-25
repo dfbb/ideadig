@@ -1,5 +1,12 @@
 //! Five-signal user feedback service implementing spec §5.4.2 weight updates and Wiki dispatch.
 
+pub mod pool;
+pub use pool::{
+    BlockRuleKind, EFFECTIVE_READ_DURATION_RATIO, EFFECTIVE_READ_SCROLL_THRESHOLD,
+    FeedArticleView, FeedPoolAndFeedback, FeedView, FeedViewQuery, MIN_EFFECTIVE_READ_SECS,
+    MIN_EXPOSURE_VISIBLE_SECS, PoolFeedbackApplied, PoolFeedbackEvent, PoolFeedbackOutcome,
+};
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +18,7 @@ use crate::wiki::{
     WikiCommitReport, WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WikiUpdater,
 };
 
-/// Minimum normalized `jev_info_gain` required for a passive `read` event to enter Wiki digests.
+/// Minimum normalized `score_info_gain` required for a passive `read` event to enter Wiki digests.
 pub const HIGH_GAIN_READ_WIKI_THRESHOLD: f64 = 0.75;
 
 /// The 5 feedback signals specified in spec §5.4.2.
@@ -60,24 +67,14 @@ pub struct PendingWikiFeedback {
     pub job: WikiEvolveJob,
 }
 
-/// Immediate local DB + weight mutation result before async Wiki evolution completes.
+/// Immediate local DB mutation result before async Wiki evolution completes.
 #[derive(Debug, Clone)]
 pub struct PreparedFeedback {
     pub event_id: String,
     pub item_id: String,
     pub action: String,
     pub read_state: String,
-    pub updated_node_weight: Option<f64>,
     pub pending_wiki: Option<PendingWikiFeedback>,
-}
-
-fn explicit_vote_deltas(read_state: &str) -> (f64, i64, i64, f64) {
-    match read_state {
-        "agreed" => (0.08, 1, 0, 1.0),
-        "disagreed" => (0.03, 0, 0, 0.0),
-        "useless" => (-0.04, 0, 1, -1.5),
-        _ => (0.0, 0, 0, 0.0),
-    }
 }
 
 /// Result of applying a single feedback signal.
@@ -86,14 +83,13 @@ pub struct FeedbackResult {
     pub event_id: String,
     pub item_id: String,
     pub action: String,
-    pub updated_node_weight: Option<f64>,
     pub wiki_report: Option<WikiCommitReport>,
 }
 
-/// Applies user feedback signals to SQLite, `interests.yaml`, and `WikiUpdater`.
+/// Applies user feedback signals to SQLite and `WikiUpdater`.
 #[derive(Clone)]
 pub struct FeedbackService {
-    paths: AppPaths,
+    _paths: AppPaths,
     db: Arc<Database>,
     wiki_updater: Option<WikiUpdater>,
 }
@@ -101,15 +97,13 @@ pub struct FeedbackService {
 impl FeedbackService {
     pub fn new(paths: AppPaths, db: Arc<Database>, wiki_updater: Option<WikiUpdater>) -> Self {
         Self {
-            paths,
+            _paths: paths,
             db,
             wiki_updater,
         }
     }
 
-    /// Immediately persists `read_state`, interest/entity weight deltas (cleanly reversing
-    /// any prior explicit vote when the user switches between `agree` / `disagree` / `useless`),
-    /// and `feedback_events` row without blocking on LLM Wiki evolution.
+    /// Immediately persists `read_state` and `feedback_events` row without blocking on LLM Wiki evolution.
     pub fn record_feedback_immediate(
         &self,
         item_id: &str,
@@ -121,7 +115,7 @@ impl FeedbackService {
             .ok_or_else(|| CoreError::NotFound(format!("feed_item {item_id}")))?;
 
         let matched_node = item
-            .jev_matched_node
+            .matched_node
             .as_deref()
             .filter(|n| !n.is_empty() && *n != "none");
 
@@ -132,90 +126,62 @@ impl FeedbackService {
             .filter(|s| !s.is_empty())
             .map(|a| format!("author:{}:{}", item.platform, a));
 
-        let source_key = item
-            .source_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("source:{s}"));
-
         let prev_state = item.read_state.as_str();
-        let (node_delta, entity_pos, entity_neg, entity_delta, new_read_state, wiki_trigger) =
-            match &action {
-                FeedbackAction::Agree { .. } | FeedbackAction::Disagree { .. } | FeedbackAction::Useless => {
-                    let target_state = match &action {
-                        FeedbackAction::Agree { .. } => "agreed",
-                        FeedbackAction::Disagree { .. } => "disagreed",
-                        FeedbackAction::Useless => "useless",
-                        _ => unreachable!(),
-                    };
-                    if prev_state == target_state {
-                        return Ok(PreparedFeedback {
-                            event_id: String::new(),
-                            item_id: item.id,
-                            action: action.as_str().to_owned(),
-                            read_state: target_state.to_owned(),
-                            updated_node_weight: None,
-                            pending_wiki: None,
-                        });
-                    }
-                    let (prev_nd, prev_pos, prev_neg, prev_ed) = explicit_vote_deltas(prev_state);
-                    let (new_nd, new_pos, new_neg, new_ed) = explicit_vote_deltas(target_state);
-                    let net_nd = new_nd - prev_nd;
-                    let trigger = match &action {
-                        FeedbackAction::Agree { .. } => Some(WikiTriggerKind::FeedbackAgree),
-                        FeedbackAction::Disagree { .. } => Some(WikiTriggerKind::FeedbackDisagree),
-                        _ => None,
-                    };
-                    (
-                        (net_nd.abs() > 1e-12).then_some(net_nd),
-                        new_pos - prev_pos,
-                        new_neg - prev_neg,
-                        new_ed - prev_ed,
-                        Some(target_state),
-                        trigger,
-                    )
+        let (new_read_state, wiki_trigger) = match &action {
+            FeedbackAction::Agree { .. } | FeedbackAction::Disagree { .. } | FeedbackAction::Useless => {
+                let target_state = match &action {
+                    FeedbackAction::Agree { .. } => "agreed",
+                    FeedbackAction::Disagree { .. } => "disagreed",
+                    FeedbackAction::Useless => "useless",
+                    _ => unreachable!(),
+                };
+                if prev_state == target_state {
+                    return Ok(PreparedFeedback {
+                        event_id: String::new(),
+                        item_id: item.id,
+                        action: action.as_str().to_owned(),
+                        read_state: target_state.to_owned(),
+                        pending_wiki: None,
+                    });
                 }
-                FeedbackAction::Read { .. } => {
-                    if prev_state != "unread" {
-                        return Ok(PreparedFeedback {
-                            event_id: String::new(),
-                            item_id: item.id,
-                            action: action.as_str().to_owned(),
-                            read_state: prev_state.to_owned(),
-                            updated_node_weight: None,
-                            pending_wiki: None,
-                        });
-                    }
-                    let trigger = if item.jev_info_gain.unwrap_or(0.0) >= HIGH_GAIN_READ_WIKI_THRESHOLD
-                    {
-                        Some(WikiTriggerKind::DailyHighGainRead)
-                    } else {
-                        None
-                    };
-                    (None, 0_i64, 0_i64, 0.0_f64, Some("read"), trigger)
+                let trigger = match &action {
+                    FeedbackAction::Agree { .. } => Some(WikiTriggerKind::FeedbackAgree),
+                    FeedbackAction::Disagree { .. } => Some(WikiTriggerKind::FeedbackDisagree),
+                    _ => None,
+                };
+                (Some(target_state), trigger)
+            }
+            FeedbackAction::Read { .. } => {
+                if prev_state != "unread" {
+                    return Ok(PreparedFeedback {
+                        event_id: String::new(),
+                        item_id: item.id,
+                        action: action.as_str().to_owned(),
+                        read_state: prev_state.to_owned(),
+                        pending_wiki: None,
+                    });
                 }
-                FeedbackAction::ExternalBookmark => {
-                    if self.db.has_feedback_event(item_id, "external_bookmark")? {
-                        return Ok(PreparedFeedback {
-                            event_id: String::new(),
-                            item_id: item.id,
-                            action: "external_bookmark".to_owned(),
-                            read_state: prev_state.to_owned(),
-                            updated_node_weight: None,
-                            pending_wiki: None,
-                        });
-                    }
-                    (
-                        Some(0.06),
-                        1_i64,
-                        0_i64,
-                        0.5_f64,
-                        None,
-                        Some(WikiTriggerKind::ExternalBookmark),
-                    )
+                let trigger = if item.score_info_gain.unwrap_or(0.0) >= HIGH_GAIN_READ_WIKI_THRESHOLD
+                {
+                    Some(WikiTriggerKind::DailyHighGainRead)
+                } else {
+                    None
+                };
+                (Some("read"), trigger)
+            }
+            FeedbackAction::ExternalBookmark => {
+                if self.db.has_feedback_event(item_id, "external_bookmark")? {
+                    return Ok(PreparedFeedback {
+                        event_id: String::new(),
+                        item_id: item.id,
+                        action: "external_bookmark".to_owned(),
+                        read_state: prev_state.to_owned(),
+                        pending_wiki: None,
+                    });
                 }
-            };
+                (None, Some(WikiTriggerKind::ExternalBookmark))
+            }
+        };
 
         let effective_read_state = if let Some(state) = new_read_state {
             self.db.update_feed_item_read_state(item_id, state)?;
@@ -223,30 +189,6 @@ impl FeedbackService {
         } else {
             prev_state.to_owned()
         };
-
-        let mut updated_node_weight = None;
-        if let (Some(node_id), Some(delta)) = (matched_node, node_delta) {
-            updated_node_weight = crate::config::update_interests(&self.paths, |interests| {
-                let updated = interests.adjust_node_weight(node_id, delta);
-                (updated.is_some(), updated)
-            })?;
-        }
-
-        if entity_pos != 0 || entity_neg != 0 || entity_delta != 0.0 {
-            if let Some(key) = &source_key {
-                self.db
-                    .adjust_entity_weight(key, entity_pos, entity_neg, entity_delta)?;
-            }
-            if let Some(key) = &author_key {
-                self.db
-                    .adjust_entity_weight(key, entity_pos, entity_neg, entity_delta)?;
-            }
-            if let Some(node_id) = matched_node {
-                let node_key = format!("node:{node_id}");
-                self.db
-                    .adjust_entity_weight(&node_key, entity_pos, entity_neg, entity_delta)?;
-            }
-        }
 
         let event_id = self.db.record_feedback(&NewFeedbackEvent {
             id: None,
@@ -299,7 +241,6 @@ impl FeedbackService {
             item_id: item.id,
             action: action.as_str().to_owned(),
             read_state: effective_read_state,
-            updated_node_weight,
             pending_wiki,
         })
     }
@@ -316,11 +257,11 @@ impl FeedbackService {
     }
 
     /// Applies one of the 5 spec §5.4.2 feedback signals and awaits any triggered Wiki evolution:
-    /// - `agree`: `read_state = "agreed"`, interest `+0.08`, entity `+1.0`, Wiki (`FeedbackAgree`)
-    /// - `disagree`: `read_state = "disagreed"`, interest `+0.03`, no source penalty, Wiki (`FeedbackDisagree`)
-    /// - `useless`: `read_state = "useless"`, interest `-0.04`, entity `-1.5`, **NEVER** writes Wiki
-    /// - `read`: marks `"read"` (if unread), Wiki (`DailyHighGainRead`) only if `jev_info_gain >= 0.75`
-    /// - `external_bookmark`: preserves `read_state`, interest `+0.06`, entity `+0.5`, Wiki (`ExternalBookmark`, **NEVER** edits `[MY_STANCE]`)
+    /// - `agree`: `read_state = "agreed"`, Wiki (`FeedbackAgree`)
+    /// - `disagree`: `read_state = "disagreed"`, Wiki (`FeedbackDisagree`)
+    /// - `useless`: `read_state = "useless"`, **NEVER** writes Wiki
+    /// - `read`: marks `"read"` (if unread), Wiki (`DailyHighGainRead`) only if `score_info_gain >= 0.75`
+    /// - `external_bookmark`: preserves `read_state`, Wiki (`ExternalBookmark`, **NEVER** edits `[MY_STANCE]`)
     pub async fn apply_feedback(
         &self,
         item_id: &str,
@@ -337,7 +278,6 @@ impl FeedbackService {
             event_id: prepared.event_id,
             item_id: prepared.item_id,
             action: prepared.action,
-            updated_node_weight: prepared.updated_node_weight,
             wiki_report,
         })
     }

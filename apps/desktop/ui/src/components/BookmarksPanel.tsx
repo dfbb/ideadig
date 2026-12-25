@@ -2,9 +2,29 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
+import {
+  FilterLogModal,
+  ItemFilterContextMenu,
+  type ContextMenuState,
+  type FilterLogTarget,
+} from "./FilterLogModal";
 import { listBookmarkTree } from "../lib/ipc";
 import type { BookmarkTreeEntry, FeedFocusRequest, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
+import { formatFeedbackLabel } from "./feedRerankLogic";
+
+function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
+  switch (tone) {
+    case "success":
+      return "var(--success)";
+    case "warning":
+      return "var(--warning)";
+    case "danger":
+      return "var(--danger)";
+    default:
+      return "var(--ink-muted)";
+  }
+}
 
 export interface BookmarksPanelProps {
   query: string;
@@ -41,6 +61,8 @@ export function BookmarksPanel({
   const [loadingTree, setLoadingTree] = useState(true);
   const [collapsedPlatforms, setCollapsedPlatforms] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
 
   const treeReqSeqRef = useRef(0);
 
@@ -174,6 +196,12 @@ export function BookmarksPanel({
           backgroundColor: "var(--bg-canvas)",
         }}
       >
+        <div
+          className="mb-2 border-b px-1.5 pb-1.5 text-[11px]"
+          style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
+        >
+          外部收藏 · 仅作强正反馈样本，不进入推荐排序
+        </div>
         {loadingTree && entries.length === 0 ? (
           <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
             正在加载外部收藏目录…
@@ -212,6 +240,7 @@ export function BookmarksPanel({
                   <div className="mt-0.5 space-y-0.5 pl-3" role="group">
                     {group.items.map((entry) => {
                       const selected = entry.id === selectedId;
+                      const feedbackMeta = formatFeedbackLabel(entry.read_state);
                       return (
                         <button
                           key={entry.id}
@@ -220,6 +249,22 @@ export function BookmarksPanel({
                           tabIndex={selected ? 0 : -1}
                           aria-selected={selected}
                           onClick={() => setSelectedId(entry.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setContextMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              target: {
+                                title: entry.translated_title || entry.title,
+                                request: {
+                                  item_id: entry.id,
+                                  platform: entry.platform,
+                                  is_bookmark: true,
+                                },
+                              },
+                            });
+                          }}
                           className="list-row block w-full rounded-[4px] px-2 py-1.5 text-left"
                         >
                           <div
@@ -239,14 +284,10 @@ export function BookmarksPanel({
                               {entry.author ? entry.author : formatAge(entry.published_at ?? entry.fetched_at)}
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
-                              {entry.read_state === "agreed" && (
-                                <span style={{ color: "var(--success)" }}>已赞同</span>
-                              )}
-                              {entry.read_state === "disagreed" && (
-                                <span style={{ color: "var(--warning)" }}>已反对</span>
-                              )}
-                              {entry.read_state === "useless" && (
-                                <span style={{ color: "var(--ink-muted)" }}>已没用</span>
+                              {feedbackMeta && (
+                                <span style={{ color: feedbackColor(feedbackMeta.tone) }}>
+                                  {feedbackMeta.text}
+                                </span>
                               )}
                               {entry.author && (
                                 <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
@@ -275,6 +316,23 @@ export function BookmarksPanel({
         emptyText="在左侧平台目录中选择收藏条目以展开精读（快捷键 J / K）"
         onAskPiWithFeed={onAskPiWithFeed}
       />
+
+      <ItemFilterContextMenu
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+        onViewLog={(t) => {
+          setContextMenu(null);
+          setLogTarget(t);
+        }}
+      />
+
+      {logTarget && (
+        <FilterLogModal
+          target={logTarget}
+          onClose={() => setLogTarget(null)}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

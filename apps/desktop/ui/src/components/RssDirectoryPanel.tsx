@@ -2,9 +2,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
+import {
+  FilterLogModal,
+  ItemFilterContextMenu,
+  type ContextMenuState,
+  type FilterLogTarget,
+} from "./FilterLogModal";
 import { listRssDirectoryTree } from "../lib/ipc";
 import type { FeedFocusRequest, RssDirectoryEntry, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
+import { formatFeedbackLabel } from "./feedRerankLogic";
+
+function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
+  switch (tone) {
+    case "success":
+      return "var(--success)";
+    case "warning":
+      return "var(--warning)";
+    case "danger":
+      return "var(--danger)";
+    default:
+      return "var(--ink-muted)";
+  }
+}
 
 interface RssDirectoryPanelProps {
   feedDate: string;
@@ -38,6 +58,8 @@ export function RssDirectoryPanel({
   const [loadingTree, setLoadingTree] = useState(true);
   const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
   const treeReqSeqRef = useRef(0);
   const retriedFocusSeqRef = useRef(0);
 
@@ -237,6 +259,9 @@ export function RssDirectoryPanel({
                     {group.items.map((entry) => {
                       const selected = entry.id === selectedId;
                       const isUnread = entry.read_state === "unread";
+                      const isDimmed =
+                        entry.read_state === "dislike" || entry.read_state === "not_interested";
+                      const feedbackMeta = formatFeedbackLabel(entry.read_state);
                       return (
                         <button
                           key={entry.id}
@@ -245,9 +270,27 @@ export function RssDirectoryPanel({
                           tabIndex={selected ? 0 : -1}
                           aria-selected={selected}
                           onClick={() => select(entry.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setContextMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              target: {
+                                title: entry.translated_title || entry.title,
+                                request: {
+                                  item_id: entry.id,
+                                  canonical_url: entry.url,
+                                  platform: "rss",
+                                  is_bookmark: false,
+                                  feed_date: entry.feed_date,
+                                },
+                              },
+                            });
+                          }}
                           className="list-row block w-full rounded-[4px] px-2 py-1.5 text-left"
                           style={{
-                            opacity: entry.read_state === "useless" ? 0.56 : 1,
+                            opacity: isDimmed ? 0.56 : 1,
                           }}
                         >
                           <div className="flex items-start gap-1.5">
@@ -277,21 +320,13 @@ export function RssDirectoryPanel({
                               {entry.is_recommended && (
                                 <span style={{ color: "var(--accent)" }}>推荐</span>
                               )}
-                              <span className="truncate">
-                                {entry.author ? entry.author : formatAge(entry.published_at ?? entry.fetched_at)}
-                              </span>
+                              <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
-                              {entry.read_state === "read" && <span>已读</span>}
-                              {entry.read_state === "agreed" && (
-                                <span style={{ color: "var(--success)" }}>已赞同</span>
-                              )}
-                              {entry.read_state === "disagreed" && (
-                                <span style={{ color: "var(--warning)" }}>已反对</span>
-                              )}
-                              {entry.read_state === "useless" && <span>已没用</span>}
-                              {entry.author && (
-                                <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
+                              {feedbackMeta && (
+                                <span style={{ color: feedbackColor(feedbackMeta.tone) }}>
+                                  {feedbackMeta.text}
+                                </span>
                               )}
                             </span>
                           </div>
@@ -318,6 +353,23 @@ export function RssDirectoryPanel({
         emptyText="在左侧 RSS 日期目录中选择条目展开阅读（快捷键 J / K）"
         onAskPiWithFeed={onAskPiWithFeed}
       />
+
+      <ItemFilterContextMenu
+        menu={contextMenu}
+        onClose={() => setContextMenu(null)}
+        onViewLog={(t) => {
+          setContextMenu(null);
+          setLogTarget(t);
+        }}
+      />
+
+      {logTarget && (
+        <FilterLogModal
+          target={logTarget}
+          onClose={() => setLogTarget(null)}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

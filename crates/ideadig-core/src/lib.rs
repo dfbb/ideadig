@@ -1,16 +1,18 @@
-//! Core storage, configuration, deduplication/clustering, LLM/JEV clients, prompts,
+//! Core storage, configuration, deduplication/clustering, LLM clients, prompts,
 //! ranking, feedback, LLM Wiki (`llm-wiki-engine` + `git2`), cold-start, daily sync,
 //! document studio, and scheduling pipelines for IdeaDig.
 
 pub mod cold_start;
 pub mod config;
+pub mod content_profile;
+pub mod content_tools;
 pub mod daily_sync;
 pub mod db;
 pub mod dedupe;
 pub mod error;
 pub mod feedback;
+pub mod filter_log;
 pub mod gpu;
-pub mod jev;
 pub mod llm;
 pub mod llm_log;
 pub mod local_ranker;
@@ -23,45 +25,77 @@ pub mod translation;
 pub mod wiki;
 
 pub use cold_start::{
-    BookmarkSyncSummary, ColdStartCheckpoint, ColdStartOptions, ColdStartResult, ColdStartService,
-    ReconcileCorpusReport, merge_preserved_interests,
+    BookmarkSyncSummary, BootstrapReport, ColdStartCheckpoint, ColdStartOptions, ColdStartResult,
+    ColdStartService, DiffLineKind, DirectionSkeleton, InterestDomain, InterestNodeSkeleton,
+    InterestsSkeleton, PERSONA_EVOLVE_MIN_INTERACTIONS, PendingCandidateSkeleton,
+    PersonaEvolutionReport, ReconcileCorpusReport, TextDiffLine, VersionDiff,
+    merge_preserved_interests,
 };
 pub use config::{
     ALLOWED_SCHEDULE_INTERVAL_MINS, CUSTOM_KEYWORDS_DIRECTION_ID, CUSTOM_KEYWORDS_DIRECTION_NAME,
     CriterionItem, DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS, DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
     DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS, DEFAULT_ASR_BASE_MODEL, DEFAULT_ASR_MODEL,
-    DEFAULT_BOOKMARK_INTERVAL_MINS, DEFAULT_JEV_MODEL, DEFAULT_LLM_BASE_MODEL, DEFAULT_LLM_MODEL,
-    DEFAULT_METHODOLOGY_MD, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_RSS_INTERVAL_MINS,
-    DEFAULT_TYPESAFE_BASE_URL, Direction, InterestNode, InterestsConfig, MAX_BOOKMARKS_HARD_CAP,
-    NO_INTERESTS_ERROR, PendingInterestCandidate, ProfileConfig, SecretStore, Settings, StanceItem,
-    WorldviewItem, WritingSample, WritingStyle, default_openrouter_base_url,
-    ensure_default_configs, ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model,
-    is_openrouter_origin, load_interests, load_methodology, load_profile, load_settings,
+    DEFAULT_BOOKMARK_INTERVAL_MINS, DEFAULT_LLM_BASE_MODEL, DEFAULT_LLM_MODEL,
+    DEFAULT_METHODOLOGY_MD, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_PREFILTER_MULTIPLIER,
+    DEFAULT_RERANK_BUDGET_M, DEFAULT_RSS_INTERVAL_MINS, Direction,
+    FeedbackSignalWeights, GlobalRankWeights, InterestNode, InterestsConfig,
+    MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, PendingInterestCandidate, ProfileConfig,
+    RecommendationConfig, SecretStore, Settings, StanceItem, WorldviewItem, WritingSample,
+    WritingStyle, default_openrouter_base_url, ensure_default_configs,
+    ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model, is_openrouter_origin,
+    load_interests, load_methodology, load_profile, load_settings, normalize_search_platform,
     resolve_asr_api_key, resolve_local_asr_api_key, resolve_local_translate_api_key,
-    resolve_translate_api_key, same_url_origin, save_interests,
-    save_methodology, save_profile, save_settings, update_interests, write_file_atomic,
+    resolve_translate_api_key, same_url_origin, save_interests, save_methodology, save_profile,
+    save_settings, update_interests, write_file_atomic,
 };
+pub use content_profile::{
+    ContentProfileBlock, ContentProfileCatalog, ContentProfileCatalogConfig,
+    ContentProfileCatalogSnapshot, ContentProfileContent, ContentProfileDefinition,
+    ContentProfileEnrichment, ContentProfileOrigin, ContentProfilePolicy, ContentProfileRegistry,
+    ContentSampling, LoadedContentProfile, ProfileQuotaRules, ProfileToolRules,
+    builtin_default_half_lives, builtin_default_policy, default_block_title, is_valid_profile_id,
+    parse_profile_route, read_prompt, resolve_builtin_profiles_dir, select_content,
+    validate_definition, validate_profile_route,
+};
+pub use content_tools::{ToolHit, history_search, parse_duckduckgo_html, web_search};
 pub use daily_sync::{
-    DailySyncCheckpoint, DailySyncService, DailySyncStats, SyncOptions, SyncProgress, SyncTrigger,
+    DailySyncCheckpoint, DailySyncService, DailySyncStats, PipelineCandidate, PipelineInput,
+    PipelineStats, RecommenderPipeline, SyncOptions, SyncProgress, SyncTrigger,
 };
 pub use db::{
-    ActiveSearchTitleCandidate, BookmarkTreeEntryRow, ClearFetchedResult, CorpusDocRow, CorpusHit,
-    Database, EntityWeightRow, FeedEnrichmentUpdate, FeedFilter, FeedItemRow, FeedbackEventRow,
-    JobRunRow, META_INTEREST_INPUTS_DIRTY, NewCorpusDoc, NewFeedItem, NewFeedbackEvent,
-    NewProfileSuggestion, ProfileSuggestionRow, RssDirectoryEntryRow, SourceRow, StudioProjectRow,
-    UpsertOutcome,
+    ActiveSearchTitleCandidate, ArticleDeepAnalysisUpdate, ArticleRerankUpdate, ArticleRow,
+    ArticleUnderstandingUpdate, BlockRuleRow, BookmarkTreeEntryRow, ClearFetchedResult,
+    CorpusDocRow, CorpusHit, DailyMetricsRow, Database, EffectivenessSummary,
+    FeedEnrichmentUpdate, FeedFilter, FeedItemRow, FeedbackEventRow, FeedbackItemStateRow,
+    FeedbackSignal, FeedbackTransitionResult, HistoryCandidate, InterestPersonaVersionRow,
+    JobRunRow, LocalModelStateRow, MAX_RETAINED_VERSION_SNAPSHOTS, META_INTEREST_INPUTS_DIRTY,
+    NewArticle, NewCorpusDoc, NewFeedItem, NewFeedbackEvent, NewProfileSuggestion,
+    PoolOrderScoreUpdate, ProfileScoringRuleVersionRow, ProfileSuggestionRow, QuotaRow,
+    RssDirectoryEntryRow, SourceRow, StudioProjectRow, TARGET_SCHEMA_VERSION, UpsertOutcome,
+    clear_legacy_filter_logs,
 };
-pub use dedupe::{ClusteredBatch, canonicalize_url, dedupe_and_cluster, text_similarity};
+pub use dedupe::{
+    ClusteredBatch, DedupeLayer, EVENT_CLUSTER_COSINE_THRESHOLD, EVENT_CLUSTER_WINDOW_HOURS,
+    EVENT_EMBEDDING_DIM, EventCluster, ExistingArticleRef, ExistingDuplicateMatch,
+    SIMHASH_HAMMING_THRESHOLD, ThreeLayerCandidate, ThreeLayerDedupeReport, canonicalize_url,
+    compute_simhash, dedupe_and_cluster, dedupe_and_cluster_three_layer, is_same_event,
+    is_simhash_duplicate, simhash_hamming_distance, text_similarity,
+};
 pub use error::{CoreError, Result};
 pub use feedback::{
-    FeedbackAction, FeedbackResult, FeedbackService, HIGH_GAIN_READ_WIKI_THRESHOLD,
-    PendingWikiFeedback, PreparedFeedback,
+    BlockRuleKind, EFFECTIVE_READ_DURATION_RATIO, EFFECTIVE_READ_SCROLL_THRESHOLD,
+    FeedArticleView, FeedPoolAndFeedback, FeedView, FeedViewQuery, FeedbackAction, FeedbackResult,
+    FeedbackService, HIGH_GAIN_READ_WIKI_THRESHOLD, MIN_EFFECTIVE_READ_SECS,
+    MIN_EXPOSURE_VISIBLE_SECS, PendingWikiFeedback, PoolFeedbackApplied, PoolFeedbackEvent,
+    PoolFeedbackOutcome, PreparedFeedback,
+};
+pub use filter_log::{
+    BOOKMARK_FILTER_STAGES, FILTER_LOG_SCHEMA_VERSION, FilterBatchArtifact, FilterLogSession,
+    FilterScoreEntry, FilterStage, FilterStepRecord, FilterTrack, ItemFilterLogFile,
+    ItemFilterRun, LoadedItemFilterLog, PIPELINE_FILTER_STAGES, ResolvedFilterRun,
+    ResolvedFilterStep, clear_track_filter_logs, filter_item_key, load_item_filter_log,
 };
 pub use gpu::{CachedGpuSampler, GpuSampler, sample_local_gpu_utilization_pct};
-pub use jev::{
-    JevClient, JevEvaluation, JevInput, JevMode, JevNodeSpec, build_jev_request,
-    normalize_five_level_score, passes_jev_gate,
-};
 pub use llm::{
     ChatMessage, ConcurrencyBackoff, DEFAULT_LLM_INITIAL_CONCURRENCY, LLM_CONCURRENCY_BACKOFF_STEP,
     LlmClient, LlmConcurrencyLimiter, LlmConcurrencyPermit, LlmPriority, LocalGpuPriorityLimiter,
@@ -70,18 +104,31 @@ pub use llm::{
     step_down_llm_concurrency, strip_think_tags, take_total_llm_failure, with_llm_priority,
 };
 pub use local_ranker::{
-    ActiveSearchDedupItem, ActiveSearchDedupReport, BUNDLED_MODEL_NAME,
-    BUNDLED_MODEL_RESOURCE_SUBPATH, DEFAULT_DAILY_TOP_N, LocalEmbedder, LocalRankCandidate,
-    LocalRankResult, LocalSemanticRanker, dedupe_active_search_bm25, is_valid_model_dir,
+    ADAGRAD_FEATURE_DIM, ActiveSearchDedupItem, ActiveSearchDedupReport, ArticleFeatureInput,
+    BUNDLED_MODEL_NAME, BUNDLED_MODEL_RESOURCE_SUBPATH, BlinkTextEncoder, DEFAULT_DAILY_TOP_N,
+    DEFAULT_MODEL_HALF_LIFE_DAYS, EmbedCacheItem, INTEREST_EMBED_DIM, LocalEmbedder,
+    LocalInterestModel, LocalInterestScore, LocalModelRetrainReport, LocalRankCandidate,
+    ROCCHIO_LR_BLEND_K, SPARSE_FEATURE_DIM,
+    ScoredInterestNode, TextEncoder, UNCLICKED_EXPOSURE_HOURS, build_adagrad_features,
+    build_sparse_features, canonical_embedding_hash, dedupe_active_search_bm25, is_valid_model_dir,
     resolve_bundled_model_dir, tokenize_bilingual,
 };
 pub use paths::{AppPaths, STORAGE_CONFIG_FILENAME, StorageDirsConfig};
 pub use prompts::PromptPair;
 pub use ranking::{
-    DEFAULT_DECAY_TAU_HOURS, DEFAULT_MMR_LAMBDA, LONG_FORM_DECAY_TAU_HOURS, RankInput,
-    RankedFeedItem, compute_freshness, compute_history_score, compute_rank_score,
-    compute_time_decay_multiplier, cosine_similarity, effective_time_decayed_rank_score,
-    freshness_tau_hours, mmr_rerank, mmr_rerank_top_k,
+    DEFAULT_DECAY_HALF_LIFE_DAYS, DEFAULT_DECAY_TAU_HOURS, DEFAULT_MMR_LAMBDA,
+    DISLIKE_TOPIC_PENALTY_BASE, DISLIKE_TOPIC_PENALTY_CAP, DISLIKE_TOPIC_PENALTY_HALF_LIFE_DAYS,
+    ExistingPoolMember, INFO_GAIN_LLM_WEIGHT, INFO_GAIN_NOVELTY_WEIGHT, LONG_FORM_DECAY_TAU_HOURS,
+    OrderedPoolItem, PREFILTER_EXPLORE_WEIGHT, PREFILTER_INTEREST_WEIGHT, PoolOrderItem,
+    PoolQuotaPolicy, PoolRejectStage, PoolSelectionCandidate, PoolSelectionDecision,
+    PoolSelectionResult, REPEAT_EVENT_CLUSTER_PENALTY,
+    RankedFeedItem, SimilarityHistoryRef, TopicPenaltyEvent, UnifiedRankBreakdown,
+    UnifiedRankInput, compute_freshness, compute_info_gain,
+    compute_max_history_similarity, compute_prefilter_score, compute_quality_10,
+    compute_time_decay_multiplier, compute_time_decay_multiplier_hl,
+    compute_topic_penalty, compute_unified_rank_score, cosine_similarity,
+    effective_time_decayed_rank_score, freshness_tau_hours, is_repeat_event_cluster, mmr_rerank,
+    mmr_rerank_top_k, order_pool, select_pool_candidates,
 };
 pub use scheduler::{
     DailyScheduler, INTEREST_REBUILD_COOLDOWN, ORCHESTRATOR_TICK_INTERVAL, OrchestratorActions,

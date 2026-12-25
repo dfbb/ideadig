@@ -85,13 +85,13 @@ pub struct CorpusSearchParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedQueryParams {
     #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub feedback: Option<String>,
-    #[serde(default)]
-    pub direction: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
 }

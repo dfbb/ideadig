@@ -4,8 +4,13 @@
   "identifier": "com.ideadig.desktop",
   "build": {
     "beforeBuildCommand": {
-      "script": "bash scripts/fetch-local-model.sh",
+      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\"",
       "cwd": "../../.."
+    },
+    "beforeDevCommand": {
+      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\"",
+      "cwd": "../../..",
+      "wait": true
     },
     "frontendDist": "../ui/dist"
   },
@@ -36,10 +41,33 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": [
+      "binaries/diting"
+    ],
     "resources": {
       "../../../data/blink-multilingual-64M-int8/config.json": "models/blink-multilingual-64M-int8/config.json",
       "../../../data/blink-multilingual-64M-int8/model.safetensors": "models/blink-multilingual-64M-int8/model.safetensors",
-      "../../../data/blink-multilingual-64M-int8/tokenizer.json": "models/blink-multilingual-64M-int8/tokenizer.json"
+      "../../../data/blink-multilingual-64M-int8/tokenizer.json": "models/blink-multilingual-64M-int8/tokenizer.json",
+      "../../../docs/profile/tech-news/profile.json": "profiles/tech-news/profile.json",
+      "../../../docs/profile/tech-news/match.md": "profiles/tech-news/match.md",
+      "../../../docs/profile/tech-news/analysis.md": "profiles/tech-news/analysis.md",
+      "../../../docs/profile/tech-news/enrichment.md": "profiles/tech-news/enrichment.md",
+      "../../../docs/profile/tech-blog/profile.json": "profiles/tech-blog/profile.json",
+      "../../../docs/profile/tech-blog/match.md": "profiles/tech-blog/match.md",
+      "../../../docs/profile/tech-blog/analysis.md": "profiles/tech-blog/analysis.md",
+      "../../../docs/profile/tech-blog/enrichment.md": "profiles/tech-blog/enrichment.md",
+      "../../../docs/profile/finance-news/profile.json": "profiles/finance-news/profile.json",
+      "../../../docs/profile/finance-news/match.md": "profiles/finance-news/match.md",
+      "../../../docs/profile/finance-news/analysis.md": "profiles/finance-news/analysis.md",
+      "../../../docs/profile/finance-news/enrichment.md": "profiles/finance-news/enrichment.md",
+      "../../../docs/profile/ai-creator/profile.json": "profiles/ai-creator/profile.json",
+      "../../../docs/profile/ai-creator/match.md": "profiles/ai-creator/match.md",
+      "../../../docs/profile/ai-creator/analysis.md": "profiles/ai-creator/analysis.md",
+      "../../../docs/profile/ai-creator/enrichment.md": "profiles/ai-creator/enrichment.md",
+      "../../../docs/profile/flightsim-news/profile.json": "profiles/flightsim-news/profile.json",
+      "../../../docs/profile/flightsim-news/match.md": "profiles/flightsim-news/match.md",
+      "../../../docs/profile/flightsim-news/analysis.md": "profiles/flightsim-news/analysis.md",
+      "../../../docs/profile/flightsim-news/enrichment.md": "profiles/flightsim-news/enrichment.md"
     },
     "icon": [
       "icons/32x32.png",

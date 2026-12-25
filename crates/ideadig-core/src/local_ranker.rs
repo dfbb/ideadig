@@ -11,20 +11,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use chrono::{Duration, Utc};
 use jieba_rs::Jieba;
 use model2vec_rs::model::StaticModel;
-use sha2::{Digest, Sha256};
-use tracing::warn;
 
-use crate::config::{
-    CUSTOM_KEYWORDS_DIRECTION_ID, CUSTOM_KEYWORDS_DIRECTION_NAME, InterestsConfig, ProfileConfig,
-};
 use crate::db::Database;
 use crate::error::{CoreError, Result};
-use crate::jev::JevEvaluation;
 use crate::ranking::cosine_similarity;
-use crate::wiki::WikiStore;
+
+pub mod interest_model;
+pub use interest_model::*;
 
 /// Canonical bundled model name.
 pub const BUNDLED_MODEL_NAME: &str = "blink-multilingual-64M-int8";
@@ -35,15 +30,10 @@ pub const BUNDLED_MODEL_RESOURCE_SUBPATH: &str = "models/blink-multilingual-64M-
 /// Default maximum non-bookmark daily items promoted past local CPU ranking into hydration + P06.
 pub const DEFAULT_DAILY_TOP_N: usize = 40;
 
-const EMBED_BODY_MAX_CHARS: usize = 500;
-const CORPUS_BODY_MAX_CHARS: usize = 1200;
+pub(crate) const EMBED_BODY_MAX_CHARS: usize = 500;
+pub(crate) const CORPUS_BODY_MAX_CHARS: usize = 1200;
 const BM25_BODY_MAX_CHARS: usize = 800;
 const ACTIVE_SEARCH_DEDUP_EMBED_COS_THRESHOLD: f64 = 0.88;
-const RECENT_NOVELTY_DAYS: i64 = 7;
-const MAX_CACHED_CORPUS_DOCS: usize = 200;
-const MAX_FEEDBACK_ITEMS: usize = 300;
-const MAX_RECENT_ITEMS: usize = 300;
-const MAX_WIKI_PAGES: usize = 200;
 
 static JIEBA: OnceLock<Jieba> = OnceLock::new();
 static MODEL_CACHE: OnceLock<Mutex<HashMap<PathBuf, StaticModel>>> = OnceLock::new();
@@ -303,7 +293,7 @@ impl LocalEmbedder {
     }
 }
 
-/// Candidate item evaluated by [`LocalSemanticRanker`].
+/// Candidate item indexed by [`Bm25FCorpus`].
 #[derive(Debug, Clone)]
 pub struct LocalRankCandidate {
     pub item_id: String,
@@ -313,641 +303,6 @@ pub struct LocalRankCandidate {
     pub content: String,
     pub cluster_size: usize,
     pub is_bookmark: bool,
-}
-
-/// Output of [`LocalSemanticRanker::evaluate_batch`] for a single candidate cluster.
-#[derive(Debug, Clone)]
-pub struct LocalRankResult {
-    pub item_id: String,
-    pub eval: JevEvaluation,
-    pub embedding: Vec<f32>,
-    pub bm25_score: f64,
-    pub semantic_score: f64,
-    pub rocchio_delta: f64,
-    pub wiki_max_similarity: f64,
-}
-
-/// Hybrid CPU semantic + BM25F + Rocchio ranker backed by bundled `blink-multilingual-64M-int8`.
-#[derive(Clone)]
-pub struct LocalSemanticRanker {
-    embedder: LocalEmbedder,
-}
-
-impl LocalSemanticRanker {
-    pub fn new(embedder: LocalEmbedder) -> Self {
-        Self { embedder }
-    }
-
-    pub fn load_bundled(resource_dir: Option<&Path>, data_dir: Option<&Path>) -> Result<Self> {
-        Ok(Self::new(LocalEmbedder::load_bundled(
-            resource_dir,
-            data_dir,
-        )?))
-    }
-
-    pub fn embedder(&self) -> &LocalEmbedder {
-        &self.embedder
-    }
-
-    /// Evaluates a daily candidate batch using:
-    /// - `jieba-rs` bilingual multi-field BM25F (`title × 3.0`, `meta × 1.2`, `body × 1.0`)
-    ///   with user-asset TF-IDF query expansion
-    /// - `model2vec-rs` (`blink-multilingual-64M-int8`) title-weighted semantic cosine similarity
-    /// - Per-direction Rocchio positive prototypes + negative (`useless`) prototype
-    /// - SQLite `text_embeddings` caching for nodes, corpus docs, feedback items, recent feed & Wiki
-    pub fn evaluate_batch(
-        &self,
-        candidates: &[LocalRankCandidate],
-        interests: &InterestsConfig,
-        profile: &ProfileConfig,
-        db: &Database,
-        wiki_store: Option<&WikiStore>,
-    ) -> Result<Vec<LocalRankResult>> {
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let model_id = self.embedder.model_id();
-
-        // 1. Collect all cacheable background texts (nodes, corpus docs, feedback, recent 7d, wiki).
-        struct NodeMeta {
-            id: String,
-            direction_id: String,
-            direction_name: String,
-            direction_desc: String,
-            name: String,
-            desc: String,
-            weight: f64,
-            cache_key: String,
-            content_hash: String,
-        }
-
-        let mut nodes: Vec<NodeMeta> = Vec::new();
-        for dir in &interests.directions {
-            for node in &dir.nodes {
-                let title_part = format!("{} {}", dir.name.trim(), node.name.trim());
-                let desc_part = format!("{} {}", node.description.trim(), dir.description.trim());
-                let hash = hash_pair("node", &title_part, &desc_part);
-                nodes.push(NodeMeta {
-                    id: node.id.clone(),
-                    direction_id: dir.id.clone(),
-                    direction_name: dir.name.clone(),
-                    direction_desc: dir.description.clone(),
-                    name: node.name.clone(),
-                    desc: node.description.clone(),
-                    weight: node.weight.clamp(0.05, 1.0),
-                    cache_key: format!("node:{}", node.id),
-                    content_hash: hash,
-                });
-            }
-        }
-        for node in &interests.custom_keywords {
-            let title_part = format!("{} {}", CUSTOM_KEYWORDS_DIRECTION_NAME, node.name.trim());
-            let desc_part = node.description.trim().to_owned();
-            let hash = hash_pair("node", &title_part, &desc_part);
-            nodes.push(NodeMeta {
-                id: node.id.clone(),
-                direction_id: CUSTOM_KEYWORDS_DIRECTION_ID.to_owned(),
-                direction_name: CUSTOM_KEYWORDS_DIRECTION_NAME.to_owned(),
-                direction_desc: String::new(),
-                name: node.name.clone(),
-                desc: node.description.clone(),
-                weight: node.weight.clamp(0.05, 1.0),
-                cache_key: format!("node:{}", node.id),
-                content_hash: hash,
-            });
-        }
-
-        let corpus_docs = db
-            .list_corpus_docs(Some("active"))
-            .unwrap_or_default()
-            .into_iter()
-            .take(MAX_CACHED_CORPUS_DOCS)
-            .collect::<Vec<_>>();
-
-        let feedback_items = db
-            .list_feedback_labeled_feed_items(MAX_FEEDBACK_ITEMS)
-            .unwrap_or_default();
-
-        let since_7d = (Utc::now() - Duration::days(RECENT_NOVELTY_DAYS)).to_rfc3339();
-        let recent_items = db
-            .list_recent_feed_items_since(&since_7d, MAX_RECENT_ITEMS)
-            .unwrap_or_default();
-
-        let wiki_pages: Vec<(String, String, String)> = match wiki_store {
-            Some(store) => store
-                .list(None, 1, MAX_WIKI_PAGES)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|summary| {
-                    let body = store
-                        .read(&summary.slug)
-                        .ok()
-                        .map(|p| truncate_chars(&p.body_md, EMBED_BODY_MAX_CHARS))
-                        .unwrap_or_default();
-                    (summary.slug, summary.title, body)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-
-        // Gather all keys to fetch from SQLite cache in one batch.
-        let mut all_keys: Vec<String> = Vec::with_capacity(
-            nodes.len()
-                + corpus_docs.len()
-                + feedback_items.len()
-                + recent_items.len()
-                + wiki_pages.len(),
-        );
-        let mut seen_keys: HashSet<String> = HashSet::new();
-        let mut push_key = |k: String| {
-            if seen_keys.insert(k.clone()) {
-                all_keys.push(k);
-            }
-        };
-
-        for n in &nodes {
-            push_key(n.cache_key.clone());
-        }
-        for doc in &corpus_docs {
-            push_key(format!("corpus:{}", doc.id));
-        }
-        for item in &feedback_items {
-            push_key(format!("feed:{}", item.id));
-        }
-        for item in &recent_items {
-            push_key(format!("feed:{}", item.id));
-        }
-        for (slug, _, _) in &wiki_pages {
-            push_key(format!("wiki:{slug}"));
-        }
-
-        let cached = db.get_embeddings_batch(model_id, &all_keys).unwrap_or_default();
-
-        // Identify cache misses and encode them in one parallel batch.
-        struct PendingEmbed {
-            key: String,
-            hash: String,
-            title: String,
-            body: String,
-            title_weight: f32,
-            body_max_chars: usize,
-        }
-
-        let mut pending: Vec<PendingEmbed> = Vec::new();
-        let mut queued_keys: HashSet<String> = HashSet::new();
-
-        for n in &nodes {
-            if !cache_hits(&cached, &n.cache_key, &n.content_hash)
-                && queued_keys.insert(n.cache_key.clone())
-            {
-                pending.push(PendingEmbed {
-                    key: n.cache_key.clone(),
-                    hash: n.content_hash.clone(),
-                    title: format!("{} {}", n.direction_name, n.name),
-                    body: format!("{} {}", n.desc, n.direction_desc),
-                    title_weight: 0.65,
-                    body_max_chars: EMBED_BODY_MAX_CHARS,
-                });
-            }
-        }
-        for doc in &corpus_docs {
-            let key = format!("corpus:{}", doc.id);
-            let hash = hash_pair("corpus", &doc.title, &doc.sha256);
-            if !cache_hits(&cached, &key, &hash) && queued_keys.insert(key.clone()) {
-                pending.push(PendingEmbed {
-                    key,
-                    hash,
-                    title: doc.title.clone(),
-                    body: doc.extracted_text.clone(),
-                    title_weight: 0.45,
-                    body_max_chars: CORPUS_BODY_MAX_CHARS,
-                });
-            }
-        }
-        for item in feedback_items.iter().chain(recent_items.iter()) {
-            let key = format!("feed:{}", item.id);
-            let body = item
-                .summary_md
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&item.raw_text);
-            let lead = truncate_chars(body, EMBED_BODY_MAX_CHARS);
-            let hash = hash_pair("feed", &item.title, &lead);
-            if !cache_hits(&cached, &key, &hash) && queued_keys.insert(key.clone()) {
-                pending.push(PendingEmbed {
-                    key,
-                    hash,
-                    title: item.title.clone(),
-                    body: lead,
-                    title_weight: 0.60,
-                    body_max_chars: EMBED_BODY_MAX_CHARS,
-                });
-            }
-        }
-        for (slug, title, body) in &wiki_pages {
-            let key = format!("wiki:{slug}");
-            let hash = hash_pair("wiki", title, body);
-            if !cache_hits(&cached, &key, &hash) && queued_keys.insert(key.clone()) {
-                pending.push(PendingEmbed {
-                    key,
-                    hash,
-                    title: title.clone(),
-                    body: body.clone(),
-                    title_weight: 0.55,
-                    body_max_chars: EMBED_BODY_MAX_CHARS,
-                });
-            }
-        }
-
-        let mut vec_by_key: HashMap<String, Vec<f32>> = cached
-            .into_iter()
-            .map(|(k, (_, v))| (k, v))
-            .collect();
-
-        if !pending.is_empty() {
-            // Encode titles and bodies in bulk (reusing per-entry weight on recombination).
-            let pairs: Vec<(String, String)> = pending
-                .iter()
-                .map(|p| (p.title.clone(), truncate_chars(&p.body, p.body_max_chars)))
-                .collect();
-            let title_texts: Vec<String> = pairs.iter().map(|(t, _)| t.clone()).collect();
-            let body_texts: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
-            let title_vecs = self.embedder.embed_batch(&title_texts);
-            let body_vecs = self.embedder.embed_batch(&body_texts);
-
-            let mut to_upsert: Vec<(String, String, Vec<f32>)> =
-                Vec::with_capacity(pending.len());
-            for (i, item) in pending.into_iter().enumerate() {
-                let has_t = !title_texts[i].trim().is_empty();
-                let has_b = !body_texts[i].trim().is_empty();
-                let vec = match (has_t, has_b) {
-                    (true, true) => {
-                        blend_vectors(&title_vecs[i], item.title_weight, &body_vecs[i], 1.0 - item.title_weight)
-                    }
-                    (true, false) => title_vecs[i].clone(),
-                    (false, true) => body_vecs[i].clone(),
-                    (false, false) => vec![0.0; self.embedder.dim()],
-                };
-                vec_by_key.insert(item.key.clone(), vec.clone());
-                to_upsert.push((item.key, item.hash, vec));
-            }
-            if let Err(err) = db.upsert_embeddings_batch(model_id, &to_upsert) {
-                warn!("failed to persist cached text embeddings: {err}");
-            }
-        }
-
-        // 2. Build node base vectors, online Rocchio EMA node refinement, query expansion,
-        //    per-direction positive prototypes, and global negative prototypes.
-        let mut node_vecs: Vec<Vec<f32>> = nodes
-            .iter()
-            .map(|n| {
-                vec_by_key
-                    .get(&n.cache_key)
-                    .cloned()
-                    .unwrap_or_else(|| vec![0.0; self.embedder.dim()])
-            })
-            .collect();
-
-        let mut positive_pool: Vec<(Option<String>, String, Vec<f32>)> = Vec::new();
-        let mut negative_vecs: Vec<Vec<f32>> = Vec::new();
-
-        for doc in &corpus_docs {
-            if let Some(v) = vec_by_key.get(&format!("corpus:{}", doc.id))
-                && !is_zero_vec(v)
-            {
-                let snippet = format!(
-                    "{} {}",
-                    doc.title,
-                    truncate_chars(&doc.extracted_text, BM25_BODY_MAX_CHARS)
-                );
-                positive_pool.push((None, snippet, v.clone()));
-            }
-        }
-        for item in &feedback_items {
-            let Some(v) = vec_by_key.get(&format!("feed:{}", item.id)) else {
-                continue;
-            };
-            if is_zero_vec(v) {
-                continue;
-            }
-            if item.read_state == "useless" {
-                negative_vecs.push(v.clone());
-            } else if item.read_state == "agreed" || item.is_bookmark {
-                let snippet = format!(
-                    "{} {}",
-                    item.title,
-                    truncate_chars(&item.raw_text, BM25_BODY_MAX_CHARS)
-                );
-                let matched = item
-                    .jev_matched_node
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && *s != "none")
-                    .map(str::to_owned);
-                positive_pool.push((matched, snippet, v.clone()));
-            }
-        }
-
-        // Build per-node weighted lexical queries + online node EMA + TF-IDF expansion.
-        let mut node_queries: Vec<HashMap<String, f64>> = Vec::with_capacity(nodes.len());
-        let mut dir_pos_buckets: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
-        let mut all_pos_vecs: Vec<Vec<f32>> = Vec::with_capacity(positive_pool.len());
-
-        // First compute document frequencies across positive_pool for TF-IDF query expansion.
-        let pos_tokens: Vec<Vec<String>> = positive_pool
-            .iter()
-            .map(|(_, text, _)| tokenize_bilingual(text))
-            .collect();
-        let mut pos_df: HashMap<String, usize> = HashMap::new();
-        for toks in &pos_tokens {
-            let uniq: HashSet<&str> = toks.iter().map(String::as_str).collect();
-            for t in uniq {
-                *pos_df.entry(t.to_owned()).or_insert(0) += 1;
-            }
-        }
-        let pos_total = positive_pool.len().max(1) as f64;
-
-        // Assign each positive item to its best matching node/direction.
-        let mut node_pos_indices: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for (p_idx, (explicit_node, _, pvec)) in positive_pool.iter().enumerate() {
-            all_pos_vecs.push(pvec.clone());
-            let matched_idx = if let Some(nid) = explicit_node {
-                nodes.iter().position(|n| n.id == *nid)
-            } else {
-                nodes
-                    .iter()
-                    .enumerate()
-                    .map(|(ni, _)| (ni, cosine_similarity(pvec, &node_vecs[ni])))
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .filter(|(_, sim)| *sim >= 0.38)
-                    .map(|(ni, _)| ni)
-            };
-            if let Some(ni) = matched_idx {
-                node_pos_indices[ni].push(p_idx);
-                dir_pos_buckets
-                    .entry(nodes[ni].direction_id.clone())
-                    .or_default()
-                    .push(pvec.clone());
-            }
-        }
-
-        for (ni, node) in nodes.iter().enumerate() {
-            let mut q: HashMap<String, f64> = HashMap::new();
-            add_weighted_tokens(&mut q, &node.name, 2.5);
-            add_weighted_tokens(&mut q, &node.direction_name, 1.2);
-            add_weighted_tokens(&mut q, &node.desc, 1.0);
-            add_weighted_tokens(&mut q, &node.direction_desc, 0.5);
-
-            // Blend positive feedback/corpus vectors into the node prototype & expand query terms.
-            if !node_pos_indices[ni].is_empty() {
-                let refs: Vec<&[f32]> = node_pos_indices[ni]
-                    .iter()
-                    .map(|&idx| positive_pool[idx].2.as_slice())
-                    .collect();
-                if let Some(mean_pos) = mean_normalized_vec(&refs) {
-                    node_vecs[ni] = blend_vectors(&node_vecs[ni], 0.78, &mean_pos, 0.22);
-                }
-
-                // Extract top-10 TF-IDF terms from matched user writings / agreed items.
-                let mut term_tfidf: HashMap<String, f64> = HashMap::new();
-                for &idx in &node_pos_indices[ni] {
-                    let mut tf: HashMap<&str, usize> = HashMap::new();
-                    for tok in &pos_tokens[idx] {
-                        *tf.entry(tok.as_str()).or_insert(0) += 1;
-                    }
-                    for (term, cnt) in tf {
-                        let df = *pos_df.get(term).unwrap_or(&1) as f64;
-                        let idf = (1.0 + (pos_total + 1.0) / (df + 1.0)).ln();
-                        let score = (1.0 + (cnt as f64).ln()) * idf;
-                        *term_tfidf.entry(term.to_owned()).or_insert(0.0) += score;
-                    }
-                }
-                let mut ranked_terms: Vec<(String, f64)> = term_tfidf.into_iter().collect();
-                ranked_terms.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                for (term, _) in ranked_terms.into_iter().take(10) {
-                    q.entry(term).or_insert(0.55);
-                }
-            }
-            node_queries.push(q);
-        }
-
-        // Per-direction positive prototypes (multi-prototype avoids diluting distinct interests).
-        let mut positive_prototypes: Vec<Vec<f32>> = Vec::new();
-        for vecs in dir_pos_buckets.values() {
-            let refs: Vec<&[f32]> = vecs.iter().map(Vec::as_slice).collect();
-            if let Some(proto) = mean_normalized_vec(&refs) {
-                positive_prototypes.push(proto);
-            }
-        }
-        if positive_prototypes.is_empty() && !all_pos_vecs.is_empty() {
-            let refs: Vec<&[f32]> = all_pos_vecs.iter().map(Vec::as_slice).collect();
-            if let Some(proto) = mean_normalized_vec(&refs) {
-                positive_prototypes.push(proto);
-            }
-        }
-
-        let negative_centroid = if !negative_vecs.is_empty() {
-            let refs: Vec<&[f32]> = negative_vecs.iter().map(Vec::as_slice).collect();
-            mean_normalized_vec(&refs)
-        } else {
-            None
-        };
-        let recent_negative_samples: &[Vec<f32>] =
-            &negative_vecs[..negative_vecs.len().min(64)];
-
-        // Global criteria terms (light boost for content aligned with user's explicit judgment criteria).
-        let mut criteria_terms: HashMap<String, f64> = HashMap::new();
-        for c in &profile.criteria {
-            add_weighted_tokens(&mut criteria_terms, &c.name, 0.5);
-            add_weighted_tokens(&mut criteria_terms, &c.description, 0.25);
-        }
-
-        // Collect Wiki & recent 7-day vectors for semantic novelty.
-        let wiki_vecs: Vec<Vec<f32>> = wiki_pages
-            .iter()
-            .filter_map(|(slug, _, _)| vec_by_key.get(&format!("wiki:{slug}")).cloned())
-            .filter(|v| !is_zero_vec(v))
-            .collect();
-        let recent_vecs: Vec<Vec<f32>> = recent_items
-            .iter()
-            .filter_map(|it| vec_by_key.get(&format!("feed:{}", it.id)).cloned())
-            .filter(|v| !is_zero_vec(v))
-            .collect();
-
-        // 3. Batch-encode all candidates (title-weighted) and build in-memory BM25F corpus.
-        let cand_pairs: Vec<(String, String)> = candidates
-            .iter()
-            .map(|c| (c.title.clone(), c.content.clone()))
-            .collect();
-        let cand_vecs = self
-            .embedder
-            .embed_title_body_batch(&cand_pairs, 0.60, EMBED_BODY_MAX_CHARS);
-
-        let bm25_corpus = Bm25FCorpus::build(candidates);
-
-        // 4. Score every candidate across BM25F, semantic similarity, Rocchio, info_gain & novel signal.
-        let mut results = Vec::with_capacity(candidates.len());
-        for (ci, cand) in candidates.iter().enumerate() {
-            let cvec = &cand_vecs[ci];
-
-            let mut best_node_id = "none".to_owned();
-            let mut best_select_score = -1.0_f64;
-            let mut best_hybrid = 0.0_f64;
-            let mut best_bm25 = 0.0_f64;
-            let mut best_sem = 0.0_f64;
-
-            for (ni, node) in nodes.iter().enumerate() {
-                let s_bm25 = bm25_corpus.score_norm(ci, &node_queries[ni]);
-                let raw_cos = cosine_similarity(cvec, &node_vecs[ni]);
-                let s_sem = calibrate_node_cosine(raw_cos);
-
-                // Probabilistic Noisy-OR fusion: lexical (BM25F) and semantic (model2vec) act as
-                // complementary relevance detectors so cross-lingual semantic hits (s_bm25 == 0)
-                // and exact product/acronym hits (s_sem low) both survive, while mutual agreement
-                // rises smoothly toward 1.0.
-                let s_hybrid = (1.0 - (1.0 - 0.92 * s_sem) * (1.0 - 0.85 * s_bm25))
-                    .clamp(0.0, 1.0);
-                // Bias node selection gently by user-assigned node weight without suppressing matches.
-                let select_score = s_hybrid * (0.75 + 0.25 * node.weight);
-                if select_score > best_select_score {
-                    best_select_score = select_score;
-                    best_node_id = node.id.clone();
-                    best_hybrid = s_hybrid;
-                    best_bm25 = s_bm25;
-                    best_sem = s_sem;
-                }
-            }
-
-            // Optional light criteria lexical match bonus.
-            let criteria_bonus = if !criteria_terms.is_empty() {
-                0.06 * bm25_corpus.score_norm(ci, &criteria_terms)
-            } else {
-                0.0
-            };
-
-            // Rocchio positive/negative affinity delta.
-            let pos_raw_max = positive_prototypes
-                .iter()
-                .map(|p| cosine_similarity(cvec, p))
-                .fold(0.0_f64, f64::max);
-            let pos_cal = calibrate_profile_cosine(pos_raw_max);
-
-            let neg_centroid_sim = negative_centroid
-                .as_ref()
-                .map(|neg| cosine_similarity(cvec, neg))
-                .unwrap_or(0.0);
-            let neg_sample_max = recent_negative_samples
-                .iter()
-                .map(|neg| cosine_similarity(cvec, neg))
-                .fold(0.0_f64, f64::max);
-            let neg_raw = neg_centroid_sim.max(neg_sample_max * 0.90);
-            let neg_cal = calibrate_negative_cosine(neg_raw);
-
-            let rocchio_delta = 0.16 * pos_cal - 0.35 * neg_cal;
-            let is_relevant = (best_hybrid + criteria_bonus + rocchio_delta).clamp(0.0, 1.0);
-            let matched_node = if is_relevant >= 0.22 && best_node_id != "none" {
-                best_node_id
-            } else {
-                "none".to_owned()
-            };
-
-            // Pure-CPU info_gain: novelty against Wiki & recent 7d feed + lexical content richness.
-            let wiki_max_raw = wiki_vecs
-                .iter()
-                .map(|wv| cosine_similarity(cvec, wv))
-                .fold(0.0_f64, f64::max);
-            let wiki_max_similarity = calibrate_similarity_unit(wiki_max_raw);
-
-            let recent_max_raw = recent_vecs
-                .iter()
-                .map(|rv| cosine_similarity(cvec, rv))
-                .fold(0.0_f64, f64::max);
-            let recent_max_sim = calibrate_similarity_unit(recent_max_raw);
-
-            let novelty_vs_seen = if wiki_vecs.is_empty() && recent_vecs.is_empty() {
-                0.78
-            } else {
-                let seen_max = wiki_max_similarity.max(recent_max_sim);
-                (1.0 - 0.85 * seen_max).clamp(0.10, 1.0)
-            };
-            let richness = content_richness_score(&cand.title, &cand.content, &bm25_corpus.docs[ci]);
-            let info_gain = (0.55 * novelty_vs_seen + 0.45 * richness).clamp(0.0, 1.0);
-
-            // Pure-CPU novel_topic_signal: strong alignment with user's broader cognitive profile
-            // (personal corpus / positive feedback), yet sitting in an adjacent gap outside current nodes.
-            let adjacent_gap = pos_cal >= 0.62 && best_sem < 0.55;
-            let cluster_momentum = if cand.cluster_size >= 3 {
-                0.20
-            } else if cand.cluster_size == 2 {
-                0.12
-            } else {
-                0.0
-            };
-            let novel_topic_signal = if adjacent_gap {
-                (0.55 * pos_cal + 0.25 * info_gain + cluster_momentum).clamp(0.0, 1.0)
-            } else {
-                (0.25 * pos_cal + 0.15 * info_gain + cluster_momentum * 0.5).clamp(0.0, 0.65)
-            };
-
-            results.push(LocalRankResult {
-                item_id: cand.item_id.clone(),
-                eval: JevEvaluation {
-                    is_relevant,
-                    matched_node,
-                    info_gain,
-                    novel_topic_signal,
-                    degraded: false,
-                },
-                embedding: cvec.clone(),
-                bm25_score: best_bm25,
-                semantic_score: best_sem,
-                rocchio_delta,
-                wiki_max_similarity,
-            });
-        }
-
-        Ok(results)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Calibration curves (calibrated against blink-multilingual-64M-int8)
-// ---------------------------------------------------------------------------
-
-/// Maps raw static-embedding cosine similarity for `(article, interest_node)` into `[0.0, 1.0]`.
-///
-/// Empirically calibrated on `blink-multilingual-64M-int8` (256d I8):
-/// unrelated pairs sit around `-0.05..0.08`, cross-lingual related pairs around `0.18..0.38`,
-/// and same-language related pairs around `0.30..0.72`.
-fn calibrate_node_cosine(raw_cos: f64) -> f64 {
-    let t = smooth_ramp(raw_cos, 0.10, 0.45);
-    if t <= 0.0 { 0.0 } else { t.powf(0.85) }
-}
-
-/// Maps raw cosine similarity against user's broader positive profile prototypes into `[0.0, 1.0]`.
-fn calibrate_profile_cosine(raw_cos: f64) -> f64 {
-    let t = smooth_ramp(raw_cos, 0.14, 0.52);
-    if t <= 0.0 { 0.0 } else { t.powf(0.85) }
-}
-
-/// Maps raw cosine similarity against `useless` negative items into `[0.0, 1.0]` penalty strength.
-fn calibrate_negative_cosine(raw_cos: f64) -> f64 {
-    smooth_ramp(raw_cos, 0.34, 0.72)
-}
-
-/// Maps raw document-to-document similarity (Wiki / recent feed) into `[0.0, 1.0]`.
-fn calibrate_similarity_unit(raw_cos: f64) -> f64 {
-    smooth_ramp(raw_cos, 0.28, 0.78)
-}
-
-fn smooth_ramp(x: f64, lo: f64, hi: f64) -> f64 {
-    if x <= lo {
-        0.0
-    } else if x >= hi {
-        1.0
-    } else {
-        (x - lo) / (hi - lo)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,7 +532,7 @@ fn is_zh_stopword(w: &str) -> bool {
     )
 }
 
-fn add_weighted_tokens(target: &mut HashMap<String, f64>, text: &str, weight: f64) {
+pub(crate) fn add_weighted_tokens(target: &mut HashMap<String, f64>, text: &str, weight: f64) {
     for tok in tokenize_bilingual(text) {
         let entry = target.entry(tok).or_insert(0.0);
         if weight > *entry {
@@ -1193,11 +548,9 @@ struct Bm25FDoc {
     title_len: usize,
     meta_len: usize,
     body_len: usize,
-    total_tokens: usize,
-    unique_tokens: usize,
 }
 
-struct Bm25FCorpus {
+pub(crate) struct Bm25FCorpus {
     docs: Vec<Bm25FDoc>,
     idf: HashMap<String, f64>,
     avg_title_len: f64,
@@ -1207,7 +560,7 @@ struct Bm25FCorpus {
 }
 
 impl Bm25FCorpus {
-    fn build(candidates: &[LocalRankCandidate]) -> Self {
+    pub(crate) fn build(candidates: &[LocalRankCandidate]) -> Self {
         let mut docs = Vec::with_capacity(candidates.len());
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut sum_t = 0usize;
@@ -1242,7 +595,6 @@ impl Bm25FCorpus {
             for k in body_tf.keys() {
                 doc_terms.insert(k.as_str());
             }
-            let unique_tokens = doc_terms.len();
             for term in doc_terms {
                 *df.entry(term.to_owned()).or_insert(0) += 1;
             }
@@ -1254,8 +606,6 @@ impl Bm25FCorpus {
                 title_len,
                 meta_len,
                 body_len,
-                total_tokens: title_len + body_len,
-                unique_tokens,
             });
         }
 
@@ -1282,7 +632,7 @@ impl Bm25FCorpus {
 
     /// Computes normalized multi-field BM25F score in `[0.0, 1.0]` for document `doc_idx` against
     /// weighted query terms (`term -> weight`).
-    fn score_norm(&self, doc_idx: usize, query: &HashMap<String, f64>) -> f64 {
+    pub(crate) fn score_norm(&self, doc_idx: usize, query: &HashMap<String, f64>) -> f64 {
         if query.is_empty() {
             return 0.0;
         }
@@ -1543,33 +893,11 @@ fn count_tf(tokens: &[String]) -> HashMap<String, u32> {
     map
 }
 
-fn content_richness_score(title: &str, content: &str, doc: &Bm25FDoc) -> f64 {
-    let char_len = content.chars().filter(|c| !c.is_whitespace()).count();
-    let title_len = title.chars().filter(|c| !c.is_whitespace()).count();
-
-    // Smooth logarithmic length saturation over [0..2500] chars; short link-only stubs get damped.
-    let len_score = if char_len < 40 {
-        if title_len >= 12 { 0.35 } else { 0.20 }
-    } else {
-        (((1.0_f64 + char_len as f64 / 80.0).ln()) / ((1.0_f64 + 2500.0 / 80.0).ln())).clamp(0.25, 1.0)
-    };
-
-    // Guiraud's Root-TTR (`unique / sqrt(total)`) measures vocabulary richness without penalizing long articles.
-    let diversity_score = if doc.total_tokens == 0 {
-        0.25
-    } else {
-        let root_ttr = doc.unique_tokens as f64 / (doc.total_tokens as f64).sqrt();
-        (root_ttr / 8.0).clamp(0.15, 1.0)
-    };
-
-    (0.55 * len_score + 0.45 * diversity_score).clamp(0.0, 1.0)
-}
-
 // ---------------------------------------------------------------------------
 // Vector & hashing helpers
 // ---------------------------------------------------------------------------
 
-fn l2_normalize_in_place(v: &mut [f32]) {
+pub(crate) fn l2_normalize_in_place(v: &mut [f32]) {
     let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
     let norm = norm_sq.sqrt();
     if norm > f64::EPSILON {
@@ -1580,7 +908,7 @@ fn l2_normalize_in_place(v: &mut [f32]) {
     }
 }
 
-fn blend_vectors(a: &[f32], wa: f32, b: &[f32], wb: f32) -> Vec<f32> {
+pub(crate) fn blend_vectors(a: &[f32], wa: f32, b: &[f32], wb: f32) -> Vec<f32> {
     let len = a.len().min(b.len());
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -1590,7 +918,7 @@ fn blend_vectors(a: &[f32], wa: f32, b: &[f32], wb: f32) -> Vec<f32> {
     out
 }
 
-fn mean_normalized_vec(vecs: &[&[f32]]) -> Option<Vec<f32>> {
+pub(crate) fn mean_normalized_vec(vecs: &[&[f32]]) -> Option<Vec<f32>> {
     let first = vecs.first()?;
     if first.is_empty() {
         return None;
@@ -1614,39 +942,21 @@ fn mean_normalized_vec(vecs: &[&[f32]]) -> Option<Vec<f32>> {
     Some(out)
 }
 
-fn is_zero_vec(v: &[f32]) -> bool {
+pub(crate) fn is_zero_vec(v: &[f32]) -> bool {
     v.iter().all(|&x| x.abs() <= f32::EPSILON)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
 fn hash_pair(tag: &str, a: &str, b: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(tag.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(a.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(b.as_bytes());
-    hex::encode(&hasher.finalize()[..12])
-}
-
-fn cache_hits(
-    cache: &HashMap<String, (String, Vec<f32>)>,
-    key: &str,
-    expected_hash: &str,
-) -> bool {
-    cache
-        .get(key)
-        .is_some_and(|(h, v)| h == expected_hash && !v.is_empty())
+    canonical_embedding_hash(tag, a, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Direction, InterestNode};
-    use crate::db::NewFeedItem;
     use std::time::Instant;
 
     #[test]
@@ -1700,7 +1010,7 @@ mod tests {
         println!("=== blink-multilingual-64M-int8 loaded in {load_ms}ms (dim={}) ===", embedder.dim());
         for (i, (label, _, _)) in pairs.iter().enumerate() {
             let cos = cosine_similarity(&vecs[2 * i], &vecs[2 * i + 1]);
-            println!("  {label:<30} raw_cos={cos:.4}  cal_node={:.4}", calibrate_node_cosine(cos));
+            println!("  {label:<30} raw_cos={cos:.4}");
         }
 
         // Benchmark 500 synthetic RSS items.
@@ -1718,181 +1028,6 @@ mod tests {
         println!("=== 500 RSS title+body encoded in {bench_ms}ms ===");
         assert_eq!(bench_vecs.len(), 500);
 
-        // Full hybrid ranking test with Rocchio positive & negative feedback.
-        let db = Database::open_in_memory().expect("db");
-        let interests = InterestsConfig {
-            custom_keywords: Vec::new(),
-            directions: vec![
-                Direction {
-                    id: "dir_ai".to_owned(),
-                    name: "AI 基础设施".to_owned(),
-                    description: "推理加速、量化部署、端侧 Agent 架构".to_owned(),
-                    weight: 0.9,
-                    nodes: vec![InterestNode {
-                        id: "node_infer".to_owned(),
-                        name: "端侧大模型推理优化".to_owned(),
-                        description: "量化、KV Cache、本地部署与低延迟推理引擎".to_owned(),
-                        weight: 0.9,
-                        source: "seed".to_owned(),
-                    }],
-                },
-                Direction {
-                    id: "dir_global".to_owned(),
-                    name: "出海与全球化产品".to_owned(),
-                    description: "海外市场分层、定价策略与本地化增长".to_owned(),
-                    weight: 0.85,
-                    nodes: vec![InterestNode {
-                        id: "node_tier".to_owned(),
-                        name: "出海市场分层匹配".to_owned(),
-                        description: "欧美高客单与东南亚拉美新兴市场分层切入".to_owned(),
-                        weight: 0.85,
-                        source: "seed".to_owned(),
-                    }],
-                },
-            ],
-            pending_candidates: Vec::new(),
-        };
-
-        // Insert a historical "useless" spam item to verify Rocchio negative damping.
-        db.upsert_feed_item(&NewFeedItem {
-            external_id: "spam_1".to_owned(),
-            canonical_url: "https://example.com/spam-horoscope".to_owned(),
-            title: "今日十二星座运势排行与桃花运预测".to_owned(),
-            platform: "rss".to_owned(),
-            raw_text: "水瓶座双鱼座今日幸运颜色与星座运势指南".to_owned(),
-            read_state: Some("useless".to_owned()),
-            ..Default::default()
-        })
-        .expect("insert spam");
-
-        let candidates = vec![
-            LocalRankCandidate {
-                item_id: "c_zh_ai".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("TechBlog".to_owned()),
-                title: "MLX 与 llama.cpp 端侧 4-bit 量化推理实测对比".to_owned(),
-                content: "在 Apple Silicon 上对比 KV Cache 压缩与量化推理吞吐量，详细给出延迟基准测试与内存占用曲线。".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-            LocalRankCandidate {
-                item_id: "c_en_ai".to_owned(),
-                platform: "hn".to_owned(),
-                author: Some("alice".to_owned()),
-                title: "Sub-millisecond KV cache quantization for local LLM inference engines".to_owned(),
-                content: "We benchmark INT4 weight-only quantization and speculative decoding on edge devices for fast local inference.".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-            LocalRankCandidate {
-                item_id: "c_en_global".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("saas_weekly".to_owned()),
-                title: "How consumer AI apps price tiers across North America vs Southeast Asia".to_owned(),
-                content: "Regional purchasing power parity, subscription conversion benchmarks in US, LATAM, and SEA markets.".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-            LocalRankCandidate {
-                item_id: "c_cook".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("food".to_owned()),
-                title: "春季家常红烧排骨怎么炖更软烂入味".to_owned(),
-                content: "冷水下锅焯水去腥，加入冰糖炒糖色，小火慢炖四十分钟收汁即可。".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-            LocalRankCandidate {
-                item_id: "c_spam".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("astro".to_owned()),
-                title: "本周十二星座事业与财运运势全面解析".to_owned(),
-                content: "白羊座金牛座双子座本周运势与幸运指南。".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-        ];
-
-        let ranker = LocalSemanticRanker::new(embedder);
-        let res = ranker
-            .evaluate_batch(&candidates, &interests, &ProfileConfig::default(), &db, None)
-            .expect("evaluate_batch");
-
-        for r in &res {
-            println!(
-                "  {:<12} node={:<12} rel={:.3} (bm25={:.3} sem={:.3} rocc={:+.3}) gain={:.3} novel={:.3}",
-                r.item_id,
-                r.eval.matched_node,
-                r.eval.is_relevant,
-                r.bm25_score,
-                r.semantic_score,
-                r.rocchio_delta,
-                r.eval.info_gain,
-                r.eval.novel_topic_signal
-            );
-        }
-
-        assert_eq!(res[0].eval.matched_node, "node_infer");
-        assert_eq!(res[1].eval.matched_node, "node_infer");
-        assert_eq!(res[2].eval.matched_node, "node_tier");
-        assert!(res[0].eval.is_relevant > res[3].eval.is_relevant + 0.25);
-        assert!(res[1].eval.is_relevant > res[3].eval.is_relevant + 0.15);
-        assert!(res[4].rocchio_delta < -0.05, "spam should receive negative Rocchio penalty");
-    }
-
-    #[test]
-    fn test_local_ranker_scores_with_only_custom_keywords() {
-        let model_dir = resolve_bundled_model_dir(None, None)
-            .expect("data/blink-multilingual-64M-int8 must resolve in workspace");
-        let embedder = LocalEmbedder::load(&model_dir).expect("load bundled model2vec");
-        let db = Database::open_in_memory().expect("db");
-        let interests = InterestsConfig {
-            custom_keywords: vec![InterestNode {
-                id: "kw_rust_audio".to_owned(),
-                name: "Rust 端侧音频转写与推理".to_owned(),
-                description: "纯 Rust MP3 编码、ASR 语音转写与本地大模型推理".to_owned(),
-                weight: 0.9,
-                source: "user".to_owned(),
-            }],
-            directions: Vec::new(),
-            pending_candidates: Vec::new(),
-        };
-        let candidates = vec![
-            LocalRankCandidate {
-                item_id: "c_match".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("dev".to_owned()),
-                title: "Pure Rust MP3 audio transcription and local LLM inference pipeline"
-                    .to_owned(),
-                content: "Building a 16kHz MP3 speech transcription pipeline in Rust for local AI workflows."
-                    .to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-            LocalRankCandidate {
-                item_id: "c_unrelated".to_owned(),
-                platform: "rss".to_owned(),
-                author: Some("chef".to_owned()),
-                title: "春季家常红烧排骨怎么炖更软烂入味".to_owned(),
-                content: "冷水下锅焯水去腥，加入冰糖炒糖色，小火慢炖四十分钟收汁。".to_owned(),
-                cluster_size: 1,
-                is_bookmark: false,
-            },
-        ];
-
-        let ranker = LocalSemanticRanker::new(embedder);
-        let res = ranker
-            .evaluate_batch(&candidates, &interests, &ProfileConfig::default(), &db, None)
-            .expect("evaluate_batch with only custom_keywords");
-
-        assert_eq!(res.len(), 2);
-        assert_eq!(res[0].eval.matched_node, "kw_rust_audio");
-        assert!(
-            res[0].eval.is_relevant > res[1].eval.is_relevant + 0.2,
-            "matching candidate ({}) must beat unrelated ({})",
-            res[0].eval.is_relevant,
-            res[1].eval.is_relevant
-        );
     }
 
     #[test]
