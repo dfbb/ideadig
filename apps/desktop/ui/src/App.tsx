@@ -718,6 +718,7 @@ export function App() {
         <main className="relative min-h-0 flex-1 overflow-hidden">
           <Activity mode={activeView === "feed" ? "visible" : "hidden"}>
             <FeedView
+              isActive={activeView === "feed"}
               feedDate={feedDate}
               focusRequest={feedFocusRequest}
               onConsumeFocusRequest={(seq) =>

@@ -1,12 +1,11 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Bookmark } from "lucide-react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Bookmark, Rss, Search } from "lucide-react";
 import { formatAge } from "../components/FeedDetailPane";
 import { FeedReader } from "../components/FeedReader";
 import {
-  applyAuthoritativePoolOrder,
-  computeAnchorScrollTop,
   ExposureTracker,
   formatFeedbackLabel,
+  mergeFeedListPreservingOrder,
 } from "../components/feedRerankLogic";
 import {
   FilterLogModal,
@@ -26,6 +25,7 @@ const BookmarksPanel = lazy(() => import("../components/BookmarksPanel").then((m
 const RssDirectoryPanel = lazy(() => import("../components/RssDirectoryPanel").then((m) => ({ default: m.RssDirectoryPanel })));
 
 interface FeedViewProps {
+  isActive?: boolean;
   feedDate: string;
   focusRequest?: FeedFocusRequest | null;
   onConsumeFocusRequest?: (seq: number) => void;
@@ -66,56 +66,18 @@ function itemInfoGainPercent(item: FeedItem): number {
   return Math.round(raw * 100);
 }
 
-function PixelSearchIcon({ label = "主动搜索" }: { label?: string }) {
+function SourceKindIcon({ kind }: { kind: "rss" | "search" }) {
+  const label = kind === "rss" ? "RSS" : "主动搜索";
+  const Icon = kind === "rss" ? Rss : Search;
   return (
-    <svg
-      viewBox="0 0 10 10"
-      fill="currentColor"
-      shapeRendering="crispEdges"
-      className="inline-block h-[1em] w-[1em] shrink-0"
-      role="img"
-      aria-label={label}
-    >
-      <title>{label}</title>
-      <rect x="2" y="0" width="3" height="1" />
-      <rect x="1" y="1" width="1" height="1" />
-      <rect x="5" y="1" width="1" height="1" />
-      <rect x="0" y="2" width="1" height="3" />
-      <rect x="6" y="2" width="1" height="3" />
-      <rect x="1" y="5" width="1" height="1" />
-      <rect x="5" y="5" width="1" height="1" />
-      <rect x="2" y="6" width="3" height="1" />
-      <rect x="6" y="6" width="1" height="2" />
-      <rect x="7" y="7" width="1" height="2" />
-      <rect x="8" y="8" width="1" height="2" />
-      <rect x="9" y="9" width="1" height="1" />
-    </svg>
-  );
-}
-
-function PixelRssIcon({ label = "RSS" }: { label?: string }) {
-  return (
-    <svg
-      viewBox="0 0 10 10"
-      fill="currentColor"
-      shapeRendering="crispEdges"
-      className="inline-block h-[1em] w-[1em] shrink-0"
-      role="img"
-      aria-label={label}
-    >
-      <title>{label}</title>
-      <rect x="0" y="0" width="4" height="1" />
-      <rect x="4" y="1" width="2" height="1" />
-      <rect x="6" y="2" width="1" height="1" />
-      <rect x="7" y="3" width="1" height="1" />
-      <rect x="8" y="4" width="1" height="2" />
-      <rect x="9" y="6" width="1" height="4" />
-      <rect x="0" y="4" width="3" height="1" />
-      <rect x="3" y="5" width="1" height="1" />
-      <rect x="4" y="6" width="1" height="1" />
-      <rect x="5" y="7" width="1" height="3" />
-      <rect x="0" y="8" width="2" height="2" />
-    </svg>
+    <span className="inline-flex shrink-0 items-center" title={label}>
+      <Icon
+        className="inline-block h-[1em] w-[1em] shrink-0"
+        strokeWidth={2.2}
+        role="img"
+        aria-label={label}
+      />
+    </span>
   );
 }
 
@@ -130,6 +92,7 @@ function resolveFocusTab(currentTab: FeedTabFilter, req: WidgetOpenItemEvent): F
 }
 
 export const FeedView = memo(function FeedView({
+  isActive = true,
   feedDate,
   focusRequest = null,
   onConsumeFocusRequest,
@@ -253,6 +216,7 @@ export const FeedView = memo(function FeedView({
         ) : (
           <DailyList
             key={JSON.stringify([feedDate, tab, query])}
+            isActive={isActive}
             feedDate={feedDate}
             tab={tab}
             query={query}
@@ -275,6 +239,7 @@ interface DailyListProps extends FeedViewProps {
 }
 
 function DailyList({
+  isActive = true,
   feedDate,
   tab,
   query,
@@ -291,11 +256,13 @@ function DailyList({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const [reopenSeq, setReopenSeq] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [explicitId, setExplicitId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
-  const pendingAnchorRef = useRef<{ itemId: string; prevTop: number } | null>(null);
+  const adoptFreshOrderRef = useRef(true);
+  const wasActiveRef = useRef(isActive);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const exposureTrackerRef = useRef<ExposureTracker | null>(null);
 
@@ -312,6 +279,23 @@ function DailyList({
     };
   }, [feedDate, tab]);
 
+  // Re-opening 推荐 (after leaving 今日阅读流 to another sidebar view) adopts the latest backend order.
+  useEffect(() => {
+    if (tab !== "recommended" || !isActive) {
+      wasActiveRef.current = false;
+      return;
+    }
+    if (!wasActiveRef.current) {
+      wasActiveRef.current = true;
+      adoptFreshOrderRef.current = true;
+      setReopenSeq((n) => n + 1);
+    }
+    return () => {
+      wasActiveRef.current = false;
+      adoptFreshOrderRef.current = true;
+    };
+  }, [isActive, tab]);
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -324,18 +308,15 @@ function DailyList({
     })
       .then((list) => {
         if (cancelled) return;
-        const anchorId = selectedId;
-        if (anchorId && listRef.current) {
-          const rowEl = rowRefs.current.get(anchorId);
-          if (rowEl) {
-            pendingAnchorRef.current = {
-              itemId: anchorId,
-              prevTop: rowEl.getBoundingClientRect().top,
-            };
-          }
+        const adoptFreshOrder = tab !== "recommended" || adoptFreshOrderRef.current;
+        if (adoptFreshOrder) {
+          adoptFreshOrderRef.current = false;
+          setItems(list);
+        } else {
+          setItems((prev) =>
+            mergeFeedListPreservingOrder(prev, list, { pruneMissing: true, appendNew: true })
+          );
         }
-        // Directly adopt the backend authoritative sort order without locking stale prev order.
-        setItems(list);
         setSelectedId((prev) =>
           prev && list.some((i) => i.id === prev) ? prev : list[0]?.id ?? null
         );
@@ -343,24 +324,17 @@ function DailyList({
       .catch((err) => { if (!cancelled) setError(String(err)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [feedDate, tab, query, limit, refreshToken, retry]);
+  }, [feedDate, tab, query, limit, refreshToken, retry, reopenSeq]);
 
+  // Keep existing items in their current reading order; update states in place and append any new items.
   const handlePoolOrder = useCallback(
-    (poolOrder: FeedItemDto_Serialize[], anchorItemId: string) => {
-      if (tab !== "recommended" || query.trim().length > 0) {
-        const byId = new Map(poolOrder.map((row) => [row.id, row as unknown as FeedItem]));
-        setItems((prev) => prev.map((item) => byId.get(item.id) ?? item));
-        return;
-      }
-      const rowEl = rowRefs.current.get(anchorItemId);
-      if (rowEl) {
-        pendingAnchorRef.current = {
-          itemId: anchorItemId,
-          prevTop: rowEl.getBoundingClientRect().top,
-        };
-      }
+    (poolOrder: FeedItemDto_Serialize[], _anchorItemId: string) => {
+      const appendNew = tab === "recommended" && query.trim().length === 0;
       setItems((prev) =>
-        applyAuthoritativePoolOrder(prev, poolOrder as unknown as FeedItem[])
+        mergeFeedListPreservingOrder(prev, poolOrder as unknown as FeedItem[], {
+          pruneMissing: false,
+          appendNew,
+        })
       );
     },
     [tab, query]
@@ -405,20 +379,6 @@ function DailyList({
     setSelectedId(id);
   };
   const listRef = useListNavigation(displayItems, selectedId, select);
-
-  useLayoutEffect(() => {
-    const anchor = pendingAnchorRef.current;
-    pendingAnchorRef.current = null;
-    if (!anchor || !listRef.current) return;
-    const rowEl = rowRefs.current.get(anchor.itemId);
-    if (!rowEl) return;
-    const nextTop = rowEl.getBoundingClientRect().top;
-    listRef.current.scrollTop = computeAnchorScrollTop(
-      listRef.current.scrollTop,
-      anchor.prevTop,
-      nextTop
-    );
-  }, [items, listRef]);
 
   // Monitor recommended list rows for continuous >=1s viewport exposure (deduped daily per item).
   useEffect(() => {
@@ -574,9 +534,9 @@ function DailyList({
                           </span>
                         )}
                         {isRss ? (
-                          <PixelRssIcon />
+                          <SourceKindIcon kind="rss" />
                         ) : !item.is_bookmark ? (
-                          <PixelSearchIcon />
+                          <SourceKindIcon kind="search" />
                         ) : null}
                         {tab === "active_search" && item.in_pool && (
                           <span

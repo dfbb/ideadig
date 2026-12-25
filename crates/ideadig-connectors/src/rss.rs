@@ -9,6 +9,7 @@ pub const DEFAULT_RSS_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_RSS_CONNECT_TIMEOUT_SECS: u64 = 15;
 pub const FULL_TEXT_MIN_CHARS: usize = 300;
 pub const MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS: usize = 15;
+pub const MAX_RSS_ENTRY_AGE_DAYS: i64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RssFetchResult {
@@ -78,7 +79,8 @@ impl RssConnector {
         }
 
         let bytes = resp.bytes().await?;
-        let mut items = parse_feed_bytes(&bytes, url, "rss")?;
+        let items = parse_feed_bytes(&bytes, url, "rss")?;
+        let mut items = filter_recent_rss_items(items, chrono::Utc::now(), MAX_RSS_ENTRY_AGE_DAYS);
         crate::arxiv::enrich_arxiv_items_with_html(
             &self.client,
             &mut items,
@@ -99,6 +101,28 @@ impl RssConnector {
             not_modified: false,
         })
     }
+}
+
+/// Drops RSS entries whose `published_at` is strictly older than `max_age_days` before `now`.
+/// Entries without a parseable `published_at` timestamp are preserved.
+pub fn filter_recent_rss_items(
+    items: Vec<RawFeedItem>,
+    now: chrono::DateTime<chrono::Utc>,
+    max_age_days: i64,
+) -> Vec<RawFeedItem> {
+    let max_age_secs = max_age_days.max(1) * 86_400;
+    items
+        .into_iter()
+        .filter(|item| {
+            let Some(raw) = item.published_at.as_deref() else {
+                return true;
+            };
+            let Some(dt) = crate::social::parse_published_timestamp(raw, now) else {
+                return true;
+            };
+            (now - dt).num_seconds() <= max_age_secs
+        })
+        .collect()
 }
 
 pub(crate) fn parse_feed_bytes(
@@ -300,5 +324,39 @@ mod tests {
             item.needs_full_text,
             "YouTube RSS items must unconditionally set needs_full_text = true until subtitles are fetched"
         );
+    }
+
+    #[test]
+    fn test_filter_recent_rss_items_drops_entries_older_than_30_days() {
+        use chrono::{Duration, TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
+        let make_item = |id: &str, published_at: Option<String>| RawFeedItem {
+            external_id: id.to_string(),
+            url: format!("https://example.com/{id}"),
+            title: id.to_string(),
+            author: None,
+            platform: "rss".to_string(),
+            published_at,
+            content: "body".to_string(),
+            is_bookmark: false,
+            needs_full_text: false,
+        };
+
+        let items = vec![
+            make_item("recent-5d", Some((now - Duration::days(5)).to_rfc3339())),
+            make_item("boundary-30d", Some((now - Duration::days(30)).to_rfc3339())),
+            make_item(
+                "expired-30d-1s",
+                Some((now - Duration::days(30) - Duration::seconds(1)).to_rfc3339()),
+            ),
+            make_item("expired-90d", Some((now - Duration::days(90)).to_rfc3339())),
+            make_item("missing-date", None),
+            make_item("future-2h", Some((now + Duration::hours(2)).to_rfc3339())),
+        ];
+
+        let kept = filter_recent_rss_items(items, now, MAX_RSS_ENTRY_AGE_DAYS);
+        let ids: Vec<&str> = kept.iter().map(|i| i.external_id.as_str()).collect();
+        assert_eq!(ids, vec!["recent-5d", "boundary-30d", "missing-date", "future-2h"]);
     }
 }

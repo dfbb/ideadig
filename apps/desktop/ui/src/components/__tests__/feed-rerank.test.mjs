@@ -51,6 +51,52 @@ test("Slice 1: authoritative pool_order replaces stale list order and computes s
     ["a", "b", "c"],
   );
 
+  // Active reading session preserves existing item order, updates states in place, and appends new items.
+  const incomingWithNew = [
+    { id: "c", read_state: "unread", score: 0.95 },
+    { id: "d", read_state: "unread", score: 0.92 },
+    { id: "a", read_state: "read", score: 0.9 },
+    { id: "b", read_state: "unread", score: 0.6 },
+  ];
+  const preserved = logic.mergeFeedListPreservingOrder(prev, incomingWithNew, {
+    pruneMissing: false,
+    appendNew: true,
+  });
+  assert.deepEqual(
+    preserved.map((item) => item.id),
+    ["a", "b", "c", "d"],
+  );
+  assert.equal(preserved[0].read_state, "read");
+
+  // Fresh open (empty current list) adopts backend authoritative order directly.
+  assert.deepEqual(
+    logic.mergeFeedListPreservingOrder([], incomingWithNew, { pruneMissing: true, appendNew: true }).map((item) => item.id),
+    ["c", "d", "a", "b"],
+  );
+
+  // pruneMissing drops blocked/removed items while preserving remaining order and appending new items.
+  const afterBlock = logic.mergeFeedListPreservingOrder(
+    prev,
+    [
+      { id: "c", read_state: "unread", score: 0.95 },
+      { id: "e", read_state: "unread", score: 0.85 },
+      { id: "a", read_state: "read", score: 0.9 },
+    ],
+    { pruneMissing: true, appendNew: true },
+  );
+  assert.deepEqual(
+    afterBlock.map((item) => item.id),
+    ["a", "c", "e"],
+  );
+  assert.deepEqual(
+    logic.mergeFeedListPreservingOrder(prev, [], { pruneMissing: true }),
+    [],
+  );
+  assert.deepEqual(
+    logic.mergeFeedListPreservingOrder(prev, [], { pruneMissing: false }).map((item) => item.id),
+    ["a", "b", "c"],
+  );
+
   // If focused row shifted down by 72px (from top=120 to top=192), scrollTop increases by 72.
   assert.equal(logic.computeAnchorScrollTop(200, 120, 192), 272);
   // If focused row shifted up past top of container, clamp scrollTop at 0.

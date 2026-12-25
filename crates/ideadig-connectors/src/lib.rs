@@ -32,7 +32,7 @@ pub use media::{
 pub use opml::{OpmlFeed, parse_opml};
 pub use rss::{
     DEFAULT_RSS_TIMEOUT_SECS, FULL_TEXT_MIN_CHARS, MAX_INLINE_RSS_YOUTUBE_SUBTITLE_ITEMS,
-    RssConnector, RssFetchResult,
+    MAX_RSS_ENTRY_AGE_DAYS, RssConnector, RssFetchResult, filter_recent_rss_items,
 };
 pub use social::{
     ACTIVE_SEARCH_MAX_AGE_DAYS, ACTIVE_SEARCH_SUBSEQUENT_MAX_AGE_DAYS, ActiveSearchFilter,

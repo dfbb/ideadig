@@ -5,6 +5,65 @@ export interface FeedbackBadgeMeta {
   tone: "success" | "warning" | "muted" | "danger";
 }
 
+export interface MergeFeedOrderOptions {
+  /** Drop items in `current` that are absent from `incoming` (e.g. after block/clear on full listFeed). */
+  pruneMissing?: boolean;
+  /** Append items in `incoming` that are not yet in `current` (in `incoming`'s relative order). */
+  appendNew?: boolean;
+}
+
+/**
+ * Merges `incoming` items into `current` while preserving the order of already-displayed items.
+ * When `current` is empty, adopts `incoming`'s order directly.
+ * Existing items update their fields in place (e.g. `read_state`, `vote_state`, `bookmarked_in_app`)
+ * without moving; newly arrived items are optionally appended at the end.
+ */
+export function mergeFeedListPreservingOrder<T extends { id: string }>(
+  current: readonly T[],
+  incoming: readonly T[] | null | undefined,
+  options: MergeFeedOrderOptions = {},
+): T[] {
+  const { pruneMissing = false, appendNew = true } = options;
+  if (!incoming) {
+    return current.slice();
+  }
+  if (current.length === 0) {
+    return incoming.slice();
+  }
+  if (incoming.length === 0) {
+    return pruneMissing ? [] : current.slice();
+  }
+
+  const byId = new Map<string, T>();
+  for (const item of incoming) {
+    byId.set(item.id, item);
+  }
+
+  const next: T[] = [];
+  const seen = new Set<string>();
+  for (const existing of current) {
+    const updated = byId.get(existing.id);
+    if (updated) {
+      next.push(updated);
+      seen.add(existing.id);
+    } else if (!pruneMissing) {
+      next.push(existing);
+      seen.add(existing.id);
+    }
+  }
+
+  if (appendNew) {
+    for (const item of incoming) {
+      if (!seen.has(item.id)) {
+        next.push(item);
+        seen.add(item.id);
+      }
+    }
+  }
+
+  return next;
+}
+
 /**
  * Replaces the displayed list directly with the backend's authoritative `pool_order`
  * without locking the previous order. Leaves `current` untouched when `poolOrder` is empty.
