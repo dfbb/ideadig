@@ -9,29 +9,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use ideadig_agent::{AgentMode, ChatTurnRequest, PiStreamEvent, StudioPptxPhase};
+use free_llm::providers::{ProviderTier, builtin_providers};
+use free_llm::{ChatMessage as FreeChatMessage, ChatRequest as FreeChatRequest, LlmTaskProfile};
+use free_translate::{
+    FreeTranslator, LangCode, Priority, Tier1Config, Tier1Mode, Tier2Config, Tier3Config, TierKind,
+    TranslateRequest, WaterfallConfig,
+};
+use ideadig_agent::{AgentMode, ChatTurnRequest, LOCAL_PROVIDER_ID, PiStreamEvent, StudioPptxPhase};
 use ideadig_connectors::parse_opml;
-use ideadig_core::prompts::{is_dedicated_mt_model, p19_hy_mt_translate_en_zh_user};
 use ideadig_core::{
     AppPaths, ArticleRow, BlockRuleKind, BlockRuleRow, BlueprintCounterargument,
-    BlueprintReference, BlueprintRequest, BlueprintSection, ChatMessage,
-    ContentProfileCatalogConfig, ContentProfileCatalogSnapshot, ContentProfilePolicy,
-    ContentTranslator, CriterionItem, DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS,
-    DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR, DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS,
-    DEFAULT_BOOKMARK_INTERVAL_MINS, DEFAULT_LLM_INITIAL_CONCURRENCY, DEFAULT_RSS_INTERVAL_MINS,
-    DailyMetricsRow, DiffLineKind, DirectionSkeleton, DocumentBlueprint, EffectivenessSummary,
-    FeedArticleView, FeedView, FeedViewQuery, FeedbackSignalWeights, GlobalRankWeights,
-    InterestNodeSkeleton, InterestPersonaVersionRow, InterestsSkeleton, LlmClient,
-    LlmConcurrencyLimiter, LocalEmbedder, LocalGpuPriorityLimiter, MAX_BOOKMARKS_HARD_CAP,
-    PersonaEvolutionReport, PoolFeedbackEvent, ProfileConfig, ProfileQuotaRules, ProfileToolRules,
-    ProfileScoringRuleVersionRow, RecommendationConfig, STORAGE_CONFIG_FILENAME, SourceRow,
-    StanceItem, StudioExportFormat, StudioProjectRow, SyncTrigger, TranslatableKind, VersionDiff,
-    WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle,
-    can_offer_item_translation, compute_next_scheduled_run, is_translatable_source,
-    load_methodology, load_profile, load_settings, needs_zh_translation, normalize_search_platform,
-    same_url_origin, save_methodology as core_save_methodology,
-    save_profile as core_save_profile, save_settings as core_save_settings, strip_think_tags,
-    write_file_atomic,
+    BlueprintReference, BlueprintRequest, BlueprintSection, ContentProfileCatalogConfig,
+    ContentProfileCatalogSnapshot, ContentProfilePolicy, CriterionItem,
+    DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS, DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
+    DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS, DEFAULT_BOOKMARK_INTERVAL_MINS,
+    DEFAULT_LLM_INITIAL_CONCURRENCY, DEFAULT_RSS_INTERVAL_MINS, DailyMetricsRow, DiffLineKind,
+    DirectionSkeleton, DocumentBlueprint, EffectivenessSummary, FeedArticleView, FeedView,
+    FeedViewQuery, FeedbackSignalWeights, GlobalRankWeights, InterestNodeSkeleton,
+    InterestPersonaVersionRow, InterestsSkeleton, LlmClient, LlmConcurrencyLimiter, LocalEmbedder,
+    LocalGpuPriorityLimiter, MAX_BOOKMARKS_HARD_CAP, PersonaEvolutionReport, PoolFeedbackEvent,
+    ProfileConfig, ProfileQuotaRules, ProfileScoringRuleVersionRow, ProfileToolRules,
+    RecommendationConfig, STORAGE_CONFIG_FILENAME, SourceRow, StanceItem, StudioExportFormat,
+    StudioProjectRow, SyncTrigger, TranslatableKind, VersionDiff, WikiEvolveJob, WikiSourcePayload,
+    WikiTriggerKind, WorldviewItem, WritingSample, WritingStyle, can_offer_item_translation,
+    compute_next_scheduled_run, is_translatable_source, load_methodology, load_profile,
+    load_settings, needs_zh_translation, normalize_search_platform, same_url_origin,
+    save_methodology as core_save_methodology, save_profile as core_save_profile,
+    save_settings as core_save_settings, strip_think_tags, write_file_atomic,
 };
 use ideadig_ingest::parse_file;
 use serde::{Deserialize, Serialize};
@@ -1710,11 +1714,6 @@ pub struct SettingsConfig {
     pub llm_api_key_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_api_key_input: Option<String>,
-    pub translate_base_url: String,
-    pub translate_model: String,
-    pub translate_api_key_configured: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub translate_api_key_input: Option<String>,
     pub asr_base_url: String,
     pub asr_model: String,
     pub asr_api_key_configured: bool,
@@ -1733,18 +1732,6 @@ pub struct SettingsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_llm_last_error: Option<String>,
     #[serde(default)]
-    pub local_translate_base_url: String,
-    #[serde(default)]
-    pub local_translate_model: String,
-    #[serde(default)]
-    pub local_translate_api_key_configured: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_translate_api_key_input: Option<String>,
-    #[serde(default)]
-    pub local_translate_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_translate_last_error: Option<String>,
-    #[serde(default)]
     pub local_asr_base_url: String,
     #[serde(default)]
     pub local_asr_model: String,
@@ -1756,6 +1743,18 @@ pub struct SettingsConfig {
     pub local_asr_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr_last_error: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub free_llm_fallback_enabled: bool,
+    #[serde(default = "default_true_bool")]
+    pub free_llm_auto_discover: bool,
+    #[serde(default)]
+    pub deeplx_urls: Vec<String>,
+    #[serde(default)]
+    pub deeplx_token_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deeplx_token_input: Option<String>,
+    #[serde(default)]
+    pub free_service_health: FreeServiceHealthSummary,
     #[serde(default)]
     pub recommendation: RecommendationConfigDto,
     pub schedule_cron: String,
@@ -1814,12 +1813,6 @@ pub struct TestApiConnectivityRequest {
     #[serde(default)]
     pub llm_api_key_input: Option<String>,
     #[serde(default)]
-    pub translate_base_url: Option<String>,
-    #[serde(default)]
-    pub translate_model: Option<String>,
-    #[serde(default)]
-    pub translate_api_key_input: Option<String>,
-    #[serde(default)]
     pub asr_base_url: Option<String>,
     #[serde(default)]
     pub asr_model: Option<String>,
@@ -1832,15 +1825,53 @@ pub struct ApiConnectivityResult {
     pub llm_ok: bool,
     pub llm_latency_ms: Option<u32>,
     pub llm_message: String,
-    pub translate_ok: bool,
-    pub translate_latency_ms: Option<u32>,
-    pub translate_message: String,
     pub asr_ok: bool,
     pub asr_latency_ms: Option<u32>,
     pub asr_message: String,
     pub embedder_ok: bool,
     pub embedder_latency_ms: Option<u32>,
     pub embedder_message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct FreeServiceHealthSummary {
+    pub free_translate_available_count: u32,
+    pub free_translate_cooling_count: u32,
+    pub deeplx_active: bool,
+    pub free_llm_available_count: u32,
+    pub free_llm_cooling_count: u32,
+    pub free_llm_discovered_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct TestFreeServicesRequest {
+    #[serde(default)]
+    pub deeplx_urls: Option<Vec<String>>,
+    #[serde(default)]
+    pub deeplx_token_input: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct FreeServicesTestResult {
+    pub translate_ok: bool,
+    pub translate_latency_ms: Option<u32>,
+    pub translate_tier: Option<String>,
+    pub translate_provider: Option<String>,
+    pub translate_message: String,
+    pub llm_ok: bool,
+    pub llm_latency_ms: Option<u32>,
+    pub llm_tier: Option<String>,
+    pub llm_provider: Option<String>,
+    pub llm_message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DiscoverFreeLlmResult {
+    pub not_modified: bool,
+    pub candidates_found: u32,
+    pub probed_count: u32,
+    pub active_count: u32,
+    pub health: FreeServiceHealthSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -2935,7 +2966,7 @@ pub async fn hydrate_feed_item(
         if let Some(kind) = is_translatable_source(&item.platform, &item.canonical_url)
             && needs_zh_translation(&item.title, &full_text)
         {
-            let translator = ContentTranslator::new(state.translate_llm());
+            let translator = state.content_translator().map_err(|e| e.to_string())?;
             match translator.translate_item(kind, &item.title, &full_text).await {
                 Ok(tr) => match db.update_feed_item_translation(
                     &item.id,
@@ -3498,6 +3529,7 @@ pub async fn pi_send_message(
 ) -> Result<PiSendMessageResult, String> {
     let (provider, fallback_provider) = state
         .build_pi_provider_configs()
+        .await
         .map_err(|e| e.to_string())?;
 
     let paths = state.paths();
@@ -3540,11 +3572,13 @@ pub async fn pi_send_message(
         .map(|r| r.id.clone());
 
     let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+    let primary_is_local = provider.provider_id == LOCAL_PROVIDER_ID;
     let turn_req = ChatTurnRequest {
         session_id: req.session_id.clone(),
         mode,
         provider,
         fallback_provider,
+        primary_is_local,
         user_message: req.message.clone(),
         profile_summary: Some(profile_summary),
         methodology_names,
@@ -3891,7 +3925,11 @@ pub async fn studio_create_doc_blueprint(
             extra_instructions: (!extra.is_empty()).then_some(extra),
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            state.flush_degraded_llm_notice();
+            e.to_string()
+        })?;
+    state.flush_degraded_llm_notice();
 
     let pptx_meta_map = state
         .studio_pptx_meta
@@ -3925,7 +3963,11 @@ pub async fn studio_generate_doc_draft(
     let mut rx = svc
         .generate_draft_stream(&req.project_id, &core_bp)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            state.flush_degraded_llm_notice();
+            e.to_string()
+        })?;
+    state.flush_degraded_llm_notice();
 
     let project_id = req.project_id;
     let state_arc = Arc::clone(state.inner());
@@ -3951,6 +3993,7 @@ pub async fn studio_generate_doc_draft(
                 }
                 Err(err) => {
                     failed = true;
+                    state_arc.flush_degraded_llm_notice();
                     let _ = app.emit(
                         "studio_event",
                         StudioEvent {
@@ -3967,6 +4010,7 @@ pub async fn studio_generate_doc_draft(
                 }
             }
         }
+        state_arc.flush_degraded_llm_notice();
         if !failed {
             if accumulated.trim().is_empty() {
                 let _ = app.emit(
@@ -4154,7 +4198,9 @@ pub async fn studio_start_pptx(
 
     let (provider, fallback_provider) = state
         .build_pi_provider_configs()
+        .await
         .map_err(|e| e.to_string())?;
+    let primary_is_local = provider.provider_id == LOCAL_PROVIDER_ID;
     let turn_req = ChatTurnRequest {
         session_id: existing_session_id.clone(),
         mode: AgentMode::StudioPptx {
@@ -4164,6 +4210,7 @@ pub async fn studio_start_pptx(
         },
         provider,
         fallback_provider,
+        primary_is_local,
         user_message: phase_payload.clone(),
         profile_summary: None,
         methodology_names: Vec::new(),
@@ -5147,9 +5194,26 @@ pub async fn mark_feed_item_read_quiet(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<SettingsConfig, String> {
     let state = Arc::clone(state.inner());
+    let _ = state.refresh_free_service_health().await;
     tokio::task::spawn_blocking(move || build_settings_dto(&state))
         .await
         .map_err(|e| e.to_string())?
+}
+
+fn split_deeplx_urls(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .flat_map(|s| s.split([',', '\n']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn all_urls_share_origin_with(candidates: &[String], saved: &[String]) -> bool {
+    !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|cand| saved.iter().any(|prev| same_url_origin(cand, prev)))
 }
 
 pub async fn apply_settings(
@@ -5190,27 +5254,23 @@ pub async fn apply_settings(
     core_settings.debug_recommendation_log = settings.debug_recommendation_log;
     let prev_llm_base_url = core_settings.llm_base_url.clone();
     let prev_llm_model = core_settings.llm_model.clone();
-    let prev_translate_base_url = core_settings.translate_base_url.clone();
-    let prev_translate_model = core_settings.translate_model.clone();
     let prev_asr_base_url = core_settings.asr_base_url.clone();
     let prev_local_llm_base_url = core_settings.local_llm_base_url.clone();
     let prev_local_llm_model = core_settings.local_llm_model.clone();
-    let prev_local_translate_base_url = core_settings.local_translate_base_url.clone();
-    let prev_local_translate_model = core_settings.local_translate_model.clone();
     let prev_local_asr_base_url = core_settings.local_asr_base_url.clone();
     let prev_local_asr_model = core_settings.local_asr_model.clone();
+    let prev_deeplx_urls = split_deeplx_urls(&core_settings.deeplx_urls);
     core_settings.llm_base_url = settings.llm_base_url.clone();
     core_settings.llm_model = settings.llm_model.clone();
-    core_settings.translate_base_url = settings.translate_base_url.clone();
-    core_settings.translate_model = settings.translate_model.clone();
     core_settings.asr_base_url = settings.asr_base_url.clone();
     core_settings.asr_model = settings.asr_model.clone();
     core_settings.local_llm_base_url = settings.local_llm_base_url.clone();
     core_settings.local_llm_model = settings.local_llm_model.clone();
-    core_settings.local_translate_base_url = settings.local_translate_base_url.clone();
-    core_settings.local_translate_model = settings.local_translate_model.clone();
     core_settings.local_asr_base_url = settings.local_asr_base_url.clone();
     core_settings.local_asr_model = settings.local_asr_model.clone();
+    core_settings.free_llm_fallback_enabled = settings.free_llm_fallback_enabled;
+    core_settings.free_llm_auto_discover = settings.free_llm_auto_discover;
+    core_settings.deeplx_urls = split_deeplx_urls(&settings.deeplx_urls);
     core_settings.recommendation = RecommendationConfig::from(settings.recommendation.clone());
     core_settings.max_bookmarks_per_platform =
         (settings.max_bookmarks_per_platform as usize).clamp(1, MAX_BOOKMARKS_HARD_CAP);
@@ -5240,6 +5300,9 @@ pub async fn apply_settings(
         .set_diting_auto_update(core_settings.diting_auto_update);
 
     // Persist secrets in local AES-256-GCM encrypted file (never in settings.toml or models.json).
+    secrets
+        .purge_legacy_translate_keys()
+        .map_err(|e| e.to_string())?;
     if let Some(token) = settings
         .llm_api_key_input
         .as_deref()
@@ -5254,18 +5317,20 @@ pub async fn apply_settings(
             .delete_openrouter_token()
             .map_err(|e| e.to_string())?;
     }
-    if let Some(translate_key) = settings
-        .translate_api_key_input
+    if let Some(deeplx_token) = settings
+        .deeplx_token_input
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         secrets
-            .set_translate_api_key(translate_key)
+            .set_deeplx_token(deeplx_token)
             .map_err(|e| e.to_string())?;
-    } else if !same_url_origin(&prev_translate_base_url, &core_settings.translate_base_url) {
+    } else if core_settings.deeplx_urls.is_empty()
+        || !all_urls_share_origin_with(&core_settings.deeplx_urls, &prev_deeplx_urls)
+    {
         secrets
-            .delete_translate_api_key()
+            .delete_deeplx_token()
             .map_err(|e| e.to_string())?;
     }
     if let Some(asr_key) = settings
@@ -5301,27 +5366,6 @@ pub async fn apply_settings(
             .delete_local_llm_api_key()
             .map_err(|e| e.to_string())?;
     }
-    let mut local_translate_key_changed = false;
-    if let Some(translate_key) = settings
-        .local_translate_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_local_translate_api_key(translate_key)
-            .map_err(|e| e.to_string())?;
-        local_translate_key_changed = true;
-    } else if core_settings.local_translate_base_url.trim().is_empty()
-        || !same_url_origin(
-            &prev_local_translate_base_url,
-            &core_settings.local_translate_base_url,
-        )
-    {
-        secrets
-            .delete_local_translate_api_key()
-            .map_err(|e| e.to_string())?;
-    }
     let mut local_asr_key_changed = false;
     if let Some(asr_key) = settings
         .local_asr_api_key_input
@@ -5347,12 +5391,6 @@ pub async fn apply_settings(
         || local_llm_key_changed
     {
         state.local_model_health.llm.mark_available();
-    }
-    if prev_local_translate_base_url.trim() != core_settings.local_translate_base_url.trim()
-        || prev_local_translate_model.trim() != core_settings.local_translate_model.trim()
-        || local_translate_key_changed
-    {
-        state.local_model_health.translate.mark_available();
     }
     if prev_local_asr_base_url.trim() != core_settings.local_asr_base_url.trim()
         || prev_local_asr_model.trim() != core_settings.local_asr_model.trim()
@@ -5398,12 +5436,8 @@ pub async fn apply_settings(
         .map_err(|e| e.to_string())?;
     if prev_llm_base_url.trim() != core_settings.llm_base_url.trim()
         || prev_llm_model.trim() != core_settings.llm_model.trim()
-        || prev_translate_base_url.trim() != core_settings.translate_base_url.trim()
-        || prev_translate_model.trim() != core_settings.translate_model.trim()
         || prev_local_llm_base_url.trim() != core_settings.local_llm_base_url.trim()
         || prev_local_llm_model.trim() != core_settings.local_llm_model.trim()
-        || prev_local_translate_base_url.trim() != core_settings.local_translate_base_url.trim()
-        || prev_local_translate_model.trim() != core_settings.local_translate_model.trim()
     {
         LlmConcurrencyLimiter::global().reset(DEFAULT_LLM_INITIAL_CONCURRENCY);
         LocalGpuPriorityLimiter::global().reset(DEFAULT_LLM_INITIAL_CONCURRENCY);
@@ -5460,6 +5494,7 @@ pub async fn apply_settings(
         });
     }
 
+    let _ = state.refresh_free_service_health().await;
     build_settings_dto(state)
 }
 
@@ -5560,10 +5595,8 @@ pub async fn run_api_connectivity_test(
             req_ref.and_then(|r| r.llm_model.as_deref()),
             req_ref.and_then(|r| r.llm_api_key_input.as_deref()),
         )
-        .map_err(|e| e.to_string())?;
-    let translate_llm = state
-        .build_translate_llm_client_with_overrides(req_ref)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .without_free_fallback();
     let asr_cfg = state
         .resolve_asr_config_with_overrides(req_ref)
         .map_err(|e| e.to_string())?;
@@ -5578,26 +5611,6 @@ pub async fn run_api_connectivity_test(
                 format!("{} 响应正常", llm.model()),
             ),
             Err(err) => (false, None, format!("LLM 连接失败：{err}")),
-        }
-    };
-
-    let translate_fut = async {
-        let start = Instant::now();
-        let res = if is_dedicated_mt_model(translate_llm.model()) {
-            let msgs = [ChatMessage::user(p19_hy_mt_translate_en_zh_user("Hello"))];
-            translate_llm.chat_messages(&msgs).await
-        } else {
-            translate_llm
-                .chat_text("Reply with a single word OK.", "Ping")
-                .await
-        };
-        match res {
-            Ok(_) => (
-                true,
-                Some(start.elapsed().as_millis() as u32),
-                format!("{} 响应正常", translate_llm.model()),
-            ),
-            Err(err) => (false, None, format!("翻译模型连接失败：{err}")),
         }
     };
 
@@ -5668,18 +5681,14 @@ pub async fn run_api_connectivity_test(
 
     let (
         (llm_ok, llm_latency_ms, llm_message),
-        (translate_ok, translate_latency_ms, translate_message),
         (asr_ok, asr_latency_ms, asr_message),
         (embedder_ok, embedder_latency_ms, embedder_message),
-    ) = tokio::join!(llm_fut, translate_fut, asr_fut, embedder_fut);
+    ) = tokio::join!(llm_fut, asr_fut, embedder_fut);
 
     Ok(ApiConnectivityResult {
         llm_ok,
         llm_latency_ms,
         llm_message,
-        translate_ok,
-        translate_latency_ms,
-        translate_message,
         asr_ok,
         asr_latency_ms,
         asr_message,
@@ -5724,36 +5733,6 @@ async fn run_local_api_connectivity_test(
         })
         .unwrap_or_default();
 
-    let tr_base_override = req_ref
-        .and_then(|r| r.translate_base_url.as_deref())
-        .map(str::trim);
-    let tr_base = tr_base_override
-        .unwrap_or(&saved.local_translate_base_url)
-        .trim_end_matches('/')
-        .to_owned();
-    let tr_model = req_ref
-        .and_then(|r| r.translate_model.as_deref())
-        .map(str::trim)
-        .unwrap_or(&saved.local_translate_model)
-        .to_owned();
-    let allow_saved_tr_key =
-        tr_base_override.is_none() || same_url_origin(&tr_base, &saved.local_translate_base_url);
-    let tr_key = req_ref
-        .and_then(|r| r.translate_api_key_input.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            allow_saved_tr_key
-                .then(|| secrets.get_local_translate_api_key())
-                .flatten()
-        })
-        .or_else(|| {
-            (!llm_base.is_empty() && same_url_origin(&tr_base, &llm_base) && !llm_key.is_empty())
-                .then(|| llm_key.clone())
-        })
-        .unwrap_or_default();
-
     let asr_base_override = req_ref
         .and_then(|r| r.asr_base_url.as_deref())
         .map(str::trim);
@@ -5782,11 +5761,6 @@ async fn run_local_api_connectivity_test(
             if !llm_base.is_empty() && same_url_origin(&asr_base, &llm_base) && !llm_key.is_empty()
             {
                 Some(llm_key.clone())
-            } else if !tr_base.is_empty()
-                && same_url_origin(&asr_base, &tr_base)
-                && !tr_key.is_empty()
-            {
-                Some(tr_key.clone())
             } else {
                 None
             }
@@ -5796,13 +5770,6 @@ async fn run_local_api_connectivity_test(
         && llm_model == saved.local_llm_model
         && req_ref
             .and_then(|r| r.llm_api_key_input.as_deref())
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-    let tr_matches_saved = tr_base == saved.local_translate_base_url.trim_end_matches('/')
-        && tr_model == saved.local_translate_model
-        && req_ref
-            .and_then(|r| r.translate_api_key_input.as_deref())
             .map(str::trim)
             .unwrap_or("")
             .is_empty();
@@ -5828,7 +5795,7 @@ async fn run_local_api_connectivity_test(
             llm_model.clone(),
             Duration::from_secs(15),
         ) {
-            Ok(c) => c.without_total_failure_reporting(),
+            Ok(c) => c.without_free_fallback().without_total_failure_reporting(),
             Err(err) => return (false, None, format!("本地 LLM 初始化失败：{err}")),
         };
         let start = Instant::now();
@@ -5844,47 +5811,6 @@ async fn run_local_api_connectivity_test(
                 )
             }
             Err(err) => (false, None, format!("本地 LLM 连接失败：{err}")),
-        }
-    };
-
-    let translate_fut = async {
-        if tr_base.is_empty() || tr_model.is_empty() {
-            return (
-                false,
-                None,
-                "未配置本地翻译模型（运行时自动使用外部模型）".to_owned(),
-            );
-        }
-        let client = match LlmClient::with_timeout(
-            tr_base.clone(),
-            tr_key.clone(),
-            tr_model.clone(),
-            Duration::from_secs(15),
-        ) {
-            Ok(c) => c.without_total_failure_reporting(),
-            Err(err) => return (false, None, format!("本地翻译模型初始化失败：{err}")),
-        };
-        let start = Instant::now();
-        let res = if is_dedicated_mt_model(client.model()) {
-            let msgs = [ChatMessage::user(p19_hy_mt_translate_en_zh_user("Hello"))];
-            client.chat_messages(&msgs).await
-        } else {
-            client
-                .chat_text("Reply with a single word OK.", "Ping")
-                .await
-        };
-        match res {
-            Ok(_) => {
-                if tr_matches_saved {
-                    state.local_model_health.translate.mark_available();
-                }
-                (
-                    true,
-                    Some(start.elapsed().as_millis() as u32),
-                    format!("{} 响应正常", client.model()),
-                )
-            }
-            Err(err) => (false, None, format!("本地翻译模型连接失败：{err}")),
         }
     };
 
@@ -5965,18 +5891,14 @@ async fn run_local_api_connectivity_test(
 
     let (
         (llm_ok, llm_latency_ms, llm_message),
-        (translate_ok, translate_latency_ms, translate_message),
         (asr_ok, asr_latency_ms, asr_message),
         (embedder_ok, embedder_latency_ms, embedder_message),
-    ) = tokio::join!(llm_fut, translate_fut, asr_fut, embedder_fut);
+    ) = tokio::join!(llm_fut, asr_fut, embedder_fut);
 
     Ok(ApiConnectivityResult {
         llm_ok,
         llm_latency_ms,
         llm_message,
-        translate_ok,
-        translate_latency_ms,
-        translate_message,
         asr_ok,
         asr_latency_ms,
         asr_message,
@@ -5992,6 +5914,197 @@ pub async fn test_api_connectivity(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ApiConnectivityResult, String> {
     run_api_connectivity_test(state.inner(), req).await
+}
+
+/// Runs concurrent short synthetic probes against free translation (applying optional unsaved
+/// DeepLX draft overrides with strict `same_url_origin` secret isolation) and free LLM.
+pub async fn run_free_services_test(
+    state: &AppState,
+    req: Option<TestFreeServicesRequest>,
+) -> Result<FreeServicesTestResult, String> {
+    let saved = load_settings(&state.paths()).map_err(|e| e.to_string())?;
+    let secrets = state.secrets();
+    let saved_urls = split_deeplx_urls(&saved.deeplx_urls);
+    let draft_urls = req
+        .as_ref()
+        .and_then(|r| r.deeplx_urls.as_deref())
+        .map(split_deeplx_urls);
+    let draft_token = req
+        .as_ref()
+        .and_then(|r| r.deeplx_token_input.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_draft_override = draft_urls.is_some() || draft_token.is_some();
+
+    let probe_translator = if has_draft_override {
+        let allow_saved_token = match &draft_urls {
+            None => !saved_urls.is_empty(),
+            Some(urls) => all_urls_share_origin_with(urls, &saved_urls),
+        };
+        let resolved_urls = draft_urls.unwrap_or(saved_urls);
+        let resolved_token = draft_token.or_else(|| {
+            allow_saved_token
+                .then(|| secrets.get_deeplx_token())
+                .flatten()
+        });
+        let cfg = WaterfallConfig {
+            tier1: Tier1Config {
+                mode: Tier1Mode::SelfHostedOnly,
+                skip_warm: true,
+                dl_session: None,
+                self_hosted_deeplx_urls: resolved_urls,
+                self_hosted_token: resolved_token,
+                ..Tier1Config::default()
+            },
+            tier2: Tier2Config::default(),
+            tier3: Tier3Config {
+                enabled: saved.free_llm_fallback_enabled,
+            },
+            persist_path: None,
+            ..WaterfallConfig::default()
+        };
+        Arc::new(
+            FreeTranslator::builder()
+                .config(cfg)
+                .free_llm(state.free_llm())
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        state.free_translator()
+    };
+
+    let free_llm = state.free_llm();
+    let tr_fut = async move {
+        let start = Instant::now();
+        match probe_translator
+            .translate(TranslateRequest {
+                text: "Hello".to_owned(),
+                source_lang: LangCode::En,
+                target_lang: LangCode::ZhHans,
+                priority: Priority::Interactive,
+                timeout: Some(Duration::from_secs(15)),
+                accept_unchanged: false,
+                protected_tokens: Vec::new(),
+                cancel: None,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let tier = match resp.tier_used {
+                    TierKind::Tier1DeepL => "tier1",
+                    TierKind::Tier2FreePool => "tier2",
+                    TierKind::Tier3KeylessLlm => "tier3",
+                };
+                let provider = resp.provider_id.into_owned();
+                (
+                    true,
+                    Some(start.elapsed().as_millis() as u32),
+                    Some(tier.to_owned()),
+                    Some(provider.clone()),
+                    format!("{tier} / {provider} 响应正常"),
+                )
+            }
+            Err(err) => (false, None, None, None, format!("免费翻译不可用：{err}")),
+        }
+    };
+
+    let llm_fut = async move {
+        let start = Instant::now();
+        match free_llm
+            .chat(FreeChatRequest {
+                messages: vec![FreeChatMessage::user("Reply OK")],
+                profile: LlmTaskProfile::ShortScalar { codepoints: 8 },
+                max_tokens: Some(16),
+                temperature: Some(0.0),
+                tools: None,
+                timeout: Some(Duration::from_secs(15)),
+                cancel: None,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let tier = builtin_providers()
+                    .iter()
+                    .find(|s| s.id == resp.provider_id.as_ref())
+                    .map(|s| match s.tier {
+                        ProviderTier::Mainstream => "mainstream",
+                        ProviderTier::Fallback => "fallback",
+                    })
+                    .unwrap_or("discovered");
+                let provider = resp.provider_id.into_owned();
+                (
+                    true,
+                    Some(start.elapsed().as_millis() as u32),
+                    Some(tier.to_owned()),
+                    Some(provider.clone()),
+                    format!("{provider} ({}) 响应正常", resp.model_id),
+                )
+            }
+            Err(err) => (false, None, None, None, format!("免费 LLM 不可用：{err}")),
+        }
+    };
+
+    let (
+        (
+            translate_ok,
+            translate_latency_ms,
+            translate_tier,
+            translate_provider,
+            translate_message,
+        ),
+        (llm_ok, llm_latency_ms, llm_tier, llm_provider, llm_message),
+    ) = tokio::join!(tr_fut, llm_fut);
+
+    Ok(FreeServicesTestResult {
+        translate_ok,
+        translate_latency_ms,
+        translate_tier,
+        translate_provider,
+        translate_message,
+        llm_ok,
+        llm_latency_ms,
+        llm_tier,
+        llm_provider,
+        llm_message,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn test_free_services(
+    req: Option<TestFreeServicesRequest>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<FreeServicesTestResult, String> {
+    run_free_services_test(state.inner(), req).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn discover_free_llm_endpoints(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiscoverFreeLlmResult, String> {
+    let report = state
+        .free_llm()
+        .discover_now()
+        .await
+        .map_err(|e| e.to_string())?;
+    let health = state.refresh_free_service_health().await;
+    Ok(DiscoverFreeLlmResult {
+        not_modified: report.not_modified,
+        candidates_found: report.candidates_found as u32,
+        probed_count: report.probed_count as u32,
+        active_count: report.active_count as u32,
+        health,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reset_free_service_cooldowns(
+    state: State<'_, Arc<AppState>>,
+) -> Result<FreeServiceHealthSummary, String> {
+    state.free_translator().reset_cooldowns().await;
+    state.free_llm().reset_cooldowns().await;
+    Ok(state.refresh_free_service_health().await)
 }
 
 // 38. check_chrome_bridge
@@ -6134,7 +6247,7 @@ pub async fn trigger_platform_login(
         Ok(res) => {
             if res.logged_in {
                 state.mark_chrome_bridge_connected();
-                state.set_chrome_unauthenticated_platforms_for_scope(&[req.platform.clone()], &[], false);
+                state.set_chrome_unauthenticated_platforms_for_scope(std::slice::from_ref(&req.platform), &[], false);
             }
             Ok(TriggerPlatformLoginResult {
                 platform: res.site,
@@ -7384,9 +7497,8 @@ pub async fn translate_feed_item(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Feed item '{}' not found", req.item_id))?;
 
-    let kind = is_translatable_source(&item.platform, &item.canonical_url).ok_or_else(|| {
-        "当前条目的来源不支持内置英译中（仅支持 Twitter / YouTube / arXiv）".to_owned()
-    })?;
+    let kind = is_translatable_source(&item.platform, &item.canonical_url)
+        .unwrap_or(TranslatableKind::General);
 
     let mut full_text = item.raw_text.clone();
     let mut full_text_fetched = item.full_text_fetched;
@@ -7407,7 +7519,7 @@ pub async fn translate_feed_item(
                 full_text = fetched;
                 full_text_fetched = true;
             }
-            TranslatableKind::Twitter | TranslatableKind::Arxiv => {
+            TranslatableKind::Twitter | TranslatableKind::Arxiv | TranslatableKind::General => {
                 match state
                     .social()
                     .hydrate_full_text(&item.canonical_url, &item.platform)
@@ -7442,7 +7554,7 @@ pub async fn translate_feed_item(
         }
     }
 
-    let translator = ContentTranslator::new(state.translate_llm());
+    let translator = state.content_translator().map_err(|e| e.to_string())?;
     let translated = translator
         .translate_item(kind, &item.title, &full_text)
         .await
@@ -7745,6 +7857,9 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         save_settings,
         import_opml,
         test_api_connectivity,
+        test_free_services,
+        discover_free_llm_endpoints,
+        reset_free_service_cooldowns,
         check_chrome_bridge,
         check_diting_update,
         trigger_platform_login,
@@ -8399,17 +8514,15 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         .collect();
 
     let llm_api_key_configured = secrets.get_openrouter_token().is_some();
-    let translate_api_key_configured = secrets.get_translate_api_key().is_some();
     let asr_api_key_configured = secrets.get_asr_api_key().is_some();
     let local_llm_api_key_configured = secrets.get_local_llm_api_key().is_some();
-    let local_translate_api_key_configured = secrets.get_local_translate_api_key().is_some();
     let local_asr_api_key_configured = secrets.get_local_asr_api_key().is_some();
+    let deeplx_token_configured = secrets.get_deeplx_token().is_some();
     let local_llm_available = state.local_model_health.llm.is_available();
     let local_llm_last_error = state.local_model_health.llm.last_error();
-    let local_translate_available = state.local_model_health.translate.is_available();
-    let local_translate_last_error = state.local_model_health.translate.last_error();
     let local_asr_available = state.local_model_health.asr.is_available();
     let local_asr_last_error = state.local_model_health.asr.last_error();
+    let free_service_health = state.cached_free_service_health();
 
     let skill_dirs = collect_skill_dirs(&paths.skills_dir(), &settings.extra_skill_dirs);
 
@@ -8431,10 +8544,6 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         llm_model: settings.llm_model,
         llm_api_key_configured,
         llm_api_key_input: None,
-        translate_base_url: settings.translate_base_url,
-        translate_model: settings.translate_model,
-        translate_api_key_configured,
-        translate_api_key_input: None,
         asr_base_url: settings.asr_base_url,
         asr_model: settings.asr_model,
         asr_api_key_configured,
@@ -8445,18 +8554,18 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         local_llm_api_key_input: None,
         local_llm_available,
         local_llm_last_error,
-        local_translate_base_url: settings.local_translate_base_url,
-        local_translate_model: settings.local_translate_model,
-        local_translate_api_key_configured,
-        local_translate_api_key_input: None,
-        local_translate_available,
-        local_translate_last_error,
         local_asr_base_url: settings.local_asr_base_url,
         local_asr_model: settings.local_asr_model,
         local_asr_api_key_configured,
         local_asr_api_key_input: None,
         local_asr_available,
         local_asr_last_error,
+        free_llm_fallback_enabled: settings.free_llm_fallback_enabled,
+        free_llm_auto_discover: settings.free_llm_auto_discover,
+        deeplx_urls: settings.deeplx_urls,
+        deeplx_token_configured,
+        deeplx_token_input: None,
+        free_service_health,
         recommendation: RecommendationConfigDto::from(settings.recommendation),
         schedule_cron: settings.schedule_cron,
         schedule_time_label: prefs.schedule_time_label,

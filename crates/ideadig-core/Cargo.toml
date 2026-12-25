@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+free-llm = { path = "../free-llm" }
+free-translate = { path = "../free-translate" }
 ideadig-ingest = { path = "../ideadig-ingest" }
 ideadig-export = { path = "../ideadig-export" }
 ideadig-connectors = { path = "../ideadig-connectors" }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
+use free_translate::FreeTranslator;
 use ideadig_connectors::{
     RawFeedItem, SocialConnector, derive_non_url_title_from_markdown, is_bare_url_title,
 };
@@ -199,7 +200,7 @@ pub struct ColdStartService {
     paths: AppPaths,
     db: Arc<Database>,
     llm: LlmClient,
-    translate_llm: LlmClient,
+    free_translator: Option<Arc<FreeTranslator>>,
     wiki_updater: Option<WikiUpdater>,
     social: Option<SocialConnector>,
     interest_model: Option<Arc<LocalInterestModel>>,
@@ -214,12 +215,11 @@ impl ColdStartService {
         wiki_updater: Option<WikiUpdater>,
         social: Option<SocialConnector>,
     ) -> Self {
-        let translate_llm = llm.clone();
         Self {
             paths,
             db,
             llm,
-            translate_llm,
+            free_translator: None,
             wiki_updater,
             social,
             interest_model: None,
@@ -227,9 +227,9 @@ impl ColdStartService {
         }
     }
 
-    /// Sets the dedicated translation LLM client used for EN->ZH bookmark translation (`P19`).
-    pub fn with_translate_llm(mut self, translate_llm: LlmClient) -> Self {
-        self.translate_llm = translate_llm;
+    /// Injects the shared [`FreeTranslator`] used for background bookmark auto-translation.
+    pub fn with_free_translator(mut self, free_translator: Arc<FreeTranslator>) -> Self {
+        self.free_translator = Some(free_translator);
         self
     }
 
@@ -664,31 +664,39 @@ impl ColdStartService {
             }
         }
         if !bookmarks_to_translate.is_empty() {
-            let total = bookmarks_to_translate.len();
-            emit_progress(
-                &progress,
-                "bookmark_cluster",
-                0,
-                total,
-                format!("正在翻译英文收藏 (0/{total})…"),
-            );
-            let translator = ContentTranslator::new(self.translate_llm.clone());
-            let progress_ref = &progress;
-            let translated = translator
-                .translate_feed_rows(&self.db, &bookmarks_to_translate, |done, total, _| {
-                    emit_progress(
-                        progress_ref,
-                        "bookmark_cluster",
-                        done,
-                        total,
-                        format!("正在翻译英文收藏 ({done}/{total})…"),
-                    );
-                })
-                .await;
-            info!(
-                translated,
-                total, "bookmark EN->ZH translation completed"
-            );
+            if let Some(ft) = &self.free_translator {
+                let total = bookmarks_to_translate.len();
+                emit_progress(
+                    &progress,
+                    "bookmark_cluster",
+                    0,
+                    total,
+                    format!("正在翻译英文收藏 (0/{total})…"),
+                );
+                let translator =
+                    ContentTranslator::with_free_translator(Arc::clone(ft), self.llm.clone());
+                let progress_ref = &progress;
+                let translated = translator
+                    .translate_feed_rows(&self.db, &bookmarks_to_translate, |done, total, _| {
+                        emit_progress(
+                            progress_ref,
+                            "bookmark_cluster",
+                            done,
+                            total,
+                            format!("正在翻译英文收藏 ({done}/{total})…"),
+                        );
+                    })
+                    .await;
+                info!(
+                    translated,
+                    total, "bookmark EN->ZH translation completed"
+                );
+            } else {
+                warn!(
+                    count = bookmarks_to_translate.len(),
+                    "skipping bookmark EN->ZH auto-translation because no FreeTranslator is configured"
+                );
+            }
         }
 
         filter_log.flush();

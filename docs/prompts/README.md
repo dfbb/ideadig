@@ -1,7 +1,7 @@
 # IdeaDig 运行时提示词与内置 Skills 索引
 
-> 对应规范：`docs/prompt-requirement.md` · 设计基线：`docs/superpowers/specs/2026-12-24-personalized-recommender-refactor-spec.md`  
-> 默认引擎：普通 LLM（OpenRouter `/chat/completions`）；翻译引擎 `translate_llm`；推荐管线已全面切换为本地 CPU **向量初筛** + `P25`（批量理解与评分）/ `P26`（批量精排）/ `P27`（兴趣画像与个性化评分规则演化）。
+> 对应规范：`docs/prompt-requirement.md` · 设计基线：`docs/superpowers/specs/2026-12-25-free-translate-and-free-llm-spec.md`  
+> 默认引擎：普通 LLM（系统主模型，未配置或故障时可单向兜底至**免费 LLM 服务**）；**内容翻译**统一首选**免费翻译服务**（零配置多层免费网页引擎 + 共享**免费 LLM 服务**末级），仅在免费层失败或占位符损坏且主模型可用时，按失败分块/槽位单向回退 `P19` 通用保真模板。推荐管线已全面切换为本地 CPU **向量初筛** + `P25`（批量理解与评分）/ `P26`（批量精排）/ `P27`（兴趣画像与个性化评分规则演化）。
 
 ---
 
@@ -34,13 +34,13 @@
 | P16 | `P16_skill_contradiction_audit.md` | 内置 `/skill:contradiction-audit` | Pi Agent (`WikiChat`) | 有效 `SKILL.md`（`name: contradiction-audit`） |
 | P17 | `P17_skill_topic_research.md` | 内置 `/skill:topic-research` | Pi Agent (`WikiChat`) | 有效 `SKILL.md`（`name: topic-research`） |
 | P18 | `P18_skill_writing_coach.md` | 内置 `/skill:writing-coach` | Pi Agent (`WikiChat`) | 有效 `SKILL.md`（`name: writing-coach`） |
-| P19 | 见 `docs/prompt-requirement.md` | 英文一手信源保真中文翻译 | 独立翻译模型 LLM | 纯文本 Markdown |
+| P19 | 见 `docs/prompt-requirement.md` | 外文内容保真中文翻译（主模型单向补译） | **免费翻译服务**首选；失败块单向回退系统主模型 | 纯文本 Markdown |
 | P24 | 见 `docs/prompt-requirement.md` | 内容富化工具调用规划 | 普通 LLM | 纯 JSON（`tool_requests[]`） |
 | P25 | `P25_understand_and_score_batch.md` | 批量**理解与评分**（≤ 8 篇/批） | 普通 LLM | 纯 JSON（`P25BatchOutput`） |
 | P26 | `P26_llm_rerank_batch.md` | 批量**精排**（≤ 15 篇/批） | 普通 LLM | 纯 JSON（`P26BatchOutput`） |
 | P27 | `P27_interest_profile_evolve.md` | **兴趣画像**与**个性化评分规则**演化 | 普通 LLM | 纯 JSON（`P27EvolveOutput`） |
 
-> **已下线编号**：原 `P04` / `P05`（旧相关性评估及其降级批量提示词）独立文档已删除；原 `P20`（主动搜索标题批量翻译）、`P21`（Profile 批量分类）、`P22`（Profile 单篇评分）、`P23`（Profile 话题去重）已下线（由 `P25` 合并与本地三层去重取代，Rust 过渡常量待 Wave 9 清理）。
+> **已下线编号**：原 `P04` / `P05`（旧相关性评估及其降级批量提示词）独立文档已删除；原 `P20`（主动搜索标题批量翻译，现由**免费翻译服务**首选 + `ContentTranslator` 内联单向补译取代，Rust `P20_*` 常量已清理）、`P21`（Profile 批量分类）、`P22`（Profile 单篇评分）、`P23`（Profile 话题去重）已下线（由 `P25` 合并与本地三层去重取代）。
 
 ---
 

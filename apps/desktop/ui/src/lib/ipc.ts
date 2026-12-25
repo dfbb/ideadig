@@ -9,6 +9,7 @@ import {
 import type {
   AcceptInterestCandidateRequest,
   AddBlockRuleRequest,
+  AnomalyNotificationEvent,
   ApiConnectivityResult,
   AppStatus,
   BackgroundTaskStartResult,
@@ -29,12 +30,15 @@ import type {
   CorpusSearchRequest,
   CreateDocBlueprintRequest,
   DailySyncResult,
+  DiscoverFreeLlmResult,
   DitingUpdateResult,
   ExportDocRequest,
   ExportDocResult,
   FeedComment,
   FeedFilterRequest,
   FeedItem,
+  FreeServiceHealthSummary,
+  FreeServicesTestResult,
   GenerateDocDraftRequest,
   GetFeedItemDetailRequest,
   GetItemFilterLogRequest,
@@ -89,6 +93,7 @@ import type {
   SyncBookmarksResult,
   SyncProgressEvent,
   TestApiConnectivityRequest,
+  TestFreeServicesRequest,
   TranslateItemRequest,
   TranslateItemResult,
   TriggerActiveSearchRequest,
@@ -141,7 +146,7 @@ function transport(): TransportAdapter {
 const toVoid = (p: Promise<null>): Promise<void> => p.then(() => undefined);
 
 // ---------------------------------------------------------------------------
-// 85 commands aligned 1:1 with tauri-specta generated bindings.ts
+// 88 commands aligned 1:1 with tauri-specta generated bindings.ts
 // ---------------------------------------------------------------------------
 
 export const getAppStatus = (): Promise<AppStatus> => transport().getAppStatus();
@@ -277,6 +282,13 @@ export const importOpml = (req: ImportOpmlRequest): Promise<ImportOpmlResult> =>
 export const testApiConnectivity = (
   req?: TestApiConnectivityRequest
 ): Promise<ApiConnectivityResult> => transport().testApiConnectivity(req ?? null);
+export const testFreeServices = (
+  req?: TestFreeServicesRequest | null
+): Promise<FreeServicesTestResult> => transport().testFreeServices(req ?? null);
+export const discoverFreeLlmEndpoints = (): Promise<DiscoverFreeLlmResult> =>
+  transport().discoverFreeLlmEndpoints();
+export const resetFreeServiceCooldowns = (): Promise<FreeServiceHealthSummary> =>
+  transport().resetFreeServiceCooldowns();
 export const checkChromeBridge = (): Promise<ChromeBridgeDiagnostics> =>
   transport().checkChromeBridge();
 export const checkDitingUpdate = (req: CheckDitingUpdateRequest): Promise<DitingUpdateResult> =>
@@ -414,6 +426,8 @@ export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>
   subscribeEvent("widget_open_feed_item", h);
 export const onFeedTitlesTranslated = (h: () => void) =>
   subscribeEvent("feed_titles_translated", () => h());
+export const onAnomalyNotification = (h: (ev: AnomalyNotificationEvent) => void) =>
+  subscribeEvent("anomaly_notification", h);
 
 export function onChromeDisconnectPrompt(handler: () => void): Promise<UnlistenFn> {
   if (isTauriRuntime()) {

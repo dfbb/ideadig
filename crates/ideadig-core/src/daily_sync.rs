@@ -134,7 +134,6 @@ pub struct DailySyncService {
     paths: AppPaths,
     db: Arc<Database>,
     llm: LlmClient,
-    translate_llm: LlmClient,
     rss: RssConnector,
     social: Option<SocialConnector>,
     wiki_store: Option<Arc<WikiStore>>,
@@ -166,12 +165,10 @@ impl DailySyncService {
         wiki_store: Option<Arc<WikiStore>>,
         feedback: Option<FeedbackService>,
     ) -> Self {
-        let translate_llm = llm.clone();
         Self {
             paths,
             db,
             llm,
-            translate_llm,
             rss,
             social,
             wiki_store,
@@ -181,12 +178,6 @@ impl DailySyncService {
             profile_catalog: Arc::new(StdMutex::new(None)),
             persona_evolve_running: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Sets the dedicated translation LLM client (kept for `src-tauri` compatibility).
-    pub fn with_translate_llm(mut self, translate_llm: LlmClient) -> Self {
-        self.translate_llm = translate_llm;
-        self
     }
 
     /// Sets the packaged app resource directory used to locate bundled models and built-in profiles.
@@ -345,7 +336,7 @@ impl DailySyncService {
             .await;
 
         let mut repaired = 0usize;
-        for (row, item) in rows.iter().zip(raw_items.into_iter()) {
+        for (row, item) in rows.iter().zip(raw_items) {
             let title_resolved = !is_bare_url_title(&item.title) && item.title != row.title;
             let content_resolved = !item.needs_full_text && item.content != row.raw_text;
             if title_resolved || content_resolved {
@@ -452,15 +443,16 @@ impl DailySyncService {
             .load_local_model_state()?
             .and_then(|s| s.last_full_retrain_at)
             .is_none_or(|ts| local_date_from_iso(&ts) != today_local);
-        if !boot_model_done && needs_daily_retrain {
-            if let Err(err) = local_model.full_retrain(
+        if !boot_model_done
+            && needs_daily_retrain
+            && let Err(err) = local_model.full_retrain(
                 &self.db,
                 &interests,
                 &settings.recommendation.feedback_weights,
                 now,
-            ) {
-                warn!("daily local interest model full_retrain failed: {err}");
-            }
+            )
+        {
+            warn!("daily local interest model full_retrain failed: {err}");
         }
 
         let platform_filter: Option<HashSet<String>> = options
@@ -693,7 +685,7 @@ impl DailySyncService {
                         .await;
                     if enriched_n > 0 {
                         let mut by_canon = HashMap::with_capacity(subset.len());
-                        for (idx, enriched) in url_indices.into_iter().zip(subset.into_iter()) {
+                        for (idx, enriched) in url_indices.into_iter().zip(subset) {
                             let canon = new_rss_archive_items[idx].2.clone();
                             new_rss_archive_items[idx].3 = enriched.clone();
                             by_canon.insert(canon, enriched);

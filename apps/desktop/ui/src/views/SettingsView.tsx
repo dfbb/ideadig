@@ -447,10 +447,9 @@ export function SettingsView({
                     ...prev,
                     local_llm_available: fresh.local_llm_available,
                     local_llm_last_error: fresh.local_llm_last_error,
-                    local_translate_available: fresh.local_translate_available,
-                    local_translate_last_error: fresh.local_translate_last_error,
                     local_asr_available: fresh.local_asr_available,
                     local_asr_last_error: fresh.local_asr_last_error,
+                    free_service_health: fresh.free_service_health,
                   }
                 : fresh
             );

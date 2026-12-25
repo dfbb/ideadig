@@ -53,7 +53,7 @@ const STAGE_LABELS: Record<string, string> = {
   enrich: "深度分析",
   persona_evolve: "画像演化",
   hydrate: "全文抓取",
-  translate: "英文翻译",
+  translate: "内容翻译",
   summarize: "LLM 摘要",
   rank: "排序入库",
   wiki: "写入知识库",

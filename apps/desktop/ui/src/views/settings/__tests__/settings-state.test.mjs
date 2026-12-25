@@ -375,3 +375,27 @@ test("Slice 5: block rule input normalization and new zero-JEV pipeline stage ta
   assert.equal("jev" in state.LOG_STAGE_LABELS, false);
   assert.ok(state.LOG_STAGE_LABELS.persona_evolve);
 });
+
+test("Slice 6: DeepLX URL parsing, free services draft builder, and content-translation stage label", () => {
+  assert.equal(state.LOG_STAGE_LABELS.translate, "内容翻译");
+  assert.deepEqual(
+    state.parseDeeplxUrlsText(" https://a.example/translate , \n\n https://b.example/v1\r\n "),
+    ["https://a.example/translate", "https://b.example/v1"]
+  );
+  assert.deepEqual(state.parseDeeplxUrlsText("  , \n  "), []);
+
+  assert.deepEqual(
+    state.buildTestFreeServicesDraft({ deeplx_urls: [], deeplx_token_input: "   " }),
+    { deeplx_urls: [], deeplx_token_input: null }
+  );
+  assert.deepEqual(
+    state.buildTestFreeServicesDraft({
+      deeplx_urls: [" https://draft.example/translate , https://backup.example/t "],
+      deeplx_token_input: "  my-tok  ",
+    }),
+    {
+      deeplx_urls: ["https://draft.example/translate", "https://backup.example/t"],
+      deeplx_token_input: "my-tok",
+    }
+  );
+});

@@ -64,6 +64,9 @@ export const commands = {
 	saveSettings: (settings: SettingsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SettingsConfig_Serialize>("save_settings", { settings }, options),
 	importOpml: (req: ImportOpmlRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImportOpmlResult>("import_opml", { req }, options),
 	testApiConnectivity: (req: TestApiConnectivityRequest_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<ApiConnectivityResult_Serialize>("test_api_connectivity", { req }, options),
+	testFreeServices: (req: TestFreeServicesRequest_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<FreeServicesTestResult_Serialize>("test_free_services", { req }, options),
+	discoverFreeLlmEndpoints: (options?: InvokeOptions) => __TAURI_INVOKE<DiscoverFreeLlmResult>("discover_free_llm_endpoints", undefined, options),
+	resetFreeServiceCooldowns: (options?: InvokeOptions) => __TAURI_INVOKE<FreeServiceHealthSummary>("reset_free_service_cooldowns", undefined, options),
 	checkChromeBridge: (options?: InvokeOptions) => __TAURI_INVOKE<ChromeBridgeDiagnostics_Serialize>("check_chrome_bridge", undefined, options),
 	checkDitingUpdate: (req: CheckDitingUpdateRequest, options?: InvokeOptions) => __TAURI_INVOKE<DitingUpdateResult_Serialize>("check_diting_update", { req }, options),
 	triggerPlatformLogin: (req: TriggerPlatformLoginRequest, options?: InvokeOptions) => __TAURI_INVOKE<TriggerPlatformLoginResult>("trigger_platform_login", { req }, options),
@@ -166,9 +169,6 @@ export type ApiConnectivityResult_Deserialize = {
 	llm_ok: boolean,
 	llm_latency_ms?: number | null,
 	llm_message: string,
-	translate_ok: boolean,
-	translate_latency_ms?: number | null,
-	translate_message: string,
 	asr_ok: boolean,
 	asr_latency_ms?: number | null,
 	asr_message: string,
@@ -181,9 +181,6 @@ export type ApiConnectivityResult_Serialize = {
 	llm_ok: boolean,
 	llm_latency_ms: number | null,
 	llm_message: string,
-	translate_ok: boolean,
-	translate_latency_ms: number | null,
-	translate_message: string,
 	asr_ok: boolean,
 	asr_latency_ms: number | null,
 	asr_message: string,
@@ -559,6 +556,14 @@ export type DailySyncResultDto = {
 
 export type DiffLineKindDto = "unchanged" | "added" | "removed";
 
+export type DiscoverFreeLlmResult = {
+	not_modified: boolean,
+	candidates_found: number,
+	probed_count: number,
+	active_count: number,
+	health: FreeServiceHealthSummary,
+};
+
 export type DitingUpdateResult = DitingUpdateResult_Serialize | DitingUpdateResult_Deserialize;
 
 export type DitingUpdateResult_Deserialize = {
@@ -843,6 +848,43 @@ export type FilterScoreEntryDto = {
 	key: string,
 	label: string,
 	value: string,
+};
+
+export type FreeServiceHealthSummary = {
+	free_translate_available_count: number,
+	free_translate_cooling_count: number,
+	deeplx_active: boolean,
+	free_llm_available_count: number,
+	free_llm_cooling_count: number,
+	free_llm_discovered_count: number,
+};
+
+export type FreeServicesTestResult = FreeServicesTestResult_Serialize | FreeServicesTestResult_Deserialize;
+
+export type FreeServicesTestResult_Deserialize = {
+	translate_ok: boolean,
+	translate_latency_ms?: number | null,
+	translate_tier?: string | null,
+	translate_provider?: string | null,
+	translate_message: string,
+	llm_ok: boolean,
+	llm_latency_ms?: number | null,
+	llm_tier?: string | null,
+	llm_provider?: string | null,
+	llm_message: string,
+};
+
+export type FreeServicesTestResult_Serialize = {
+	translate_ok: boolean,
+	translate_latency_ms: number | null,
+	translate_tier: string | null,
+	translate_provider: string | null,
+	translate_message: string,
+	llm_ok: boolean,
+	llm_latency_ms: number | null,
+	llm_tier: string | null,
+	llm_provider: string | null,
+	llm_message: string,
 };
 
 export type GenerateDocDraftRequest = {
@@ -1566,10 +1608,6 @@ export type SettingsConfig_Deserialize = {
 	llm_model: string,
 	llm_api_key_configured: boolean,
 	llm_api_key_input?: string | null,
-	translate_base_url: string,
-	translate_model: string,
-	translate_api_key_configured: boolean,
-	translate_api_key_input?: string | null,
 	asr_base_url: string,
 	asr_model: string,
 	asr_api_key_configured: boolean,
@@ -1580,18 +1618,18 @@ export type SettingsConfig_Deserialize = {
 	local_llm_api_key_input?: string | null,
 	local_llm_available?: boolean,
 	local_llm_last_error?: string | null,
-	local_translate_base_url?: string,
-	local_translate_model?: string,
-	local_translate_api_key_configured?: boolean,
-	local_translate_api_key_input?: string | null,
-	local_translate_available?: boolean,
-	local_translate_last_error?: string | null,
 	local_asr_base_url?: string,
 	local_asr_model?: string,
 	local_asr_api_key_configured?: boolean,
 	local_asr_api_key_input?: string | null,
 	local_asr_available?: boolean,
 	local_asr_last_error?: string | null,
+	free_llm_fallback_enabled?: boolean,
+	free_llm_auto_discover?: boolean,
+	deeplx_urls?: string[],
+	deeplx_token_configured?: boolean,
+	deeplx_token_input?: string | null,
+	free_service_health?: FreeServiceHealthSummary,
 	recommendation?: RecommendationConfigDto_Deserialize,
 	schedule_cron: string,
 	schedule_time_label: string,
@@ -1626,10 +1664,6 @@ export type SettingsConfig_Serialize = {
 	llm_model: string,
 	llm_api_key_configured: boolean,
 	llm_api_key_input?: string,
-	translate_base_url: string,
-	translate_model: string,
-	translate_api_key_configured: boolean,
-	translate_api_key_input?: string,
 	asr_base_url: string,
 	asr_model: string,
 	asr_api_key_configured: boolean,
@@ -1640,18 +1674,18 @@ export type SettingsConfig_Serialize = {
 	local_llm_api_key_input?: string,
 	local_llm_available: boolean,
 	local_llm_last_error?: string,
-	local_translate_base_url: string,
-	local_translate_model: string,
-	local_translate_api_key_configured: boolean,
-	local_translate_api_key_input?: string,
-	local_translate_available: boolean,
-	local_translate_last_error?: string,
 	local_asr_base_url: string,
 	local_asr_model: string,
 	local_asr_api_key_configured: boolean,
 	local_asr_api_key_input?: string,
 	local_asr_available: boolean,
 	local_asr_last_error?: string,
+	free_llm_fallback_enabled: boolean,
+	free_llm_auto_discover: boolean,
+	deeplx_urls: string[],
+	deeplx_token_configured: boolean,
+	deeplx_token_input?: string,
+	free_service_health: FreeServiceHealthSummary,
 	recommendation: RecommendationConfigDto_Serialize,
 	schedule_cron: string,
 	schedule_time_label: string,
@@ -1835,9 +1869,6 @@ export type TestApiConnectivityRequest_Deserialize = {
 	llm_base_url?: string | null,
 	llm_model?: string | null,
 	llm_api_key_input?: string | null,
-	translate_base_url?: string | null,
-	translate_model?: string | null,
-	translate_api_key_input?: string | null,
 	asr_base_url?: string | null,
 	asr_model?: string | null,
 	asr_api_key_input?: string | null,
@@ -1848,12 +1879,21 @@ export type TestApiConnectivityRequest_Serialize = {
 	llm_base_url: string | null,
 	llm_model: string | null,
 	llm_api_key_input: string | null,
-	translate_base_url: string | null,
-	translate_model: string | null,
-	translate_api_key_input: string | null,
 	asr_base_url: string | null,
 	asr_model: string | null,
 	asr_api_key_input: string | null,
+};
+
+export type TestFreeServicesRequest = TestFreeServicesRequest_Serialize | TestFreeServicesRequest_Deserialize;
+
+export type TestFreeServicesRequest_Deserialize = {
+	deeplx_urls?: string[] | null,
+	deeplx_token_input?: string | null,
+};
+
+export type TestFreeServicesRequest_Serialize = {
+	deeplx_urls: string[] | null,
+	deeplx_token_input: string | null,
 };
 
 export type TextDiffLineDto = {

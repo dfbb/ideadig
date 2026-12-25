@@ -191,6 +191,13 @@ struct PersonaEvolvedPayload {
     effective_n_baseline: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct AnomalyNotificationPayload<'a> {
+    dedup_key: &'a str,
+    title: &'a str,
+    body: &'a str,
+}
+
 /// Production [`HostEvent`] adapter backed by a lazily attached Tauri `AppHandle` and OS alerts.
 #[derive(Clone, Default)]
 pub struct TauriHostEventAdapter {
@@ -323,7 +330,18 @@ impl HostEvent for TauriHostEventAdapter {
                 title,
                 body,
             } => {
-                notify_os::notify_anomaly(maybe_app.as_ref(), &dedup_key, &title, &body);
+                if notify_os::notify_anomaly(maybe_app.as_ref(), &dedup_key, &title, &body)
+                    && let Some(app) = maybe_app
+                {
+                    let _ = app.emit(
+                        "anomaly_notification",
+                        AnomalyNotificationPayload {
+                            dedup_key: &dedup_key,
+                            title: &title,
+                            body: &body,
+                        },
+                    );
+                }
             }
         }
     }

@@ -201,7 +201,7 @@ function preserveSocialHardBreaks(md: string): string {
 /**
  * Normalizes malformed inline `< img ...>` tags, restores readable paragraph breaks for
  * dense single-line prose blocks, and preserves single-line hard breaks on social posts
- * (Twitter / Weibo, both original English and LLM-translated Chinese) outside code fences & tables.
+ * (Twitter / Weibo, both original text and translated Chinese) outside code fences & tables.
  */
 export function formatRawArticleMarkdown(rawText: string, platform?: string): string {
   const normalized = rawText
@@ -725,7 +725,7 @@ export function FeedDetailPane({
                           onClick={() => setViewLang("orig")}
                           className="segmented-item"
                         >
-                          英文原文
+                          查看原文
                         </button>
                       </div>
                     ) : (

@@ -44,8 +44,8 @@ pub use config::{
     WritingStyle, default_openrouter_base_url, ensure_default_configs,
     ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model, is_openrouter_origin,
     load_interests, load_methodology, load_profile, load_settings, normalize_search_platform,
-    resolve_asr_api_key, resolve_local_asr_api_key, resolve_local_translate_api_key,
-    resolve_translate_api_key, same_url_origin, save_interests, save_methodology, save_profile,
+    resolve_asr_api_key, resolve_local_asr_api_key, same_url_origin, save_interests,
+    save_methodology, save_profile,
     save_settings, update_interests, write_file_atomic,
 };
 pub use content_profile::{
@@ -97,11 +97,13 @@ pub use filter_log::{
 };
 pub use gpu::{CachedGpuSampler, GpuSampler, sample_local_gpu_utilization_pct};
 pub use llm::{
-    ChatMessage, ConcurrencyBackoff, DEFAULT_LLM_INITIAL_CONCURRENCY, LLM_CONCURRENCY_BACKOFF_STEP,
-    LlmClient, LlmConcurrencyLimiter, LlmConcurrencyPermit, LlmPriority, LocalGpuPriorityLimiter,
-    LocalHealthSlot, LocalModelHealthRegistry, MIN_LLM_CONCURRENCY, ModelSlotKind,
-    current_llm_priority, extract_json_payload, is_loopback_url, record_total_llm_failure,
-    step_down_llm_concurrency, strip_think_tags, take_total_llm_failure, with_llm_priority,
+    ChatMessage, ConcurrencyBackoff, DEFAULT_LLM_INITIAL_CONCURRENCY, DEGRADED_LLM_NOTICE_KEY,
+    LLM_CONCURRENCY_BACKOFF_STEP, LlmClient, LlmConcurrencyLimiter, LlmConcurrencyPermit,
+    LlmPriority, LocalGpuPriorityLimiter, LocalHealthSlot, LocalModelHealthRegistry,
+    MIN_LLM_CONCURRENCY, ModelSlotKind, current_llm_priority, extract_json_payload,
+    is_loopback_url, record_degraded_llm_notice, record_total_llm_failure,
+    step_down_llm_concurrency, strip_think_tags, take_degraded_llm_notice, take_total_llm_failure,
+    with_llm_priority,
 };
 pub use local_ranker::{
     ADAGRAD_FEATURE_DIM, ActiveSearchDedupItem, ActiveSearchDedupReport, ArticleFeatureInput,

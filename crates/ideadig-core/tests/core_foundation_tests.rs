@@ -607,11 +607,9 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
 
     let store = SecretStore::encrypted_file(&secrets_path);
     let llm_key = "sk-llm-local-encrypted-secret-123";
-    let translate_key = "sk-translate-local-encrypted-secret-456";
     let asr_key = "sk-asr-local-encrypted-secret-789";
 
     store.set_openrouter_token(llm_key).expect("set llm key");
-    store.set_translate_api_key(translate_key).expect("set translate key");
     store.set_asr_api_key(asr_key).expect("set asr key");
     assert!(secrets_path.exists(), "secrets.enc must be created");
 
@@ -619,7 +617,6 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
     assert!(raw.starts_with(b"IDGSEC01"), "must carry versioned magic header");
     let raw_lossy = String::from_utf8_lossy(&raw);
     assert!(!raw_lossy.contains(llm_key), "ciphertext must not leak llm key");
-    assert!(!raw_lossy.contains(translate_key), "ciphertext must not leak translate key");
     assert!(!raw_lossy.contains(asr_key), "ciphertext must not leak asr key");
     assert!(
         !raw_lossy.contains("openrouter_token"),
@@ -640,7 +637,6 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
     // Fresh SecretStore simulates app restart and decrypts from disk.
     let reopened = SecretStore::encrypted_file(&secrets_path);
     assert_eq!(reopened.get_openrouter_token().as_deref(), Some(llm_key));
-    assert_eq!(reopened.get_translate_api_key().as_deref(), Some(translate_key));
     assert_eq!(reopened.get_asr_api_key().as_deref(), Some(asr_key));
 
     // Deleting a single secret preserves sibling keys across restarts.
@@ -649,7 +645,6 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
         .expect("delete asr key");
     let after_delete = SecretStore::load_encrypted_file(&secrets_path).expect("decrypt map");
     assert_eq!(after_delete.get("openrouter_token").map(String::as_str), Some(llm_key));
-    assert_eq!(after_delete.get("translate_api_key").map(String::as_str), Some(translate_key));
     assert!(!after_delete.contains_key("asr_api_key"));
 
     // Flipping a byte in ciphertext must fail AEAD authentication.
@@ -678,6 +673,99 @@ fn encrypted_file_secret_store_roundtrip_and_tamper_resistance() {
         tampered,
         "corrupted secrets.enc bytes must remain untouched"
     );
+}
+
+#[test]
+fn deeplx_token_and_purge_legacy_translate_keys_respect_encryption_and_env_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path());
+    let secrets_path = paths.secrets_path();
+    let store = SecretStore::encrypted_file(&secrets_path);
+
+    // Purging when secrets.enc does not exist yet must succeed without creating an empty file.
+    store
+        .purge_legacy_translate_keys()
+        .expect("purge on missing file");
+    assert!(!secrets_path.exists());
+
+    let llm_key = "sk-llm-keep-123";
+    let deeplx_token = "dlx-secret-token-999";
+    store.set_openrouter_token(llm_key).expect("set llm");
+    store.set_deeplx_token(deeplx_token).expect("set deeplx");
+
+    let raw = std::fs::read(&secrets_path).expect("read encrypted secrets");
+    let raw_lossy = String::from_utf8_lossy(&raw);
+    assert!(!raw_lossy.contains(deeplx_token));
+    assert!(!raw_lossy.contains("deeplx_token"));
+
+    save_settings(
+        &paths,
+        &Settings {
+            deeplx_urls: vec!["https://dlx.example.com".to_owned()],
+            ..Settings::default()
+        },
+    )
+    .expect("save settings");
+    let settings_toml = std::fs::read_to_string(paths.settings_path()).expect("read settings.toml");
+    assert!(!settings_toml.contains(deeplx_token));
+    assert!(!settings_toml.contains("deeplx_token"));
+
+    // Fresh store reloads encrypted deeplx_token and runs purge idempotently.
+    let reopened = SecretStore::encrypted_file(&secrets_path);
+    assert_eq!(reopened.get_deeplx_token().as_deref(), Some(deeplx_token));
+    reopened
+        .purge_legacy_translate_keys()
+        .expect("purge legacy translate keys");
+    let decrypted = SecretStore::load_encrypted_file(&secrets_path).expect("decrypt");
+    assert_eq!(
+        decrypted.get("openrouter_token").map(String::as_str),
+        Some(llm_key)
+    );
+    assert_eq!(
+        decrypted.get("deeplx_token").map(String::as_str),
+        Some(deeplx_token)
+    );
+
+    reopened
+        .purge_legacy_translate_keys()
+        .expect("idempotent second purge");
+
+    // Corrupted file must not be overwritten by purge_legacy_translate_keys.
+    let mut tampered = std::fs::read(&secrets_path).expect("read for tamper");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    std::fs::write(&secrets_path, &tampered).expect("write tampered");
+    let corrupted = SecretStore::encrypted_file(&secrets_path);
+    assert!(corrupted.purge_legacy_translate_keys().is_err());
+    assert_eq!(std::fs::read(&secrets_path).expect("read back"), tampered);
+
+    // Env fallback and delete behavior.
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: single test owning DEEPLX_TOKEN inside core_foundation_tests.
+            unsafe { std::env::remove_var("DEEPLX_TOKEN") };
+        }
+    }
+    // SAFETY: single test owning DEEPLX_TOKEN inside core_foundation_tests.
+    unsafe { std::env::set_var("DEEPLX_TOKEN", "env-dlx-fallback") };
+    let _guard = EnvGuard;
+
+    let env_store = SecretStore::env_only();
+    assert_eq!(
+        env_store.get_deeplx_token().as_deref(),
+        Some("env-dlx-fallback")
+    );
+    env_store
+        .purge_legacy_translate_keys()
+        .expect("env-only purge");
+
+    let mem = SecretStore::in_memory();
+    mem.set_deeplx_token("mem-dlx").expect("set dlx");
+    mem.purge_legacy_translate_keys().expect("mem purge");
+    assert_eq!(mem.get_deeplx_token().as_deref(), Some("mem-dlx"));
+    mem.delete_deeplx_token().expect("delete dlx");
+    assert_eq!(mem.get_deeplx_token().as_deref(), Some("env-dlx-fallback"));
 }
 
 #[tokio::test]
@@ -1652,6 +1740,44 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
 }
 
 #[test]
+fn app_paths_free_service_cache_files_follow_data_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bootstrap_dir = tmp.path().join("bootstrap");
+    let custom_root = tmp.path().join("relocated_root");
+
+    let default_paths = AppPaths::from_storage_config(&bootstrap_dir, StorageDirsConfig::default());
+    assert_eq!(
+        default_paths.free_translate_health_path(),
+        bootstrap_dir.join("cache").join("free-translate-health.json")
+    );
+    assert_eq!(
+        default_paths.free_llm_health_path(),
+        bootstrap_dir.join("cache").join("free-llm-health.json")
+    );
+    assert_eq!(
+        default_paths.free_llm_discovered_path(),
+        bootstrap_dir.join("cache").join("free-llm-discovered.json")
+    );
+
+    let cfg = StorageDirsConfig {
+        data_root: Some(custom_root.clone()),
+    };
+    let relocated = AppPaths::from_storage_config(&bootstrap_dir, cfg);
+    assert_eq!(
+        relocated.free_translate_health_path(),
+        custom_root.join("cache").join("free-translate-health.json")
+    );
+    assert_eq!(
+        relocated.free_llm_health_path(),
+        custom_root.join("cache").join("free-llm-health.json")
+    );
+    assert_eq!(
+        relocated.free_llm_discovered_path(),
+        custom_root.join("cache").join("free-llm-discovered.json")
+    );
+}
+
+#[test]
 fn storage_dirs_config_persistence_root_derivation_and_wal_checkpoint() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let bootstrap_dir = tmp.path().join("bootstrap");
@@ -2404,19 +2530,22 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
 
 #[test]
 fn settings_local_fields_toml_roundtrip_and_legacy_compat() {
-    use ideadig_core::{Settings, resolve_local_asr_api_key, resolve_local_translate_api_key, SecretStore};
+    use ideadig_core::{SecretStore, Settings, resolve_local_asr_api_key};
 
-    // Legacy TOML without any local_* fields and with deprecated [jev_mode] deserializes cleanly.
+    // Legacy TOML with deprecated local_translate_* and [jev_mode] deserializes cleanly.
     let legacy_toml = r#"
 llm_base_url = "https://openrouter.ai/api/v1"
 llm_model = "qwen/qwen4-35b-a3b:floor"
+translate_base_url = "https://legacy-translate.example.com/v1"
+translate_model = "legacy-mt"
+local_translate_base_url = "http://127.0.0.1:11434/v1"
+local_translate_model = "hy-mt:7b"
 [jev_mode]
 kind = "local_cpu"
 "#;
     let mut legacy: Settings = toml::from_str(legacy_toml).expect("parse legacy settings");
     legacy.normalize();
     assert!(!legacy.has_local_llm());
-    assert!(!legacy.has_local_translate());
     assert!(!legacy.has_local_asr());
     assert!(legacy.local_llm_base_url.is_empty());
 
@@ -2424,37 +2553,41 @@ kind = "local_cpu"
     let mut cfg = Settings {
         local_llm_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
         local_llm_model: "qwen3:32b".to_owned(),
-        local_translate_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
-        local_translate_model: "hy-mt:7b".to_owned(),
         local_asr_base_url: "http://127.0.0.1:11434/v1/".to_owned(),
         local_asr_model: "whisper-local".to_owned(),
         ..Settings::default()
     };
     cfg.normalize();
     assert!(cfg.has_local_llm());
-    assert!(cfg.has_local_translate());
     assert!(cfg.has_local_asr());
     assert_eq!(cfg.local_llm_base_url, "http://127.0.0.1:11434/v1");
 
     let encoded = toml::to_string_pretty(&cfg).expect("serialize settings with local fields");
+    for removed in [
+        "translate_base_url",
+        "translate_model",
+        "local_translate_base_url",
+        "local_translate_model",
+    ] {
+        assert!(
+            !encoded.contains(removed),
+            "serialized Settings must omit legacy field `{removed}`"
+        );
+    }
     let decoded: Settings = toml::from_str(&encoded).expect("deserialize roundtrip settings");
     assert_eq!(decoded, cfg);
 
-    // Local API key origin-safe reuse.
+    // Local API key origin-safe reuse (only local_llm_api_key, no legacy translate fallback).
     let secrets = SecretStore::in_memory();
     secrets.set_local_llm_api_key("local-shared-key").unwrap();
-    assert_eq!(
-        resolve_local_translate_api_key(&cfg, &secrets).unwrap(),
-        (Some("local-shared-key".to_owned()), false)
-    );
     assert_eq!(
         resolve_local_asr_api_key(&cfg, &secrets).unwrap(),
         (Some("local-shared-key".to_owned()), false)
     );
-    secrets.set_local_translate_api_key("local-tr-key").unwrap();
+    secrets.set_local_asr_api_key("local-asr-key").unwrap();
     assert_eq!(
-        resolve_local_translate_api_key(&cfg, &secrets).unwrap(),
-        (Some("local-tr-key".to_owned()), true)
+        resolve_local_asr_api_key(&cfg, &secrets).unwrap(),
+        (Some("local-asr-key".to_owned()), true)
     );
 }
 

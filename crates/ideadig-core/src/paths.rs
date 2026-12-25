@@ -239,6 +239,18 @@ impl AppPaths {
         self.root.join("cache")
     }
 
+    pub fn free_translate_health_path(&self) -> PathBuf {
+        self.cache_dir().join("free-translate-health.json")
+    }
+
+    pub fn free_llm_health_path(&self) -> PathBuf {
+        self.cache_dir().join("free-llm-health.json")
+    }
+
+    pub fn free_llm_discovered_path(&self) -> PathBuf {
+        self.cache_dir().join("free-llm-discovered.json")
+    }
+
     pub fn rss_dir(&self) -> PathBuf {
         self.root.join("rss")
     }

@@ -20,7 +20,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::backend::IdeaDigToolBackend;
-use crate::config_sync::sync_pi_models_json;
+use crate::config_sync::OPENROUTER_PROVIDER_ID;
 use crate::error::AgentError;
 use crate::skills::{LoadedSkills, SkillSummary, install_builtin_skills};
 use crate::tools::{AgentMode, IdeaDigToolFactory, KNOWN_IDEADIG_TOOLS, StudioPptxPhase};
@@ -96,12 +96,36 @@ const P13_STUDIO_PPTX_SYSTEM_PROMPT: &str = r#"你是 IdeaDig 创作台内嵌的
   1. 用 `ls` 与 `studio_read` 读取 `{{workspace_dir}}` 现有 `slides_spec.json` 与 `build_deck.py`（若涉及新增事实则先查 `wiki_search`/`corpus_search`）。
   2. 用 `edit` **仅修改目标页码**的文案、版式、配色或图表，保持其余页面不变；重新运行 `studio_run_pptx_python` 导出 `deck.pptx` 并复跑完整 OOXML 校验。"#;
 
+fn default_provider_id() -> String {
+    OPENROUTER_PROVIDER_ID.to_string()
+}
+
+fn default_auth_header() -> bool {
+    true
+}
+
 /// Provider route + in-memory credential passed per turn (never written to `models.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PiProviderConfig {
+    #[serde(default = "default_provider_id")]
+    pub provider_id: String,
     pub base_url: String,
     pub model_id: String,
     pub api_key: String,
+    #[serde(default = "default_auth_header")]
+    pub auth_header: bool,
+}
+
+impl Default for PiProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: default_provider_id(),
+            base_url: String::new(),
+            model_id: String::new(),
+            api_key: String::new(),
+            auth_header: default_auth_header(),
+        }
+    }
 }
 
 /// Interactive approval prompt forwarded to the UI when an unknown tool requests execution.
@@ -123,6 +147,8 @@ pub struct ChatTurnRequest {
     pub provider: PiProviderConfig,
     #[serde(default)]
     pub fallback_provider: Option<PiProviderConfig>,
+    #[serde(default)]
+    pub primary_is_local: bool,
     pub user_message: String,
     #[serde(default)]
     pub profile_summary: Option<String>,
@@ -211,9 +237,11 @@ enum HostCommand {
 struct StoredSession {
     handle: AgentSessionHandle,
     mode: AgentMode,
+    provider_id: String,
     provider_base_url: String,
     provider_model_id: String,
     provider_api_key: String,
+    provider_auth_header: bool,
     skills_generation: u64,
     active_turn_permit: crate::tools::ActiveTurnPermitSlot,
 }
@@ -306,7 +334,6 @@ impl PiAgentHost {
                 let _ = init_tx.send(Ok(()));
 
                 let ctx = Arc::new(WorkerContext {
-                    pi_agent_dir,
                     sessions_dir,
                     readonly_cwd,
                     loaded_skills: worker_skills,
@@ -316,7 +343,6 @@ impl PiAgentHost {
                     approval_cb,
                     active_aborts: worker_aborts,
                     local_llm_failure_hook: worker_failure_hook,
-                    models_sync_lock: Mutex::new(()),
                 });
 
                 runtime.block_on(Box::pin(run_worker_loop(ctx, cmd_rx)));
@@ -438,7 +464,6 @@ impl Drop for PiAgentHost {
 }
 
 struct WorkerContext {
-    pi_agent_dir: PathBuf,
     sessions_dir: PathBuf,
     readonly_cwd: PathBuf,
     loaded_skills: Arc<RwLock<LoadedSkills>>,
@@ -448,7 +473,6 @@ struct WorkerContext {
     approval_cb: ApprovalCallback,
     active_aborts: Arc<Mutex<HashMap<String, AbortHandle>>>,
     local_llm_failure_hook: Arc<Mutex<Option<LocalLlmFailureHook>>>,
-    models_sync_lock: Mutex<()>,
 }
 
 async fn run_worker_loop(
@@ -590,31 +614,30 @@ fn notify_local_llm_failure(ctx: &WorkerContext, err_msg: String) {
     }
 }
 
+fn effective_provider_id(provider: &PiProviderConfig) -> &str {
+    let trimmed = provider.provider_id.trim();
+    if trimmed.is_empty() {
+        OPENROUTER_PROVIDER_ID
+    } else {
+        trimmed
+    }
+}
+
 async fn prepare_provider_session(
     ctx: &WorkerContext,
     slot_guard: &mut Option<StoredSession>,
     session_key: &str,
     req: &ChatTurnRequest,
 ) -> Result<(), AgentError> {
-    let sync_res = {
-        let _models_guard = ctx
-            .models_sync_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sync_pi_models_json(
-            &ctx.pi_agent_dir,
-            &req.provider.base_url,
-            &req.provider.model_id,
-        )
-    };
-    sync_res?;
-
+    let provider_id = effective_provider_id(&req.provider);
     let current_skills_gen = ctx.skills_generation.load(Ordering::SeqCst);
     let can_reuse = slot_guard.as_ref().is_some_and(|existing| {
         existing.mode == req.mode
+            && existing.provider_id == provider_id
             && existing.provider_base_url == req.provider.base_url
             && existing.provider_model_id == req.provider.model_id
             && existing.provider_api_key == req.provider.api_key
+            && existing.provider_auth_header == req.provider.auth_header
             && existing.skills_generation == current_skills_gen
     });
 
@@ -641,7 +664,9 @@ async fn handle_send_turn(
 
     if let Err(err) = prepare_provider_session(ctx, slot_guard, session_key, &req).await {
         if let Some(ext_provider) = fallback_provider.take() {
-            notify_local_llm_failure(ctx, err.to_string());
+            if req.primary_is_local {
+                notify_local_llm_failure(ctx, err.to_string());
+            }
             req.provider = ext_provider;
             if let Err(ext_err) =
                 prepare_provider_session(ctx, slot_guard, session_key, &req).await
@@ -770,14 +795,16 @@ async fn handle_send_turn(
                     && !emitted_any_text.load(Ordering::Acquire)
                     && let Some(ext_provider) = fallback_provider.take()
                 {
-                    let err_text = format!("local provider returned stop_reason={stop_reason}");
+                    let err_text = format!("primary provider returned stop_reason={stop_reason}");
                     append_debug_pi_error(
                         debug_turn_id,
                         session_key,
                         debug_turn_started.elapsed().as_millis(),
                         &err_text,
                     );
-                    notify_local_llm_failure(ctx, err_text);
+                    if req.primary_is_local {
+                        notify_local_llm_failure(ctx, err_text);
+                    }
                     req.provider = ext_provider;
                     if let Err(ext_err) =
                         prepare_provider_session(ctx, slot_guard, session_key, &req).await
@@ -819,7 +846,9 @@ async fn handle_send_turn(
                 if !emitted_any_text.load(Ordering::Acquire)
                     && let Some(ext_provider) = fallback_provider.take()
                 {
-                    notify_local_llm_failure(ctx, err_text);
+                    if req.primary_is_local {
+                        notify_local_llm_failure(ctx, err_text);
+                    }
                     req.provider = ext_provider;
                     if let Err(ext_err) =
                         prepare_provider_session(ctx, slot_guard, session_key, &req).await
@@ -964,10 +993,16 @@ async fn open_or_create_session(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.skills_prompt().to_string()
     };
+    let provider_id = effective_provider_id(&req.provider);
+    let api_key = if !req.provider.auth_header || req.provider.api_key.trim().is_empty() {
+        None
+    } else {
+        Some(req.provider.api_key.clone())
+    };
     let options = SessionOptions {
-        provider: Some("openrouter".to_string()),
+        provider: Some(provider_id.to_string()),
         model: Some(req.provider.model_id.clone()),
-        api_key: Some(req.provider.api_key.clone()),
+        api_key,
         thinking: Some(ThinkingLevel::Low),
         system_prompt: Some(system_prompt),
         enabled_tools: Some(Vec::new()),
@@ -992,9 +1027,11 @@ async fn open_or_create_session(
     Ok(StoredSession {
         handle,
         mode: req.mode.clone(),
+        provider_id: provider_id.to_string(),
         provider_base_url: req.provider.base_url.clone(),
         provider_model_id: req.provider.model_id.clone(),
         provider_api_key: req.provider.api_key.clone(),
+        provider_auth_header: req.provider.auth_header,
         skills_generation,
         active_turn_permit,
     })

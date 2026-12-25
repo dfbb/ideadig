@@ -332,7 +332,7 @@ test("Slice 3: previewAdapter retains 30 persona/rule versions, computes diffs/r
   assert.deepEqual(jevKeys, []);
 });
 
-test("Slice 4: ipc exposes and dispatches all 85 bindings.ts commands with exact Rust invoke names", async () => {
+test("Slice 4: ipc exposes and dispatches all 88 bindings.ts commands with exact Rust invoke names", async () => {
   const bindingsSrc = fs.readFileSync(path.join(libDir, "bindings.ts"), "utf8");
   const start = bindingsSrc.indexOf("export const commands = {");
   const end = bindingsSrc.indexOf("\n};", start);
@@ -340,7 +340,7 @@ test("Slice 4: ipc exposes and dispatches all 85 bindings.ts commands with exact
   const entries = [...block.matchAll(/^\t(\w+): .*?__TAURI_INVOKE<[^>]+>\("([^"]+)"/gm)].map(
     (m) => ({ fnName: m[1], rustCmd: m[2] })
   );
-  assert.equal(entries.length, 85);
+  assert.equal(entries.length, 88);
   assert.equal("markWidgetItemClicked" in ipc, false);
 
   await withTauriMock(async (calls) => {
@@ -398,4 +398,99 @@ test("Slice 5: previewAdapter effective_read triggers at scroll_progress >= 0.6 
     page_visible: true,
   });
   assert.equal(atThreshold.effective_read, true);
+});
+
+test("Slice 6: free services IPC, previewAdapter origin-isolated DeepLX draft, anomaly subscription, and zero legacy translate fields", async () => {
+  await withTauriMock(async (calls) => {
+    await ipc.testFreeServices({ deeplx_urls: ["https://dlx.example/translate"], deeplx_token_input: "tok" });
+    await ipc.discoverFreeLlmEndpoints();
+    await ipc.resetFreeServiceCooldowns();
+    assert.deepEqual(calls, [
+      {
+        cmd: "test_free_services",
+        args: {
+          req: { deeplx_urls: ["https://dlx.example/translate"], deeplx_token_input: "tok" },
+        },
+      },
+      { cmd: "discover_free_llm_endpoints", args: {} },
+      { cmd: "reset_free_service_cooldowns", args: {} },
+    ]);
+  });
+
+  assert.equal(typeof ipc.onAnomalyNotification, "function");
+  const unlisten = await ipc.onAnomalyNotification(() => {});
+  assert.equal(typeof unlisten, "function");
+  unlisten();
+
+  const adapter = createPreviewAdapter(() => {});
+  const initialSettings = await adapter.getSettings();
+  assert.equal(initialSettings.free_llm_fallback_enabled, true);
+  assert.equal(initialSettings.free_llm_auto_discover, true);
+  assert.deepEqual(initialSettings.deeplx_urls, []);
+  assert.equal(initialSettings.deeplx_token_configured, false);
+  assert.equal(typeof initialSettings.free_service_health.free_translate_available_count, "number");
+  assert.equal(typeof initialSettings.free_service_health.free_llm_available_count, "number");
+  assert.equal(typeof initialSettings.free_service_health.free_llm_discovered_count, "number");
+
+  const conn = await adapter.testApiConnectivity(null);
+  assert.equal("translate_ok" in conn, false);
+  assert.equal("translate_latency_ms" in conn, false);
+  assert.equal("translate_message" in conn, false);
+
+  const legacyKeys = [
+    ...collectKeys(initialSettings),
+    ...collectKeys(conn),
+  ].filter((k) => /^(translate_base_url|translate_model|translate_api_key_|local_translate_)/.test(k));
+  assert.deepEqual(legacyKeys, []);
+
+  // Draft test uses unsaved DeepLX URL without mutating persisted settings.
+  const draftRes = await adapter.testFreeServices({
+    deeplx_urls: ["https://draft.deeplx.local/translate"],
+    deeplx_token_input: "draft-token",
+  });
+  assert.equal(draftRes.translate_ok, true);
+  assert.equal(draftRes.translate_tier, "tier1");
+  assert.equal(draftRes.llm_ok, true);
+  assert.equal((await adapter.getSettings()).deeplx_urls.length, 0);
+
+  // saveSettings splits DeepLX URLs, sets token flag, preserves on same-origin, clears on cross-origin or empty.
+  const savedWithToken = await adapter.saveSettings({
+    ...initialSettings,
+    deeplx_urls: [" https://a.example/v1 , https://a.example/v2 \n "],
+    deeplx_token_input: "secret-123",
+  });
+  assert.deepEqual(savedWithToken.deeplx_urls, ["https://a.example/v1", "https://a.example/v2"]);
+  assert.equal(savedWithToken.deeplx_token_configured, true);
+  assert.equal(savedWithToken.deeplx_token_input, undefined);
+  assert.equal(savedWithToken.free_service_health.deeplx_active, true);
+
+  const savedSameOrigin = await adapter.saveSettings({
+    ...savedWithToken,
+    deeplx_urls: ["https://a.example/v3"],
+  });
+  assert.equal(savedSameOrigin.deeplx_token_configured, true);
+
+  const savedCrossOrigin = await adapter.saveSettings({
+    ...savedSameOrigin,
+    deeplx_urls: ["https://evil.example/v1"],
+  });
+  assert.equal(savedCrossOrigin.deeplx_token_configured, false);
+
+  const savedDisabledFallback = await adapter.saveSettings({
+    ...savedCrossOrigin,
+    free_llm_fallback_enabled: false,
+    deeplx_urls: [],
+  });
+  assert.equal(savedDisabledFallback.free_service_health.deeplx_active, false);
+  const disabledTest = await adapter.testFreeServices(null);
+  assert.equal(disabledTest.translate_tier, "tier2");
+  assert.equal(disabledTest.llm_ok, false);
+
+  const discovered = await adapter.discoverFreeLlmEndpoints();
+  assert.equal(typeof discovered.candidates_found, "number");
+  assert.equal(typeof discovered.health.free_llm_discovered_count, "number");
+
+  const resetHealth = await adapter.resetFreeServiceCooldowns();
+  assert.equal(resetHealth.free_translate_cooling_count, 0);
+  assert.equal(resetHealth.free_llm_cooling_count, 0);
 });
