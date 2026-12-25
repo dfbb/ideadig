@@ -16,7 +16,11 @@ pub use backend::{
     WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams,
 };
-pub use config_sync::{configure_pi_process_env, pi_env_test_lock, sync_pi_models_json};
+pub use config_sync::{
+    FREE_PROVIDER_ID_PREFIX, LOCAL_PROVIDER_ID, OPENAI_COMPLETIONS_API, OPENROUTER_PROVIDER_ID,
+    PiStaticProviderEntry, configure_pi_process_env, free_provider_id, pi_env_test_lock,
+    sync_pi_models_json, sync_pi_models_manifest,
+};
 pub use error::AgentError;
 pub use host::{
     ApprovalCallback, ApprovalPrompt, ChatTurnRequest, PiAgentHost, PiHistoryMessage,

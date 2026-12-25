@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
 use ideadig_agent::{
@@ -20,6 +21,8 @@ use ideadig_agent::{
     WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams, build_read_only_tools, build_tool_registry, configure_pi_process_env,
     install_builtin_skills, pi_env_test_lock, run_sandboxed_pptx_python, sync_pi_models_json,
+    sync_pi_models_manifest, free_provider_id, LOCAL_PROVIDER_ID, OPENAI_COMPLETIONS_API,
+    OPENROUTER_PROVIDER_ID, PiStaticProviderEntry,
 };
 use pi::sdk::Tool;
 use pi::tools::ToolEffects;
@@ -183,6 +186,135 @@ fn sync_models_json_sets_base_url_and_model_overrides_without_api_key() {
         parsed["providers"]["openrouter"]["modelOverrides"]["qwen/qwen4-35b-a3b"],
         json!({})
     );
+}
+
+#[test]
+fn sync_pi_models_manifest_writes_static_cloud_local_and_free_providers_without_secrets() {
+    let dir = tempdir().expect("tempdir");
+    let pi_agent_dir = dir.path().join("pi-agent");
+
+    let custom_providers = vec![
+        PiStaticProviderEntry {
+            provider_id: LOCAL_PROVIDER_ID.to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: true,
+            models: vec!["qwen3:14b".to_string(), "qwen3:14b".to_string()],
+        },
+        PiStaticProviderEntry {
+            provider_id: free_provider_id("free_ai"),
+            base_url: "https://api.free.ai:443/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["auto".to_string(), "qwen3-8b".to_string()],
+        },
+        PiStaticProviderEntry {
+            provider_id: free_provider_id("grexlabs"),
+            base_url: "https://www.grexlabs.in:443/api/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["auto:free".to_string()],
+        },
+        PiStaticProviderEntry {
+            provider_id: free_provider_id("kilo_gateway"),
+            base_url: "https://ai-gateway.kilo.ai:443/api/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["kilo-auto/free".to_string()],
+        },
+        PiStaticProviderEntry {
+            provider_id: free_provider_id("blockrun"),
+            base_url: "https://blockrun.ai:443/api/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["nvidia/nemotron-3.5-lightning".to_string()],
+        },
+    ];
+
+    let path = sync_pi_models_manifest(
+        &pi_agent_dir,
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen4-35b-a3b",
+        &custom_providers,
+    )
+    .expect("sync manifest");
+
+    let raw = fs::read_to_string(&path).expect("read models.json");
+    assert!(!raw.contains("apiKey"), "models.json must never contain apiKey: {raw}");
+    assert!(!raw.contains("sk-"), "models.json must never contain secrets: {raw}");
+
+    let parsed: Value = serde_json::from_str(&raw).expect("valid json");
+    let providers = parsed["providers"].as_object().expect("providers map");
+    assert_eq!(providers.len(), 6);
+
+    assert_eq!(
+        providers[OPENROUTER_PROVIDER_ID]["baseUrl"],
+        json!("https://openrouter.ai/api/v1")
+    );
+    assert_eq!(
+        providers[OPENROUTER_PROVIDER_ID]["modelOverrides"]["qwen/qwen4-35b-a3b"],
+        json!({})
+    );
+
+    assert_eq!(providers["ideadig-local"]["baseUrl"], json!("http://127.0.0.1:11434/v1"));
+    assert_eq!(providers["ideadig-local"]["api"], json!("openai-completions"));
+    assert_eq!(providers["ideadig-local"]["authHeader"], json!(true));
+    assert_eq!(
+        providers["ideadig-local"]["models"],
+        json!([{ "id": "qwen3:14b" }])
+    );
+
+    for (pid, url, first_model) in [
+        ("ideadig-free-free_ai", "https://api.free.ai:443/v1", "auto"),
+        ("ideadig-free-grexlabs", "https://www.grexlabs.in:443/api/v1", "auto:free"),
+        ("ideadig-free-kilo_gateway", "https://ai-gateway.kilo.ai:443/api/v1", "kilo-auto/free"),
+        ("ideadig-free-blockrun", "https://blockrun.ai:443/api/v1", "nvidia/nemotron-3.5-lightning"),
+    ] {
+        assert_eq!(providers[pid]["baseUrl"], json!(url));
+        assert_eq!(providers[pid]["api"], json!("openai-completions"));
+        assert_eq!(providers[pid]["authHeader"], json!(false));
+        assert_eq!(providers[pid]["models"][0]["id"], json!(first_model));
+    }
+
+    // Reject reserving/clobbering openrouter or duplicate provider IDs or empty models.
+    let err_reserved = sync_pi_models_manifest(
+        &pi_agent_dir,
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen4-35b-a3b",
+        &[PiStaticProviderEntry {
+            provider_id: OPENROUTER_PROVIDER_ID.to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["x".to_string()],
+        }],
+    );
+    assert!(matches!(err_reserved, Err(AgentError::Config(_))));
+
+    let err_dup = sync_pi_models_manifest(
+        &pi_agent_dir,
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen4-35b-a3b",
+        &[
+            custom_providers[0].clone(),
+            custom_providers[0].clone(),
+        ],
+    );
+    assert!(matches!(err_dup, Err(AgentError::Config(_))));
+
+    let err_empty_models = sync_pi_models_manifest(
+        &pi_agent_dir,
+        "https://openrouter.ai/api/v1",
+        "qwen/qwen4-35b-a3b",
+        &[PiStaticProviderEntry {
+            provider_id: LOCAL_PROVIDER_ID.to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: false,
+            models: vec!["   ".to_string()],
+        }],
+    );
+    assert!(matches!(err_empty_models, Err(AgentError::Config(_))));
 }
 
 #[tokio::test]
@@ -673,10 +805,14 @@ async fn asupersync_tokio_bridge_session_and_abort() {
     assert_eq!(host.list_skills().len(), 5);
 
     let provider = PiProviderConfig {
+        provider_id: OPENROUTER_PROVIDER_ID.to_string(),
         base_url: format!("http://{addr}/v1"),
         model_id: "qwen/qwen4-35b-a3b".to_string(),
         api_key: "in-memory-test-key".to_string(),
+        auth_header: true,
     };
+    sync_pi_models_json(&pi_agent_dir, &provider.base_url, &provider.model_id)
+        .expect("sync models.json before send_turn");
 
     // Turn 1: invokes wiki_search tool and streams final answer over tokio channel.
     let mut rx = host
@@ -685,6 +821,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
+            primary_is_local: false,
             user_message: "What does our local wiki say about local-first agents?".to_string(),
             profile_summary: Some("Local-first systems engineer".to_string()),
             methodology_names: vec!["第一性原理".to_string()],
@@ -822,6 +959,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
             mode: AgentMode::WikiChat,
             provider,
             fallback_provider: None,
+            primary_is_local: false,
             user_message: "TRIGGER_ABORT please wait".to_string(),
             profile_summary: None,
             methodology_names: Vec::new(),
@@ -970,10 +1108,14 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
     );
 
     let provider = PiProviderConfig {
+        provider_id: OPENROUTER_PROVIDER_ID.to_string(),
         base_url: format!("http://{addr}/v1"),
         model_id: "qwen/qwen4-35b-a3b".to_string(),
         api_key: "in-memory-test-key".to_string(),
+        auth_header: true,
     };
+    sync_pi_models_json(&pi_agent_dir, &provider.base_url, &provider.model_id)
+        .expect("sync models.json before send_turn");
 
     // 2. Concurrent multi-session turns: fast session must complete while slow session is still running.
     let started = Instant::now();
@@ -983,6 +1125,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
+            primary_is_local: false,
             user_message: "SLOW_SESSION work".to_string(),
             profile_summary: None,
             methodology_names: Vec::new(),
@@ -1004,6 +1147,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
+            primary_is_local: false,
             user_message: "FAST_SESSION ping".to_string(),
             profile_summary: None,
             methodology_names: Vec::new(),
@@ -1085,6 +1229,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             mode: AgentMode::WikiChat,
             provider,
             fallback_provider: None,
+            primary_is_local: false,
             user_message: "FOLLOWUP_CHECK".to_string(),
             profile_summary: None,
             methodology_names: Vec::new(),
@@ -1117,5 +1262,631 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
     );
 
     drop(host2);
+    server_task.abort();
+}
+
+struct EnvVarGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvVarGuard {
+    fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(key, val) in vars {
+            saved.push((key, std::env::var_os(key)));
+            // SAFETY: callers hold `pi_env_test_lock()`.
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..) {
+            // SAFETY: callers hold `pi_env_test_lock()`.
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RecordedRequest {
+    route: String,
+    authorization: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RouteServerState {
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    fail_routes: Arc<Mutex<Vec<String>>>,
+}
+
+fn sse_text_response(reply_text: &str) -> Response {
+    let chunk = json!({
+        "id": "chatcmpl-route",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": reply_text },
+            "finish_reason": null
+        }]
+    });
+    let sse = format!(
+        "data: {chunk}\n\n\
+         data: {{\"id\":\"chatcmpl-route\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+         data: [DONE]\n\n"
+    );
+    let mut resp = Response::new(Body::from(sse));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    resp
+}
+
+async fn mock_route_chat_completions(
+    axum::extract::Path(route): axum::extract::Path<String>,
+    State(state): State<RouteServerState>,
+    headers: HeaderMap,
+    body: axum::Json<Value>,
+) -> Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    state.requests.lock().unwrap().push(RecordedRequest {
+        route: route.clone(),
+        authorization,
+    });
+    if state.fail_routes.lock().unwrap().iter().any(|r| r == &route) {
+        let mut resp = Response::new(Body::from(
+            r#"{"error":{"message":"simulated upstream failure"}}"#,
+        ));
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        return resp;
+    }
+    let last_user = body.0["messages"]
+        .as_array()
+        .and_then(|msgs| msgs.iter().rev().find(|m| m["role"] == "user"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    if last_user.contains("SLOW_ROUTE") {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if last_user.contains("TOOL_CHECK") {
+        let has_tool_result = body.0["messages"]
+            .as_array()
+            .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+        if !has_tool_result {
+            let sse = concat!(
+                "data: {\"id\":\"chatcmpl-tc\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_free_1\",\"type\":\"function\",\"function\":{\"name\":\"wiki_search\",\"arguments\":\"{\\\"query\\\":\\\"free-route\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl-tc\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let mut resp = Response::new(Body::from(sse));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            return resp;
+        }
+    }
+    sse_text_response(&format!("ok:{route}"))
+}
+
+fn simple_turn_req(
+    session_id: &str,
+    provider: PiProviderConfig,
+    fallback_provider: Option<PiProviderConfig>,
+    primary_is_local: bool,
+    user_message: &str,
+) -> ChatTurnRequest {
+    ChatTurnRequest {
+        session_id: Some(session_id.to_string()),
+        mode: AgentMode::WikiChat,
+        provider,
+        fallback_provider,
+        primary_is_local,
+        user_message: user_message.to_string(),
+        profile_summary: None,
+        methodology_names: Vec::new(),
+        attached_wiki_slugs: Vec::new(),
+        attached_feed_item_id: None,
+        studio_topic: None,
+        studio_target_audience: None,
+        studio_expected_slides: None,
+        studio_phase_payload: None,
+        max_tool_iterations: Some(4),
+        python_bin: None,
+    }
+}
+
+async fn collect_turn_text(mut rx: tokio::sync::mpsc::Receiver<PiStreamEvent>) -> String {
+    let mut final_text = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PiStreamEvent::TurnComplete { full_text, .. } => final_text = full_text,
+            PiStreamEvent::Error { message, .. } => panic!("unexpected PiStreamEvent::Error: {message}"),
+            _ => {}
+        }
+    }
+    final_text
+}
+
+fn snapshot_file_identity(path: &Path) -> (u64, Option<std::time::SystemTime>, Vec<u8>) {
+    let meta = fs::metadata(path).expect("metadata");
+    let bytes = fs::read(path).expect("read");
+    (meta.ino(), meta.modified().ok(), bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn keyless_free_provider_multi_turn_without_env_and_no_auth_header() {
+    let _env_guard = pi_env_test_lock();
+    let _cleared_keys = EnvVarGuard::new(&[
+        ("OPENROUTER_API_KEY", None),
+        ("OPENAI_API_KEY", None),
+    ]);
+
+    let data_dir = tempdir().expect("tempdir");
+    let pi_agent_dir = data_dir.path().join("pi-agent");
+    let sessions_dir = data_dir.path().join("sessions");
+    configure_pi_process_env(&pi_agent_dir, &sessions_dir);
+
+    let state = RouteServerState::default();
+    let app = Router::new()
+        .route("/{route}/v1/chat/completions", post(mock_route_chat_completions))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let free_id = free_provider_id("free_ai");
+    let manifest_path = sync_pi_models_manifest(
+        &pi_agent_dir,
+        &format!("http://{addr}/cloud/v1"),
+        "qwen/qwen4-35b-a3b",
+        &[
+            PiStaticProviderEntry {
+                provider_id: LOCAL_PROVIDER_ID.to_string(),
+                base_url: format!("http://{addr}/local/v1"),
+                api: OPENAI_COMPLETIONS_API.to_string(),
+                auth_header: false,
+                models: vec!["local-model".to_string()],
+            },
+            PiStaticProviderEntry {
+                provider_id: free_id.clone(),
+                base_url: format!("http://{addr}/free_ai/v1"),
+                api: OPENAI_COMPLETIONS_API.to_string(),
+                auth_header: false,
+                models: vec!["auto".to_string()],
+            },
+        ],
+    )
+    .expect("sync manifest");
+    let before = snapshot_file_identity(&manifest_path);
+
+    let backend = Arc::new(MockBackend::default());
+    let host = PiAgentHost::spawn(
+        data_dir.path().to_path_buf(),
+        Vec::new(),
+        backend,
+        tokio::runtime::Handle::current(),
+        auto_deny_approval(),
+    )
+    .expect("spawn PiAgentHost");
+
+    let free_provider = PiProviderConfig {
+        provider_id: free_id,
+        base_url: format!("http://{addr}/free_ai/v1"),
+        model_id: "auto".to_string(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+
+    // 1. Cleared env + zero key: two consecutive turns succeed with zero Authorization header.
+    let rx1 = host
+        .send_turn(simple_turn_req(
+            "sess-free",
+            free_provider.clone(),
+            None,
+            false,
+            "turn 1",
+        ))
+        .await
+        .expect("turn 1");
+    assert_eq!(collect_turn_text(rx1).await, "ok:free_ai");
+
+    let rx2 = host
+        .send_turn(simple_turn_req(
+            "sess-free",
+            free_provider.clone(),
+            None,
+            false,
+            "turn 2",
+        ))
+        .await
+        .expect("turn 2");
+    assert_eq!(collect_turn_text(rx2).await, "ok:free_ai");
+
+    // 2. Even with host OPENROUTER_API_KEY / OPENAI_API_KEY set, auth_header=false sends NO Authorization.
+    let _polluted_keys = EnvVarGuard::new(&[
+        ("OPENROUTER_API_KEY", Some("sk-host-openrouter-secret")),
+        ("OPENAI_API_KEY", Some("sk-host-openai-secret")),
+    ]);
+
+    let rx3 = host
+        .send_turn(simple_turn_req(
+            "sess-free",
+            free_provider,
+            None,
+            false,
+            "turn 3 with host env keys",
+        ))
+        .await
+        .expect("turn 3");
+    assert_eq!(collect_turn_text(rx3).await, "ok:free_ai");
+
+    let keyless_local = PiProviderConfig {
+        provider_id: LOCAL_PROVIDER_ID.to_string(),
+        base_url: format!("http://{addr}/local/v1"),
+        model_id: "local-model".to_string(),
+        api_key: "ignored-in-memory-key".to_string(),
+        auth_header: false,
+    };
+    let rx4 = host
+        .send_turn(simple_turn_req(
+            "sess-local-reuse",
+            keyless_local,
+            None,
+            true,
+            "keyless local turn",
+        ))
+        .await
+        .expect("keyless local turn");
+    assert_eq!(collect_turn_text(rx4).await, "ok:local");
+
+    let reqs = state.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    for (idx, req) in reqs.iter().enumerate() {
+        assert!(
+            req.authorization.is_none(),
+            "request {idx} to {} must not send Authorization header, got {:?}",
+            req.route,
+            req.authorization
+        );
+    }
+
+    assert_eq!(
+        snapshot_file_identity(&manifest_path),
+        before,
+        "send_turn must not rewrite models.json"
+    );
+
+    // 3. Reusing the same session_id with auth_header flipped to true rebuilds session & sends Bearer.
+    let keyed_manifest = sync_pi_models_manifest(
+        &pi_agent_dir,
+        &format!("http://{addr}/cloud/v1"),
+        "qwen/qwen4-35b-a3b",
+        &[PiStaticProviderEntry {
+            provider_id: LOCAL_PROVIDER_ID.to_string(),
+            base_url: format!("http://{addr}/local/v1"),
+            api: OPENAI_COMPLETIONS_API.to_string(),
+            auth_header: true,
+            models: vec!["local-model".to_string()],
+        }],
+    )
+    .expect("sync keyed manifest");
+    let before_keyed = snapshot_file_identity(&keyed_manifest);
+
+    let keyed_local = PiProviderConfig {
+        provider_id: LOCAL_PROVIDER_ID.to_string(),
+        base_url: format!("http://{addr}/local/v1"),
+        model_id: "local-model".to_string(),
+        api_key: "local-mem-key".to_string(),
+        auth_header: true,
+    };
+    let rx5 = host
+        .send_turn(simple_turn_req(
+            "sess-local-reuse",
+            keyed_local,
+            None,
+            true,
+            "keyed local turn",
+        ))
+        .await
+        .expect("keyed local turn");
+    assert_eq!(collect_turn_text(rx5).await, "ok:local");
+
+    let last_auth = state.requests.lock().unwrap().last().unwrap().authorization.clone();
+    assert_eq!(last_auth.as_deref(), Some("Bearer local-mem-key"));
+
+    // Verify send_turn never rewrote models.json (before switching manifest, and after).
+    let after_keyed = snapshot_file_identity(&keyed_manifest);
+    assert_eq!(before_keyed, after_keyed, "send_turn must not rewrite models.json");
+    assert_ne!(before.2, after_keyed.2);
+
+    drop(host);
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn concurrent_keyed_and_keyless_sessions_fallback_and_local_hook_gating() {
+    let _env_guard = pi_env_test_lock();
+    let _cleared_keys = EnvVarGuard::new(&[
+        ("OPENROUTER_API_KEY", None),
+        ("OPENAI_API_KEY", None),
+    ]);
+
+    let data_dir = tempdir().expect("tempdir");
+    let pi_agent_dir = data_dir.path().join("pi-agent");
+    let sessions_dir = data_dir.path().join("sessions");
+    configure_pi_process_env(&pi_agent_dir, &sessions_dir);
+
+    let state = RouteServerState::default();
+    let app = Router::new()
+        .route("/{route}/v1/chat/completions", post(mock_route_chat_completions))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let free_primary_id = free_provider_id("free_ai");
+    let free_backup_id = free_provider_id("grexlabs");
+    let manifest_path = sync_pi_models_manifest(
+        &pi_agent_dir,
+        &format!("http://{addr}/cloud/v1"),
+        "qwen/qwen4-35b-a3b",
+        &[
+            PiStaticProviderEntry {
+                provider_id: LOCAL_PROVIDER_ID.to_string(),
+                base_url: format!("http://{addr}/local/v1"),
+                api: OPENAI_COMPLETIONS_API.to_string(),
+                auth_header: true,
+                models: vec!["local-model".to_string()],
+            },
+            PiStaticProviderEntry {
+                provider_id: free_primary_id.clone(),
+                base_url: format!("http://{addr}/free_ai/v1"),
+                api: OPENAI_COMPLETIONS_API.to_string(),
+                auth_header: false,
+                models: vec!["auto".to_string()],
+            },
+            PiStaticProviderEntry {
+                provider_id: free_backup_id.clone(),
+                base_url: format!("http://{addr}/grexlabs/v1"),
+                api: OPENAI_COMPLETIONS_API.to_string(),
+                auth_header: false,
+                models: vec!["auto:free".to_string()],
+            },
+        ],
+    )
+    .expect("sync manifest");
+    let before = snapshot_file_identity(&manifest_path);
+
+    let backend = Arc::new(MockBackend::default());
+    let host = PiAgentHost::spawn(
+        data_dir.path().to_path_buf(),
+        Vec::new(),
+        Arc::clone(&backend) as Arc<dyn IdeaDigToolBackend>,
+        tokio::runtime::Handle::current(),
+        auto_deny_approval(),
+    )
+    .expect("spawn PiAgentHost");
+
+    let hook_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_calls_cb = Arc::clone(&hook_calls);
+    host.set_local_llm_failure_hook(Some(Arc::new(move |err| {
+        hook_calls_cb.lock().unwrap().push(err);
+    })));
+
+    let cloud_provider = PiProviderConfig {
+        provider_id: OPENROUTER_PROVIDER_ID.to_string(),
+        base_url: format!("http://{addr}/cloud/v1"),
+        model_id: "qwen/qwen4-35b-a3b".to_string(),
+        api_key: "sk-cloud-mem".to_string(),
+        auth_header: true,
+    };
+    let local_provider = PiProviderConfig {
+        provider_id: LOCAL_PROVIDER_ID.to_string(),
+        base_url: format!("http://{addr}/local/v1"),
+        model_id: "local-model".to_string(),
+        api_key: "local-mem".to_string(),
+        auth_header: true,
+    };
+    let free_primary = PiProviderConfig {
+        provider_id: free_primary_id,
+        base_url: format!("http://{addr}/free_ai/v1"),
+        model_id: "auto".to_string(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+    let free_backup = PiProviderConfig {
+        provider_id: free_backup_id,
+        base_url: format!("http://{addr}/grexlabs/v1"),
+        model_id: "auto:free".to_string(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+
+    // 1. Concurrent keyed cloud session + keyless free session with tool call and zero models.json race.
+    let cloud_rx = host
+        .send_turn(simple_turn_req(
+            "sess-cloud-conc",
+            cloud_provider.clone(),
+            None,
+            false,
+            "SLOW_ROUTE cloud",
+        ))
+        .await
+        .expect("cloud turn");
+    let mut free_rx = host
+        .send_turn(simple_turn_req(
+            "sess-free-conc",
+            free_primary,
+            None,
+            false,
+            "TOOL_CHECK free",
+        ))
+        .await
+        .expect("free turn");
+
+    let mut saw_wiki_tool = false;
+    let mut free_text = String::new();
+    while let Some(ev) = free_rx.recv().await {
+        match ev {
+            PiStreamEvent::ToolEnd { tool_name, is_error: false, .. } if tool_name == "wiki_search" => {
+                saw_wiki_tool = true;
+            }
+            PiStreamEvent::TurnComplete { full_text, .. } => free_text = full_text,
+            PiStreamEvent::Error { message, .. } => panic!("unexpected free error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(saw_wiki_tool, "keyless free provider must complete tool call");
+    assert_eq!(free_text, "ok:free_ai");
+    assert_eq!(collect_turn_text(cloud_rx).await, "ok:cloud");
+
+    let conc_reqs = state.requests.lock().unwrap().clone();
+    assert!(
+        conc_reqs
+            .iter()
+            .any(|r| r.route == "cloud" && r.authorization.as_deref() == Some("Bearer sk-cloud-mem"))
+    );
+    assert!(
+        conc_reqs
+            .iter()
+            .filter(|r| r.route == "free_ai")
+            .all(|r| r.authorization.is_none())
+    );
+    assert!(
+        backend
+            .wiki_search_queries
+            .lock()
+            .unwrap()
+            .contains(&"free-route".to_string())
+    );
+
+    // 2. Non-local primary failure (HTTP 500 and missing provider) must NOT trigger local_llm_failure_hook.
+    *state.fail_routes.lock().unwrap() = vec!["cloud".to_string(), "local".to_string()];
+
+    let fb_cloud_rx = host
+        .send_turn(simple_turn_req(
+            "sess-fb-cloud",
+            cloud_provider,
+            Some(free_backup.clone()),
+            false,
+            "cloud fails",
+        ))
+        .await
+        .expect("cloud fallback turn");
+    assert_eq!(collect_turn_text(fb_cloud_rx).await, "ok:grexlabs");
+    assert!(
+        hook_calls.lock().unwrap().is_empty(),
+        "non-local HTTP fallback must not trigger local_llm_failure_hook: {:?}",
+        hook_calls.lock().unwrap()
+    );
+
+    let missing_non_local = PiProviderConfig {
+        provider_id: "ideadig-missing".to_string(),
+        base_url: format!("http://{addr}/missing/v1"),
+        model_id: "nope".to_string(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+    let fb_missing_nl_rx = host
+        .send_turn(simple_turn_req(
+            "sess-fb-missing-nl",
+            missing_non_local,
+            Some(free_backup.clone()),
+            false,
+            "missing non-local fails",
+        ))
+        .await
+        .expect("missing non-local fallback turn");
+    assert_eq!(collect_turn_text(fb_missing_nl_rx).await, "ok:grexlabs");
+    assert!(
+        hook_calls.lock().unwrap().is_empty(),
+        "non-local session-open fallback must not trigger local_llm_failure_hook"
+    );
+
+    // 3. Local primary failure (primary_is_local=true) MUST trigger local_llm_failure_hook.
+    let fb_local_rx = host
+        .send_turn(simple_turn_req(
+            "sess-fb-local",
+            local_provider,
+            Some(free_backup.clone()),
+            true,
+            "local fails",
+        ))
+        .await
+        .expect("local fallback turn");
+    assert_eq!(collect_turn_text(fb_local_rx).await, "ok:grexlabs");
+    assert_eq!(
+        hook_calls.lock().unwrap().len(),
+        1,
+        "local HTTP fallback must trigger local_llm_failure_hook once"
+    );
+
+    let missing_local = PiProviderConfig {
+        provider_id: "ideadig-local-missing".to_string(),
+        base_url: format!("http://{addr}/missing-local/v1"),
+        model_id: "nope".to_string(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+    let fb_missing_local_rx = host
+        .send_turn(simple_turn_req(
+            "sess-fb-missing-local",
+            missing_local,
+            Some(free_backup),
+            true,
+            "missing local fails",
+        ))
+        .await
+        .expect("missing local fallback turn");
+    assert_eq!(collect_turn_text(fb_missing_local_rx).await, "ok:grexlabs");
+    assert_eq!(
+        hook_calls.lock().unwrap().len(),
+        2,
+        "local session-open fallback must trigger local_llm_failure_hook"
+    );
+
+    // 4. Verify models.json was never modified and no temp files remain.
+    assert_eq!(snapshot_file_identity(&manifest_path), before);
+    let tmp_files: Vec<_> = fs::read_dir(&pi_agent_dir)
+        .expect("read pi_agent_dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "unexpected temp files: {tmp_files:?}");
+
+    drop(host);
     server_task.abort();
 }

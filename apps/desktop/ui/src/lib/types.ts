@@ -34,6 +34,7 @@ export type {
   DailyMetricsDto,
   DailySyncResultDto as DailySyncResult,
   DiffLineKindDto,
+  DiscoverFreeLlmResult,
   DitingUpdateResult_Serialize as DitingUpdateResult,
   DocOutputKind,
   DocumentBlueprintDto as DocumentBlueprint,
@@ -51,6 +52,8 @@ export type {
   FeedbackActionDto as FeedbackAction,
   FeedbackSignalWeightsDto,
   FilterScoreEntryDto,
+  FreeServiceHealthSummary,
+  FreeServicesTestResult_Serialize as FreeServicesTestResult,
   GenerateDocDraftRequest,
   GetFeedItemDetailRequest,
   GetItemFilterLogRequest_Deserialize as GetItemFilterLogRequest,
@@ -125,6 +128,7 @@ export type {
   SyncBookmarksRequest_Deserialize as SyncBookmarksRequest,
   SyncBookmarksResult,
   TestApiConnectivityRequest_Deserialize as TestApiConnectivityRequest,
+  TestFreeServicesRequest_Deserialize as TestFreeServicesRequest,
   TextDiffLineDto,
   ThemeMode,
   TranslateItemRequest,
@@ -261,4 +265,10 @@ export interface InterestGenerationEvent {
 export interface GuiFeedReadStateEvent {
   item_id: string;
   read_state: ReadState;
+}
+
+export interface AnomalyNotificationEvent {
+  dedup_key: string;
+  title: string;
+  body: string;
 }

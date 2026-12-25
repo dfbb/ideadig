@@ -1,0 +1,809 @@
+//! Offline integration tests for `LlmClient` free LLM fallback, direct mode,
+//! permit release, backoff guardrails, privacy isolation, degraded notices,
+//! and pre/post-first-chunk streaming failover.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json, Router};
+use free_llm::{
+    BoxFuture, DiscoveredEndpoint, DiscoveryLoadResult, DiscoveryStore, FreeLlmClient,
+    FreeLlmConfig, HttpError, HttpRequest, HttpResponse, HttpTransport, InMemoryHealthStore,
+    PersistedDiscovery,
+};
+use futures_util::stream;
+use ideadig_core::{
+    ChatMessage, ConcurrencyBackoff, DEFAULT_OPENROUTER_BASE_URL, DEGRADED_LLM_NOTICE_KEY,
+    LlmClient, LlmConcurrencyLimiter, LocalGpuPriorityLimiter, LocalModelHealthRegistry,
+    take_degraded_llm_notice, take_total_llm_failure,
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+static GLOBAL_NOTICE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn http_from_bytes(status: u16, content_type: &str, body: Vec<u8>) -> HttpResponse {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".to_owned(), content_type.to_owned());
+    HttpResponse {
+        status,
+        headers,
+        body: Box::pin(stream::once(async move { Ok(body) })),
+    }
+}
+
+fn json_ok_response(content: &str) -> HttpResponse {
+    let body = serde_json::to_vec(&json!({
+        "choices": [{
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }]
+    }))
+    .expect("serialize ok body");
+    http_from_bytes(200, "application/json", body)
+}
+
+fn sse_http_response(chunks: Vec<Result<Vec<u8>, HttpError>>) -> HttpResponse {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
+    HttpResponse {
+        status: 200,
+        headers,
+        body: Box::pin(stream::iter(chunks)),
+    }
+}
+
+struct SeededDiscoveryStore(PersistedDiscovery);
+
+impl DiscoveryStore for SeededDiscoveryStore {
+    fn load<'a>(&'a self) -> BoxFuture<'a, DiscoveryLoadResult> {
+        let snap = self.0.clone();
+        Box::pin(async move { DiscoveryLoadResult::Loaded(snap) })
+    }
+
+    fn save_immediate<'a>(&'a self, _snapshot: PersistedDiscovery) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn rebind_path(&self, _new_path: PathBuf) {}
+}
+
+#[derive(Clone)]
+struct RecordingTransport {
+    urls: Arc<Mutex<Vec<String>>>,
+    handler:
+        Arc<dyn Fn(HttpRequest) -> BoxFuture<'static, Result<HttpResponse, HttpError>> + Send + Sync>,
+}
+
+impl RecordingTransport {
+    fn ok(reply: &'static str) -> Self {
+        Self::with_handler(move |_req| {
+            let reply = reply.to_owned();
+            Box::pin(async move { Ok(json_ok_response(&reply)) })
+        })
+    }
+
+    fn status(code: u16, body: &'static str) -> Self {
+        Self::with_handler(move |_req| {
+            let raw = body.as_bytes().to_vec();
+            Box::pin(async move { Ok(http_from_bytes(code, "application/json", raw)) })
+        })
+    }
+
+    fn with_handler<F>(handler: F) -> Self
+    where
+        F: Fn(HttpRequest) -> BoxFuture<'static, Result<HttpResponse, HttpError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            urls: Arc::new(Mutex::new(Vec::new())),
+            handler: Arc::new(handler),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.urls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl HttpTransport for RecordingTransport {
+    fn execute<'a>(&'a self, req: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, HttpError>> {
+        self.urls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req.url.clone());
+        (self.handler)(req)
+    }
+}
+
+fn build_free_client(
+    transport: RecordingTransport,
+    discovery_transport: RecordingTransport,
+    discovered: Vec<DiscoveredEndpoint>,
+    enabled: bool,
+) -> Arc<FreeLlmClient> {
+    let cfg = FreeLlmConfig {
+        enabled,
+        auto_discover: false,
+        cache_dir: None,
+        transient_cooldown_base: Duration::from_secs(60),
+        default_attempt_timeout_cap: Duration::from_secs(5),
+        ..FreeLlmConfig::default()
+    };
+    let disc_store = SeededDiscoveryStore(PersistedDiscovery {
+        etag: None,
+        last_checked_ms: 1,
+        endpoints: discovered,
+    });
+    Arc::new(
+        FreeLlmClient::builder()
+            .config(cfg)
+            .transport(Arc::new(transport))
+            .discovery_transport(Arc::new(discovery_transport))
+            .health_store(Arc::new(InMemoryHealthStore))
+            .discovery_store(Arc::new(disc_store))
+            .build()
+            .expect("build FreeLlmClient"),
+    )
+}
+
+fn clear_global_notices() {
+    let _ = take_degraded_llm_notice();
+    let _ = take_total_llm_failure();
+}
+
+#[tokio::test]
+async fn keyless_client_is_usable_skips_cloud_and_respects_reconfigured_enabled_flag() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    let free_transport = RecordingTransport::ok("FREE_OK");
+    let disc_transport = RecordingTransport::ok("DISC_UNUSED");
+    let free = build_free_client(free_transport.clone(), disc_transport, Vec::new(), true);
+
+    let client = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "anthropic/claude-sonnet-4")
+        .expect("llm client")
+        .with_free_llm(Arc::clone(&free));
+    assert_eq!(DEGRADED_LLM_NOTICE_KEY, "model_degraded_to_free");
+    assert!(client.is_usable());
+
+    let direct = client.without_free_fallback();
+    assert!(!direct.is_usable());
+
+    let started = std::time::Instant::now();
+    let out = client
+        .chat_text("sys", "hello")
+        .await
+        .expect("free fallback reply");
+    assert_eq!(out, "FREE_OK");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!free_transport.calls().is_empty());
+    assert!(
+        take_degraded_llm_notice().is_none(),
+        "keyless default must not emit degraded notice"
+    );
+    assert!(take_total_llm_failure().is_none());
+
+    // Live reconfigure(enabled = false) updates is_usable() immediately and skips cloud/free.
+    let call_count_before = free_transport.calls().len();
+    free.reconfigure(FreeLlmConfig {
+        enabled: false,
+        auto_discover: false,
+        ..FreeLlmConfig::default()
+    });
+    assert!(!client.is_usable());
+    let err = client
+        .chat_text("sys", "hello")
+        .await
+        .expect_err("disabled free llm without primary must fail");
+    assert_eq!(err.to_string(), "LLM error: free_llm_disabled");
+    assert_eq!(free_transport.calls().len(), call_count_before);
+}
+
+#[tokio::test]
+async fn three_tier_failover_and_sanitized_degraded_and_total_failure_notices() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    let secret_body = format!("UPSTREAM_SECRET_MARKER_{}", "x".repeat(380));
+    let secret_for_cloud = secret_body.clone();
+
+    let local_up = Arc::new(AtomicBool::new(true));
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let cloud_up = Arc::new(AtomicBool::new(true));
+    let cloud_hits = Arc::new(AtomicUsize::new(0));
+
+    let local_app = Router::new()
+        .route(
+            "/chat/completions",
+            post({
+                let up = Arc::clone(&local_up);
+                let hits = Arc::clone(&local_hits);
+                move || {
+                    let up = Arc::clone(&up);
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if up.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "choices": [{
+                                        "message": { "role": "assistant", "content": "LOCAL_OK" }
+                                    }]
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": "LOCAL_SECRET_ERR_BODY" })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+    let cloud_app = Router::new().route(
+        "/chat/completions",
+        post({
+            let up = Arc::clone(&cloud_up);
+            let hits = Arc::clone(&cloud_hits);
+            let secret = secret_for_cloud;
+            move || {
+                let up = Arc::clone(&up);
+                let hits = Arc::clone(&hits);
+                let secret = secret.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if up.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "choices": [{
+                                    "message": { "role": "assistant", "content": "CLOUD_OK" }
+                                }]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": secret })),
+                        )
+                    }
+                }
+            }
+        }),
+    );
+
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local");
+    let local_addr = local_listener.local_addr().expect("local addr");
+    let local_srv = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, local_app).await;
+    });
+
+    let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind cloud");
+    let cloud_addr = cloud_listener.local_addr().expect("cloud addr");
+    let cloud_srv = tokio::spawn(async move {
+        let _ = axum::serve(cloud_listener, cloud_app).await;
+    });
+
+    let free_transport = RecordingTransport::ok("FREE_TAKEOVER");
+    let free = build_free_client(
+        free_transport.clone(),
+        RecordingTransport::ok("DISC"),
+        Vec::new(),
+        true,
+    );
+    let registry = LocalModelHealthRegistry::new();
+    let client = LlmClient::new(format!("http://{cloud_addr}"), "cloud-key", "cloud-model")
+        .expect("cloud client")
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "local-key",
+            "local-model",
+            registry.llm.clone(),
+        )
+        .expect("local primary")
+        .with_free_llm(Arc::clone(&free));
+
+    // Tier 1: healthy local wins.
+    assert_eq!(client.chat_text("s", "u").await.expect("local"), "LOCAL_OK");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+    assert!(free_transport.calls().is_empty());
+    assert!(take_degraded_llm_notice().is_none());
+
+    // Tier 2: local fails -> cloud succeeds (no degraded-to-free notice).
+    local_up.store(false, Ordering::SeqCst);
+    assert_eq!(client.chat_text("s", "u").await.expect("cloud"), "CLOUD_OK");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 1);
+    assert!(free_transport.calls().is_empty());
+    assert!(take_degraded_llm_notice().is_none());
+    assert!(take_total_llm_failure().is_none());
+
+    // Tier 3: cloud fails with 401 + 400-char secret body -> free succeeds + sanitized degraded notice.
+    cloud_up.store(false, Ordering::SeqCst);
+    assert_eq!(
+        client.chat_text("s", "u").await.expect("free"),
+        "FREE_TAKEOVER"
+    );
+    let notice = take_degraded_llm_notice().expect("degraded notice must be recorded");
+    assert!(notice.contains("HTTP 401"), "expected status code in notice, got: {notice}");
+    assert!(
+        !notice.contains("UPSTREAM_SECRET_MARKER"),
+        "degraded notice must never leak upstream error body: {notice}"
+    );
+    assert!(
+        take_total_llm_failure().is_none(),
+        "total failure slot must remain empty when free fallback succeeds"
+    );
+
+    // Local failed with NO cloud key -> 0ms skip cloud -> free succeeds + degraded notice.
+    let local_only_free = RecordingTransport::ok("FREE_AFTER_LOCAL");
+    let local_only_reg = LocalModelHealthRegistry::new();
+    let local_only = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused-cloud")
+        .expect("local-only client")
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "",
+            "local-model",
+            local_only_reg.llm.clone(),
+        )
+        .expect("local primary")
+        .with_free_llm(build_free_client(
+            local_only_free.clone(),
+            RecordingTransport::ok("DISC"),
+            Vec::new(),
+            true,
+        ));
+    assert_eq!(
+        local_only.chat_text("s", "u").await.expect("free after local"),
+        "FREE_AFTER_LOCAL"
+    );
+    let local_notice = take_degraded_llm_notice().expect("local->free degraded notice");
+    assert!(local_notice.contains("HTTP 500"), "got: {local_notice}");
+    assert!(!local_notice.contains("LOCAL_SECRET_ERR_BODY"));
+    assert!(!local_only.without_free_fallback().is_usable());
+
+    // Direct handle strictly never touches free-llm even when primary fails.
+    let direct_free_calls = free_transport.calls().len();
+    let direct = client.without_free_fallback();
+    assert!(direct.is_usable());
+    let _ = direct
+        .chat_text("s", "u")
+        .await
+        .expect_err("direct must fail when cloud is 401");
+    assert_eq!(free_transport.calls().len(), direct_free_calls);
+    clear_global_notices();
+
+    // Primary AND free both fail -> total failure recorded with sanitized summary only.
+    let failing_free = build_free_client(
+        RecordingTransport::status(503, "FREE_SECRET_RAW_BODY"),
+        RecordingTransport::status(503, "FREE_SECRET_RAW_BODY"),
+        Vec::new(),
+        true,
+    );
+    let all_fail = LlmClient::new(format!("http://{cloud_addr}"), "cloud-key", "cloud-model")
+        .expect("all_fail client")
+        .with_free_llm(failing_free);
+    let err = all_fail
+        .chat_text("s", "u")
+        .await
+        .expect_err("must fail when primary and free both fail");
+    let total = take_total_llm_failure().expect("total failure must be recorded");
+    assert!(total.contains("HTTP 401"), "got: {total}");
+    assert!(total.contains("free_llm_exhausted"), "got: {total}");
+    assert!(!total.contains("UPSTREAM_SECRET_MARKER"));
+    assert!(!total.contains("FREE_SECRET_RAW_BODY"));
+    assert!(!err.to_string().contains("UPSTREAM_SECRET_MARKER"));
+    assert!(!err.to_string().contains("FREE_SECRET_RAW_BODY"));
+
+    local_srv.abort();
+    cloud_srv.abort();
+}
+
+#[tokio::test]
+async fn releases_primary_permits_before_free_llm_and_prevents_backoff_loop_on_exhaustion() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let free_transport = RecordingTransport::with_handler({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_req| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(json_ok_response("UNBLOCKED"))
+            })
+        }
+    });
+    let free = build_free_client(
+        free_transport,
+        RecordingTransport::ok("DISC"),
+        Vec::new(),
+        true,
+    );
+
+    // 1. Task-local HELD_LLM_PERMIT_SLOT (Remote limiter) released while free-llm blocks.
+    let remote_limiter = LlmConcurrencyLimiter::new(8);
+    let keyless = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("keyless")
+        .with_concurrency_limiter(remote_limiter.clone())
+        .with_free_llm(Arc::clone(&free));
+    let remote_permit = keyless.acquire_concurrency_permit().await;
+    assert_eq!(remote_limiter.in_flight(), 1);
+    let keyless_task = {
+        let c = keyless.clone();
+        tokio::spawn(async move { LlmClient::run_with_permit(remote_permit, c.chat_text("s", "u")).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("entered free-llm");
+    assert_eq!(
+        remote_limiter.in_flight(),
+        0,
+        "remote permit must be released before awaiting FreeLlmClient"
+    );
+    release.notify_one();
+    let (_returned, res) = keyless_task.await.expect("join task");
+    assert_eq!(res.expect("unblocked"), "UNBLOCKED");
+
+    // 2. Local GPU limiter permit released when local fails and enters free-llm.
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local");
+    let local_addr = local_listener.local_addr().expect("local addr");
+    let local_srv = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        let _ = axum::serve(local_listener, app).await;
+    });
+    let gpu_pct = Arc::new(AtomicU8::new(90));
+    let local_gpu =
+        LocalGpuPriorityLimiter::with_sampler(1, Arc::new(move || Some(gpu_pct.load(Ordering::SeqCst))));
+    let local_reg = LocalModelHealthRegistry::new();
+    let local_client = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("local_client")
+        .with_local_gpu_limiter(local_gpu.clone())
+        .with_concurrency_limiter(remote_limiter.clone())
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "",
+            "local-m",
+            local_reg.llm.clone(),
+        )
+        .expect("local primary")
+        .with_free_llm(Arc::clone(&free));
+    let local_permit = local_client.acquire_concurrency_permit().await;
+    assert_eq!(local_gpu.in_flight(), 1);
+    let local_task = {
+        let c = local_client.clone();
+        tokio::spawn(async move { LlmClient::run_with_permit(local_permit, c.chat_text("s", "u")).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("entered free-llm after local failure");
+    assert_eq!(
+        local_gpu.in_flight(),
+        0,
+        "local GPU permit must be released before awaiting FreeLlmClient"
+    );
+    release.notify_one();
+    let (_returned_local, local_res) = local_task.await.expect("join local task");
+    assert_eq!(local_res.expect("local fallback ok"), "UNBLOCKED");
+
+    // 2b. Direct call (owned_guard, NOT run_with_permit) also releases local GPU permit.
+    local_reg.llm.mark_available();
+    let direct_task = {
+        let c = local_client.clone();
+        tokio::spawn(async move { c.chat_text("s", "u").await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("entered free-llm via owned_guard path");
+    assert_eq!(
+        local_gpu.in_flight(),
+        0,
+        "owned local GPU permit must be released before awaiting FreeLlmClient"
+    );
+    release.notify_one();
+    assert_eq!(
+        direct_task.await.expect("join direct task").expect("owned_guard fallback ok"),
+        "UNBLOCKED"
+    );
+    local_srv.abort();
+
+    // 3. When !has_usable_primary() and free-llm exhausts, backoff returns AtMinimum / None,
+    // global ceiling remains 8, and a pipeline loop runs the task exactly once.
+    let exhausted_free = build_free_client(
+        RecordingTransport::status(503, "down"),
+        RecordingTransport::status(503, "down"),
+        Vec::new(),
+        true,
+    );
+    let exhausted_keyless = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("exhausted_keyless")
+        .with_concurrency_limiter(remote_limiter.clone())
+        .with_free_llm(exhausted_free);
+    assert_eq!(remote_limiter.limit(), 8);
+    assert_eq!(exhausted_keyless.step_down_concurrency_from(8), None);
+    assert_eq!(
+        exhausted_keyless.backoff_concurrency_from(8),
+        ConcurrencyBackoff::AtMinimum
+    );
+    // Also verify local-failed-without-cloud-key client.
+    assert_eq!(local_client.step_down_concurrency_from(8), None);
+    assert_eq!(
+        local_client.backoff_concurrency_from(8),
+        ConcurrencyBackoff::AtMinimum
+    );
+
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let permit = exhausted_keyless.acquire_concurrency_permit().await;
+        let (permit, res) = LlmClient::run_with_permit(permit, exhausted_keyless.chat_text("s", "u")).await;
+        assert!(res.is_err());
+        match exhausted_keyless.backoff_concurrency_from(permit.acquired_limit()) {
+            ConcurrencyBackoff::AtMinimum => break,
+            ConcurrencyBackoff::SteppedDown { .. } | ConcurrencyBackoff::AlreadyLowered { .. } => {
+                assert!(attempts < 5, "must never requeue indefinitely");
+            }
+        }
+    }
+    assert_eq!(attempts, 1);
+    assert_eq!(remote_limiter.limit(), 8);
+}
+
+#[tokio::test]
+async fn all_six_public_methods_keep_allow_unvetted_discovered_false_and_exclude_short_providers() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    let discovered = vec![DiscoveredEndpoint {
+        id: "disc_untrusted".into(),
+        base_url: "https://untrusted.example.com/v1".to_owned(),
+        chat_url: "https://untrusted.example.com/v1/chat/completions".to_owned(),
+        models_url: "https://untrusted.example.com/v1/models".to_owned(),
+        models: vec!["free-model".to_owned()],
+        base_weight: 1.5,
+        probe_latency_ms: 10.0,
+        discovered_at_ms: 1,
+        supports_tools: false,
+    }];
+    let disc_transport = RecordingTransport::ok("LEAKED_TO_DISCOVERED");
+    let builtin_transport = RecordingTransport::with_handler(|req| {
+        let is_stream = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.get("stream").and_then(Value::as_bool))
+            .unwrap_or(false);
+        Box::pin(async move {
+            if is_stream {
+                let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"STREAM_OK\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+                Ok(sse_http_response(vec![Ok(chunk)]))
+            } else {
+                Ok(json_ok_response(r#"{"ok":true,"n":7}"#))
+            }
+        })
+    });
+    let free = build_free_client(
+        builtin_transport.clone(),
+        disc_transport.clone(),
+        discovered,
+        true,
+    );
+    let client = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("client")
+        .with_free_llm(free);
+
+    let _ = client.chat_text("sys", "private doc").await.expect("chat_text");
+    let _ = client
+        .chat_messages(&[ChatMessage::system("sys"), ChatMessage::user("private profile")])
+        .await
+        .expect("chat_messages");
+    let _ = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("private {m}"))])
+        .await
+        .expect("chat_messages_for_model");
+    let v: Value = client.chat_json("sys", "private rules").await.expect("chat_json");
+    assert_eq!(v["n"], 7);
+    let (v2, trace): (Value, _) = client
+        .chat_json_with_trace("sys", "private stance")
+        .await
+        .expect("chat_json_with_trace");
+    assert_eq!(v2["ok"], true);
+    assert!(trace.model.starts_with("free:"));
+    let mut rx = client
+        .chat_stream("sys", "private draft")
+        .await
+        .expect("chat_stream");
+    assert_eq!(rx.recv().await.expect("chunk").expect("ok"), "STREAM_OK");
+
+    assert!(
+        disc_transport.calls().is_empty(),
+        "discovered endpoint must receive 0 calls: {:?}",
+        disc_transport.calls()
+    );
+    let builtin_calls = builtin_transport.calls();
+    assert!(!builtin_calls.is_empty());
+    assert!(
+        builtin_calls
+            .iter()
+            .all(|u| !u.contains("aihorde") && !u.contains("pollinations")),
+        "AI Horde / Pollinations must be excluded for LongGeneral: {builtin_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_fails_over_before_first_chunk_and_returns_error_after_first_chunk() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    // mode 0 = HTTP 500, mode 1 = 200 SSE empty before EOF, mode 2 = 200 SSE first chunk then abrupt break
+    let mode = Arc::new(AtomicUsize::new(0));
+    let drop_now = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/chat/completions",
+        post({
+            let mode = Arc::clone(&mode);
+            let drop_now = Arc::clone(&drop_now);
+            move || {
+                let m = mode.load(Ordering::SeqCst);
+                let drop_now = Arc::clone(&drop_now);
+                async move {
+                    match m {
+                        0 => Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "application/json")
+                            .body(Body::from(format!(
+                                "{{\"error\":\"STREAM_SECRET_{}\"}}",
+                                "z".repeat(300)
+                            )))
+                            .expect("resp"),
+                        1 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: [DONE]\n\n"))
+                            .expect("resp"),
+                        _ => {
+                            let s = stream::unfold(0u8, move |step| {
+                                let drop_now = Arc::clone(&drop_now);
+                                async move {
+                                    match step {
+                                        0 => Some((
+                                            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                                                b"data: {\"choices\":[{\"delta\":{\"content\":\"PREFIX_\"}}]}\n\n",
+                                            )),
+                                            1,
+                                        )),
+                                        1 => {
+                                            drop_now.notified().await;
+                                            Some((
+                                                Err(std::io::Error::new(
+                                                    std::io::ErrorKind::ConnectionReset,
+                                                    "mid-stream drop",
+                                                )),
+                                                2,
+                                            ))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            });
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from_stream(s))
+                                .expect("resp")
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let free_transport = RecordingTransport::with_handler(|_req| {
+        Box::pin(async move {
+            let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"FREE_STREAM\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+            Ok(sse_http_response(vec![Ok(chunk)]))
+        })
+    });
+    let free = build_free_client(
+        free_transport.clone(),
+        RecordingTransport::ok("DISC"),
+        Vec::new(),
+        true,
+    );
+    let client = LlmClient::new(format!("http://{addr}"), "k", "primary-m")
+        .expect("client")
+        .with_free_llm(free);
+
+    // 1. Pre-first-chunk HTTP 500 -> seamless switch to FreeLlmClient::chat_stream + sanitized notice.
+    mode.store(0, Ordering::SeqCst);
+    let mut rx = client.chat_stream("s", "u").await.expect("failover stream");
+    assert_eq!(rx.recv().await.expect("chunk").expect("ok"), "FREE_STREAM");
+    assert!(rx.recv().await.is_none());
+    let notice = take_degraded_llm_notice().expect("degraded notice");
+    assert!(notice.contains("HTTP 500"), "got: {notice}");
+    assert!(!notice.contains("STREAM_SECRET_"));
+    assert_eq!(free_transport.calls().len(), 1);
+
+    // 2. Pre-first-chunk empty 200 SSE -> seamless switch to FreeLlmClient::chat_stream.
+    mode.store(1, Ordering::SeqCst);
+    let mut rx = client.chat_stream("s", "u").await.expect("empty stream failover");
+    assert_eq!(rx.recv().await.expect("chunk").expect("ok"), "FREE_STREAM");
+    assert_eq!(free_transport.calls().len(), 2);
+    clear_global_notices();
+
+    // 3. Post-first-chunk disconnect -> returns error, NEVER touches free-llm.
+    mode.store(2, Ordering::SeqCst);
+    let mut rx = client.chat_stream("s", "u").await.expect("committed stream");
+    assert_eq!(rx.recv().await.expect("first").expect("ok"), "PREFIX_");
+    drop_now.notify_one();
+    let err = rx
+        .recv()
+        .await
+        .expect("mid-stream error event")
+        .expect_err("must report error");
+    assert!(matches!(err, ideadig_core::CoreError::Http(_)));
+    assert_eq!(
+        free_transport.calls().len(),
+        2,
+        "must not replay via free-llm after first chunk was delivered"
+    );
+
+    // 4. Mid-stream interruption inside FreeLlmClient::chat_stream propagates as error.
+    let drop_free = RecordingTransport::with_handler(|_req| {
+        Box::pin(async move {
+            Ok(sse_http_response(vec![
+                Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"FREE_FIRST_\"}}]}\n\n".to_vec()),
+                Err(HttpError::Transport("broken pipe")),
+            ]))
+        })
+    });
+    let keyless_drop = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("keyless_drop")
+        .with_free_llm(build_free_client(
+            drop_free,
+            RecordingTransport::ok("DISC"),
+            Vec::new(),
+            true,
+        ));
+    let mut rx = keyless_drop.chat_stream("s", "u").await.expect("free stream");
+    assert_eq!(rx.recv().await.expect("first").expect("ok"), "FREE_FIRST_");
+    let err = rx.recv().await.expect("err item").expect_err("stream interrupted");
+    assert!(err.to_string().contains("free_llm_stream_interrupted"), "got: {err}");
+
+    srv.abort();
+}

@@ -7,6 +7,8 @@ import type {
   FeedbackSignalWeightsDto,
   GlobalRankWeightsDto,
   RecommendationConfigDto,
+  SettingsConfig,
+  TestFreeServicesRequest,
   VersionDiffDto,
 } from "../../lib/types";
 
@@ -448,7 +450,7 @@ export const LOG_STAGE_LABELS: Record<string, string> = {
   select_pool: "入选池筛选",
   enrich: "深度分析",
   hydrate: "全文抓取",
-  translate: "英文翻译",
+  translate: "内容翻译",
   summarize: "深度分析",
   rank: "入选池筛选",
   persona_evolve: "画像演化",
@@ -471,4 +473,22 @@ export function normalizeDir(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length <= 1) return trimmed;
   return trimmed.replace(/[\\/]+$/, "");
+}
+
+export function parseDeeplxUrlsText(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function buildTestFreeServicesDraft(
+  settings: Pick<SettingsConfig, "deeplx_urls" | "deeplx_token_input">
+): TestFreeServicesRequest {
+  const deeplxUrls = settings.deeplx_urls.flatMap((entry) => parseDeeplxUrlsText(entry));
+  const trimmedToken = settings.deeplx_token_input?.trim() ?? "";
+  return {
+    deeplx_urls: deeplxUrls,
+    deeplx_token_input: trimmedToken ? trimmedToken : null,
+  };
 }

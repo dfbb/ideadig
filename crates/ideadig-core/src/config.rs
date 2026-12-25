@@ -44,6 +44,7 @@ const SECRET_ASR_API_KEY: &str = "asr_api_key";
 const SECRET_LOCAL_LLM_API_KEY: &str = "local_llm_api_key";
 const SECRET_LOCAL_TRANSLATE_API_KEY: &str = "local_translate_api_key";
 const SECRET_LOCAL_ASR_API_KEY: &str = "local_asr_api_key";
+const SECRET_DEEPLX_TOKEN: &str = "deeplx_token";
 
 /// Default 8 thinking methodologies from Spec §2, editable by the user at `config/methodology.md`.
 pub const DEFAULT_METHODOLOGY_MD: &str = r#"# 个人思维方法论（Methodology）
@@ -137,6 +138,14 @@ fn default_fetch_timeout_secs() -> u64 {
 }
 
 fn default_diting_auto_update() -> bool {
+    true
+}
+
+fn default_free_llm_fallback_enabled() -> bool {
+    true
+}
+
+fn default_free_llm_auto_discover() -> bool {
     true
 }
 
@@ -415,10 +424,6 @@ pub struct Settings {
     #[serde(default = "default_fetch_timeout_secs")]
     pub fetch_timeout_secs: u64,
     #[serde(default = "default_openrouter_base_url")]
-    pub translate_base_url: String,
-    #[serde(default = "default_llm_model")]
-    pub translate_model: String,
-    #[serde(default = "default_openrouter_base_url")]
     pub asr_base_url: String,
     #[serde(default = "default_asr_model")]
     pub asr_model: String,
@@ -427,10 +432,6 @@ pub struct Settings {
     #[serde(default)]
     pub local_llm_model: String,
     #[serde(default)]
-    pub local_translate_base_url: String,
-    #[serde(default)]
-    pub local_translate_model: String,
-    #[serde(default)]
     pub local_asr_base_url: String,
     #[serde(default)]
     pub local_asr_model: String,
@@ -438,6 +439,12 @@ pub struct Settings {
     pub diting_auto_update: bool,
     #[serde(default)]
     pub debug_recommendation_log: bool,
+    #[serde(default = "default_free_llm_fallback_enabled")]
+    pub free_llm_fallback_enabled: bool,
+    #[serde(default = "default_free_llm_auto_discover")]
+    pub free_llm_auto_discover: bool,
+    #[serde(default)]
+    pub deeplx_urls: Vec<String>,
     // Table-serialized fields must come last for TOML serialization.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub search_platform_profiles: BTreeMap<String, String>,
@@ -452,18 +459,17 @@ impl Default for Settings {
             daily_time: default_daily_time(),
             llm_base_url: default_openrouter_base_url(),
             llm_model: default_llm_model(),
-            translate_base_url: default_openrouter_base_url(),
-            translate_model: default_llm_model(),
             asr_base_url: default_openrouter_base_url(),
             asr_model: default_asr_model(),
             local_llm_base_url: String::new(),
             local_llm_model: String::new(),
-            local_translate_base_url: String::new(),
-            local_translate_model: String::new(),
             local_asr_base_url: String::new(),
             local_asr_model: String::new(),
             diting_auto_update: true,
             debug_recommendation_log: false,
+            free_llm_fallback_enabled: default_free_llm_fallback_enabled(),
+            free_llm_auto_discover: default_free_llm_auto_discover(),
+            deeplx_urls: Vec::new(),
             search_platform_profiles: BTreeMap::new(),
             recommendation: RecommendationConfig::default(),
             max_bookmarks_per_platform: MAX_BOOKMARKS_HARD_CAP,
@@ -506,17 +512,6 @@ impl Settings {
             self.llm_base_url = self.llm_base_url.trim().trim_end_matches('/').to_owned();
         }
         self.llm_model = ensure_openrouter_floor_model(&self.llm_base_url, &self.llm_model);
-        if self.translate_base_url.trim().is_empty() {
-            self.translate_base_url = DEFAULT_OPENROUTER_BASE_URL.to_owned();
-        } else {
-            self.translate_base_url = self
-                .translate_base_url
-                .trim()
-                .trim_end_matches('/')
-                .to_owned();
-        }
-        self.translate_model =
-            ensure_openrouter_floor_model(&self.translate_base_url, &self.translate_model);
         if self.asr_base_url.trim().is_empty() {
             self.asr_base_url = DEFAULT_OPENROUTER_BASE_URL.to_owned();
         } else {
@@ -535,21 +530,6 @@ impl Settings {
                 ensure_openrouter_floor_model(&self.local_llm_base_url, &self.local_llm_model);
         }
 
-        self.local_translate_base_url = self
-            .local_translate_base_url
-            .trim()
-            .trim_end_matches('/')
-            .to_owned();
-        self.local_translate_model = self.local_translate_model.trim().to_owned();
-        if !self.local_translate_base_url.is_empty()
-            && is_openrouter_origin(&self.local_translate_base_url)
-        {
-            self.local_translate_model = ensure_openrouter_floor_model(
-                &self.local_translate_base_url,
-                &self.local_translate_model,
-            );
-        }
-
         self.local_asr_base_url = self
             .local_asr_base_url
             .trim()
@@ -561,6 +541,13 @@ impl Settings {
                 ensure_openrouter_floor_asr_model(&self.local_asr_base_url, &self.local_asr_model);
         }
 
+        self.deeplx_urls = self
+            .deeplx_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+            .collect();
+
         if self.fetch_timeout_secs == 0 {
             self.fetch_timeout_secs = default_fetch_timeout_secs();
         }
@@ -568,11 +555,6 @@ impl Settings {
 
     pub fn has_local_llm(&self) -> bool {
         !self.local_llm_base_url.trim().is_empty() && !self.local_llm_model.trim().is_empty()
-    }
-
-    pub fn has_local_translate(&self) -> bool {
-        !self.local_translate_base_url.trim().is_empty()
-            && !self.local_translate_model.trim().is_empty()
     }
 
     pub fn has_local_asr(&self) -> bool {
@@ -1032,7 +1014,7 @@ impl Default for SecretStore {
 
 impl SecretStore {
     /// Uses a local AES-256-GCM encrypted file at `path` with environment-variable fallback
-    /// (`OPENROUTER_TOKEN`, `TRANSLATE_API_KEY`, `OPENROUTER_ASR_API_KEY`).
+    /// (`OPENROUTER_TOKEN`, `OPENROUTER_ASR_API_KEY`, `DEEPLX_TOKEN`).
     pub fn encrypted_file(path: impl Into<PathBuf>) -> Self {
         Self {
             backend: SecretBackend::EncryptedFile {
@@ -1167,18 +1149,6 @@ impl SecretStore {
         self.delete_secret(SECRET_OPENROUTER_TOKEN)
     }
 
-    pub fn get_translate_api_key(&self) -> Option<String> {
-        self.get_secret(SECRET_TRANSLATE_API_KEY, "TRANSLATE_API_KEY")
-    }
-
-    pub fn set_translate_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(SECRET_TRANSLATE_API_KEY, api_key)
-    }
-
-    pub fn delete_translate_api_key(&self) -> Result<()> {
-        self.delete_secret(SECRET_TRANSLATE_API_KEY)
-    }
-
     pub fn get_asr_api_key(&self) -> Option<String> {
         self.get_secret(SECRET_ASR_API_KEY, "OPENROUTER_ASR_API_KEY")
     }
@@ -1203,18 +1173,6 @@ impl SecretStore {
         self.delete_secret(SECRET_LOCAL_LLM_API_KEY)
     }
 
-    pub fn get_local_translate_api_key(&self) -> Option<String> {
-        self.get_secret(SECRET_LOCAL_TRANSLATE_API_KEY, "LOCAL_TRANSLATE_API_KEY")
-    }
-
-    pub fn set_local_translate_api_key(&self, api_key: &str) -> Result<()> {
-        self.set_secret(SECRET_LOCAL_TRANSLATE_API_KEY, api_key)
-    }
-
-    pub fn delete_local_translate_api_key(&self) -> Result<()> {
-        self.delete_secret(SECRET_LOCAL_TRANSLATE_API_KEY)
-    }
-
     pub fn get_local_asr_api_key(&self) -> Option<String> {
         self.get_secret(SECRET_LOCAL_ASR_API_KEY, "LOCAL_ASR_API_KEY")
     }
@@ -1225,6 +1183,48 @@ impl SecretStore {
 
     pub fn delete_local_asr_api_key(&self) -> Result<()> {
         self.delete_secret(SECRET_LOCAL_ASR_API_KEY)
+    }
+
+    pub fn get_deeplx_token(&self) -> Option<String> {
+        self.get_secret(SECRET_DEEPLX_TOKEN, "DEEPLX_TOKEN")
+    }
+
+    pub fn set_deeplx_token(&self, token: &str) -> Result<()> {
+        self.set_secret(SECRET_DEEPLX_TOKEN, token)
+    }
+
+    pub fn delete_deeplx_token(&self) -> Result<()> {
+        self.delete_secret(SECRET_DEEPLX_TOKEN)
+    }
+
+    /// Removes legacy cloud and local translate API keys from the secret store.
+    /// Retained long-term so host save paths stay independent of deprecated delete methods.
+    pub fn purge_legacy_translate_keys(&self) -> Result<()> {
+        match &self.backend {
+            SecretBackend::EncryptedFile { path, cache } => {
+                let mut guard = cache
+                    .lock()
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
+                let mut next = Self::ensure_file_cache(path, &mut guard)?.clone();
+                let removed_cloud = next.remove(SECRET_TRANSLATE_API_KEY).is_some();
+                let removed_local = next.remove(SECRET_LOCAL_TRANSLATE_API_KEY).is_some();
+                if removed_cloud || removed_local {
+                    let encrypted = encrypt_secrets_map(&next)?;
+                    write_secret_file_atomic(path, &encrypted)?;
+                    *guard = Some(next);
+                }
+                Ok(())
+            }
+            SecretBackend::Memory(map) => {
+                let mut guard = map
+                    .lock()
+                    .map_err(|_| CoreError::SecretStore("secret store lock poisoned".to_owned()))?;
+                guard.remove(SECRET_TRANSLATE_API_KEY);
+                guard.remove(SECRET_LOCAL_TRANSLATE_API_KEY);
+                Ok(())
+            }
+            SecretBackend::EnvOnly => Ok(()),
+        }
     }
 
     /// Resolves OpenRouter base URL from configured setting or `OPENROUTER_BASE_URL` env fallback.
@@ -1298,23 +1298,6 @@ pub fn ensure_openrouter_floor_asr_model(base_url: &str, model: &str) -> String 
     }
 }
 
-/// Resolves the effective API key for the translation LLM client without leaking keys across domains.
-/// Returns `(api_key, is_dedicated_key)`.
-pub fn resolve_translate_api_key(
-    settings: &Settings,
-    secrets: &SecretStore,
-) -> Result<(Option<String>, bool)> {
-    if let Some(dedicated) = secrets.get_translate_api_key() {
-        return Ok((Some(dedicated), true));
-    }
-    if same_url_origin(&settings.translate_base_url, &settings.llm_base_url)
-        && let Some(primary) = secrets.get_openrouter_token()
-    {
-        return Ok((Some(primary), false));
-    }
-    Ok((None, false))
-}
-
 /// Resolves the effective API key for OpenRouter ASR without sending keys across origins.
 /// Returns `(api_key, is_dedicated_key)`.
 pub fn resolve_asr_api_key(
@@ -1332,34 +1315,11 @@ pub fn resolve_asr_api_key(
     {
         return Ok((Some(primary), false));
     }
-    if same_url_origin(&settings.asr_base_url, &settings.translate_base_url)
-        && let Some(translate_key) = secrets.get_translate_api_key()
-    {
-        return Ok((Some(translate_key), false));
-    }
-    Ok((None, false))
-}
-
-/// Resolves the effective API key for the local translation endpoint.
-/// Prefers `local_translate_api_key`, otherwise reuses `local_llm_api_key` on the same origin.
-pub fn resolve_local_translate_api_key(
-    settings: &Settings,
-    secrets: &SecretStore,
-) -> Result<(Option<String>, bool)> {
-    if let Some(dedicated) = secrets.get_local_translate_api_key() {
-        return Ok((Some(dedicated), true));
-    }
-    if same_url_origin(&settings.local_translate_base_url, &settings.local_llm_base_url)
-        && let Some(local_llm_key) = secrets.get_local_llm_api_key()
-    {
-        return Ok((Some(local_llm_key), false));
-    }
     Ok((None, false))
 }
 
 /// Resolves the effective API key for the local ASR endpoint.
-/// Prefers `local_asr_api_key`, otherwise reuses `local_llm_api_key` / `local_translate_api_key`
-/// when sharing the same origin.
+/// Prefers `local_asr_api_key`, otherwise reuses `local_llm_api_key` when sharing the same origin.
 pub fn resolve_local_asr_api_key(
     settings: &Settings,
     secrets: &SecretStore,
@@ -1371,13 +1331,6 @@ pub fn resolve_local_asr_api_key(
         && let Some(local_llm_key) = secrets.get_local_llm_api_key()
     {
         return Ok((Some(local_llm_key), false));
-    }
-    if same_url_origin(
-        &settings.local_asr_base_url,
-        &settings.local_translate_base_url,
-    ) && let Some(local_translate_key) = secrets.get_local_translate_api_key()
-    {
-        return Ok((Some(local_translate_key), false));
     }
     Ok((None, false))
 }
@@ -1391,15 +1344,12 @@ mod tests {
         let mut settings = Settings {
             llm_base_url: "http://127.0.0.1:30000/v1/".to_owned(),
             llm_model: "local-main".to_owned(),
-            translate_base_url: "https://translate.example.com/v1/".to_owned(),
-            translate_model: "qwen/qwen-translate".to_owned(),
             asr_base_url: "https://openrouter.ai/api/v1/".to_owned(),
             asr_model: DEFAULT_ASR_MODEL.to_owned(),
             ..Settings::default()
         };
         settings.normalize();
         assert_eq!(settings.llm_base_url, "http://127.0.0.1:30000/v1");
-        assert_eq!(settings.translate_base_url, "https://translate.example.com/v1");
         assert_eq!(settings.asr_base_url, "https://openrouter.ai/api/v1");
         assert_eq!(settings.asr_model, DEFAULT_ASR_MODEL);
 
@@ -1443,61 +1393,88 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_translate_and_asr_api_keys_no_cross_domain_leak() {
+    fn test_resolve_asr_api_key_no_cross_domain_leak() {
         let secrets = SecretStore::in_memory();
         secrets
             .set_openrouter_token("primary-local-key")
             .expect("set primary");
 
-        // Primary on local proxy, translate on different domain -> must NOT leak primary key.
+        // Primary on local proxy, ASR on different domain -> must NOT leak primary key.
         let mut settings = Settings {
             llm_base_url: "http://127.0.0.1:30000/v1".to_owned(),
-            translate_base_url: "https://openrouter.ai/api/v1".to_owned(),
             asr_base_url: "https://openrouter.ai/api/v1".to_owned(),
             ..Settings::default()
         };
-        assert_eq!(
-            resolve_translate_api_key(&settings, &secrets).unwrap(),
-            (None, false)
-        );
         assert_eq!(
             resolve_asr_api_key(&settings, &secrets).unwrap(),
             (None, false)
         );
 
-        // Dedicated translate key on OpenRouter -> ASR can reuse OpenRouter translate key ONLY when ASR is also on OpenRouter.
-        secrets
-            .set_translate_api_key("or-translate-key")
-            .expect("set translate");
+        // Origin check must reject query-string spoofing.
         settings.asr_base_url = "https://thirdparty-asr.example.com/v1?ref=openrouter.ai".to_owned();
         assert_eq!(
             resolve_asr_api_key(&settings, &secrets).unwrap(),
             (None, false)
         );
+
+        // Same OpenRouter origin without dedicated ASR key reuses primary key.
+        settings.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
         settings.asr_base_url = "https://openrouter.ai/api/v1".to_owned();
         assert_eq!(
-            resolve_translate_api_key(&settings, &secrets).unwrap(),
-            (Some("or-translate-key".to_owned()), true)
-        );
-        assert_eq!(
             resolve_asr_api_key(&settings, &secrets).unwrap(),
-            (Some("or-translate-key".to_owned()), false)
+            (Some("primary-local-key".to_owned()), false)
         );
 
-        // Dedicated ASR key takes priority over fallback.
+        // Dedicated ASR key takes priority over primary key reuse.
         secrets.set_asr_api_key("or-asr-key").expect("set asr");
         assert_eq!(
             resolve_asr_api_key(&settings, &secrets).unwrap(),
             (Some("or-asr-key".to_owned()), true)
         );
+    }
 
-        // Same base URL without dedicated translate key -> reuses primary key.
-        secrets.delete_translate_api_key().expect("delete translate");
-        settings.translate_base_url = settings.llm_base_url.clone();
+    #[test]
+    fn purge_legacy_translate_keys_removes_encrypted_legacy_keys_and_keeps_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secrets_path = AppPaths::new(dir.path()).secrets_path();
+
+        let mut seeded = BTreeMap::new();
+        seeded.insert(SECRET_OPENROUTER_TOKEN.to_owned(), "sk-llm-keep-123".to_owned());
+        seeded.insert(SECRET_TRANSLATE_API_KEY.to_owned(), "legacy-cloud-tr".to_owned());
+        seeded.insert(SECRET_LOCAL_TRANSLATE_API_KEY.to_owned(), "legacy-local-tr".to_owned());
+        seeded.insert(SECRET_DEEPLX_TOKEN.to_owned(), "dlx-secret-token-999".to_owned());
+        let encrypted = encrypt_secrets_map(&seeded).expect("encrypt seeded map");
+        write_secret_file_atomic(&secrets_path, &encrypted).expect("write seeded secrets");
+
+        let reopened = SecretStore::encrypted_file(&secrets_path);
+        reopened
+            .purge_legacy_translate_keys()
+            .expect("purge legacy translate keys");
+        let decrypted = SecretStore::load_encrypted_file(&secrets_path).expect("decrypt");
+        assert!(!decrypted.contains_key(SECRET_TRANSLATE_API_KEY));
+        assert!(!decrypted.contains_key(SECRET_LOCAL_TRANSLATE_API_KEY));
         assert_eq!(
-            resolve_translate_api_key(&settings, &secrets).unwrap(),
-            (Some("primary-local-key".to_owned()), false)
+            decrypted.get(SECRET_OPENROUTER_TOKEN).map(String::as_str),
+            Some("sk-llm-keep-123")
         );
+        assert_eq!(
+            decrypted.get(SECRET_DEEPLX_TOKEN).map(String::as_str),
+            Some("dlx-secret-token-999")
+        );
+
+        let mut mem_map = BTreeMap::new();
+        mem_map.insert(SECRET_TRANSLATE_API_KEY.to_owned(), "mem-old-cloud".to_owned());
+        mem_map.insert(SECRET_LOCAL_TRANSLATE_API_KEY.to_owned(), "mem-old-local".to_owned());
+        mem_map.insert(SECRET_DEEPLX_TOKEN.to_owned(), "mem-dlx".to_owned());
+        let mem_arc = Arc::new(Mutex::new(mem_map));
+        let mem = SecretStore {
+            backend: SecretBackend::Memory(Arc::clone(&mem_arc)),
+        };
+        mem.purge_legacy_translate_keys().expect("mem purge");
+        let remaining = mem_arc.lock().expect("lock").clone();
+        assert!(!remaining.contains_key(SECRET_TRANSLATE_API_KEY));
+        assert!(!remaining.contains_key(SECRET_LOCAL_TRANSLATE_API_KEY));
+        assert_eq!(remaining.get(SECRET_DEEPLX_TOKEN).map(String::as_str), Some("mem-dlx"));
     }
 
     #[test]
@@ -1600,6 +1577,91 @@ daily_time = "07:00"
         let encoded = toml::to_string_pretty(&settings).expect("toml serialize must succeed");
         let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
         assert!(decoded.debug_recommendation_log);
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn settings_free_service_fields_default_normalize_and_serialize_before_tables() {
+        let defaults = Settings::default();
+        assert!(defaults.free_llm_fallback_enabled);
+        assert!(defaults.free_llm_auto_discover);
+        assert!(defaults.deeplx_urls.is_empty());
+
+        let legacy_toml = r#"
+schedule_cron = "0 0 7 * * *"
+daily_time = "07:00"
+translate_base_url = "https://legacy-translate.example.com/v1"
+translate_model = "legacy-mt"
+local_translate_base_url = "http://127.0.0.1:11434/v1"
+local_translate_model = "hy-mt:7b"
+"#;
+        let mut legacy: Settings = toml::from_str(legacy_toml).expect("parse legacy toml");
+        legacy.normalize();
+        assert!(legacy.free_llm_fallback_enabled);
+        assert!(legacy.free_llm_auto_discover);
+        assert!(legacy.deeplx_urls.is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path());
+        save_settings(&paths, &legacy).expect("save normalized legacy settings");
+        let saved_toml =
+            std::fs::read_to_string(paths.settings_path()).expect("read saved settings.toml");
+        for removed in [
+            "translate_base_url",
+            "translate_model",
+            "local_translate_base_url",
+            "local_translate_model",
+        ] {
+            assert!(
+                !saved_toml.contains(removed),
+                "save_settings must drop legacy field `{removed}`, got:\n{saved_toml}"
+            );
+        }
+
+        let mut profiles = BTreeMap::new();
+        profiles.insert("zhihu".to_owned(), "tech".to_owned());
+        let mut settings = Settings {
+            free_llm_fallback_enabled: false,
+            free_llm_auto_discover: false,
+            deeplx_urls: vec![
+                "  https://dlx-a.example.com///  ".to_owned(),
+                "   ".to_owned(),
+                "/".to_owned(),
+                "http://127.0.0.1:1188/translate/".to_owned(),
+            ],
+            search_platform_profiles: profiles,
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(
+            settings.deeplx_urls,
+            vec![
+                "https://dlx-a.example.com".to_owned(),
+                "http://127.0.0.1:1188/translate".to_owned(),
+            ]
+        );
+
+        let encoded = toml::to_string_pretty(&settings).expect("toml serialize must succeed");
+        let rec_table_pos = encoded
+            .find("[recommendation]")
+            .expect("recommendation table present");
+        let profiles_table_pos = encoded
+            .find("[search_platform_profiles]")
+            .expect("search_platform_profiles table present");
+        let first_table_pos = rec_table_pos.min(profiles_table_pos);
+        for field in [
+            "free_llm_fallback_enabled",
+            "free_llm_auto_discover",
+            "deeplx_urls",
+        ] {
+            let pos = encoded.find(field).expect("field serialized");
+            assert!(
+                pos < first_table_pos,
+                "{field} must serialize before TOML tables"
+            );
+        }
+
+        let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
         assert_eq!(decoded, settings);
     }
 }

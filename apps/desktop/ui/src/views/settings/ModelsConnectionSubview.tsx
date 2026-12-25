@@ -1,7 +1,26 @@
-import { useState } from "react";
-import { Activity, AlertTriangle, CheckCircle2, Cpu, KeyRound } from "lucide-react";
-import { testApiConnectivity } from "../../lib/ipc";
-import type { ApiConnectivityResult, SettingsConfig } from "../../lib/types";
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  KeyRound,
+  Languages,
+  RefreshCw,
+  RotateCcw,
+} from "lucide-react";
+import {
+  discoverFreeLlmEndpoints,
+  resetFreeServiceCooldowns,
+  testApiConnectivity,
+  testFreeServices,
+} from "../../lib/ipc";
+import type {
+  ApiConnectivityResult,
+  FreeServicesTestResult,
+  SettingsConfig,
+} from "../../lib/types";
+import { buildTestFreeServicesDraft, parseDeeplxUrlsText } from "./settingsState";
 
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENROUTER_LLM_MODEL = "qwen/qwen4-35b-a3b:floor";
@@ -98,6 +117,19 @@ export function ModelsConnectionSubview({
     external: ApiConnectivityResult | null;
     local: ApiConnectivityResult | null;
   }>({ external: null, local: null });
+  const [testingFree, setTestingFree] = useState(false);
+  const [discoveringFree, setDiscoveringFree] = useState(false);
+  const [resettingFree, setResettingFree] = useState(false);
+  const [freeTestResult, setFreeTestResult] = useState<FreeServicesTestResult | null>(null);
+  const [freeActionMessage, setFreeActionMessage] = useState<string | null>(null);
+  const savedDeeplxKey = settings?.deeplx_urls.join("\n") ?? "";
+  const [deeplxUrlsDraft, setDeeplxUrlsDraft] = useState(savedDeeplxKey);
+
+  useEffect(() => {
+    setDeeplxUrlsDraft((prev) =>
+      parseDeeplxUrlsText(prev).join("\n") === savedDeeplxKey ? prev : savedDeeplxKey
+    );
+  }, [savedDeeplxKey]);
 
   if (!settings) {
     return (
@@ -111,12 +143,11 @@ export function ModelsConnectionSubview({
   const localLlmConfigured = Boolean(
     settings.local_llm_base_url.trim() && settings.local_llm_model.trim()
   );
-  const localTranslateConfigured = Boolean(
-    settings.local_translate_base_url.trim() && settings.local_translate_model.trim()
-  );
   const localAsrConfigured = Boolean(
     settings.local_asr_base_url.trim() && settings.local_asr_model.trim()
   );
+  const freeHealth = settings.free_service_health;
+  const freeBusy = testingFree || discoveringFree || resettingFree;
 
   const handleTestConnectivity = async () => {
     const tier = modelTierTab;
@@ -128,31 +159,17 @@ export function ModelsConnectionSubview({
         llm_base_url: isLocal ? settings.local_llm_base_url : settings.llm_base_url,
         llm_model: isLocal ? settings.local_llm_model : settings.llm_model,
         llm_api_key_input: isLocal ? settings.local_llm_api_key_input : settings.llm_api_key_input,
-        translate_base_url: isLocal
-          ? settings.local_translate_base_url
-          : settings.translate_base_url,
-        translate_model: isLocal ? settings.local_translate_model : settings.translate_model,
-        translate_api_key_input: isLocal
-          ? settings.local_translate_api_key_input
-          : settings.translate_api_key_input,
         asr_base_url: isLocal ? settings.local_asr_base_url : settings.asr_base_url,
         asr_model: isLocal ? settings.local_asr_model : settings.asr_model,
         asr_api_key_input: isLocal ? settings.local_asr_api_key_input : settings.asr_api_key_input,
       });
       setConnectivityByTier((prev) => ({ ...prev, [tier]: res }));
       if (isLocal) {
-        if (
-          (localLlmConfigured && res.llm_ok) ||
-          (localTranslateConfigured && res.translate_ok) ||
-          (localAsrConfigured && res.asr_ok)
-        ) {
+        if ((localLlmConfigured && res.llm_ok) || (localAsrConfigured && res.asr_ok)) {
           onPatchSettings((prev) => ({
             ...prev,
             ...(localLlmConfigured && res.llm_ok
               ? { local_llm_available: true, local_llm_last_error: undefined }
-              : {}),
-            ...(localTranslateConfigured && res.translate_ok
-              ? { local_translate_available: true, local_translate_last_error: undefined }
               : {}),
             ...(localAsrConfigured && res.asr_ok
               ? { local_asr_available: true, local_asr_last_error: undefined }
@@ -164,6 +181,54 @@ export function ModelsConnectionSubview({
       onNotify(`连通性测试失败：${String(err)}`);
     } finally {
       setTestingApi(false);
+    }
+  };
+
+  const handleTestFreeServices = async () => {
+    setTestingFree(true);
+    try {
+      const draft = buildTestFreeServicesDraft({
+        deeplx_urls: parseDeeplxUrlsText(deeplxUrlsDraft),
+        deeplx_token_input: settings.deeplx_token_input,
+      });
+      const res = await testFreeServices(draft);
+      setFreeTestResult(res);
+    } catch (err) {
+      onNotify(`免费服务探测失败：${String(err)}`);
+    } finally {
+      setTestingFree(false);
+    }
+  };
+
+  const handleDiscoverFreeLlm = async () => {
+    setDiscoveringFree(true);
+    try {
+      const res = await discoverFreeLlmEndpoints();
+      onPatchSettings((prev) => ({ ...prev, free_service_health: res.health }));
+      const msg = res.not_modified
+        ? `端点清单未变更（活跃 ${res.active_count} 个）`
+        : `发现 ${res.candidates_found} 个候选，探针 ${res.probed_count} 个，活跃 ${res.active_count} 个`;
+      setFreeActionMessage(msg);
+      onNotify(msg);
+    } catch (err) {
+      onNotify(`发现免费端点失败：${String(err)}`);
+    } finally {
+      setDiscoveringFree(false);
+    }
+  };
+
+  const handleResetFreeCooldowns = async () => {
+    setResettingFree(true);
+    try {
+      const health = await resetFreeServiceCooldowns();
+      onPatchSettings((prev) => ({ ...prev, free_service_health: health }));
+      const msg = "已重置免费服务冷却状态";
+      setFreeActionMessage(msg);
+      onNotify(msg);
+    } catch (err) {
+      onNotify(`重置冷却失败：${String(err)}`);
+    } finally {
+      setResettingFree(false);
     }
   };
 
@@ -219,7 +284,7 @@ export function ModelsConnectionSubview({
 
       {connectivity && (
         <div
-          className="selectable grid grid-cols-1 gap-2 rounded-[6px] border p-3 text-[12px] sm:grid-cols-2"
+          className="selectable grid grid-cols-1 gap-2 rounded-[6px] border p-3 text-[12px] sm:grid-cols-3"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
         >
           <div>
@@ -234,20 +299,6 @@ export function ModelsConnectionSubview({
               <span className="ml-1.5 tabular-nums">({connectivity.llm_latency_ms}ms)</span>
             )}
             <div style={{ color: "var(--ink-secondary)" }}>{connectivity.llm_message}</div>
-          </div>
-
-          <div>
-            <span
-              className="font-semibold"
-              style={{ color: connectivity.translate_ok ? "var(--success)" : "var(--danger)" }}
-            >
-              {modelTierTab === "local" ? "本地翻译模型" : "翻译模型"}{" "}
-              {connectivity.translate_ok ? "正常" : "失败"}
-            </span>
-            {connectivity.translate_latency_ms !== null && (
-              <span className="ml-1.5 tabular-nums">({connectivity.translate_latency_ms}ms)</span>
-            )}
-            <div style={{ color: "var(--ink-secondary)" }}>{connectivity.translate_message}</div>
           </div>
 
           <div>
@@ -334,62 +385,6 @@ export function ModelsConnectionSubview({
             className="space-y-2.5 rounded-[6px] border p-4"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
-            <h3 className="text-[13px] font-semibold">翻译模型</h3>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                Base URL
-                <input
-                  type="text"
-                  value={settings.translate_base_url}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, translate_base_url: e.target.value })
-                  }
-                  spellCheck={false}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                模型 ID
-                <input
-                  type="text"
-                  value={settings.translate_model}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, translate_model: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder={DEFAULT_OPENROUTER_LLM_MODEL}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-            </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  翻译模型 API Key（
-                  {settings.translate_api_key_configured
-                    ? "已加密保存，留空保持不变"
-                    : "未配置，与主模型同 Base URL 时默认复用主模型密钥"}
-                  ）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.translate_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, translate_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入翻译模型独立密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
-          </section>
-
-          <section
-            className="space-y-2.5 rounded-[6px] border p-4"
-            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-          >
             <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <label className="block text-[12px]">
@@ -422,7 +417,7 @@ export function ModelsConnectionSubview({
                   OpenRouter ASR API Key（
                   {settings.asr_api_key_configured
                     ? "已加密保存，留空保持不变"
-                    : "未配置，主模型或翻译模型使用 OpenRouter 时自动复用"}
+                    : "未配置，主模型使用 OpenRouter 时自动复用"}
                   ）
                 </span>
               </span>
@@ -507,75 +502,6 @@ export function ModelsConnectionSubview({
               localLlmConfigured,
               settings.local_llm_available,
               settings.local_llm_last_error
-            )}
-          </section>
-
-          <section
-            className="space-y-2.5 rounded-[6px] border p-4"
-            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold">翻译模型</h3>
-              {renderLocalModelStatusBadge(
-                localTranslateConfigured,
-                settings.local_translate_available,
-                settings.local_translate_last_error
-              )}
-            </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                Base URL
-                <input
-                  type="text"
-                  value={settings.local_translate_base_url}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_translate_base_url: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="http://127.0.0.1:11434/v1（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                模型 ID
-                <input
-                  type="text"
-                  value={settings.local_translate_model}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_translate_model: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="例如 qwen3:8b（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-            </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  本地翻译模型 API Key（
-                  {settings.local_translate_api_key_configured
-                    ? "已加密保存，留空保持不变"
-                    : "未配置，与本地主模型同 Base URL 时默认复用或留空"}
-                  ）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.local_translate_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, local_translate_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入本地翻译模型密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
-            {renderLocalModelError(
-              localTranslateConfigured,
-              settings.local_translate_available,
-              settings.local_translate_last_error
             )}
           </section>
 
@@ -698,6 +624,220 @@ export function ModelsConnectionSubview({
             }}
           >
             {connectivity.embedder_message}
+          </div>
+        )}
+      </section>
+
+      {/* Built-in free translation & free LLM fallback card */}
+      <section
+        className="space-y-2.5 rounded-[6px] border p-3.5"
+        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Languages size={14} style={{ color: "var(--accent)" }} />
+            <h3 className="text-[13px] font-semibold">免费翻译与免费 LLM 兜底</h3>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium tabular-nums">
+            <span
+              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              翻译 {freeHealth.free_translate_available_count} 可用
+              {freeHealth.free_translate_cooling_count > 0
+                ? ` · ${freeHealth.free_translate_cooling_count} 冷却`
+                : ""}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              LLM {freeHealth.free_llm_available_count} 可用
+              {freeHealth.free_llm_cooling_count > 0
+                ? ` · ${freeHealth.free_llm_cooling_count} 冷却`
+                : ""}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              已发现 {freeHealth.free_llm_discovered_count}
+            </span>
+            {freeHealth.deeplx_active && (
+              <span
+                className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
+                style={{
+                  borderColor: "var(--success)",
+                  backgroundColor: "var(--success-soft)",
+                  color: "var(--success)",
+                }}
+              >
+                DeepLX 已激活
+              </span>
+            )}
+          </div>
+        </div>
+
+        <p className="text-[12px] leading-snug" style={{ color: "var(--ink-secondary)" }}>
+          外文内容翻译默认优先走免注册免费翻译通道（仅在单块失败时回退主模型补译）。开启免费 LLM
+          兜底后，未配置主模型或主模型故障时会将请求发送至第三方免注册供应商；自动发现端点仅用于公开外文翻译，不接收私有语料。
+        </p>
+
+        <div className="space-y-1.5 text-[12px]">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.free_llm_fallback_enabled}
+              onChange={(e) =>
+                onEditSettings({ ...settings, free_llm_fallback_enabled: e.target.checked })
+              }
+            />
+            <span>启用免费 LLM 兜底（未配置主模型或主模型故障时自动接管）</span>
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.free_llm_auto_discover}
+              onChange={(e) =>
+                onEditSettings({ ...settings, free_llm_auto_discover: e.target.checked })
+              }
+            />
+            <span>启用端点自动发现（周期性探针验活公开免注册端点，仅用于公开外文翻译）</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <label className="block text-[12px]">
+            自建 DeepLX 地址（可选，逗号或换行分隔）
+            <textarea
+              rows={2}
+              value={deeplxUrlsDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDeeplxUrlsDraft(raw);
+                onEditSettings({ ...settings, deeplx_urls: parseDeeplxUrlsText(raw) });
+              }}
+              spellCheck={false}
+              placeholder="https://deeplx.example.com/translate（留空跳过首层）"
+              className="textarea-desktop mt-1 w-full font-mono text-[12px]"
+            />
+          </label>
+          <label className="block text-[12px]">
+            <span className="flex items-center gap-1.5">
+              <KeyRound size={12} />
+              <span>
+                DeepLX Token（
+                {settings.deeplx_token_configured
+                  ? "已加密保存，留空保持不变"
+                  : "可选，跨源变更地址时自动清除旧 Token"}
+                ）
+              </span>
+            </span>
+            <input
+              type="password"
+              value={settings.deeplx_token_input ?? ""}
+              onChange={(e) =>
+                onEditSettings({ ...settings, deeplx_token_input: e.target.value })
+              }
+              autoComplete="off"
+              placeholder="输入自建 DeepLX 访问令牌…"
+              className="input-desktop mt-1 w-full font-mono text-[12px]"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <button
+            type="button"
+            disabled={freeBusy}
+            onClick={() => void handleTestFreeServices()}
+            className="btn-base btn-secondary btn-sm"
+          >
+            <Activity size={12} />
+            <span>{testingFree ? "探测中…" : "测试免费服务"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={freeBusy}
+            onClick={() => void handleDiscoverFreeLlm()}
+            className="btn-base btn-secondary btn-sm"
+          >
+            <RefreshCw size={12} className={discoveringFree ? "animate-spin" : ""} />
+            <span>{discoveringFree ? "发现中…" : "立即发现端点"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={freeBusy}
+            onClick={() => void handleResetFreeCooldowns()}
+            className="btn-base btn-secondary btn-sm"
+          >
+            <RotateCcw size={12} />
+            <span>{resettingFree ? "重置中…" : "重置冷却"}</span>
+          </button>
+          {freeActionMessage && (
+            <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+              {freeActionMessage}
+            </span>
+          )}
+        </div>
+
+        {freeTestResult && (
+          <div
+            className="selectable grid grid-cols-1 gap-2 rounded-[4px] border px-2.5 py-2 text-[12px] sm:grid-cols-2"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+          >
+            <div>
+              <span
+                className="font-semibold"
+                style={{ color: freeTestResult.translate_ok ? "var(--success)" : "var(--danger)" }}
+              >
+                免费翻译 {freeTestResult.translate_ok ? "正常" : "失败"}
+              </span>
+              {(freeTestResult.translate_tier || freeTestResult.translate_provider) && (
+                <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {[freeTestResult.translate_tier, freeTestResult.translate_provider]
+                    .filter(Boolean)
+                    .join("/")}
+                </span>
+              )}
+              {freeTestResult.translate_latency_ms !== null && (
+                <span className="ml-1.5 tabular-nums">
+                  ({freeTestResult.translate_latency_ms}ms)
+                </span>
+              )}
+              <div style={{ color: "var(--ink-secondary)" }}>{freeTestResult.translate_message}</div>
+            </div>
+            <div>
+              <span
+                className="font-semibold"
+                style={{ color: freeTestResult.llm_ok ? "var(--success)" : "var(--warning)" }}
+              >
+                免费 LLM {freeTestResult.llm_ok ? "正常" : "未就绪"}
+              </span>
+              {(freeTestResult.llm_tier || freeTestResult.llm_provider) && (
+                <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {[freeTestResult.llm_tier, freeTestResult.llm_provider]
+                    .filter(Boolean)
+                    .join("/")}
+                </span>
+              )}
+              {freeTestResult.llm_latency_ms !== null && (
+                <span className="ml-1.5 tabular-nums">({freeTestResult.llm_latency_ms}ms)</span>
+              )}
+              <div style={{ color: "var(--ink-secondary)" }}>{freeTestResult.llm_message}</div>
+            </div>
           </div>
         )}
       </section>

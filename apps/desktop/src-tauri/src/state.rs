@@ -9,27 +9,32 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use free_llm::providers::{ProviderTier, builtin_providers};
+use free_llm::{FreeLlmClient, FreeLlmConfig};
+use free_translate::{
+    FreeTranslator, Tier1Config, Tier1Mode, Tier2Config, Tier3Config, WaterfallConfig,
+};
 use ideadig_agent::{
-    ApprovalCallback, ApprovalPrompt, PiAgentHost, PiProviderConfig, sync_pi_models_json,
+    ApprovalCallback, ApprovalPrompt, LOCAL_PROVIDER_ID, OPENAI_COMPLETIONS_API,
+    OPENROUTER_PROVIDER_ID, PiAgentHost, PiProviderConfig, PiStaticProviderEntry,
+    free_provider_id, sync_pi_models_manifest,
 };
 use ideadig_connectors::{
     LocalAsrFallbackConfig, OpenRouterAsrConfig, RssConnector, SocialConnector,
 };
 use ideadig_core::config::{
     ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model, is_openrouter_origin,
-    resolve_asr_api_key, resolve_local_asr_api_key, resolve_local_translate_api_key,
-    resolve_translate_api_key,
+    resolve_asr_api_key, resolve_local_asr_api_key,
 };
-use ideadig_core::prompts::{is_dedicated_mt_model, p19_hy_mt_translate_en_zh_user};
 use ideadig_core::{
-    AppPaths, ChatMessage, ColdStartResult, ColdStartService, ContentProfileCatalog, CorpusDocRow,
-    DailySyncService, Database, DocStudioService, FeedPoolAndFeedback, FeedbackService,
-    InterestDomain, InterestsConfig, LlmClient, LlmPriority, LocalHealthSlot,
+    AppPaths, ColdStartResult, ColdStartService, ContentProfileCatalog, ContentTranslator,
+    CorpusDocRow, DailySyncService, Database, DocStudioService, FeedPoolAndFeedback,
+    FeedbackService, InterestDomain, InterestsConfig, LlmClient, LlmPriority, LocalHealthSlot,
     LocalInterestModel, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
     ProfileConfig, RecommenderPipeline, SecretStore, Settings, SyncProgress, SyncTrigger,
     WikiEvolveJob, WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater,
-    ensure_default_configs, load_interests, load_settings, save_interests, save_profile,
-    with_llm_priority, write_file_atomic,
+    ensure_default_configs, is_loopback_url, load_interests, load_settings, save_interests,
+    save_profile, with_llm_priority, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -66,6 +71,10 @@ pub enum StateError {
     Connector(#[from] ideadig_connectors::ConnectorError),
     #[error("agent error: {0}")]
     Agent(#[from] ideadig_agent::AgentError),
+    #[error("free llm error: {0}")]
+    FreeLlm(#[from] free_llm::FreeLlmError),
+    #[error("free translate error: {0}")]
+    FreeTranslate(#[from] free_translate::TranslateError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -246,7 +255,10 @@ pub struct AppState {
     wiki_store: RwLock<Arc<WikiStore>>,
     social: RwLock<Arc<SocialConnector>>,
     pub rss: RssConnector,
-    translate_llm: RwLock<LlmClient>,
+    free_llm: Arc<FreeLlmClient>,
+    free_translator: Arc<FreeTranslator>,
+    synced_free_models: Mutex<HashMap<String, Vec<String>>>,
+    free_service_health_cache: Mutex<crate::commands::FreeServiceHealthSummary>,
     wiki_updater: RwLock<WikiUpdater>,
     feedback: RwLock<FeedbackService>,
     doc_studio: RwLock<DocStudioService>,
@@ -309,11 +321,31 @@ impl AppState {
 
         let settings = load_settings(&paths)?;
         social.set_diting_auto_update(settings.diting_auto_update);
-        sync_active_pi_models_json(&paths, &settings, &local_model_health)?;
+        let synced_free_models = Mutex::new(HashMap::new());
+        sync_active_pi_models_manifest(&paths, &settings, &secrets, &synced_free_models)?;
 
-        let llm = build_llm_client(&settings, &secrets, &local_model_health)?;
-        let translate_llm =
-            build_translate_llm_client(&settings, &secrets, &local_model_health)?;
+        let free_llm = Arc::new(
+            FreeLlmClient::builder()
+                .config(build_free_llm_config(&paths, &settings))
+                .build()?,
+        );
+        {
+            let _enter = tokio_handle.enter();
+            free_llm.start_background_discovery();
+        }
+        let free_translator = Arc::new(
+            FreeTranslator::builder()
+                .config(build_waterfall_config(&paths, &settings, &secrets))
+                .free_llm(Arc::clone(&free_llm))
+                .build()?,
+        );
+
+        let llm = build_llm_client(
+            &settings,
+            &secrets,
+            &local_model_health,
+            Arc::clone(&free_llm),
+        )?;
         social.set_asr_config(build_asr_config(&settings, &secrets)?);
         social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -349,7 +381,7 @@ impl AppState {
             Arc::clone(&social),
             rss.clone(),
             llm.clone(),
-            translate_llm.clone(),
+            Arc::clone(&free_translator),
             wiki_updater.clone(),
             feedback.clone(),
             interest_model,
@@ -413,12 +445,16 @@ impl AppState {
         let paths_for_llm = Arc::clone(&paths_arc);
         let secrets_for_llm = Arc::clone(&secrets_arc);
         let health_for_llm = local_model_health.clone();
+        let free_llm_for_check = Arc::clone(&free_llm);
         let llm_usable_check: LlmUsableCheck = Arc::new(move || {
             let p = paths_for_llm.read().unwrap_or_else(|e| e.into_inner()).clone();
             let s = secrets_for_llm.read().unwrap_or_else(|e| e.into_inner()).clone();
             load_settings(&p)
                 .ok()
-                .and_then(|cfg| build_llm_client(&cfg, &s, &health_for_llm).ok())
+                .and_then(|cfg| {
+                    build_llm_client(&cfg, &s, &health_for_llm, Arc::clone(&free_llm_for_check))
+                        .ok()
+                })
                 .map(|c| c.is_usable())
                 .unwrap_or(false)
         });
@@ -453,7 +489,10 @@ impl AppState {
             wiki_store: RwLock::new(wiki_store),
             social: RwLock::new(social),
             rss,
-            translate_llm: RwLock::new(translate_llm),
+            free_llm,
+            free_translator,
+            synced_free_models,
+            free_service_health_cache: Mutex::new(crate::commands::FreeServiceHealthSummary::default()),
             wiki_updater: RwLock::new(wiki_updater),
             feedback: RwLock::new(feedback),
             doc_studio: RwLock::new(doc_studio),
@@ -516,11 +555,79 @@ impl AppState {
         )
     }
 
-    pub fn translate_llm(&self) -> LlmClient {
-        self.translate_llm
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn free_llm(&self) -> Arc<FreeLlmClient> {
+        Arc::clone(&self.free_llm)
+    }
+
+    pub fn free_translator(&self) -> Arc<FreeTranslator> {
+        Arc::clone(&self.free_translator)
+    }
+
+    pub fn content_translator(&self) -> Result<ContentTranslator, StateError> {
+        let paths = self.paths();
+        let secrets = self.secrets();
+        let settings = load_settings(&paths)?;
+        let primary_only = build_llm_client(
+            &settings,
+            &secrets,
+            &self.local_model_health,
+            Arc::clone(&self.free_llm),
+        )?
+        .without_free_fallback();
+        Ok(ContentTranslator::with_free_translator(
+            Arc::clone(&self.free_translator),
+            primary_only,
+        ))
+    }
+
+    pub fn flush_degraded_llm_notice(&self) {
+        self.coordinator.emit_degraded_llm_notice_if_any();
+    }
+
+    pub fn cached_free_service_health(&self) -> crate::commands::FreeServiceHealthSummary {
+        self.free_service_health_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub async fn refresh_free_service_health(&self) -> crate::commands::FreeServiceHealthSummary {
+        let tr_snap = self.free_translator.health_snapshot().await;
+        let tr_cooling = tr_snap
+            .providers
+            .iter()
+            .filter(|p| p.retry_at_ms > tr_snap.captured_at_ms)
+            .count();
+        let tr_available = tr_snap.providers.len().saturating_sub(tr_cooling);
+        let llm_snap = self.free_llm.health_snapshot().await;
+        let deeplx_active = load_settings(&self.paths())
+            .map(|s| !s.deeplx_urls.is_empty())
+            .unwrap_or(false);
+        let summary = crate::commands::FreeServiceHealthSummary {
+            free_translate_available_count: tr_available as u32,
+            free_translate_cooling_count: tr_cooling as u32,
+            deeplx_active,
+            free_llm_available_count: llm_snap.available_providers as u32,
+            free_llm_cooling_count: llm_snap.cooling_providers as u32,
+            free_llm_discovered_count: llm_snap.discovered_count as u32,
+        };
+        *self
+            .free_service_health_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = summary.clone();
+        summary
+    }
+
+    pub fn reconfigure_free_services(
+        &self,
+        paths: &AppPaths,
+        settings: &Settings,
+        secrets: &SecretStore,
+    ) {
+        self.free_llm
+            .reconfigure(build_free_llm_config(paths, settings));
+        self.free_translator
+            .reconfigure(build_waterfall_config(paths, settings, secrets));
     }
 
     pub fn task_coordinator(&self) -> &Arc<TaskCoordinator> {
@@ -640,11 +747,26 @@ impl AppState {
 
         let settings = load_settings(&new_paths)?;
         new_social.set_diting_auto_update(settings.diting_auto_update);
-        sync_active_pi_models_json(&new_paths, &settings, &self.local_model_health)?;
+        self.free_llm
+            .rebind_cache_dir(new_paths.cache_dir())
+            .await;
+        self.free_translator
+            .rebind_cache_dir(new_paths.cache_dir())
+            .await;
+        self.reconfigure_free_services(&new_paths, &settings, &new_secrets);
+        sync_active_pi_models_manifest(
+            &new_paths,
+            &settings,
+            &new_secrets,
+            &self.synced_free_models,
+        )?;
 
-        let llm = build_llm_client(&settings, &new_secrets, &self.local_model_health)?;
-        let translate_llm =
-            build_translate_llm_client(&settings, &new_secrets, &self.local_model_health)?;
+        let llm = build_llm_client(
+            &settings,
+            &new_secrets,
+            &self.local_model_health,
+            Arc::clone(&self.free_llm),
+        )?;
         new_social.set_asr_config(build_asr_config(&settings, &new_secrets)?);
         new_social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -681,7 +803,7 @@ impl AppState {
             Arc::clone(&new_social),
             self.rss.clone(),
             llm.clone(),
-            translate_llm.clone(),
+            Arc::clone(&self.free_translator),
             new_updater.clone(),
             new_feedback.clone(),
             new_interest_model,
@@ -734,10 +856,6 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_social;
         old_social.webcli().shutdown_nonblocking();
-        *self
-            .translate_llm
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = translate_llm;
         *self
             .wiki_updater
             .write()
@@ -832,11 +950,15 @@ impl AppState {
         let social = self.social();
 
         let settings = load_settings(&paths)?;
-        sync_active_pi_models_json(&paths, &settings, &self.local_model_health)?;
+        self.reconfigure_free_services(&paths, &settings, &secrets);
+        sync_active_pi_models_manifest(&paths, &settings, &secrets, &self.synced_free_models)?;
 
-        let llm = build_llm_client(&settings, &secrets, &self.local_model_health)?;
-        let translate_llm =
-            build_translate_llm_client(&settings, &secrets, &self.local_model_health)?;
+        let llm = build_llm_client(
+            &settings,
+            &secrets,
+            &self.local_model_health,
+            Arc::clone(&self.free_llm),
+        )?;
         social.set_asr_config(build_asr_config(&settings, &secrets)?);
         social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -867,7 +989,7 @@ impl AppState {
             social,
             self.rss.clone(),
             llm.clone(),
-            translate_llm.clone(),
+            Arc::clone(&self.free_translator),
             new_updater.clone(),
             new_feedback.clone(),
             resident_model,
@@ -879,10 +1001,6 @@ impl AppState {
         self.tool_backend
             .update_services(new_updater.clone(), new_doc_studio.clone());
 
-        *self
-            .translate_llm
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = translate_llm;
         *self
             .wiki_updater
             .write()
@@ -945,67 +1063,7 @@ impl AppState {
             resolved_api_key,
             resolved_model,
         )?
-        .without_total_failure_reporting())
-    }
-
-    /// Resolves a translation LLM client applying optional unsaved form overrides without persisting them.
-    pub fn build_translate_llm_client_with_overrides(
-        &self,
-        req: Option<&crate::commands::TestApiConnectivityRequest>,
-    ) -> Result<LlmClient, StateError> {
-        let paths = self.paths();
-        let secrets = self.secrets();
-        let settings = load_settings(&paths)?;
-        let saved_base_url = settings.translate_base_url;
-        let base_url_override = req
-            .and_then(|r| r.translate_base_url.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let resolved_base_url = base_url_override
-            .map(str::to_owned)
-            .unwrap_or_else(|| saved_base_url.clone());
-        let resolved_model = req
-            .and_then(|r| r.translate_model.as_deref())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(settings.translate_model);
-        let allow_saved_translate_secret =
-            base_url_override.is_none() || same_origin(&resolved_base_url, &saved_base_url);
-        let effective_llm_base_url = req
-            .and_then(|r| r.llm_base_url.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.llm_base_url);
-        let resolved_api_key = req
-            .and_then(|r| r.translate_api_key_input.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                allow_saved_translate_secret
-                    .then(|| secrets.get_translate_api_key())
-                    .flatten()
-            })
-            .or_else(|| {
-                if !same_origin(&resolved_base_url, effective_llm_base_url) {
-                    return None;
-                }
-                req.and_then(|r| r.llm_api_key_input.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        same_origin(&resolved_base_url, &settings.llm_base_url)
-                            .then(|| secrets.get_openrouter_token())
-                            .flatten()
-                    })
-            })
-            .unwrap_or_default();
-        Ok(LlmClient::new(
-            resolved_base_url,
-            resolved_api_key,
-            resolved_model,
-        )?
+        .without_free_fallback()
         .without_total_failure_reporting())
     }
 
@@ -1037,11 +1095,6 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&settings.llm_base_url);
-        let effective_translate_base_url = req
-            .and_then(|r| r.translate_base_url.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&settings.translate_base_url);
         let resolved_api_key = req
             .and_then(|r| r.asr_api_key_input.as_deref())
             .map(str::trim)
@@ -1066,20 +1119,6 @@ impl AppState {
                     }
                     if same_origin(&resolved_base_url, &settings.llm_base_url)
                         && let Some(k) = secrets.get_openrouter_token()
-                    {
-                        return Some(k);
-                    }
-                }
-                if same_origin(&resolved_base_url, effective_translate_base_url) {
-                    if let Some(k) = req
-                        .and_then(|r| r.translate_api_key_input.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(k.to_owned());
-                    }
-                    if same_origin(&resolved_base_url, &settings.translate_base_url)
-                        && let Some(k) = secrets.get_translate_api_key()
                     {
                         return Some(k);
                     }
@@ -1162,9 +1201,12 @@ impl AppState {
         let db = self.db();
         let social = self.social();
         let settings = load_settings(&paths)?;
-        let llm = build_llm_client(&settings, &secrets, &self.local_model_health)?;
-        let translate_llm =
-            build_translate_llm_client(&settings, &secrets, &self.local_model_health)?;
+        let llm = build_llm_client(
+            &settings,
+            &secrets,
+            &self.local_model_health,
+            Arc::clone(&self.free_llm),
+        )?;
 
         let new_wiki_store = Arc::new(WikiStore::open(&paths)?);
         let new_updater = WikiUpdater::spawn(
@@ -1189,7 +1231,7 @@ impl AppState {
             Arc::clone(&social),
             self.rss.clone(),
             llm.clone(),
-            translate_llm.clone(),
+            Arc::clone(&self.free_translator),
             new_updater.clone(),
             new_feedback.clone(),
             resident_model,
@@ -1228,10 +1270,6 @@ impl AppState {
             .doc_studio
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_doc_studio;
-        *self
-            .translate_llm
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = translate_llm;
         self.coordinator.replace_services(coord_services);
 
         self.host_event.emit(HostEventMessage::WikiEvolved {
@@ -1276,10 +1314,10 @@ impl AppState {
         Ok((cleared_watched_docs, preserved_custom_keywords))
     }
 
-    /// Builds in-memory `(primary_provider, fallback_provider)` configs for a Pi Agent turn.
-    /// When a local LLM is configured and currently healthy, routes primary traffic to local and
-    /// sets external LLM as `fallback_provider`. Never writes secrets to disk.
-    pub fn build_pi_provider_configs(
+    /// Builds in-memory `(primary_provider, fallback_provider)` configs for a Pi Agent turn
+    /// using the static 4-row primary/fallback table (`"ideadig-local"`, `"openrouter"`, and
+    /// healthy tool-capable `"ideadig-free-<provider>"` routes). Never writes secrets to disk.
+    pub async fn build_pi_provider_configs(
         &self,
     ) -> Result<(PiProviderConfig, Option<PiProviderConfig>), StateError> {
         let paths = self.paths();
@@ -1288,42 +1326,103 @@ impl AppState {
         let ext_api_key = secrets.get_openrouter_token().unwrap_or_default();
         let ext_model_id =
             ensure_openrouter_floor_model(&settings.llm_base_url, &settings.llm_model);
-        let external_provider = PiProviderConfig {
+        let cloud_configured =
+            !ext_api_key.trim().is_empty() || is_loopback_url(&settings.llm_base_url);
+        let cloud_provider = PiProviderConfig {
+            provider_id: OPENROUTER_PROVIDER_ID.to_owned(),
             base_url: settings.llm_base_url.clone(),
             model_id: ext_model_id,
             api_key: ext_api_key,
+            auth_header: true,
         };
 
-        if settings.has_local_llm() && self.local_model_health.llm.is_available() {
+        let local_healthy =
+            settings.has_local_llm() && self.local_model_health.llm.is_available();
+        let local_provider = local_healthy.then(|| {
             let local_api_key = secrets.get_local_llm_api_key().unwrap_or_default();
             let local_model_id = ensure_openrouter_floor_model(
                 &settings.local_llm_base_url,
                 &settings.local_llm_model,
             );
-            let _ = sync_pi_models_json(
-                &paths.pi_agent_dir(),
-                &settings.local_llm_base_url,
-                &local_model_id,
-            );
-            let local_provider = PiProviderConfig {
-                base_url: settings.local_llm_base_url,
+            PiProviderConfig {
+                provider_id: LOCAL_PROVIDER_ID.to_owned(),
+                base_url: settings.local_llm_base_url.clone(),
                 model_id: local_model_id,
+                auth_header: !local_api_key.trim().is_empty(),
                 api_key: local_api_key,
-            };
-            Ok((local_provider, Some(external_provider)))
+            }
+        });
+
+        let free_routes = if settings.free_llm_fallback_enabled {
+            self.free_llm.select_agent_routes().await
         } else {
-            let _ = sync_pi_models_json(
-                &paths.pi_agent_dir(),
-                &external_provider.base_url,
-                &external_provider.model_id,
-            );
-            Ok((external_provider, None))
+            Vec::new()
+        };
+        if !free_routes.is_empty() {
+            let mut expanded = false;
+            {
+                let mut map = self
+                    .synced_free_models
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for route in &free_routes {
+                    let entry = map.entry(route.provider_id.to_string()).or_default();
+                    if !entry.iter().any(|m| m == &route.model_id) {
+                        entry.push(route.model_id.clone());
+                        expanded = true;
+                    }
+                }
+            }
+            if expanded {
+                let _ = sync_active_pi_models_manifest(
+                    &paths,
+                    &settings,
+                    &secrets,
+                    &self.synced_free_models,
+                );
+            }
+        }
+        let free_primary = free_routes.first().map(|r| PiProviderConfig {
+            provider_id: free_provider_id(&r.provider_id),
+            base_url: r.base_url.clone(),
+            model_id: r.model_id.clone(),
+            api_key: String::new(),
+            auth_header: false,
+        });
+        let free_secondary = free_routes.first().and_then(|first| {
+            free_routes
+                .iter()
+                .skip(1)
+                .find(|r| r.provider_id != first.provider_id)
+                .or_else(|| free_routes.get(1))
+                .map(|r| PiProviderConfig {
+                    provider_id: free_provider_id(&r.provider_id),
+                    base_url: r.base_url.clone(),
+                    model_id: r.model_id.clone(),
+                    api_key: String::new(),
+                    auth_header: false,
+                })
+        });
+
+        match (local_provider, cloud_configured) {
+            (Some(local), true) => Ok((local, Some(cloud_provider))),
+            (Some(local), false) => Ok((local, free_primary)),
+            (None, true) => Ok((cloud_provider, free_primary)),
+            (None, false) => {
+                if settings.free_llm_fallback_enabled
+                    && let Some(primary) = free_primary
+                {
+                    Ok((primary, free_secondary))
+                } else {
+                    Ok((cloud_provider, None))
+                }
+            }
         }
     }
 
     /// Builds an in-memory `PiProviderConfig` for a Pi Agent turn (never persisted to disk).
-    pub fn build_pi_provider_config(&self) -> Result<PiProviderConfig, StateError> {
-        Ok(self.build_pi_provider_configs()?.0)
+    pub async fn build_pi_provider_config(&self) -> Result<PiProviderConfig, StateError> {
+        Ok(self.build_pi_provider_configs().await?.0)
     }
 
     /// Returns the UTC timestamp until which automatic background orchestration stays quiet
@@ -1783,7 +1882,7 @@ fn build_coordinator_services(
     social: Arc<SocialConnector>,
     rss: RssConnector,
     llm: LlmClient,
-    translate_llm: LlmClient,
+    free_translator: Arc<FreeTranslator>,
     wiki_updater: WikiUpdater,
     feedback: FeedbackService,
     interest_model: Arc<LocalInterestModel>,
@@ -1825,7 +1924,7 @@ fn build_coordinator_services(
         Some(wiki_updater.clone()),
         Some((*social).clone()),
     )
-    .with_translate_llm(translate_llm.clone())
+    .with_free_translator(free_translator)
     .with_interest_model(Arc::clone(&interest_model))
     .with_content_profile_catalog(Arc::clone(&profile_catalog));
     let daily_sync = DailySyncService::new(
@@ -1838,7 +1937,6 @@ fn build_coordinator_services(
         Some(feedback),
     )
     .with_resource_dir(resource_dir.clone())
-    .with_translate_llm(translate_llm.clone())
     .with_interest_model(Arc::clone(&interest_model))
     .with_content_profile_catalog(Arc::clone(&profile_catalog));
 
@@ -1850,7 +1948,6 @@ fn build_coordinator_services(
         social,
         rss,
         llm,
-        translate_llm,
         wiki_updater,
         interest_model,
         profile_catalog,
@@ -1862,28 +1959,90 @@ fn build_coordinator_services(
     })
 }
 
-fn sync_active_pi_models_json(
+fn build_free_llm_config(paths: &AppPaths, settings: &Settings) -> FreeLlmConfig {
+    FreeLlmConfig {
+        enabled: settings.free_llm_fallback_enabled,
+        auto_discover: settings.free_llm_auto_discover,
+        cache_dir: Some(paths.cache_dir()),
+        ..FreeLlmConfig::default()
+    }
+}
+
+fn build_waterfall_config(
     paths: &AppPaths,
     settings: &Settings,
-    health: &LocalModelHealthRegistry,
+    secrets: &SecretStore,
+) -> WaterfallConfig {
+    WaterfallConfig {
+        tier1: Tier1Config {
+            mode: Tier1Mode::SelfHostedOnly,
+            skip_warm: true,
+            dl_session: None,
+            self_hosted_deeplx_urls: settings.deeplx_urls.clone(),
+            self_hosted_token: secrets.get_deeplx_token(),
+            ..Tier1Config::default()
+        },
+        tier2: Tier2Config::default(),
+        tier3: Tier3Config {
+            enabled: settings.free_llm_fallback_enabled,
+        },
+        persist_path: Some(paths.free_translate_health_path()),
+        ..WaterfallConfig::default()
+    }
+}
+
+fn sync_active_pi_models_manifest(
+    paths: &AppPaths,
+    settings: &Settings,
+    secrets: &SecretStore,
+    synced_free_models: &Mutex<HashMap<String, Vec<String>>>,
 ) -> Result<(), StateError> {
-    if settings.has_local_llm() && health.llm.is_available() {
-        let model_id = ensure_openrouter_floor_model(
+    let mut free_map = synced_free_models
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut custom_providers = Vec::new();
+    if settings.has_local_llm() {
+        let local_key = secrets.get_local_llm_api_key().unwrap_or_default();
+        let local_model_id = ensure_openrouter_floor_model(
             &settings.local_llm_base_url,
             &settings.local_llm_model,
         );
-        sync_pi_models_json(
-            &paths.pi_agent_dir(),
-            &settings.local_llm_base_url,
-            &model_id,
-        )?;
-    } else {
-        sync_pi_models_json(
-            &paths.pi_agent_dir(),
-            &settings.llm_base_url,
-            &settings.llm_model,
-        )?;
+        custom_providers.push(PiStaticProviderEntry {
+            provider_id: LOCAL_PROVIDER_ID.to_owned(),
+            base_url: settings.local_llm_base_url.clone(),
+            api: OPENAI_COMPLETIONS_API.to_owned(),
+            auth_header: !local_key.trim().is_empty(),
+            models: vec![local_model_id],
+        });
     }
+    for spec in builtin_providers() {
+        if spec.tier != ProviderTier::Mainstream {
+            continue;
+        }
+        let entry = free_map
+            .entry(spec.id.to_owned())
+            .or_insert_with(|| spec.default_models.iter().map(|s| (*s).to_owned()).collect());
+        for default_model in spec.default_models {
+            if !entry.iter().any(|m| m == default_model) {
+                entry.push((*default_model).to_owned());
+            }
+        }
+        custom_providers.push(PiStaticProviderEntry {
+            provider_id: free_provider_id(spec.id),
+            base_url: spec.base_url.to_owned(),
+            api: OPENAI_COMPLETIONS_API.to_owned(),
+            auth_header: false,
+            models: entry.clone(),
+        });
+    }
+    let ext_model_id =
+        ensure_openrouter_floor_model(&settings.llm_base_url, &settings.llm_model);
+    sync_pi_models_manifest(
+        &paths.pi_agent_dir(),
+        &settings.llm_base_url,
+        &ext_model_id,
+        &custom_providers,
+    )?;
     Ok(())
 }
 
@@ -1891,13 +2050,15 @@ fn build_llm_client(
     settings: &Settings,
     secrets: &SecretStore,
     health: &LocalModelHealthRegistry,
+    free_llm: Arc<FreeLlmClient>,
 ) -> Result<LlmClient, StateError> {
     let api_key = secrets.get_openrouter_token().unwrap_or_default();
     let client = LlmClient::new(
         settings.llm_base_url.clone(),
         api_key,
         settings.llm_model.clone(),
-    )?;
+    )?
+    .with_free_llm(free_llm);
     if settings.has_local_llm() {
         let local_key = secrets.get_local_llm_api_key().unwrap_or_default();
         return Ok(client.with_local_primary(
@@ -1905,29 +2066,6 @@ fn build_llm_client(
             local_key,
             &settings.local_llm_model,
             health.llm.clone(),
-        )?);
-    }
-    Ok(client)
-}
-
-fn build_translate_llm_client(
-    settings: &Settings,
-    secrets: &SecretStore,
-    health: &LocalModelHealthRegistry,
-) -> Result<LlmClient, StateError> {
-    let (api_key, _dedicated) = resolve_translate_api_key(settings, secrets)?;
-    let client = LlmClient::new(
-        settings.translate_base_url.clone(),
-        api_key.unwrap_or_default(),
-        settings.translate_model.clone(),
-    )?;
-    if settings.has_local_translate() {
-        let (local_key, _dedicated) = resolve_local_translate_api_key(settings, secrets)?;
-        return Ok(client.with_local_primary(
-            &settings.local_translate_base_url,
-            local_key.unwrap_or_default(),
-            &settings.local_translate_model,
-            health.translate.clone(),
         )?);
     }
     Ok(client)
@@ -1980,7 +2118,6 @@ fn has_unhealthy_configured_local_models(
         return false;
     };
     (settings.has_local_llm() && !health.llm.is_available())
-        || (settings.has_local_translate() && !health.translate.is_available())
         || (settings.has_local_asr() && !health.asr.is_available())
 }
 
@@ -2077,39 +2214,6 @@ async fn probe_unhealthy_local_models_once_with(
         }
     }
 
-    if settings.has_local_translate() && !health.translate.is_available() {
-        let key = resolve_local_translate_api_key(&settings, &current_secrets)
-            .ok()
-            .and_then(|(k, _)| k)
-            .unwrap_or_default();
-        if let Ok(client) = LlmClient::with_timeout(
-            settings.local_translate_base_url.clone(),
-            key,
-            settings.local_translate_model.clone(),
-            Duration::from_secs(15),
-        ) {
-            let client = client.without_total_failure_reporting();
-            let res = if is_dedicated_mt_model(&settings.local_translate_model) {
-                let msgs = [ChatMessage::user(p19_hy_mt_translate_en_zh_user("Hello"))];
-                client.chat_messages(&msgs).await
-            } else {
-                client
-                    .chat_text("Reply with a single word OK.", "Ping")
-                    .await
-            };
-            match res {
-                Ok(_) => {
-                    info!(model = %settings.local_translate_model, "local translate model recovered and rejoined service");
-                    health.translate.mark_available();
-                    recovered += 1;
-                }
-                Err(err) => {
-                    warn!(model = %settings.local_translate_model, "local translate probe still failing: {err}");
-                }
-            }
-        }
-    }
-
     if settings.has_local_asr() && !health.asr.is_available() {
         let key = resolve_local_asr_api_key(&settings, &current_secrets)
             .ok()
@@ -2143,13 +2247,6 @@ async fn probe_unhealthy_local_models_once_with(
     }
 
     recovered
-}
-
-fn is_loopback_url(raw: &str) -> bool {
-    url::Url::parse(raw.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
 }
 
 fn build_approval_callback(

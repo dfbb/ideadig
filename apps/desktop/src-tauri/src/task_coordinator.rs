@@ -15,13 +15,13 @@ use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use ideadig_connectors::{RssConnector, SocialConnector};
 use ideadig_core::{
     AppPaths, BookmarkSyncSummary, ColdStartOptions, ColdStartResult, ColdStartService,
-    ContentProfileCatalog, DailySyncService, Database, FeedPoolAndFeedback, FilterTrack,
-    InterestDomain, JobRunRow, LlmClient, LlmPriority, LocalInterestModel, MAX_BOOKMARKS_HARD_CAP,
-    NO_INTERESTS_ERROR, ORCHESTRATOR_TICK_INTERVAL, OrchestratorSnapshot, PersonaEvolutionReport,
-    RecommenderPipeline, SLEEP_WAKE_JUMP_THRESHOLD, STARTUP_WAKE_QUIET_DELAY, Settings,
-    SyncProgress, SyncTrigger, WikiStore, WikiUpdater, clear_track_filter_logs,
-    evaluate_orchestrator_tick, load_interests, load_settings, take_total_llm_failure,
-    with_llm_priority,
+    ContentProfileCatalog, DailySyncService, DEGRADED_LLM_NOTICE_KEY, Database,
+    FeedPoolAndFeedback, FilterTrack, InterestDomain, JobRunRow, LlmClient, LlmPriority,
+    LocalInterestModel, MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, ORCHESTRATOR_TICK_INTERVAL,
+    OrchestratorSnapshot, PersonaEvolutionReport, RecommenderPipeline, SLEEP_WAKE_JUMP_THRESHOLD,
+    STARTUP_WAKE_QUIET_DELAY, Settings, SyncProgress, SyncTrigger, WikiStore, WikiUpdater,
+    clear_track_filter_logs, evaluate_orchestrator_tick, load_interests, load_settings,
+    take_degraded_llm_notice, take_total_llm_failure, with_llm_priority,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -41,7 +41,6 @@ pub struct CoordinatorServices {
     pub social: Arc<SocialConnector>,
     pub rss: RssConnector,
     pub llm: LlmClient,
-    pub translate_llm: LlmClient,
     pub wiki_updater: WikiUpdater,
     pub interest_model: Arc<LocalInterestModel>,
     pub profile_catalog: Arc<ContentProfileCatalog>,
@@ -196,7 +195,6 @@ pub struct TaskCoordinator {
     social: RwLock<Arc<SocialConnector>>,
     rss: RssConnector,
     llm: RwLock<LlmClient>,
-    translate_llm: RwLock<LlmClient>,
     wiki_updater: RwLock<WikiUpdater>,
     interest_model: RwLock<Arc<LocalInterestModel>>,
     profile_catalog: RwLock<Arc<ContentProfileCatalog>>,
@@ -244,7 +242,6 @@ impl TaskCoordinator {
             social: RwLock::new(services.social),
             rss: services.rss,
             llm: RwLock::new(services.llm),
-            translate_llm: RwLock::new(services.translate_llm),
             wiki_updater: RwLock::new(services.wiki_updater),
             interest_model: RwLock::new(services.interest_model),
             profile_catalog: RwLock::new(services.profile_catalog),
@@ -293,10 +290,6 @@ impl TaskCoordinator {
         *self.wiki_store.write().unwrap_or_else(|p| p.into_inner()) = services.wiki_store;
         *self.social.write().unwrap_or_else(|p| p.into_inner()) = services.social;
         *self.llm.write().unwrap_or_else(|p| p.into_inner()) = services.llm;
-        *self
-            .translate_llm
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.translate_llm;
         *self
             .wiki_updater
             .write()
@@ -413,13 +406,6 @@ impl TaskCoordinator {
 
     pub fn llm(&self) -> LlmClient {
         self.llm.read().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    pub fn translate_llm(&self) -> LlmClient {
-        self.translate_llm
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
@@ -1268,6 +1254,16 @@ impl TaskCoordinator {
         }
     }
 
+    pub fn emit_degraded_llm_notice_if_any(&self) {
+        if let Some(notice) = take_degraded_llm_notice() {
+            self.host_event.emit(HostEventMessage::AnomalyNotification {
+                dedup_key: DEGRADED_LLM_NOTICE_KEY.to_owned(),
+                title: "主模型已降级至免费 LLM".to_owned(),
+                body: notice,
+            });
+        }
+    }
+
     fn emit_total_llm_failure_if_any(&self) {
         if let Some(err) = take_total_llm_failure() {
             self.host_event.emit(HostEventMessage::AnomalyNotification {
@@ -1276,6 +1272,7 @@ impl TaskCoordinator {
                 body: err,
             });
         }
+        self.emit_degraded_llm_notice_if_any();
     }
 
     /// Starts RSS collection and recommendation pipeline execution on an independent task.

@@ -23,6 +23,7 @@ import {
   themePreference,
   getTodayLocalDate,
   onActiveSearchProgress,
+  onAnomalyNotification,
   onBookmarkSyncProgress,
   onChromeDisconnectPrompt,
   onFeedTitlesTranslated,
@@ -402,6 +403,15 @@ export function App() {
 
     onFeedTitlesTranslated(() => {
       setRefreshToken((n) => n + 1);
+    }).then(register);
+
+    onAnomalyNotification((ev) => {
+      const title =
+        ev.dedup_key === "model_degraded_to_free"
+          ? ev.title || "主模型已临时降级至免费服务"
+          : ev.title;
+      const message = ev.body ? `${title}：${ev.body}` : title;
+      notify(message, true);
     }).then(register);
 
     onWidgetOpenFeedItem((ev) => {

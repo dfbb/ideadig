@@ -18,6 +18,8 @@ specta = { version = "=2.0.0-rc.29", features = ["derive"] }
 specta-typescript = "0.0.16"
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
 notify = "9"
+free-llm = { path = "../../../crates/free-llm" }
+free-translate = { path = "../../../crates/free-translate" }
 ideadig-core = { path = "../../../crates/ideadig-core" }
 ideadig-agent = { path = "../../../crates/ideadig-agent" }
 ideadig-connectors = { path = "../../../crates/ideadig-connectors" }

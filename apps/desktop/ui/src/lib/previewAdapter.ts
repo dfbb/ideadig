@@ -29,6 +29,7 @@ import type {
 } from "./bindings";
 import { computeWidgetMinSize } from "./desktopShell";
 import type {
+  AnomalyNotificationEvent,
   GuiFeedReadStateEvent,
   InterestGenerationEvent,
   JobErrorEvent,
@@ -63,6 +64,7 @@ export type PreviewEventMap = {
   gui_feed_read_state: GuiFeedReadStateEvent;
   widget_open_feed_item: WidgetOpenItemEvent;
   feed_titles_translated: number;
+  anomaly_notification: AnomalyNotificationEvent;
 };
 
 export type PreviewEventEmitter = <K extends keyof PreviewEventMap>(
@@ -855,9 +857,6 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
     llm_base_url: "https://openrouter.ai/api/v1",
     llm_model: "qwen/qwen4-35b-a3b:floor",
     llm_api_key_configured: true,
-    translate_base_url: "https://openrouter.ai/api/v1",
-    translate_model: "qwen/qwen4-35b-a3b:floor",
-    translate_api_key_configured: false,
     asr_base_url: "https://openrouter.ai/api/v1",
     asr_model: "cohere/transcribe-2-nano:floor",
     asr_api_key_configured: false,
@@ -865,14 +864,22 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
     local_llm_model: "",
     local_llm_api_key_configured: false,
     local_llm_available: true,
-    local_translate_base_url: "",
-    local_translate_model: "",
-    local_translate_api_key_configured: false,
-    local_translate_available: true,
     local_asr_base_url: "",
     local_asr_model: "",
     local_asr_api_key_configured: false,
     local_asr_available: true,
+    free_llm_fallback_enabled: true,
+    free_llm_auto_discover: true,
+    deeplx_urls: [],
+    deeplx_token_configured: false,
+    free_service_health: {
+      free_translate_available_count: 21,
+      free_translate_cooling_count: 0,
+      deeplx_active: false,
+      free_llm_available_count: 7,
+      free_llm_cooling_count: 0,
+      free_llm_discovered_count: 2,
+    },
     recommendation: {
       prefilter_budget_k: 200,
       rerank_budget_m: 60,
@@ -1937,7 +1944,30 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
     },
 
     async saveSettings(settings) {
+      const splitDeeplxUrls = (raw: string[] | null | undefined): string[] =>
+        (raw ?? [])
+          .flatMap((s) => s.split(/[,\n]/))
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const allShareOriginWith = (next: string[], prev: string[]): boolean => {
+        if (next.length === 0 || prev.length === 0) return false;
+        try {
+          const prevOrigins = new Set(prev.map((u) => new URL(u).origin));
+          return next.every((u) => prevOrigins.has(new URL(u).origin));
+        } catch {
+          return false;
+        }
+      };
+
       const incoming = structuredClone(settings);
+      const normalizedDeeplxUrls = splitDeeplxUrls(incoming.deeplx_urls);
+      const hasNewDeeplxToken = Boolean(incoming.deeplx_token_input?.trim());
+      const deeplxTokenConfigured = hasNewDeeplxToken
+        ? true
+        : normalizedDeeplxUrls.length > 0 &&
+            allShareOriginWith(normalizedDeeplxUrls, previewSettings.deeplx_urls)
+          ? Boolean(previewSettings.deeplx_token_configured)
+          : false;
       const clamped: SettingsConfig_Serialize = {
         ...previewSettings,
         ...incoming,
@@ -1980,18 +2010,21 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
             }
           : previewSettings.recommendation,
         llm_api_key_configured: incoming.llm_api_key_configured || Boolean(incoming.llm_api_key_input),
-        translate_api_key_configured:
-          incoming.translate_api_key_configured || Boolean(incoming.translate_api_key_input),
         asr_api_key_configured: incoming.asr_api_key_configured || Boolean(incoming.asr_api_key_input),
         llm_api_key_input: undefined,
-        translate_api_key_input: undefined,
         asr_api_key_input: undefined,
         local_llm_api_key_input: undefined,
-        local_translate_api_key_input: undefined,
         local_asr_api_key_input: undefined,
         local_llm_last_error: incoming.local_llm_last_error ?? undefined,
-        local_translate_last_error: incoming.local_translate_last_error ?? undefined,
         local_asr_last_error: incoming.local_asr_last_error ?? undefined,
+        deeplx_urls: normalizedDeeplxUrls,
+        deeplx_token_configured: deeplxTokenConfigured,
+        deeplx_token_input: undefined,
+        free_service_health: {
+          ...previewSettings.free_service_health,
+          ...(incoming.free_service_health ?? {}),
+          deeplx_active: normalizedDeeplxUrls.length > 0,
+        },
       };
       previewSettings = clamped;
       return structuredClone(previewSettings);
@@ -2029,13 +2062,6 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
             ? `本地 ${req.llm_model} 响应正常`
             : "未配置（自动使用外部模型）"
           : `${req?.llm_model?.trim() || previewSettings.llm_model} 响应正常`,
-        translate_ok: true,
-        translate_latency_ms: isLocal ? (req?.translate_model ? 52 : null) : 360,
-        translate_message: isLocal
-          ? req?.translate_model
-            ? `本地 ${req.translate_model} 响应正常`
-            : "未配置（自动使用外部模型）"
-          : `${req?.translate_model?.trim() || previewSettings.translate_model} 响应正常`,
         asr_ok: true,
         asr_latency_ms: isLocal ? (req?.asr_model ? 48 : null) : 280,
         asr_message: isLocal
@@ -2047,6 +2073,54 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
         embedder_latency_ms: 14,
         embedder_message: "本地 CPU 向量编码器就绪：blink-multilingual-64M-int8（256维）",
       };
+    },
+
+    async testFreeServices(req) {
+      const draftUrls = (req?.deeplx_urls ?? previewSettings.deeplx_urls)
+        .flatMap((s) => s.split(/[,\n]/))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const useDeeplx = draftUrls.length > 0;
+      const llmEnabled = previewSettings.free_llm_fallback_enabled;
+      return {
+        translate_ok: true,
+        translate_latency_ms: useDeeplx ? 92 : 185,
+        translate_tier: useDeeplx ? "tier1" : "tier2",
+        translate_provider: useDeeplx ? "self_hosted_deeplx" : "google_translate",
+        translate_message: useDeeplx
+          ? `自建 DeepLX 响应正常（${draftUrls[0]}）`
+          : "免费网页翻译引擎响应正常",
+        llm_ok: llmEnabled,
+        llm_latency_ms: llmEnabled ? 310 : null,
+        llm_tier: llmEnabled ? "primary" : null,
+        llm_provider: llmEnabled ? "free_ai" : null,
+        llm_message: llmEnabled ? "免费 LLM 主力池响应正常" : "已关闭免费 LLM 兜底",
+      };
+    },
+
+    async discoverFreeLlmEndpoints() {
+      const health = structuredClone(previewSettings.free_service_health);
+      return {
+        not_modified: false,
+        candidates_found: 12,
+        probed_count: 4,
+        active_count: health.free_llm_discovered_count,
+        health,
+      };
+    },
+
+    async resetFreeServiceCooldowns() {
+      previewSettings = {
+        ...previewSettings,
+        free_service_health: {
+          ...previewSettings.free_service_health,
+          free_translate_available_count: 21,
+          free_translate_cooling_count: 0,
+          free_llm_available_count: 7,
+          free_llm_cooling_count: 0,
+        },
+      };
+      return structuredClone(previewSettings.free_service_health);
     },
 
     async checkChromeBridge() {

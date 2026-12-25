@@ -327,11 +327,13 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
     let stub_state = StubServerState::new(block_rss);
     let (base_url, server) = spawn_stub_server(Arc::clone(&stub_state)).await;
 
-    let mut settings = Settings::default();
-    settings.llm_base_url = format!("{base_url}/v1");
-    settings.llm_model = "test-model".to_owned();
-    settings.enabled_bookmark_platforms = vec!["twitter".to_owned()];
-    settings.enabled_search_platforms = vec!["twitter".to_owned()];
+    let settings = Settings {
+        llm_base_url: format!("{base_url}/v1"),
+        llm_model: "test-model".to_owned(),
+        enabled_bookmark_platforms: vec!["twitter".to_owned()],
+        enabled_search_platforms: vec!["twitter".to_owned()],
+        ..Settings::default()
+    };
     save_settings(&paths, &settings).expect("save_settings");
 
     if with_interests {
@@ -358,7 +360,7 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
         .expect("save_interests");
     }
 
-    let llm = LlmClient::new(&format!("{base_url}/v1"), "test-key", "test-model").expect("llm");
+    let llm = LlmClient::new(format!("{base_url}/v1"), "test-key", "test-model").expect("llm");
     let model = Arc::new(
         LocalInterestModel::with_encoder(Arc::new(DeterministicEncoder), &db).expect("model"),
     );
@@ -402,7 +404,6 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
         Some(Arc::clone(&wiki_store)),
         None,
     )
-    .with_translate_llm(llm.clone())
     .with_interest_model(Arc::clone(&model))
     .with_content_profile_catalog(Arc::clone(&catalog));
     let cold_start = ColdStartService::new(
@@ -412,7 +413,6 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
         None,
         None,
     )
-    .with_translate_llm(llm.clone())
     .with_interest_model(Arc::clone(&model))
     .with_content_profile_catalog(Arc::clone(&catalog));
     let wiki_updater = ideadig_core::WikiUpdater::spawn(
@@ -431,8 +431,7 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
             wiki_store,
             social,
             rss,
-            llm: llm.clone(),
-            translate_llm: llm,
+            llm,
             wiki_updater,
             interest_model: model,
             profile_catalog: catalog,

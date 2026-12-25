@@ -6,6 +6,8 @@ members = [
     "crates/ideadig-connectors",
     "crates/ideadig-core",
     "crates/ideadig-agent",
+    "crates/free-llm",
+    "crates/free-translate",
     "crates/webcli",
     "apps/desktop/src-tauri",
 ]

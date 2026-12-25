@@ -236,6 +236,9 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
         "save_settings",
         "import_opml",
         "test_api_connectivity",
+        "test_free_services",
+        "discover_free_llm_endpoints",
+        "reset_free_service_cooldowns",
         "check_chrome_bridge",
         "check_diting_update",
         "trigger_platform_login",
@@ -291,6 +294,16 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
         "ProfileDedupeRules",
         "active_search_only",
         "strict_feed_date",
+        "translate_base_url",
+        "translate_model",
+        "translate_api_key_configured",
+        "translate_api_key_input",
+        "local_translate_base_url",
+        "local_translate_model",
+        "local_translate_api_key_configured",
+        "local_translate_api_key_input",
+        "local_translate_available",
+        "local_translate_last_error",
     ] {
         assert!(
             !content.contains(forbidden),
@@ -656,9 +669,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         .set_openrouter_token("saved-llm-secret")
         .expect("set saved llm key");
     secrets
-        .set_translate_api_key("saved-translate-secret")
-        .expect("set saved translate key");
-    secrets
         .set_asr_api_key("saved-asr-secret")
         .expect("set saved asr key");
 
@@ -666,8 +676,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     let mut saved = load_settings(&paths).expect("load_settings");
     saved.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
     saved.llm_model = "saved-llm-model".to_owned();
-    saved.translate_base_url = "http://127.0.0.1:1/v1".to_owned();
-    saved.translate_model = "saved-translate-model".to_owned();
     saved.asr_base_url = "http://127.0.0.1:1/v1".to_owned();
     saved.asr_model = "saved-asr-model".to_owned();
     save_settings(&paths, &saved).expect("save_settings");
@@ -770,9 +778,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             llm_base_url: Some(mock_base.clone()),
             llm_model: Some("draft-llm-model".to_owned()),
             llm_api_key_input: Some("draft-llm-key".to_owned()),
-            translate_base_url: Some(mock_base.clone()),
-            translate_model: Some("draft-translate-model".to_owned()),
-            translate_api_key_input: Some("draft-translate-key".to_owned()),
             asr_base_url: Some(mock_base.clone()),
             asr_model: Some("draft-asr-model".to_owned()),
             asr_api_key_input: Some("draft-asr-key".to_owned()),
@@ -786,16 +791,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         res1.llm_message.contains("draft-llm-model"),
         "expected draft model in message, got: {}",
         res1.llm_message
-    );
-    assert!(
-        res1.translate_ok,
-        "expected translate_ok, got: {}",
-        res1.translate_message
-    );
-    assert!(
-        res1.translate_message.contains("draft-translate-model"),
-        "expected draft translate model in message, got: {}",
-        res1.translate_message
     );
     assert!(res1.asr_ok, "expected asr_ok, got: {}", res1.asr_message);
     assert!(
@@ -812,9 +807,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             llm_base_url: Some(mock_base.clone()),
             llm_model: Some("draft-llm-2".to_owned()),
             llm_api_key_input: Some("   ".to_owned()),
-            translate_base_url: Some(mock_base.clone()),
-            translate_model: Some("draft-translate-2".to_owned()),
-            translate_api_key_input: Some("   ".to_owned()),
             asr_base_url: Some(mock_base.clone()),
             asr_model: Some("draft-asr-2".to_owned()),
             asr_api_key_input: Some("   ".to_owned()),
@@ -823,11 +815,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     .await
     .expect("run_api_connectivity_test cross-origin blank key");
     assert!(res2.llm_ok, "expected llm_ok without leaked key: {}", res2.llm_message);
-    assert!(
-        res2.translate_ok,
-        "expected translate_ok without leaked key: {}",
-        res2.translate_message
-    );
     assert!(
         !res2.asr_ok,
         "expected asr_ok == false when cross-origin ASR has no key: {}",
@@ -840,17 +827,12 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
     );
 
     let recorded = seen.lock().expect("lock seen").clone();
-    assert_eq!(recorded.len(), 5, "expected 5 mock requests: {recorded:?}");
+    assert_eq!(recorded.len(), 3, "expected 3 mock requests: {recorded:?}");
     for expected in [
         (
             "/v1/chat/completions".to_owned(),
             Some("Bearer draft-llm-key".to_owned()),
             Some("draft-llm-model".to_owned()),
-        ),
-        (
-            "/v1/chat/completions".to_owned(),
-            Some("Bearer draft-translate-key".to_owned()),
-            Some("draft-translate-model".to_owned()),
         ),
         (
             "/v1/models".to_owned(),
@@ -862,11 +844,6 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
             None,
             Some("draft-llm-2".to_owned()),
         ),
-        (
-            "/v1/chat/completions".to_owned(),
-            None,
-            Some("draft-translate-2".to_owned()),
-        ),
     ] {
         assert!(
             recorded.contains(&expected),
@@ -874,21 +851,25 @@ async fn test_api_connectivity_uses_unsaved_draft_overrides_without_persisting()
         );
     }
 
-    // 3. Saved config and secrets must remain untouched.
+    // 3. Saved unreachable primary must fail directly without falling back to free LLM.
+    let res_unreachable = run_api_connectivity_test(&state, None)
+        .await
+        .expect("run_api_connectivity_test saved unreachable");
+    assert!(
+        !res_unreachable.llm_ok,
+        "primary connectivity test must never mask unreachable primary via free fallback: {}",
+        res_unreachable.llm_message
+    );
+
+    // 4. Saved config and secrets must remain untouched.
     let after = load_settings(&paths).expect("reload settings");
     assert_eq!(after.llm_base_url, "http://127.0.0.1:1/v1");
     assert_eq!(after.llm_model, "saved-llm-model");
-    assert_eq!(after.translate_base_url, "http://127.0.0.1:1/v1");
-    assert_eq!(after.translate_model, "saved-translate-model");
     assert_eq!(after.asr_base_url, "http://127.0.0.1:1/v1");
     assert_eq!(after.asr_model, "saved-asr-model");
     assert_eq!(
         state.secrets().get_openrouter_token().as_deref(),
         Some("saved-llm-secret")
-    );
-    assert_eq!(
-        state.secrets().get_translate_api_key().as_deref(),
-        Some("saved-translate-secret")
     );
     assert_eq!(
         state.secrets().get_asr_api_key().as_deref(),
@@ -990,9 +971,6 @@ async fn connectivity_test_local_cpu_loads_bundled_model() {
             llm_base_url: Some("http://127.0.0.1:9".to_owned()),
             llm_model: Some("unused".to_owned()),
             llm_api_key_input: None,
-            translate_base_url: Some("http://127.0.0.1:9".to_owned()),
-            translate_model: Some("unused".to_owned()),
-            translate_api_key_input: None,
             asr_base_url: Some("http://127.0.0.1:9".to_owned()),
             asr_model: None,
             asr_api_key_input: None,
@@ -1114,15 +1092,11 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
         .set_openrouter_token("saved-llm-secret")
         .expect("set llm key");
     secrets
-        .set_translate_api_key("saved-translate-secret")
-        .expect("set translate key");
-    secrets
         .set_asr_api_key("saved-asr-secret")
         .expect("set asr key");
 
     let mut cfg = load_settings(&paths).expect("load_settings");
     cfg.llm_base_url = format!("http://127.0.0.1:{saved_port}/v1");
-    cfg.translate_base_url = format!("http://127.0.0.1:{saved_port}/v1");
     cfg.asr_base_url = format!("http://127.0.0.1:{saved_port}/v1");
     save_settings(&paths, &cfg).expect("save_settings");
 
@@ -1139,9 +1113,6 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             llm_base_url: Some(same_origin_override.clone()),
             llm_model: Some("draft-llm".to_owned()),
             llm_api_key_input: Some("  ".to_owned()),
-            translate_base_url: Some(same_origin_override.clone()),
-            translate_model: Some("draft-translate".to_owned()),
-            translate_api_key_input: Some("  ".to_owned()),
             asr_base_url: Some(same_origin_override),
             asr_model: Some("draft-asr".to_owned()),
             asr_api_key_input: None,
@@ -1150,11 +1121,6 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     .await
     .expect("same-origin connectivity test");
     assert!(res_same.llm_ok, "expected llm_ok: {}", res_same.llm_message);
-    assert!(
-        res_same.translate_ok,
-        "expected translate_ok: {}",
-        res_same.translate_message
-    );
     assert!(res_same.asr_ok, "expected asr_ok: {}", res_same.asr_message);
     assert!(
         res_same.embedder_ok,
@@ -1171,9 +1137,6 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
             llm_base_url: Some(cross_origin_override.clone()),
             llm_model: Some("draft-llm".to_owned()),
             llm_api_key_input: Some(String::new()),
-            translate_base_url: Some(cross_origin_override.clone()),
-            translate_model: Some("draft-translate".to_owned()),
-            translate_api_key_input: Some(String::new()),
             asr_base_url: Some(cross_origin_override),
             asr_model: Some("draft-asr".to_owned()),
             asr_api_key_input: Some(String::new()),
@@ -1183,25 +1146,16 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     .expect("cross-origin connectivity test");
     assert!(res_cross.llm_ok, "expected llm_ok: {}", res_cross.llm_message);
     assert!(
-        res_cross.translate_ok,
-        "expected translate_ok: {}",
-        res_cross.translate_message
-    );
-    assert!(
         !res_cross.asr_ok,
         "cross-origin ASR without key must not leak saved key"
     );
 
     let saved_reqs = saved_seen.lock().expect("lock saved_seen").clone();
-    assert_eq!(saved_reqs.len(), 3, "expected 3 saved_reqs: {saved_reqs:?}");
+    assert_eq!(saved_reqs.len(), 2, "expected 2 saved_reqs: {saved_reqs:?}");
     for expected in [
         (
             "/v2/chat/completions".to_owned(),
             Some("Bearer saved-llm-secret".to_owned()),
-        ),
-        (
-            "/v2/chat/completions".to_owned(),
-            Some("Bearer saved-translate-secret".to_owned()),
         ),
         (
             "/v2/models".to_owned(),
@@ -1215,14 +1169,8 @@ async fn connectivity_test_scopes_saved_secrets_to_same_origin() {
     }
 
     let other_reqs = other_seen.lock().expect("lock other_seen").clone();
-    assert_eq!(other_reqs.len(), 2, "expected 2 other_reqs: {other_reqs:?}");
-    assert_eq!(
-        other_reqs
-            .iter()
-            .filter(|r| *r == &("/v1/chat/completions".to_owned(), None))
-            .count(),
-        2
-    );
+    assert_eq!(other_reqs.len(), 1, "expected 1 other_req: {other_reqs:?}");
+    assert_eq!(other_reqs[0], ("/v1/chat/completions".to_owned(), None));
 
     saved_server.abort();
     other_server.abort();
@@ -2494,12 +2442,20 @@ async fn test_translate_item_and_idle_task_cancellation() {
                         break;
                     }
                 }
+                let hend = header_end.unwrap_or(raw.len());
+                let body_str = String::from_utf8_lossy(&raw[hend..]);
+                let src_text = serde_json::from_str::<Value>(&body_str)
+                    .ok()
+                    .and_then(|v| v.get("text")?.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let translated = if src_text.contains("Rust async runtime internals") {
+                    "测试中文标题"
+                } else {
+                    "这是完整的中文译文内容。"
+                };
                 let resp_body = serde_json::json!({
-                    "choices": [{
-                        "message": {
-                            "content": "<title_zh>测试中文标题</title_zh>\n\n这是完整的中文译文内容。"
-                        }
-                    }]
+                    "code": 200,
+                    "data": translated
                 })
                 .to_string();
                 let resp = format!(
@@ -2516,15 +2472,13 @@ async fn test_translate_item_and_idle_task_cancellation() {
     let paths = AppPaths::new(tmp.path());
     paths.ensure_dirs().expect("ensure_dirs");
     let secrets = SecretStore::encrypted_file(paths.secrets_path());
-    secrets
-        .set_translate_api_key("mock-translate-key")
-        .expect("set translate key");
 
     let mut cfg = load_settings(&paths).expect("load_settings");
-    // Leave primary llm unreachable to verify translate_item uses dedicated translate_llm.
+    // Leave primary llm unreachable and route free-translate Tier 1 to local mock DeepLX.
     cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
-    cfg.translate_base_url = format!("http://127.0.0.1:{port}/v1");
-    cfg.translate_model = "mock-translate-model".to_owned();
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
     save_settings(&paths, &cfg).expect("save_settings");
 
     let state = Arc::new(
@@ -2551,10 +2505,10 @@ async fn test_translate_item_and_idle_task_cancellation() {
     let item_id = state
         .db()
         .upsert_feed_item(&NewFeedItem {
-            external_id: "tw_en_1".to_owned(),
-            canonical_url: "https://x.com/rustlang/status/123456".to_owned(),
+            external_id: "rss_en_1".to_owned(),
+            canonical_url: "https://blog.example.com/rust-async-runtime".to_owned(),
             title: "Rust async runtime internals and zero-copy networking".to_owned(),
-            platform: "twitter".to_owned(),
+            platform: "rss".to_owned(),
             raw_text: "Deep dive into async Rust executors, epoll polling, and zero-copy buffer management in production services.".to_owned(),
             full_text_fetched: true,
             matched_node: Some("ck_rust".to_owned()),
@@ -2989,12 +2943,10 @@ async fn local_model_fallback_and_probe_recovery() {
     let mut cfg = load_settings(&paths).expect("load default settings");
     cfg.llm_base_url = ext_base.clone();
     cfg.llm_model = "ext-llm-model".to_owned();
-    cfg.translate_base_url = ext_base.clone();
-    cfg.translate_model = "ext-tr-model".to_owned();
     cfg.local_llm_base_url = local_base.clone();
     cfg.local_llm_model = "local-llm-model".to_owned();
-    cfg.local_translate_base_url = local_base.clone();
-    cfg.local_translate_model = "local-tr-model".to_owned();
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
     cfg.corpus_dirs = vec![personal_dir.clone()];
     save_settings(&paths, &cfg).expect("save dual-tier settings");
 
@@ -3007,15 +2959,47 @@ async fn local_model_fallback_and_probe_recovery() {
             .expect("bootstrap"),
     );
 
-    // Initially local slots are healthy -> Pi routes primary to local with external fallback.
+    // Verify models.json static manifest binds openrouter, ideadig-local, and 4 free providers without secrets.
+    let manifest_raw =
+        fs::read_to_string(paths.pi_agent_dir().join("models.json")).expect("read models.json");
+    assert!(!manifest_raw.contains("ext-key"));
+    assert!(!manifest_raw.contains("local-key"));
+    let manifest: Value = serde_json::from_str(&manifest_raw).expect("parse models.json");
+    let providers = manifest["providers"].as_object().expect("providers object");
+    assert_eq!(providers["openrouter"]["baseUrl"].as_str(), Some(ext_base.as_str()));
+    assert_eq!(
+        providers["ideadig-local"]["baseUrl"].as_str(),
+        Some(local_base.as_str())
+    );
+    assert_eq!(providers["ideadig-local"]["authHeader"].as_bool(), Some(true));
+    for free_id in [
+        "ideadig-free-free_ai",
+        "ideadig-free-grexlabs",
+        "ideadig-free-kilo_gateway",
+        "ideadig-free-blockrun",
+    ] {
+        assert!(providers.contains_key(free_id), "missing static provider {free_id}");
+        assert_eq!(providers[free_id]["authHeader"].as_bool(), Some(false));
+    }
+
+    // Initially local slot is healthy -> Pi routes primary to ideadig-local with openrouter fallback.
     assert!(state.local_model_health.llm.is_available());
-    assert!(state.local_model_health.translate.is_available());
     let (primary, fallback) = state
         .build_pi_provider_configs()
+        .await
         .expect("build_pi_provider_configs initial");
+    assert_eq!(primary.provider_id, "ideadig-local");
     assert_eq!(primary.base_url, local_base);
     assert_eq!(primary.model_id, "local-llm-model");
-    assert_eq!(fallback.as_ref().map(|p| p.base_url.as_str()), Some(ext_base.as_str()));
+    assert!(primary.auth_header);
+    assert_eq!(
+        fallback.as_ref().map(|p| p.provider_id.as_str()),
+        Some("openrouter")
+    );
+    assert_eq!(
+        fallback.as_ref().map(|p| p.base_url.as_str()),
+        Some(ext_base.as_str())
+    );
 
     // 1. Real LLM business call while local returns 500 -> falls back to external and marks local unavailable.
     let res = state
@@ -3036,21 +3020,14 @@ async fn local_model_fallback_and_probe_recovery() {
     assert!(local_hits.load(Ordering::SeqCst) >= 1);
     assert!(ext_hits.load(Ordering::SeqCst) >= 1);
 
-    // Now Pi must route directly to external with no fallback_provider.
+    // Now Pi must route directly to openrouter with no fallback_provider (free fallback disabled).
     let (primary_down, fallback_down) = state
         .build_pi_provider_configs()
+        .await
         .expect("build_pi_provider_configs while local down");
+    assert_eq!(primary_down.provider_id, "openrouter");
     assert_eq!(primary_down.base_url, ext_base);
     assert!(fallback_down.is_none());
-
-    // Translate call while local returns 500 -> also falls back to external.
-    let tr_reply = state
-        .translate_llm()
-        .chat_text("Reply OK.", "Ping")
-        .await
-        .expect("translate should succeed via external fallback");
-    assert!(tr_reply.contains("OK"));
-    assert!(!state.local_model_health.translate.is_available());
 
     // Connectivity test targeting local tier must report failure without falling back to external.
     let local_fail_probe = run_api_connectivity_test(
@@ -3063,38 +3040,224 @@ async fn local_model_fallback_and_probe_recovery() {
     .await
     .expect("local connectivity test while down");
     assert!(!local_fail_probe.llm_ok);
-    assert!(!local_fail_probe.translate_ok);
     assert!(!local_fail_probe.asr_ok);
 
     // 2. Local server recovers 200 -> background single-pass probe restores availability.
     local_healthy.store(true, Ordering::SeqCst);
     let recovered = state.probe_unhealthy_local_models_once().await;
-    assert_eq!(recovered, 2, "both local llm and translate should recover");
+    assert_eq!(recovered, 1, "local llm should recover");
     assert!(state.local_model_health.llm.is_available());
-    assert!(state.local_model_health.translate.is_available());
 
-    // Pi routes primary back to local with external fallback again.
+    // Pi routes primary back to ideadig-local with openrouter fallback again.
     let (primary_rec, fallback_rec) = state
         .build_pi_provider_configs()
-        .expect("build_pi_provider_configs after recovery");
-    assert_eq!(primary_rec.base_url, local_base);
-    assert_eq!(fallback_rec.as_ref().map(|p| p.base_url.as_str()), Some(ext_base.as_str()));
-
-    // Subsequent translate call hits local mock directly without hitting external.
-    let local_before = local_hits.load(Ordering::SeqCst);
-    let ext_before = ext_hits.load(Ordering::SeqCst);
-    let tr_rec = state
-        .translate_llm()
-        .chat_text("Reply OK.", "Ping")
         .await
-        .expect("translate after recovery");
-    assert!(tr_rec.contains("OK"));
-    assert!(local_hits.load(Ordering::SeqCst) > local_before);
-    assert_eq!(ext_hits.load(Ordering::SeqCst), ext_before);
+        .expect("build_pi_provider_configs after recovery");
+    assert_eq!(primary_rec.provider_id, "ideadig-local");
+    assert_eq!(primary_rec.base_url, local_base);
+    assert_eq!(
+        fallback_rec.as_ref().map(|p| p.base_url.as_str()),
+        Some(ext_base.as_str())
+    );
 
     state.shutdown_background_tasks();
     local_server.abort();
     ext_server.abort();
+}
+
+#[tokio::test]
+async fn test_free_services_deeplx_draft_origin_isolation() {
+    use std::sync::{Arc, Mutex};
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{TestFreeServicesRequest, run_free_services_test};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_deeplx_recorder() -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    seen_c.lock().expect("lock seen").push(path);
+                    let body = r#"{"code":200,"data":"你好"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (port, seen, handle)
+    }
+
+    let (saved_port, saved_seen, saved_server) = spawn_deeplx_recorder().await;
+    let (other_port, other_seen, other_server) = spawn_deeplx_recorder().await;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    secrets
+        .set_deeplx_token("saved-dlx-secret")
+        .expect("set saved deeplx token");
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.deeplx_urls = vec![format!(
+        "http://127.0.0.1:{saved_port}/translate?token={{{{token}}}}"
+    )];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let state = AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+        .expect("bootstrap");
+
+    // Same-origin draft URL with blank token reuses saved deeplx_token.
+    let same_res = run_free_services_test(
+        &state,
+        Some(TestFreeServicesRequest {
+            deeplx_urls: Some(vec![format!(
+                "http://127.0.0.1:{saved_port}/v2/translate?token={{{{token}}}}"
+            )]),
+            deeplx_token_input: Some("  ".to_owned()),
+        }),
+    )
+    .await
+    .expect("same-origin free services test");
+    assert!(same_res.translate_ok, "{}", same_res.translate_message);
+    assert_eq!(same_res.translate_tier.as_deref(), Some("tier1"));
+    assert_eq!(same_res.translate_provider.as_deref(), Some("deeplx_self_hosted"));
+    assert!(!same_res.llm_ok, "free llm disabled must report false");
+
+    // Cross-origin draft URL with blank token must NOT leak saved deeplx_token.
+    let cross_res = run_free_services_test(
+        &state,
+        Some(TestFreeServicesRequest {
+            deeplx_urls: Some(vec![format!(
+                "http://127.0.0.1:{other_port}/translate?token={{{{token}}}}"
+            )]),
+            deeplx_token_input: Some(String::new()),
+        }),
+    )
+    .await
+    .expect("cross-origin free services test");
+    assert!(cross_res.translate_ok, "{}", cross_res.translate_message);
+    assert_eq!(cross_res.translate_tier.as_deref(), Some("tier1"));
+
+    let saved_paths = saved_seen.lock().expect("lock saved_seen").clone();
+    assert_eq!(saved_paths, vec!["/v2/translate?token=saved-dlx-secret".to_owned()]);
+    let other_paths = other_seen.lock().expect("lock other_seen").clone();
+    assert_eq!(other_paths, vec!["/translate?token=".to_owned()]);
+
+    // Saved config and token remain unchanged.
+    assert_eq!(
+        state.secrets().get_deeplx_token().as_deref(),
+        Some("saved-dlx-secret")
+    );
+    saved_server.abort();
+    other_server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn test_zero_key_bootstrap_reconfigure_rebind_and_purge_legacy_keys() {
+    use std::sync::Arc;
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{apply_settings, build_settings_dto};
+
+    let tmp_old = tempdir().expect("tmp old");
+    let tmp_new = tempdir().expect("tmp new");
+    let old_paths = AppPaths::new(tmp_old.path());
+    let new_paths = AppPaths::new(tmp_new.path());
+    old_paths.ensure_dirs().expect("ensure old dirs");
+    new_paths.ensure_dirs().expect("ensure new dirs");
+
+    let mut cfg = load_settings(&old_paths).expect("load default settings");
+    cfg.free_llm_auto_discover = false;
+    save_settings(&old_paths, &cfg).expect("save settings");
+
+    let secrets = SecretStore::encrypted_file(old_paths.secrets_path());
+    let state = Arc::new(
+        AppState::bootstrap(old_paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("zero-key bootstrap"),
+    );
+
+    // Zero-key startup is immediately usable via free LLM fallback and routes Pi to ideadig-free-*.
+    assert!(state.main_llm_usable());
+    let (primary, fallback) = state
+        .build_pi_provider_configs()
+        .await
+        .expect("zero-key pi routes");
+    assert!(
+        primary.provider_id.starts_with("ideadig-free-"),
+        "expected free primary provider, got {}",
+        primary.provider_id
+    );
+    assert!(!primary.auth_header);
+    assert!(primary.api_key.is_empty());
+    assert!(
+        fallback
+            .as_ref()
+            .is_some_and(|f| f.provider_id.starts_with("ideadig-free-") && !f.auth_header)
+    );
+
+    // Saving settings reconfigures singletons in place and purges legacy keys.
+    let mut dto = build_settings_dto(&state).expect("build_settings_dto");
+    dto.free_llm_fallback_enabled = false;
+    dto.deeplx_urls = vec!["http://127.0.0.1:1188/translate".to_owned()];
+    dto.deeplx_token_input = Some("dlx-secret".to_owned());
+    let saved_dto = apply_settings(&state, dto).await.expect("apply_settings");
+    assert!(!saved_dto.free_llm_fallback_enabled);
+    assert!(saved_dto.deeplx_token_configured);
+    assert!(saved_dto.free_service_health.deeplx_active);
+    assert!(!state.free_llm().is_enabled());
+    assert!(!state.main_llm_usable());
+
+    // Rebinding storage paths updates free_llm and free_translator cache targets in place.
+    let _ = fs::remove_file(old_paths.free_translate_health_path());
+    let mut new_cfg = load_settings(&new_paths).expect("load new default settings");
+    new_cfg.free_llm_auto_discover = false;
+    save_settings(&new_paths, &new_cfg).expect("save new settings");
+    state
+        .reload_storage_paths(new_paths.clone())
+        .await
+        .expect("reload_storage_paths");
+    assert_eq!(
+        state.free_translator().config().persist_path,
+        Some(new_paths.free_translate_health_path())
+    );
+    state.free_translator().reset_cooldowns().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !new_paths.free_translate_health_path().exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        new_paths.free_translate_health_path().exists(),
+        "rebound free translator must persist under new data_root/cache"
+    );
+    assert!(
+        !old_paths.free_translate_health_path().exists(),
+        "rebound free translator must not write back to old data_root/cache"
+    );
+
+    state.shutdown_background_tasks();
 }
 
 #[tokio::test]

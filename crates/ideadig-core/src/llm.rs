@@ -25,7 +25,6 @@ const TRANSPORT_RETRY_BACKOFFS_MS: [u64; 2] = [800, 2000];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelSlotKind {
     Llm,
-    Translate,
     Asr,
 }
 
@@ -125,11 +124,10 @@ impl LocalHealthSlot {
     }
 }
 
-/// Shared health registry for all three local model slots (`llm`, `translate`, `asr`).
+/// Shared health registry for both local model slots (`llm`, `asr`).
 #[derive(Debug, Clone)]
 pub struct LocalModelHealthRegistry {
     pub llm: LocalHealthSlot,
-    pub translate: LocalHealthSlot,
     pub asr: LocalHealthSlot,
     notify: Arc<Notify>,
 }
@@ -145,7 +143,6 @@ impl LocalModelHealthRegistry {
         let notify = Arc::new(Notify::new());
         Self {
             llm: LocalHealthSlot::new(Arc::clone(&notify)),
-            translate: LocalHealthSlot::new(Arc::clone(&notify)),
             asr: LocalHealthSlot::new(Arc::clone(&notify)),
             notify,
         }
@@ -154,7 +151,6 @@ impl LocalModelHealthRegistry {
     pub fn slot(&self, kind: ModelSlotKind) -> &LocalHealthSlot {
         match kind {
             ModelSlotKind::Llm => &self.llm,
-            ModelSlotKind::Translate => &self.translate,
             ModelSlotKind::Asr => &self.asr,
         }
     }
@@ -165,7 +161,6 @@ impl LocalModelHealthRegistry {
 
     pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.llm.set_on_change(cb.clone());
-        self.translate.set_on_change(cb.clone());
         self.asr.set_on_change(cb);
     }
 }
@@ -199,6 +194,11 @@ pub enum LlmPriority {
 static GLOBAL_LLM_CONCURRENCY_LIMITER: OnceLock<LlmConcurrencyLimiter> = OnceLock::new();
 static GLOBAL_LOCAL_GPU_LIMITER: OnceLock<LocalGpuPriorityLimiter> = OnceLock::new();
 static LAST_TOTAL_LLM_FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static LAST_DEGRADED_LLM_NOTICE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Deduplication key for the sanitized notification emitted when a configured primary LLM
+/// fails and the shared `FreeLlmClient` takes over.
+pub const DEGRADED_LLM_NOTICE_KEY: &str = "model_degraded_to_free";
 
 tokio::task_local! {
     static HELD_LLM_PERMIT_SLOT: Arc<Mutex<Option<LlmConcurrencyPermit>>>;
@@ -248,6 +248,30 @@ pub fn record_total_llm_failure(summary: &str) {
 /// Takes and clears the most recent total LLM failure summary, if any.
 pub fn take_total_llm_failure() -> Option<String> {
     let mut guard = last_total_llm_failure_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    guard.take()
+}
+
+fn last_degraded_llm_notice_slot() -> &'static Mutex<Option<String>> {
+    LAST_DEGRADED_LLM_NOTICE.get_or_init(|| Mutex::new(None))
+}
+
+/// Records a sanitized notice when a configured primary model fails and free LLM fallback succeeds.
+pub fn record_degraded_llm_notice(summary: &str) {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut guard = last_degraded_llm_notice_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = Some(truncate_error(trimmed, 300));
+}
+
+/// Takes and clears the most recent degraded-to-free LLM notice, if any.
+pub fn take_degraded_llm_notice() -> Option<String> {
+    let mut guard = last_degraded_llm_notice_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     guard.take()
@@ -851,7 +875,7 @@ struct LocalLlmPrimary {
     health: LocalHealthSlot,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     timeout: Duration,
@@ -859,10 +883,24 @@ pub struct LlmClient {
     api_key: String,
     model: String,
     local_primary: Option<Arc<LocalLlmPrimary>>,
+    free_llm: Option<Arc<free_llm::FreeLlmClient>>,
     concurrency: LlmConcurrencyLimiter,
     local_gpu_concurrency: LocalGpuPriorityLimiter,
     explicit_remote_limiter: bool,
     report_total_failure: bool,
+}
+
+impl std::fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmClient")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("has_local_primary", &self.local_primary.is_some())
+            .field("has_free_llm", &self.free_llm.is_some())
+            .field("explicit_remote_limiter", &self.explicit_remote_limiter)
+            .field("report_total_failure", &self.report_total_failure)
+            .finish()
+    }
 }
 
 impl LlmClient {
@@ -908,6 +946,7 @@ impl LlmClient {
             api_key: api_key.into(),
             model,
             local_primary: None,
+            free_llm: None,
             concurrency: LlmConcurrencyLimiter::global(),
             local_gpu_concurrency: LocalGpuPriorityLimiter::global(),
             explicit_remote_limiter: false,
@@ -920,6 +959,19 @@ impl LlmClient {
     pub fn without_total_failure_reporting(mut self) -> Self {
         self.report_total_failure = false;
         self
+    }
+
+    /// Attaches a shared [`free_llm::FreeLlmClient`] as a one-way fallback after primary models.
+    pub fn with_free_llm(mut self, free_llm: Arc<free_llm::FreeLlmClient>) -> Self {
+        self.free_llm = Some(free_llm);
+        self
+    }
+
+    /// Returns a clone with free LLM fallback stripped for direct primary-only calls.
+    pub fn without_free_fallback(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.free_llm = None;
+        cloned
     }
 
     /// Attaches an optional local primary endpoint. While `health.is_available()`, requests
@@ -965,6 +1017,22 @@ impl LlmClient {
             .filter(|local| local.health.is_available())
     }
 
+    fn has_usable_cloud_primary(&self) -> bool {
+        !self.api_key.trim().is_empty() || is_loopback_url(&self.base_url)
+    }
+
+    fn has_usable_primary(&self) -> bool {
+        self.active_local().is_some() || self.has_usable_cloud_primary()
+    }
+
+    fn has_configured_primary(&self) -> bool {
+        self.local_primary.is_some() || self.has_usable_cloud_primary()
+    }
+
+    fn active_free_llm(&self) -> Option<&Arc<free_llm::FreeLlmClient>> {
+        self.free_llm.as_ref().filter(|f| f.is_enabled())
+    }
+
     fn uses_local_gpu_pool(&self) -> bool {
         if let Some(local) = self.active_local() {
             is_loopback_url(&local.base_url)
@@ -998,7 +1066,11 @@ impl LlmClient {
     }
 
     /// Reduces the active pool's adaptive ceiling by 2 (floored at 1) if still `>= observed_limit`.
+    /// Returns `None` when `!has_usable_primary()` so free-tier exhaustion never steps down global concurrency.
     pub fn step_down_concurrency_from(&self, observed_limit: usize) -> Option<(usize, usize)> {
+        if !self.has_usable_primary() {
+            return None;
+        }
         if self.uses_local_gpu_pool() {
             self.local_gpu_concurrency.step_down_from(observed_limit)
         } else {
@@ -1007,7 +1079,12 @@ impl LlmClient {
     }
 
     /// Attempts adaptive concurrency backoff from `observed_limit` on the active pool.
+    /// Returns [`ConcurrencyBackoff::AtMinimum`] when `!has_usable_primary()` so callers terminate
+    /// cleanly instead of requeueing indefinitely or reducing the global limiter ceiling.
     pub fn backoff_concurrency_from(&self, observed_limit: usize) -> ConcurrencyBackoff {
+        if !self.has_usable_primary() {
+            return ConcurrencyBackoff::AtMinimum;
+        }
         if self.uses_local_gpu_pool() {
             self.local_gpu_concurrency.backoff_from(observed_limit)
         } else {
@@ -1080,12 +1157,10 @@ impl LlmClient {
         &self.model
     }
 
-    /// Returns `true` when either a local primary endpoint, a loopback test/local base URL,
-    /// or a non-empty external API key is configured.
+    /// Returns `true` when either a currently healthy local primary endpoint, a loopback
+    /// cloud base URL, a non-empty cloud API key, or an enabled free LLM fallback is attached.
     pub fn is_usable(&self) -> bool {
-        self.local_primary.is_some()
-            || !self.api_key.trim().is_empty()
-            || is_loopback_url(&self.base_url)
+        self.has_usable_primary() || self.active_free_llm().is_some()
     }
 
     fn endpoint(&self) -> String {
@@ -1098,7 +1173,7 @@ impl LlmClient {
     }
 
     pub async fn chat_messages(&self, messages: &[ChatMessage]) -> Result<String> {
-        let completion = self.chat_messages_raw(messages, 0.2).await?;
+        let completion = self.chat_messages_raw(messages, 0.2, false).await?;
         if completion.cleaned.trim().is_empty() {
             return Err(CoreError::Llm(completion.empty_content_error()));
         }
@@ -1160,21 +1235,81 @@ impl LlmClient {
             .flatten()
     }
 
+    fn release_all_permits(owned_guard: &mut Option<LlmConcurrencyPermit>) {
+        drop(Self::detach_stream_permit(owned_guard));
+    }
+
+    fn maybe_record_degraded_notice(&self, primary_summary: Option<&str>, provider_id: &str) {
+        if !self.report_total_failure || !self.has_configured_primary() {
+            return;
+        }
+        let reason = primary_summary.unwrap_or("primary_unavailable");
+        tracing::warn!(
+            fallback_provider = %provider_id,
+            error_summary = %reason,
+            "primary LLM failed; degraded to free LLM fallback"
+        );
+        record_degraded_llm_notice(&format!(
+            "主模型暂不可用（{reason}），已临时切换至免费 LLM 服务（{provider_id}）。请检查主模型配置或额度。"
+        ));
+    }
+
+    async fn try_free_fallback_chat(
+        &self,
+        messages: &[ChatMessage],
+        temperature: f64,
+        needs_json: bool,
+        last_primary_summary: Option<&str>,
+        owned_permit: &mut Option<LlmConcurrencyPermit>,
+    ) -> Result<RawChatCompletion> {
+        Self::release_all_permits(owned_permit);
+        let Some(free) = self.active_free_llm() else {
+            let summary = match last_primary_summary {
+                Some(p) => format!("primary={p}; free_llm_disabled"),
+                None => "free_llm_disabled".to_owned(),
+            };
+            if self.report_total_failure && last_primary_summary.is_some() {
+                record_total_llm_failure(&summary);
+            }
+            return Err(CoreError::Llm(summary));
+        };
+        let req = to_free_chat_request(messages, needs_json, temperature, self.timeout);
+        match free.chat(req).await {
+            Ok(resp) => {
+                self.maybe_record_degraded_notice(last_primary_summary, resp.provider_id.as_ref());
+                Ok(RawChatCompletion {
+                    model: format!("free:{}:{}", resp.provider_id, resp.model_id),
+                    cleaned: strip_think_tags(&resp.content),
+                    finish_reason: None,
+                    has_reasoning: false,
+                })
+            }
+            Err(free_err) => {
+                let free_summary = summarize_free_llm_error(&free_err);
+                let combined = match last_primary_summary {
+                    Some(p) => format!("primary={p}; {free_summary}"),
+                    None => free_summary,
+                };
+                if self.report_total_failure {
+                    record_total_llm_failure(&combined);
+                }
+                Err(CoreError::Llm(combined))
+            }
+        }
+    }
+
     /// Invokes chat completions with messages dynamically built for the active model ID.
-    /// If the local primary fails or returns empty content, marks it unavailable and rebuilds
-    /// the messages for the external fallback model.
+    /// Execution order: healthy local primary -> configured/loopback cloud primary -> free LLM.
     pub async fn chat_messages_for_model<F>(&self, build_messages: F) -> Result<String>
     where
         F: Fn(&str) -> Vec<ChatMessage>,
     {
-        let active_local = self.active_local();
-        let used_local_pool = match active_local {
-            Some(local) => is_loopback_url(&local.base_url),
-            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
-        };
         let mut _permit = None;
-        self.ensure_pool_permit(used_local_pool, &mut _permit).await;
-        if let Some(local) = active_local {
+        let mut last_primary_summary: Option<String> = None;
+
+        if let Some(local) = self.active_local() {
+            let local_uses_gpu = is_loopback_url(&local.base_url);
+            self.ensure_pool_permit(local_uses_gpu, &mut _permit).await;
             let local_messages = build_messages(&local.model);
             match send_chat_once(
                 &local.http,
@@ -1191,38 +1326,69 @@ impl LlmClient {
                     return Ok(completion.cleaned);
                 }
                 Ok(completion) => {
-                    let err_msg = completion.empty_content_error();
-                    local.health.mark_unavailable(&err_msg);
+                    let err_summary = completion.empty_content_error_code();
+                    local.health.mark_unavailable(err_summary);
                     tracing::warn!(
                         local_base_url = %local.base_url,
                         local_model = %local.model,
                         fallback_model = %self.model,
-                        error = %err_msg,
-                        "local LLM returned empty content; falling back to external model"
+                        error_summary = err_summary,
+                        "local LLM returned empty content; falling back"
                     );
+                    last_primary_summary = Some(err_summary.to_owned());
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
-                    local.health.mark_unavailable(&err_msg);
+                    let err_summary = summarize_llm_error_sanitized(&err);
+                    local.health.mark_unavailable(&err_summary);
                     tracing::warn!(
                         local_base_url = %local.base_url,
                         local_model = %local.model,
                         fallback_model = %self.model,
-                        error = %err_msg,
-                        "local LLM request failed; falling back to external model"
+                        error_summary = %err_summary,
+                        "local LLM request failed; falling back"
                     );
+                    last_primary_summary = Some(err_summary);
                 }
             }
-            let fallback_uses_local =
+        }
+
+        if self.has_usable_cloud_primary() || self.free_llm.is_none() {
+            let cloud_uses_local =
                 !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
-            if used_local_pool != fallback_uses_local {
-                self.ensure_pool_permit(fallback_uses_local, &mut _permit)
-                    .await;
+            self.ensure_pool_permit(cloud_uses_local, &mut _permit).await;
+            let external_messages = build_messages(&self.model);
+            match self
+                .send_external_chat_with_retries(&external_messages, 0.2)
+                .await
+            {
+                Ok(completion) if !completion.cleaned.trim().is_empty() => {
+                    return Ok(completion.cleaned);
+                }
+                Ok(completion) => {
+                    let err_summary = completion.empty_content_error_code();
+                    if self.active_free_llm().is_none() {
+                        return Err(CoreError::Llm(completion.empty_content_error()));
+                    }
+                    last_primary_summary = Some(err_summary.to_owned());
+                }
+                Err(err) => {
+                    if self.active_free_llm().is_none() {
+                        return Err(err);
+                    }
+                    last_primary_summary = Some(summarize_llm_error_sanitized(&err));
+                }
             }
         }
-        let external_messages = build_messages(&self.model);
+
+        let fallback_messages = build_messages(&self.model);
         let completion = self
-            .send_external_chat_with_retries(&external_messages, 0.2)
+            .try_free_fallback_chat(
+                &fallback_messages,
+                0.2,
+                false,
+                last_primary_summary.as_deref(),
+                &mut _permit,
+            )
             .await?;
         if completion.cleaned.trim().is_empty() {
             return Err(CoreError::Llm(completion.empty_content_error()));
@@ -1234,15 +1400,14 @@ impl LlmClient {
         &self,
         messages: &[ChatMessage],
         temperature: f64,
+        needs_json: bool,
     ) -> Result<RawChatCompletion> {
-        let active_local = self.active_local();
-        let used_local_pool = match active_local {
-            Some(local) => is_loopback_url(&local.base_url),
-            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
-        };
         let mut _permit = None;
-        self.ensure_pool_permit(used_local_pool, &mut _permit).await;
-        if let Some(local) = active_local {
+        let mut last_primary_summary: Option<String> = None;
+
+        if let Some(local) = self.active_local() {
+            let local_uses_gpu = is_loopback_url(&local.base_url);
+            self.ensure_pool_permit(local_uses_gpu, &mut _permit).await;
             match send_chat_once(
                 &local.http,
                 &local.base_url,
@@ -1258,37 +1423,66 @@ impl LlmClient {
                     return Ok(completion);
                 }
                 Ok(completion) => {
-                    let err_msg = completion.empty_content_error();
-                    local.health.mark_unavailable(&err_msg);
+                    let err_summary = completion.empty_content_error_code();
+                    local.health.mark_unavailable(err_summary);
                     tracing::warn!(
                         local_base_url = %local.base_url,
                         local_model = %local.model,
                         fallback_model = %self.model,
-                        error = %err_msg,
-                        "local LLM returned empty content; falling back to external model"
+                        error_summary = err_summary,
+                        "local LLM returned empty content; falling back"
                     );
+                    last_primary_summary = Some(err_summary.to_owned());
                 }
                 Err(err) => {
-                    let err_msg = err.to_string();
-                    local.health.mark_unavailable(&err_msg);
+                    let err_summary = summarize_llm_error_sanitized(&err);
+                    local.health.mark_unavailable(&err_summary);
                     tracing::warn!(
                         local_base_url = %local.base_url,
                         local_model = %local.model,
                         fallback_model = %self.model,
-                        error = %err_msg,
-                        "local LLM request failed; falling back to external model"
+                        error_summary = %err_summary,
+                        "local LLM request failed; falling back"
                     );
+                    last_primary_summary = Some(err_summary);
                 }
             }
-            let fallback_uses_local =
+        }
+
+        if self.has_usable_cloud_primary() || self.free_llm.is_none() {
+            let cloud_uses_local =
                 !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
-            if used_local_pool != fallback_uses_local {
-                self.ensure_pool_permit(fallback_uses_local, &mut _permit)
-                    .await;
+            self.ensure_pool_permit(cloud_uses_local, &mut _permit).await;
+            match self
+                .send_external_chat_with_retries(messages, temperature)
+                .await
+            {
+                Ok(completion) if !completion.cleaned.trim().is_empty() => {
+                    return Ok(completion);
+                }
+                Ok(completion) => {
+                    if self.active_free_llm().is_none() {
+                        return Ok(completion);
+                    }
+                    last_primary_summary = Some(completion.empty_content_error_code().to_owned());
+                }
+                Err(err) => {
+                    if self.active_free_llm().is_none() {
+                        return Err(err);
+                    }
+                    last_primary_summary = Some(summarize_llm_error_sanitized(&err));
+                }
             }
         }
-        self.send_external_chat_with_retries(messages, temperature)
-            .await
+
+        self.try_free_fallback_chat(
+            messages,
+            temperature,
+            needs_json,
+            last_primary_summary.as_deref(),
+            &mut _permit,
+        )
+        .await
     }
 
     async fn send_external_chat_with_retries(
@@ -1427,6 +1621,7 @@ impl LlmClient {
         }
         .await;
         if self.report_total_failure
+            && self.active_free_llm().is_none()
             && let Err(ref err) = res
         {
             record_total_llm_failure(&err.to_string());
@@ -1452,7 +1647,7 @@ impl LlmClient {
         user: &str,
     ) -> Result<(T, LlmJsonTrace)> {
         let initial_messages = [ChatMessage::system(system), ChatMessage::user(user)];
-        let first = self.chat_messages_raw(&initial_messages, 0.2).await?;
+        let first = self.chat_messages_raw(&initial_messages, 0.2, true).await?;
 
         let first_err = match try_deserialize_json_response::<T>(&first) {
             Ok(value) => {
@@ -1487,7 +1682,7 @@ impl LlmClient {
             ]
         };
 
-        let second = self.chat_messages_raw(&retry_messages, 0.0).await?;
+        let second = self.chat_messages_raw(&retry_messages, 0.0, true).await?;
         let value = try_deserialize_json_response::<T>(&second).map_err(CoreError::Llm)?;
         let trace = LlmJsonTrace {
             model: second.model,
@@ -1498,150 +1693,424 @@ impl LlmClient {
     }
 
     /// Streams assistant text chunks via SSE over a bounded Tokio channel.
+    /// Waits for the first non-empty content delta from any configured primary before committing,
+    /// seamlessly failing over to the next tier (down to `FreeLlmClient::chat_stream`) on pre-first-chunk errors.
     pub async fn chat_stream(
         &self,
         system: &str,
         user: &str,
     ) -> Result<mpsc::Receiver<Result<String>>> {
-        let active_local = self.active_local();
-        let used_local_pool = match active_local {
-            Some(local) => is_loopback_url(&local.base_url),
-            None => !self.explicit_remote_limiter && is_loopback_url(&self.base_url),
-        };
         let mut owned_permit = None;
-        self.ensure_pool_permit(used_local_pool, &mut owned_permit)
-            .await;
         let messages = [ChatMessage::system(system), ChatMessage::user(user)];
+        let mut last_primary_summary: Option<String> = None;
 
-        let (resp, req_id, started, kind) = 'stream: {
-            if let Some(local) = active_local {
-                match open_stream_request(
-                    &local.http,
-                    &local.base_url,
-                    &local.api_key,
-                    &local.model,
-                    "llm.stream.local",
-                    &messages,
-                )
-                .await
-                {
-                    Ok(opened) => break 'stream opened,
-                    Err(err) => {
-                        let err_msg = err.to_string();
-                        local.health.mark_unavailable(&err_msg);
-                        tracing::warn!(
-                            local_base_url = %local.base_url,
-                            local_model = %local.model,
-                            fallback_model = %self.model,
-                            error = %err_msg,
-                            "local LLM stream failed; falling back to external model"
-                        );
-                    }
-                }
-                let fallback_uses_local =
-                    !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
-                if used_local_pool != fallback_uses_local {
-                    self.ensure_pool_permit(fallback_uses_local, &mut owned_permit)
-                        .await;
+        if let Some(local) = self.active_local() {
+            let local_uses_gpu = is_loopback_url(&local.base_url);
+            self.ensure_pool_permit(local_uses_gpu, &mut owned_permit)
+                .await;
+            match open_primed_stream_rx(
+                &local.http,
+                &local.base_url,
+                &local.api_key,
+                &local.model,
+                "llm.stream.local",
+                &messages,
+                &mut owned_permit,
+            )
+            .await
+            {
+                Ok(rx) => return Ok(rx),
+                Err(err) => {
+                    let err_summary = summarize_llm_error_sanitized(&err);
+                    local.health.mark_unavailable(&err_summary);
+                    tracing::warn!(
+                        local_base_url = %local.base_url,
+                        local_model = %local.model,
+                        fallback_model = %self.model,
+                        error_summary = %err_summary,
+                        "local LLM stream failed before first chunk; falling back"
+                    );
+                    last_primary_summary = Some(err_summary);
                 }
             }
-            match open_stream_request(
+        }
+
+        if self.has_usable_cloud_primary() || self.free_llm.is_none() {
+            let cloud_uses_local =
+                !self.explicit_remote_limiter && is_loopback_url(&self.base_url);
+            self.ensure_pool_permit(cloud_uses_local, &mut owned_permit)
+                .await;
+            match open_primed_stream_rx(
                 &self.http,
                 &self.base_url,
                 &self.api_key,
                 &self.model,
                 "llm.stream",
                 &messages,
+                &mut owned_permit,
             )
             .await
             {
-                Ok(opened) => opened,
+                Ok(rx) => return Ok(rx),
                 Err(err) => {
-                    if self.report_total_failure {
-                        record_total_llm_failure(&err.to_string());
+                    if self.active_free_llm().is_none() {
+                        if self.report_total_failure {
+                            record_total_llm_failure(&err.to_string());
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    last_primary_summary = Some(summarize_llm_error_sanitized(&err));
                 }
+            }
+        }
+
+        Self::release_all_permits(&mut owned_permit);
+        let Some(free) = self.active_free_llm() else {
+            let summary = match last_primary_summary.as_deref() {
+                Some(p) => format!("primary={p}; free_llm_disabled"),
+                None => "free_llm_disabled".to_owned(),
+            };
+            if self.report_total_failure && last_primary_summary.is_some() {
+                record_total_llm_failure(&summary);
+            }
+            return Err(CoreError::Llm(summary));
+        };
+
+        let req = to_free_chat_request(&messages, false, 0.3, self.timeout);
+        let free_stream = match free.chat_stream(req).await {
+            Ok(s) => s,
+            Err(free_err) => {
+                let free_summary = summarize_free_llm_error(&free_err);
+                let combined = match last_primary_summary.as_deref() {
+                    Some(p) => format!("primary={p}; {free_summary}"),
+                    None => free_summary,
+                };
+                if self.report_total_failure {
+                    record_total_llm_failure(&combined);
+                }
+                return Err(CoreError::Llm(combined));
             }
         };
 
-        let permit = Self::detach_stream_permit(&mut owned_permit);
+        self.maybe_record_degraded_notice(
+            last_primary_summary.as_deref(),
+            free_stream.provider_id.as_ref(),
+        );
         let (tx, rx) = mpsc::channel(64);
+        let mut chunks = free_stream.chunks;
         tokio::spawn(async move {
-            let _permit = permit;
-            let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            let mut assembled = String::new();
-
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(bytes) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(newline_pos) = buf.find('\n') {
-                            let line = buf[..newline_pos].trim().to_owned();
-                            buf.drain(..=newline_pos);
-
-                            if line.is_empty() || line.starts_with(':') {
-                                continue;
-                            }
-                            let Some(data) = line.strip_prefix("data:") else {
-                                continue;
-                            };
-                            let data = data.trim();
-                            if data == "[DONE]" {
-                                llm_log::log_stream_done(
-                                    req_id,
-                                    kind,
-                                    started.elapsed().as_millis(),
-                                    &assembled,
-                                );
-                                return;
-                            }
-                            if let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) {
-                                for choice in chunk.choices {
-                                    if let Some(delta_text) = choice.delta.content
-                                        && !delta_text.is_empty()
-                                    {
-                                        if cfg!(debug_assertions) {
-                                            assembled.push_str(&delta_text);
-                                        }
-                                        if tx.send(Ok(delta_text)).await.is_err() {
-                                            llm_log::log_stream_done(
-                                                req_id,
-                                                kind,
-                                                started.elapsed().as_millis(),
-                                                &assembled,
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
+            while let Some(item) = chunks.next().await {
+                match item {
+                    Ok(text) => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if tx.send(Ok(text)).await.is_err() {
+                            return;
                         }
                     }
-                    Err(e) => {
-                        let core_err = CoreError::Http(e);
-                        llm_log::log_error(
-                            req_id,
-                            kind,
-                            1,
-                            started.elapsed().as_millis(),
-                            &core_err.to_string(),
-                        );
-                        let _ = tx.send(Err(core_err)).await;
+                    Err(err) => {
+                        let summary = summarize_free_llm_error(&err);
+                        let _ = tx.send(Err(CoreError::Llm(summary))).await;
                         return;
                     }
                 }
             }
-            llm_log::log_stream_done(
-                req_id,
-                kind,
-                started.elapsed().as_millis(),
-                &assembled,
-            );
         });
-
         Ok(rx)
+    }
+}
+
+enum SseLine {
+    Ignore,
+    Done,
+    Text(String),
+}
+
+fn parse_sse_line(raw_line: &str) -> SseLine {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with(':') {
+        return SseLine::Ignore;
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        return SseLine::Ignore;
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return SseLine::Done;
+    }
+    let Ok(chunk) = serde_json::from_str::<ChatStreamChunk>(data) else {
+        return SseLine::Ignore;
+    };
+    let mut out = String::new();
+    for choice in chunk.choices {
+        if let Some(delta_text) = choice.delta.content
+            && !delta_text.is_empty()
+        {
+            out.push_str(&delta_text);
+        }
+    }
+    if out.is_empty() {
+        SseLine::Ignore
+    } else {
+        SseLine::Text(out)
+    }
+}
+
+async fn open_primed_stream_rx(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    kind: &'static str,
+    messages: &[ChatMessage],
+    owned_permit: &mut Option<LlmConcurrencyPermit>,
+) -> Result<mpsc::Receiver<Result<String>>> {
+    let (resp, req_id, started, kind) =
+        open_stream_request(http, base_url, api_key, model, kind, messages).await?;
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut first_chunk: Option<String> = None;
+    let mut stream_done = false;
+
+    'prime: while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(bytes) => {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(newline_pos) = buf.find('\n') {
+                    let line = buf[..newline_pos].to_owned();
+                    buf.drain(..=newline_pos);
+                    match parse_sse_line(&line) {
+                        SseLine::Ignore => {}
+                        SseLine::Done => {
+                            stream_done = true;
+                            break 'prime;
+                        }
+                        SseLine::Text(delta_text) => {
+                            first_chunk = Some(delta_text);
+                            break 'prime;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let core_err = CoreError::Http(e);
+                llm_log::log_error(
+                    req_id,
+                    kind,
+                    1,
+                    started.elapsed().as_millis(),
+                    &core_err.to_string(),
+                );
+                return Err(core_err);
+            }
+        }
+    }
+
+    if first_chunk.is_none() && !stream_done && !buf.is_empty() {
+        if let SseLine::Text(delta_text) = parse_sse_line(&buf) {
+            first_chunk = Some(delta_text);
+        }
+        buf.clear();
+        stream_done = true;
+    }
+
+    let Some(first) = first_chunk else {
+        llm_log::log_stream_done(req_id, kind, started.elapsed().as_millis(), "");
+        return Err(CoreError::Llm(
+            "chat completion returned empty content".to_owned(),
+        ));
+    };
+
+    let permit = LlmClient::detach_stream_permit(owned_permit);
+    let (tx, rx) = mpsc::channel(64);
+    let mut assembled = String::new();
+    if cfg!(debug_assertions) {
+        assembled.push_str(&first);
+    }
+    let _ = tx.try_send(Ok(first));
+
+    if stream_done {
+        llm_log::log_stream_done(req_id, kind, started.elapsed().as_millis(), &assembled);
+        return Ok(rx);
+    }
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        loop {
+            while let Some(newline_pos) = buf.find('\n') {
+                let line = buf[..newline_pos].to_owned();
+                buf.drain(..=newline_pos);
+                match parse_sse_line(&line) {
+                    SseLine::Ignore => {}
+                    SseLine::Done => {
+                        llm_log::log_stream_done(
+                            req_id,
+                            kind,
+                            started.elapsed().as_millis(),
+                            &assembled,
+                        );
+                        return;
+                    }
+                    SseLine::Text(delta_text) => {
+                        if cfg!(debug_assertions) {
+                            assembled.push_str(&delta_text);
+                        }
+                        if tx.send(Ok(delta_text)).await.is_err() {
+                            llm_log::log_stream_done(
+                                req_id,
+                                kind,
+                                started.elapsed().as_millis(),
+                                &assembled,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
+            match stream.next().await {
+                Some(Ok(bytes)) => {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Some(Err(e)) => {
+                    let core_err = CoreError::Http(e);
+                    llm_log::log_error(
+                        req_id,
+                        kind,
+                        1,
+                        started.elapsed().as_millis(),
+                        &core_err.to_string(),
+                    );
+                    let _ = tx.send(Err(core_err)).await;
+                    return;
+                }
+                None => {
+                    if !buf.is_empty()
+                        && let SseLine::Text(delta_text) = parse_sse_line(&buf)
+                    {
+                        if cfg!(debug_assertions) {
+                            assembled.push_str(&delta_text);
+                        }
+                        let _ = tx.send(Ok(delta_text)).await;
+                    }
+                    llm_log::log_stream_done(
+                        req_id,
+                        kind,
+                        started.elapsed().as_millis(),
+                        &assembled,
+                    );
+                    return;
+                }
+            }
+        }
+    });
+
+    Ok(rx)
+}
+
+fn to_free_chat_request(
+    messages: &[ChatMessage],
+    needs_json: bool,
+    temperature: f64,
+    timeout: Duration,
+) -> free_llm::ChatRequest {
+    let estimated_input_chars = messages.iter().map(|m| m.content.chars().count()).sum();
+    let free_messages = messages
+        .iter()
+        .map(|m| {
+            let role = match m.role.as_str() {
+                "system" => free_llm::ChatRole::System,
+                "assistant" => free_llm::ChatRole::Assistant,
+                "tool" => free_llm::ChatRole::Tool,
+                _ => free_llm::ChatRole::User,
+            };
+            free_llm::ChatMessage {
+                role,
+                content: m.content.clone(),
+            }
+        })
+        .collect();
+    free_llm::ChatRequest {
+        messages: free_messages,
+        profile: free_llm::LlmTaskProfile::LongGeneral {
+            needs_json,
+            estimated_input_chars,
+            // Hardcoded privacy boundary: core general inference never hits unvetted discovered endpoints.
+            allow_unvetted_discovered: false,
+        },
+        max_tokens: None,
+        temperature: Some(temperature as f32),
+        tools: None,
+        timeout: Some(timeout),
+        cancel: None,
+    }
+}
+
+fn summarize_llm_error_sanitized(err: &CoreError) -> String {
+    match err {
+        CoreError::Llm(msg) => {
+            if let Some(rest) = msg.strip_prefix("HTTP ") {
+                let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if code.len() == 3 {
+                    return format!("HTTP {code}");
+                }
+            }
+            if msg.contains("invalid chat completion JSON") {
+                "invalid_json_response".to_owned()
+            } else if msg.contains("zero choices") {
+                "empty_choices".to_owned()
+            } else if msg.contains("truncated before final output") {
+                "truncated_output".to_owned()
+            } else if msg.contains("reasoning without final content") {
+                "reasoning_only_empty_content".to_owned()
+            } else if msg.contains("empty content") {
+                "empty_content".to_owned()
+            } else {
+                "llm_error".to_owned()
+            }
+        }
+        CoreError::Http(http_err) => {
+            if let Some(status) = http_err.status() {
+                format!("HTTP {}", status.as_u16())
+            } else if http_err.is_timeout() {
+                "http_timeout".to_owned()
+            } else if http_err.is_connect() {
+                "http_connect_error".to_owned()
+            } else if http_err.is_body() {
+                "http_body_error".to_owned()
+            } else {
+                "http_request_error".to_owned()
+            }
+        }
+        CoreError::Json(_) => "json_error".to_owned(),
+        _ => "internal_error".to_owned(),
+    }
+}
+
+fn summarize_free_llm_error(err: &free_llm::FreeLlmError) -> String {
+    match err {
+        free_llm::FreeLlmError::Disabled => "free_llm_disabled".to_owned(),
+        free_llm::FreeLlmError::Cancelled => "free_llm_cancelled".to_owned(),
+        free_llm::FreeLlmError::InvalidInput(reason) => {
+            format!("free_llm_invalid_input: {reason}")
+        }
+        free_llm::FreeLlmError::DiscoveryFailed(reason) => {
+            format!("free_llm_discovery_failed: {reason}")
+        }
+        free_llm::FreeLlmError::AllProvidersExhausted {
+            earliest_retry_after,
+            attempts,
+        } => {
+            format!(
+                "free_llm_exhausted (attempts={}, retry_after={earliest_retry_after:?})",
+                attempts.len()
+            )
+        }
+        free_llm::FreeLlmError::StreamInterrupted {
+            provider_id,
+            reason,
+        } => format!("free_llm_stream_interrupted ({provider_id}: {reason})"),
     }
 }
 
@@ -1852,6 +2321,16 @@ struct RawChatCompletion {
 }
 
 impl RawChatCompletion {
+    fn empty_content_error_code(&self) -> &'static str {
+        if self.finish_reason.as_deref() == Some("length") {
+            "truncated_output"
+        } else if self.has_reasoning {
+            "reasoning_only_empty_content"
+        } else {
+            "empty_content"
+        }
+    }
+
     fn empty_content_error(&self) -> String {
         if self.finish_reason.as_deref() == Some("length") {
             "chat completion truncated before final output (finish_reason=length)".to_owned()
