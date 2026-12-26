@@ -1,11 +1,10 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRight, FolderSync, Save } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, FolderSync } from "lucide-react";
 import { Modal } from "../components/Modal";
 import { invalidateContentProfileNames } from "../lib/contentProfiles";
 import {
   applyTheme,
   applyUiTypography,
-  formatShortcut,
   type ThemePreference,
 } from "../lib/desktopShell";
 import {
@@ -65,8 +64,6 @@ import { ModelsConnectionSubview } from "./settings/ModelsConnectionSubview";
 import { RecommendationEffectivenessSubview } from "./settings/RecommendationEffectivenessSubview";
 import {
   type CollectionTab,
-  getDirtyContentProfilePromptIds,
-  isContentProfileRulesDirty,
   mergeDirtyFlags,
   normalizeDir,
   resolveInitialSubview,
@@ -76,6 +73,7 @@ import {
   type SettingsSection,
   type SettingsSubviewId,
   type StorageAppearanceTab,
+  validateContentProfilesRules,
   validateRecommendationConfig,
 } from "./settings/settingsState";
 import { StorageAppearanceSubview } from "./settings/StorageAppearanceSubview";
@@ -128,12 +126,7 @@ function isPresetFontFamily(value: string): boolean {
   return FONT_FAMILY_PRESETS.some((p) => p.value === value);
 }
 
-const CLEAN_SETTINGS_FLAGS: Record<Exclude<SettingsSubviewId, "content_profiles">, boolean> = {
-  collection: false,
-  models: false,
-  recommendation: false,
-  storage_appearance: false,
-};
+const AUTO_SAVE_DEBOUNCE_MS = 500;
 
 export function SettingsView({
   isActive = true,
@@ -175,26 +168,39 @@ export function SettingsView({
   const subviewRef = useRef(subview);
   subviewRef.current = subview;
 
-  // Core settings state & per-subview dirty flags
+  // Core settings state & serialized auto-save queue
   const [settings, setSettings] = useState<SettingsConfig | null>(null);
+  const settingsRef = useRef<SettingsConfig | null>(null);
+  settingsRef.current = settings;
   const [loadingSettings, setLoadingSettings] = useState(true);
-  const [settingsDirtyMap, setSettingsDirtyMap] = useState(CLEAN_SETTINGS_FLAGS);
-  const settingsDirty =
-    settingsDirtyMap.collection ||
-    settingsDirtyMap.models ||
-    settingsDirtyMap.recommendation ||
-    settingsDirtyMap.storage_appearance;
+  const editVersion = useRef(0);
+  const settingsSaveQueue = useRef<Promise<boolean>>(Promise.resolve(true));
+  const settingsDebounceTimerRef = useRef<number | null>(null);
+  const pendingSettingsDebounceRef = useRef(false);
+  const [pendingSettingsDebounce, setPendingSettingsDebounce] = useState(false);
+  const pendingSettingsSavesRef = useRef(0);
+  const [pendingSettingsSaves, setPendingSettingsSaves] = useState(0);
+  const [autoSaveBanner, setAutoSaveBanner] = useState<"idle" | "saved" | "error">("idle");
+  const autoSaveBannerTimerRef = useRef<number | null>(null);
+
+  const recValid = useMemo(
+    () => (settings ? validateRecommendationConfig(settings.recommendation).valid : true),
+    [settings]
+  );
+  const settingsDirty = pendingSettingsDebounce || pendingSettingsSaves > 0 || !recValid;
   const settingsDirtyRef = useRef(false);
   settingsDirtyRef.current = settingsDirty;
-  const editVersion = useRef(0);
 
-  const editSettingsFor = (owner: Exclude<SettingsSubviewId, "content_profiles">) => {
-    return (next: SettingsConfig) => {
-      editVersion.current += 1;
-      setSettingsDirtyMap((prev) => (prev[owner] ? prev : { ...prev, [owner]: true }));
-      setSettings(next);
-    };
-  };
+  const markAutoSaved = useCallback(() => {
+    setAutoSaveBanner("saved");
+    if (autoSaveBannerTimerRef.current !== null) {
+      window.clearTimeout(autoSaveBannerTimerRef.current);
+    }
+    autoSaveBannerTimerRef.current = window.setTimeout(() => {
+      autoSaveBannerTimerRef.current = null;
+      setAutoSaveBanner((cur) => (cur === "saved" ? "idle" : cur));
+    }, 2400);
+  }, []);
 
   // Appearance state
   const [appearance, setAppearance] = useState<UiPrefsConfig | null>(null);
@@ -210,24 +216,30 @@ export function SettingsView({
   const [widgetIntervalDraft, setWidgetIntervalDraft] = useState("8");
   const widgetIntervalTimerRef = useRef<number | null>(null);
 
-  // Content profiles state
+  // Content profiles state & serialized rules auto-save queue
   const [contentProfiles, setContentProfiles] = useState<ContentProfilesStateDto | null>(null);
+  const contentProfilesRef = useRef<ContentProfilesStateDto | null>(null);
+  contentProfilesRef.current = contentProfiles;
   const [savedContentProfiles, setSavedContentProfiles] = useState<ContentProfilesStateDto | null>(
     null
   );
+  const savedContentProfilesRef = useRef<ContentProfilesStateDto | null>(null);
+  savedContentProfilesRef.current = savedContentProfiles;
   const [selectedContentProfileId, setSelectedContentProfileId] = useState<string | null>(null);
   const [loadingContentProfiles, setLoadingContentProfiles] = useState(false);
   const contentProfilesLoadedRef = useRef(false);
   const contentProfilesList = savedContentProfiles?.profiles ?? contentProfiles?.profiles ?? [];
-  const cpRulesDirty = useMemo(
-    () => isContentProfileRulesDirty(contentProfiles, savedContentProfiles),
-    [contentProfiles, savedContentProfiles]
+  const cpEditVersion = useRef(0);
+  const cpSaveQueue = useRef<Promise<boolean>>(Promise.resolve(true));
+  const cpDebounceTimerRef = useRef<number | null>(null);
+  const pendingCpDebounceRef = useRef(false);
+  const [pendingCpDebounce, setPendingCpDebounce] = useState(false);
+  const [pendingCpSaves, setPendingCpSaves] = useState(0);
+  const cpValidation = useMemo(
+    () => (contentProfiles ? validateContentProfilesRules(contentProfiles) : { valid: true, error: null }),
+    [contentProfiles]
   );
-  const dirtyPromptIds = useMemo(
-    () => getDirtyContentProfilePromptIds(contentProfiles, savedContentProfiles),
-    [contentProfiles, savedContentProfiles]
-  );
-  const contentProfilesModified = cpRulesDirty || dirtyPromptIds.size > 0;
+  const contentProfilesModified = pendingCpDebounce || pendingCpSaves > 0 || !cpValidation.valid;
   const contentProfilesModifiedRef = useRef(false);
   contentProfilesModifiedRef.current = contentProfilesModified;
 
@@ -277,20 +289,17 @@ export function SettingsView({
   const [newSkillDir, setNewSkillDir] = useState("");
   const [pickingCorpusDir, setPickingCorpusDir] = useState(false);
   const [pickingSkillDir, setPickingSkillDir] = useState(false);
-  const [saving, setSaving] = useState(false);
 
+  const saving = pendingSettingsSaves > 0 || pendingCpSaves > 0;
   const dirtyFlags: SettingsDraftFlags = {
-    collection: settingsDirtyMap.collection,
-    models: settingsDirtyMap.models,
-    content_profiles: contentProfilesModified,
-    recommendation: settingsDirtyMap.recommendation,
+    collection: false,
+    models: false,
+    content_profiles: !cpValidation.valid || pendingCpDebounce,
+    recommendation: !recValid,
     storage_appearance:
-      settingsDirtyMap.storage_appearance ||
-      Boolean(newCorpusDir) ||
-      Boolean(newSkillDir) ||
-      editingStoragePathOpen,
+      Boolean(newCorpusDir) || Boolean(newSkillDir) || editingStoragePathOpen,
   };
-  const hasDraft = mergeDirtyFlags(dirtyFlags);
+  const hasDraft = mergeDirtyFlags(dirtyFlags) || pendingSettingsDebounce || saving;
   useEffect(() => {
     onDirtyChange(hasDraft);
   }, [hasDraft, onDirtyChange]);
@@ -678,116 +687,136 @@ export function SettingsView({
     };
   }, [subview, storageTab, storageDirsLoaded, onNotify]);
 
-  // Content Profile handlers
-  const handleEditContentProfilePrompts = (
-    id: string,
-    patch: Partial<Pick<ContentProfileDto, "match_md" | "analysis_md" | "enrichment_md">>
-  ) => {
-    setContentProfiles((prev) =>
-      prev
-        ? { ...prev, profiles: prev.profiles.map((p) => (p.id === id ? { ...p, ...patch } : p)) }
-        : prev
-    );
-  };
+  // Content Profile auto-save & direct modal handlers
+  const commitContentProfilesRules = useCallback(
+    async (
+      next: ContentProfilesStateDto,
+      opts?: { successMessage?: string }
+    ): Promise<boolean> => {
+      if (cpDebounceTimerRef.current !== null) {
+        window.clearTimeout(cpDebounceTimerRef.current);
+        cpDebounceTimerRef.current = null;
+      }
+      pendingCpDebounceRef.current = false;
+      setPendingCpDebounce(false);
 
-  const flushPendingContentProfiles = async (opts?: {
-    revertRulesForId?: string;
-    skipPromptId?: string;
-  }): Promise<boolean> => {
-    if (!contentProfiles) return true;
-    const shouldSaveRules = cpRulesDirty;
-    const pendingPrompts = Array.from(dirtyPromptIds)
-      .filter((id) => id !== opts?.skipPromptId)
-      .map((id) => contentProfiles.profiles.find((p) => p.id === id))
-      .filter((p): p is ContentProfileDto => Boolean(p))
-      .map((p) => ({
-        id: p.id,
-        match_md: p.match_md,
-        analysis_md: p.analysis_md,
-        enrichment_md: p.enrichment_md,
-      }));
-    if (!shouldSaveRules && pendingPrompts.length === 0) return true;
-    let lastServerState: ContentProfilesStateDto | null = null;
-    try {
-      if (shouldSaveRules) {
-        let payload = contentProfiles;
-        if (opts?.revertRulesForId && savedContentProfiles) {
-          const savedTarget = savedContentProfiles.profiles.find(
-            (p) => p.id === opts.revertRulesForId
-          );
-          if (savedTarget) {
-            payload = {
-              ...contentProfiles,
-              profiles: contentProfiles.profiles.map((p) =>
-                p.id === opts.revertRulesForId ? { ...p, rules: savedTarget.rules } : p
-              ),
-            };
+      const version = ++cpEditVersion.current;
+      contentProfilesRef.current = next;
+      setContentProfiles(next);
+
+      const validation = validateContentProfilesRules(next);
+      if (!validation.valid) {
+        return false;
+      }
+
+      setPendingCpSaves((n) => n + 1);
+      const run = cpSaveQueue.current.then(async () => {
+        try {
+          const saved = await saveContentProfilesConfig(next);
+          if (version === cpEditVersion.current) {
+            applyContentProfilesServerState(saved, undefined, true);
+            markAutoSaved();
+          } else {
+            savedContentProfilesRef.current = saved;
+            setSavedContentProfiles(saved);
+            invalidateContentProfileNames();
           }
+          if (opts?.successMessage) onNotify(opts.successMessage);
+          return true;
+        } catch (err) {
+          setAutoSaveBanner("error");
+          onNotify(`自动保存内容配置失败：${String(err)}`);
+          if (version === cpEditVersion.current && savedContentProfilesRef.current) {
+            setContentProfiles(savedContentProfilesRef.current);
+          }
+          return false;
+        } finally {
+          setPendingCpSaves((n) => Math.max(0, n - 1));
         }
-        lastServerState = await saveContentProfilesConfig(payload);
-      }
-      for (const req of pendingPrompts) {
-        lastServerState = await saveContentProfile(req);
-      }
-      if (lastServerState) {
-        setSavedContentProfiles(lastServerState);
-        invalidateContentProfileNames();
-      }
-      return true;
-    } catch (err) {
-      if (lastServerState) {
-        setSavedContentProfiles(lastServerState);
-        invalidateContentProfileNames();
-      }
-      onNotify(`保存内容配置失败：${String(err)}`);
-      return false;
-    }
-  };
+      });
+      cpSaveQueue.current = run.then(
+        (ok) => ok,
+        () => false
+      );
+      return run;
+    },
+    [applyContentProfilesServerState, markAutoSaved, onNotify]
+  );
 
-  const handleSaveContentProfiles = async (opts?: {
-    suppressSuccessNotify?: boolean;
-  }): Promise<boolean> => {
-    if (!contentProfiles) return false;
-    const shouldSaveRules = cpRulesDirty;
-    const pendingPrompts = Array.from(dirtyPromptIds)
-      .map((id) => contentProfiles.profiles.find((p) => p.id === id))
-      .filter((p): p is ContentProfileDto => Boolean(p))
-      .map((p) => ({
-        id: p.id,
-        match_md: p.match_md,
-        analysis_md: p.analysis_md,
-        enrichment_md: p.enrichment_md,
-      }));
-    if (!shouldSaveRules && pendingPrompts.length === 0) {
-      if (!opts?.suppressSuccessNotify) onNotify("内容配置暂无未保存更改");
-      return true;
+  const scheduleContentProfilesRulesSave = useCallback(
+    (next: ContentProfilesStateDto) => {
+      cpEditVersion.current += 1;
+      contentProfilesRef.current = next;
+      setContentProfiles(next);
+
+      if (cpDebounceTimerRef.current !== null) {
+        window.clearTimeout(cpDebounceTimerRef.current);
+        cpDebounceTimerRef.current = null;
+      }
+      if (!validateContentProfilesRules(next).valid) {
+        pendingCpDebounceRef.current = false;
+        setPendingCpDebounce(false);
+        return;
+      }
+      pendingCpDebounceRef.current = true;
+      setPendingCpDebounce(true);
+      cpDebounceTimerRef.current = window.setTimeout(() => {
+        cpDebounceTimerRef.current = null;
+        if (!pendingCpDebounceRef.current || !contentProfilesRef.current) return;
+        void commitContentProfilesRules(contentProfilesRef.current);
+      }, AUTO_SAVE_DEBOUNCE_MS);
+    },
+    [commitContentProfilesRules]
+  );
+
+  const flushContentProfilesRulesSave = useCallback(async (): Promise<boolean> => {
+    if (cpDebounceTimerRef.current !== null) {
+      window.clearTimeout(cpDebounceTimerRef.current);
+      cpDebounceTimerRef.current = null;
     }
-    setSaving(true);
-    let lastServerState: ContentProfilesStateDto | null = null;
-    try {
-      if (shouldSaveRules) {
-        lastServerState = await saveContentProfilesConfig(contentProfiles);
-      }
-      for (const req of pendingPrompts) {
-        lastServerState = await saveContentProfile(req);
-      }
-      if (lastServerState) applyContentProfilesServerState(lastServerState);
-      if (!opts?.suppressSuccessNotify) onNotify("已保存内容配置");
-      return true;
-    } catch (err) {
-      if (lastServerState) {
-        setSavedContentProfiles(lastServerState);
-        invalidateContentProfileNames();
-      }
-      onNotify(`保存内容配置失败：${String(err)}`);
-      return false;
-    } finally {
-      setSaving(false);
+    if (pendingCpDebounceRef.current && contentProfilesRef.current) {
+      return commitContentProfilesRules(contentProfilesRef.current);
     }
-  };
+    return cpSaveQueue.current;
+  }, [commitContentProfilesRules]);
+
+  const handleSaveContentProfilePrompts = useCallback(
+    async (
+      id: string,
+      patch: Partial<Pick<ContentProfileDto, "match_md" | "analysis_md" | "enrichment_md">>
+    ): Promise<void> => {
+      const current = contentProfilesRef.current;
+      const target = current?.profiles.find((p) => p.id === id);
+      if (!target) {
+        throw new Error("未找到目标 Content Profile");
+      }
+      await flushContentProfilesRulesSave();
+      setPendingCpSaves((n) => n + 1);
+      try {
+        const updated = await saveContentProfile({
+          id: target.id,
+          match_md: patch.match_md ?? target.match_md,
+          analysis_md: patch.analysis_md ?? target.analysis_md,
+          enrichment_md: patch.enrichment_md ?? target.enrichment_md,
+        });
+        applyContentProfilesServerState(updated, id, true);
+        markAutoSaved();
+        onNotify(`已保存 ${target.display_name || target.name} 的 Prompt 文档`);
+      } catch (err) {
+        setAutoSaveBanner("error");
+        onNotify(`保存 Prompt 文档失败：${String(err)}`);
+        throw err;
+      } finally {
+        setPendingCpSaves((n) => Math.max(0, n - 1));
+      }
+    },
+    [applyContentProfilesServerState, flushContentProfilesRulesSave, markAutoSaved, onNotify]
+  );
 
   const handleCloneContentProfile = async (sourceId: string, newId: string, newName: string) => {
-    if (!(await flushPendingContentProfiles())) {
+    const flushed = await flushContentProfilesRulesSave();
+    const current = contentProfilesRef.current;
+    if (!flushed || !current || !validateContentProfilesRules(current).valid) {
       throw new Error("请先修正当前内容配置错误后再克隆");
     }
     const updated = await cloneContentProfile(sourceId, newId, newName);
@@ -796,15 +825,8 @@ export function SettingsView({
   };
 
   const handleDeleteContentProfile = async (id: string) => {
-    const target = contentProfiles?.profiles.find((p) => p.id === id);
-    if (
-      !(await flushPendingContentProfiles({
-        revertRulesForId: target?.origin !== "override" ? id : undefined,
-        skipPromptId: id,
-      }))
-    ) {
-      throw new Error("请先修正当前内容配置错误后再执行操作");
-    }
+    await flushContentProfilesRulesSave();
+    const target = contentProfilesRef.current?.profiles.find((p) => p.id === id);
     try {
       const updated = await deleteContentProfile(id);
       applyContentProfilesServerState(updated);
@@ -820,10 +842,7 @@ export function SettingsView({
   };
 
   const handleImportContentProfile = async () => {
-    if (contentProfilesModified) {
-      onNotify("请先保存内容配置更改，再导入新 Profile。");
-      return;
-    }
+    await flushContentProfilesRulesSave();
     let dir: string | null = null;
     try {
       dir = await pickDirectory({ title: "选择 Horizon Content Profile 目录" });
@@ -832,7 +851,7 @@ export function SettingsView({
       return;
     }
     if (!dir) return;
-    const prevIds = new Set((contentProfiles?.profiles ?? []).map((p) => p.id));
+    const prevIds = new Set((contentProfilesRef.current?.profiles ?? []).map((p) => p.id));
     try {
       const updated = await importContentProfile(dir);
       const added = updated.profiles.find((p) => !prevIds.has(p.id));
@@ -845,58 +864,150 @@ export function SettingsView({
     }
   };
 
-  // Unified save handler
-  const handleSave = async (
-    config = settings,
-    successMessage?: string,
-    fallbackMessage?: string
-  ) => {
-    if (!config || saving) return;
-    const recValidation = validateRecommendationConfig(config.recommendation);
-    if (!recValidation.valid) {
-      onNotify(recValidation.errors[0]);
-      return;
-    }
-    const version = editVersion.current;
-    setSaving(true);
-    try {
-      const clamped: SettingsConfig = {
-        ...config,
-        theme,
-        max_bookmarks_per_platform: Math.max(1, Math.min(500, config.max_bookmarks_per_platform)),
-      };
-      const saved = await saveSettings(clamped);
-      if (version === editVersion.current) {
-        setSettings(saved);
-        setSettingsDirtyMap(CLEAN_SETTINGS_FLAGS);
-        onNotify(successMessage ?? "设置已保存");
-      } else {
-        onNotify("保存完成，之后编辑的内容仍待保存");
+  // Unified serialized settings auto-save handler
+  const commitSettings = useCallback(
+    async (
+      next: SettingsConfig,
+      opts?: { successMessage?: string; errorMessage?: string }
+    ): Promise<boolean> => {
+      if (settingsDebounceTimerRef.current !== null) {
+        window.clearTimeout(settingsDebounceTimerRef.current);
+        settingsDebounceTimerRef.current = null;
       }
-      onSettingsSaved?.();
-    } catch (err) {
-      onNotify(`${fallbackMessage ?? "保存设置失败"}：${String(err)}`);
-    } finally {
-      setSaving(false);
-    }
-  };
+      pendingSettingsDebounceRef.current = false;
+      setPendingSettingsDebounce(false);
 
-  const handleSaveButtonClick = async () => {
-    if (saving) return;
-    if (contentProfilesModified) {
-      const cpOk = await handleSaveContentProfiles({ suppressSuccessNotify: settingsDirty });
-      if (!cpOk) return;
-      if (settingsDirty && settings) {
-        await handleSave(settings, "已保存全部设置与内容配置");
+      const version = ++editVersion.current;
+      settingsRef.current = next;
+      setSettings(next);
+
+      const recValidation = validateRecommendationConfig(next.recommendation);
+      if (!recValidation.valid) {
+        return false;
       }
-      return;
+
+      const clamped: SettingsConfig = {
+        ...next,
+        theme,
+        max_bookmarks_per_platform: Math.max(1, Math.min(500, next.max_bookmarks_per_platform)),
+      };
+
+      pendingSettingsSavesRef.current += 1;
+      setPendingSettingsSaves(pendingSettingsSavesRef.current);
+      const run = settingsSaveQueue.current.then(async () => {
+        try {
+          const saved = await saveSettings(clamped);
+          if (version === editVersion.current) {
+            settingsRef.current = saved;
+            setSettings(saved);
+            markAutoSaved();
+          }
+          if (opts?.successMessage) onNotify(opts.successMessage);
+          onSettingsSaved?.();
+          return true;
+        } catch (err) {
+          setAutoSaveBanner("error");
+          onNotify(`${opts?.errorMessage ?? "自动保存设置失败"}：${String(err)}`);
+          if (version === editVersion.current) {
+            getSettings()
+              .then((fresh) => {
+                if (version === editVersion.current) {
+                  settingsRef.current = fresh;
+                  setSettings(fresh);
+                }
+              })
+              .catch(() => {});
+          }
+          return false;
+        } finally {
+          pendingSettingsSavesRef.current = Math.max(0, pendingSettingsSavesRef.current - 1);
+          setPendingSettingsSaves(pendingSettingsSavesRef.current);
+        }
+      });
+      settingsSaveQueue.current = run.then(
+        (ok) => ok,
+        () => false
+      );
+      return run;
+    },
+    [markAutoSaved, onNotify, onSettingsSaved, theme]
+  );
+
+  const scheduleSettingsSave = useCallback(
+    (next: SettingsConfig) => {
+      editVersion.current += 1;
+      settingsRef.current = next;
+      setSettings(next);
+
+      if (settingsDebounceTimerRef.current !== null) {
+        window.clearTimeout(settingsDebounceTimerRef.current);
+        settingsDebounceTimerRef.current = null;
+      }
+      if (!validateRecommendationConfig(next.recommendation).valid) {
+        pendingSettingsDebounceRef.current = false;
+        setPendingSettingsDebounce(false);
+        return;
+      }
+      pendingSettingsDebounceRef.current = true;
+      setPendingSettingsDebounce(true);
+      settingsDebounceTimerRef.current = window.setTimeout(() => {
+        settingsDebounceTimerRef.current = null;
+        if (!pendingSettingsDebounceRef.current || !settingsRef.current) return;
+        void commitSettings(settingsRef.current);
+      }, AUTO_SAVE_DEBOUNCE_MS);
+    },
+    [commitSettings]
+  );
+
+  const flushSettingsSave = useCallback(() => {
+    if (settingsDebounceTimerRef.current !== null) {
+      window.clearTimeout(settingsDebounceTimerRef.current);
+      settingsDebounceTimerRef.current = null;
     }
-    if (subview === "content_profiles" && !settingsDirty) {
-      onNotify("内容配置暂无未保存更改");
-      return;
+    if (pendingSettingsDebounceRef.current && settingsRef.current) {
+      void commitSettings(settingsRef.current);
     }
-    await handleSave();
-  };
+  }, [commitSettings]);
+
+  // Flush pending debounced edits immediately when leaving Settings view
+  useEffect(() => {
+    if (!isActive) {
+      flushSettingsSave();
+      void flushContentProfilesRulesSave();
+    }
+  }, [isActive, flushSettingsSave, flushContentProfilesRulesSave]);
+
+  // Flush any pending debounced edits on unmount
+  useEffect(() => {
+    return () => {
+      if (autoSaveBannerTimerRef.current !== null) {
+        window.clearTimeout(autoSaveBannerTimerRef.current);
+      }
+      if (settingsDebounceTimerRef.current !== null) {
+        window.clearTimeout(settingsDebounceTimerRef.current);
+        settingsDebounceTimerRef.current = null;
+      }
+      if (pendingSettingsDebounceRef.current && settingsRef.current) {
+        const snap = settingsRef.current;
+        if (validateRecommendationConfig(snap.recommendation).valid) {
+          void saveSettings({
+            ...snap,
+            max_bookmarks_per_platform: Math.max(1, Math.min(500, snap.max_bookmarks_per_platform)),
+          }).catch(() => {});
+        }
+      }
+      if (cpDebounceTimerRef.current !== null) {
+        window.clearTimeout(cpDebounceTimerRef.current);
+        cpDebounceTimerRef.current = null;
+      }
+      if (pendingCpDebounceRef.current && contentProfilesRef.current) {
+        const snap = contentProfilesRef.current;
+        if (validateContentProfilesRules(snap).valid) {
+          void saveContentProfilesConfig(snap).catch(() => {});
+        }
+      }
+    };
+  }, []);
 
   // Collection handlers
   const handleOpmlFile = async (file: File) => {
@@ -1245,10 +1356,9 @@ export function SettingsView({
   const persistDirectoryUpdate = async (
     next: SettingsConfig,
     successMessage: string,
-    fallbackMessage: string
+    errorMessage: string
   ) => {
-    editSettingsFor("storage_appearance")(next);
-    await handleSave(next, successMessage, fallbackMessage);
+    await commitSettings(next, { successMessage, errorMessage });
   };
 
   const addCorpusDirPath = async (rawPath: string) => {
@@ -1262,7 +1372,7 @@ export function SettingsView({
     await persistDirectoryUpdate(
       { ...settings, corpus_dirs: [...settings.corpus_dirs, candidate] },
       `已添加本地文档目录并自动触发关注点生成：${candidate}`,
-      "已添加本地文档目录到列表，请点击左下角「保存更改」重试"
+      "添加本地文档目录失败"
     );
   };
 
@@ -1277,7 +1387,7 @@ export function SettingsView({
     await persistDirectoryUpdate(
       { ...settings, skill_dirs: [...settings.skill_dirs, candidate] },
       `已挂载 Skills 目录：${candidate}`,
-      "已添加 Skills 目录到列表，请点击左下角「保存更改」重试"
+      "挂载 Skills 目录失败"
     );
   };
 
@@ -1294,7 +1404,11 @@ export function SettingsView({
               key={s.id}
               type="button"
               aria-selected={subview === s.id}
-              onClick={() => setSubview(s.id)}
+              onClick={() => {
+                flushSettingsSave();
+                void flushContentProfilesRulesSave();
+                setSubview(s.id);
+              }}
               className="list-row flex w-full items-center justify-between gap-1.5 rounded-[5px] px-2.5 py-1.5 text-left text-[12.5px]"
               style={{
                 fontWeight: subview === s.id ? 600 : 400,
@@ -1305,25 +1419,59 @@ export function SettingsView({
               {dirtyFlags[s.id] && (
                 <span
                   className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{ backgroundColor: "var(--accent)" }}
-                  title="有未保存更改"
+                  style={{
+                    backgroundColor:
+                      (s.id === "recommendation" && !recValid) ||
+                      (s.id === "content_profiles" && !cpValidation.valid)
+                        ? "var(--danger)"
+                        : "var(--accent)",
+                  }}
+                  title={
+                    (s.id === "recommendation" && !recValid) ||
+                    (s.id === "content_profiles" && !cpValidation.valid)
+                      ? "存在待修正参数"
+                      : "等待提交"
+                  }
                 />
               )}
             </button>
           ))}
         </div>
 
-        <button
-          type="button"
-          data-save
-          title={formatShortcut("Mod+S")}
-          disabled={saving || (subview === "content_profiles" ? !contentProfiles && !settingsDirty : !settings)}
-          onClick={() => void handleSaveButtonClick()}
-          className="btn-base btn-primary w-full"
+        <div
+          className="rounded-[5px] border px-2.5 py-1.5 text-[11px] leading-snug"
+          style={{
+            borderColor:
+              !recValid || !cpValidation.valid || autoSaveBanner === "error"
+                ? "var(--danger)"
+                : "var(--border)",
+            backgroundColor:
+              !recValid || !cpValidation.valid || autoSaveBanner === "error"
+                ? "var(--danger-soft)"
+                : "var(--bg-surface)",
+            color:
+              !recValid || !cpValidation.valid || autoSaveBanner === "error"
+                ? "var(--danger)"
+                : autoSaveBanner === "saved"
+                  ? "var(--success)"
+                  : "var(--ink-muted)",
+          }}
         >
-          <Save size={13} />
-          <span>{saving ? "保存中…" : hasDraft ? "保存更改" : "保存全部设置"}</span>
-        </button>
+          {saving || pendingSettingsDebounce || pendingCpDebounce ? (
+            <span>正在自动保存…</span>
+          ) : !recValid || !cpValidation.valid ? (
+            <span>存在待修正参数，合法后将自动保存</span>
+          ) : autoSaveBanner === "error" ? (
+            <span>自动保存失败，请检查配置</span>
+          ) : autoSaveBanner === "saved" ? (
+            <span className="inline-flex items-center gap-1">
+              <Check size={11} />
+              <span>已自动保存</span>
+            </span>
+          ) : (
+            <span>修改即自动保存 · 敏感项弹窗确认</span>
+          )}
+        </div>
       </div>
 
       {/* Right subview body */}
@@ -1339,14 +1487,14 @@ export function SettingsView({
             loadingContentProfiles={loadingContentProfiles}
             selectedProfileId={selectedContentProfileId}
             onSelectProfileId={setSelectedContentProfileId}
-            onContentProfilesChange={setContentProfiles}
-            onEditPrompts={handleEditContentProfilePrompts}
+            onCommitRules={(next) => void commitContentProfilesRules(next)}
+            onScheduleRulesSave={scheduleContentProfilesRulesSave}
+            onFlushRulesSave={() => void flushContentProfilesRulesSave()}
+            onSavePrompt={handleSaveContentProfilePrompts}
             onClone={handleCloneContentProfile}
             onDelete={handleDeleteContentProfile}
             onImport={handleImportContentProfile}
-            saving={saving}
-            dirtyPromptIds={dirtyPromptIds}
-            rulesDirty={cpRulesDirty}
+            rulesValidationError={cpValidation.error}
             onPersonaUpdated={onSettingsSaved}
             onNotify={onNotify}
           />
@@ -1389,7 +1537,9 @@ export function SettingsView({
                 syncLogs={syncLogs}
                 jobRuns={jobRuns}
                 loadingJobs={loadingJobs}
-                onEditSettings={editSettingsFor("collection")}
+                onCommitSettings={commitSettings}
+                onScheduleSettingsSave={scheduleSettingsSave}
+                onFlushSettingsSave={flushSettingsSave}
                 onOpmlFile={(file) => void handleOpmlFile(file)}
                 onRefreshChrome={() => void runChromeCheck()}
                 onCheckDitingUpdate={() => void handleCheckDitingUpdate()}
@@ -1426,7 +1576,7 @@ export function SettingsView({
               <ModelsConnectionSubview
                 settings={settings}
                 loadingSettings={loadingSettings}
-                onEditSettings={editSettingsFor("models")}
+                onCommitSettings={commitSettings}
                 onPatchSettings={(updater) =>
                   setSettings((prev) => (prev ? updater(prev) : prev))
                 }
@@ -1439,7 +1589,8 @@ export function SettingsView({
                 settings={settings}
                 loadingSettings={loadingSettings}
                 dailyMaxItems={contentProfiles?.daily_max_items}
-                onEditSettings={editSettingsFor("recommendation")}
+                onScheduleSettingsSave={scheduleSettingsSave}
+                onFlushSettingsSave={flushSettingsSave}
                 onNotify={onNotify}
               />
             )}
@@ -1498,7 +1649,7 @@ export function SettingsView({
                   void persistDirectoryUpdate(
                     { ...settings, corpus_dirs: settings.corpus_dirs.filter((_, i) => i !== idx) },
                     `已移除本地文档目录：${removed}`,
-                    "已从列表移除目录，请点击左下角「保存更改」重试"
+                    "移除本地文档目录失败"
                   );
                 }}
                 onChangeNewSkillDir={setNewSkillDir}
@@ -1520,7 +1671,7 @@ export function SettingsView({
                   void persistDirectoryUpdate(
                     { ...settings, skill_dirs: settings.skill_dirs.filter((_, i) => i !== idx) },
                     `已移除 Skills 目录：${removed}`,
-                    "已从列表移除 Skills 目录，请点击左下角「保存更改」重试"
+                    "移除 Skills 目录失败"
                   );
                 }}
                 onApplyAppearancePatch={applyAppearancePatch}

@@ -25,17 +25,17 @@ interface ContentProfilesSubviewProps {
   loadingContentProfiles: boolean;
   selectedProfileId: string | null;
   onSelectProfileId: (id: string) => void;
-  onContentProfilesChange: (next: ContentProfilesStateDto) => void;
-  onEditPrompts: (
+  onCommitRules: (next: ContentProfilesStateDto) => void;
+  onScheduleRulesSave: (next: ContentProfilesStateDto) => void;
+  onFlushRulesSave: () => void;
+  onSavePrompt: (
     id: string,
     patch: Partial<Pick<ContentProfileDto, "match_md" | "analysis_md" | "enrichment_md">>
-  ) => void;
+  ) => Promise<void>;
   onClone: (sourceId: string, newId: string, newName: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onImport: () => Promise<void>;
-  saving: boolean;
-  dirtyPromptIds: ReadonlySet<string>;
-  rulesDirty: boolean;
+  rulesValidationError?: string | null;
   onPersonaUpdated?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -68,14 +68,14 @@ export function ContentProfilesSubview({
   loadingContentProfiles,
   selectedProfileId,
   onSelectProfileId,
-  onContentProfilesChange,
-  onEditPrompts,
+  onCommitRules,
+  onScheduleRulesSave,
+  onFlushRulesSave,
+  onSavePrompt,
   onClone,
   onDelete,
   onImport,
-  saving,
-  dirtyPromptIds,
-  rulesDirty,
+  rulesValidationError = null,
   onPersonaUpdated,
   onNotify,
 }: ContentProfilesSubviewProps) {
@@ -223,14 +223,14 @@ export function ContentProfilesSubview({
             state={contentProfiles}
             selectedId={selectedProfileId}
             onSelectId={onSelectProfileId}
-            onStateChange={onContentProfilesChange}
-            onEditPrompts={onEditPrompts}
+            onCommitRules={onCommitRules}
+            onScheduleRulesSave={onScheduleRulesSave}
+            onFlushRulesSave={onFlushRulesSave}
+            onSavePrompt={onSavePrompt}
             onClone={onClone}
             onDelete={onDelete}
             onImport={onImport}
-            saving={saving}
-            dirtyPromptIds={dirtyPromptIds}
-            rulesDirty={rulesDirty}
+            rulesValidationError={rulesValidationError}
             renderScoringRulesSection={(profileId) => (
               <VersionHistoryPanel
                 title="个性化评分规则版本"

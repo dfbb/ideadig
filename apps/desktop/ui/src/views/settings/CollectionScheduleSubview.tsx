@@ -1,5 +1,6 @@
-import { type MouseEvent, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, useState } from "react";
 import {
+  AlertTriangle,
   Bookmark,
   CheckCircle2,
   Chrome,
@@ -13,6 +14,7 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
+import { Modal } from "../../components/Modal";
 import { openExternalPath } from "../../lib/ipc";
 import type {
   AppStatus,
@@ -96,7 +98,12 @@ interface CollectionScheduleSubviewProps {
   syncLogs?: SyncLogEntry[];
   jobRuns: JobRunRecord[];
   loadingJobs: boolean;
-  onEditSettings: (next: SettingsConfig) => void;
+  onCommitSettings: (
+    next: SettingsConfig,
+    opts?: { successMessage?: string; errorMessage?: string }
+  ) => Promise<boolean>;
+  onScheduleSettingsSave: (next: SettingsConfig) => void;
+  onFlushSettingsSave: () => void;
   onOpmlFile: (file: File) => void;
   onRefreshChrome: () => void;
   onCheckDitingUpdate: () => void;
@@ -146,7 +153,9 @@ export function CollectionScheduleSubview({
   syncLogs = [],
   jobRuns,
   loadingJobs,
-  onEditSettings,
+  onCommitSettings,
+  onScheduleSettingsSave,
+  onFlushSettingsSave,
   onOpmlFile,
   onRefreshChrome,
   onCheckDitingUpdate,
@@ -166,6 +175,39 @@ export function CollectionScheduleSubview({
   onNotify,
 }: CollectionScheduleSubviewProps) {
   const [logFilter, setLogFilter] = useState<"all" | SyncLogCategory>("all");
+  const [pendingDeleteFeed, setPendingDeleteFeed] = useState<
+    SettingsConfig["rss_feeds"][number] | null
+  >(null);
+  const [deletingFeed, setDeletingFeed] = useState(false);
+
+  const handleNumberKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onFlushSettingsSave();
+      e.currentTarget.blur();
+    }
+  };
+
+  const handleConfirmDeleteFeed = async () => {
+    if (!settings || !pendingDeleteFeed || deletingFeed) return;
+    setDeletingFeed(true);
+    try {
+      const target = pendingDeleteFeed;
+      const ok = await onCommitSettings(
+        {
+          ...settings,
+          rss_feeds: settings.rss_feeds.filter((f) => f.id !== target.id),
+        },
+        {
+          successMessage: `已删除订阅源：${target.title}`,
+          errorMessage: "删除订阅源失败",
+        }
+      );
+      if (ok) setPendingDeleteFeed(null);
+    } finally {
+      setDeletingFeed(false);
+    }
+  };
 
   const handleOpenExtensionStore = async () => {
     try {
@@ -264,7 +306,7 @@ export function CollectionScheduleSubview({
                         onChange={(e) => {
                           const next = [...settings.rss_feeds];
                           next[idx] = { ...feed, enabled: e.target.checked };
-                          onEditSettings({ ...settings, rss_feeds: next });
+                          void onCommitSettings({ ...settings, rss_feeds: next });
                         }}
                       />
                       <Rss size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
@@ -280,7 +322,7 @@ export function CollectionScheduleSubview({
                         onChange={(e) => {
                           const next = [...settings.rss_feeds];
                           next[idx] = { ...feed, profile_route: e.target.value || null };
-                          onEditSettings({ ...settings, rss_feeds: next });
+                          void onCommitSettings({ ...settings, rss_feeds: next });
                         }}
                         className="input-desktop h-[22px] w-[112px] py-0 text-[11.5px]"
                       >
@@ -298,12 +340,7 @@ export function CollectionScheduleSubview({
                       </select>
                       <button
                         type="button"
-                        onClick={() =>
-                          onEditSettings({
-                            ...settings,
-                            rss_feeds: settings.rss_feeds.filter((_, i) => i !== idx),
-                          })
-                        }
+                        onClick={() => setPendingDeleteFeed(feed)}
                         className="btn-base btn-ghost btn-sm px-1"
                         aria-label="删除订阅源"
                       >
@@ -345,7 +382,7 @@ export function CollectionScheduleSubview({
                           onChange={(e) => {
                             const next = [...settings.active_search_platforms];
                             next[idx] = { ...p, enabled: e.target.checked };
-                            onEditSettings({ ...settings, active_search_platforms: next });
+                            void onCommitSettings({ ...settings, active_search_platforms: next });
                           }}
                         />
                         <span className="font-medium uppercase">{p.platform}</span>
@@ -356,7 +393,7 @@ export function CollectionScheduleSubview({
                         onChange={(e) => {
                           const next = [...settings.active_search_platforms];
                           next[idx] = { ...p, profile_route: e.target.value || null };
-                          onEditSettings({ ...settings, active_search_platforms: next });
+                          void onCommitSettings({ ...settings, active_search_platforms: next });
                         }}
                         className="input-desktop h-[22px] w-[112px] shrink-0 py-0 text-[11.5px]"
                       >
@@ -391,8 +428,10 @@ export function CollectionScheduleSubview({
                       value={settings.active_search_max_per_hour}
                       onChange={(e) => {
                         const v = Math.max(1, Math.min(500, Number(e.target.value) || 1));
-                        onEditSettings({ ...settings, active_search_max_per_hour: v });
+                        onScheduleSettingsSave({ ...settings, active_search_max_per_hour: v });
                       }}
+                      onBlur={onFlushSettingsSave}
+                      onKeyDown={handleNumberKeyDown}
                       className="input-desktop w-[72px] text-right tabular-nums"
                     />
                     <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
@@ -411,8 +450,10 @@ export function CollectionScheduleSubview({
                       onChange={(e) => {
                         const raw = Number(e.target.value);
                         const v = Number.isFinite(raw) ? Math.max(0, Math.min(60, Math.floor(raw))) : 2;
-                        onEditSettings({ ...settings, active_search_interval_mins: v });
+                        onScheduleSettingsSave({ ...settings, active_search_interval_mins: v });
                       }}
+                      onBlur={onFlushSettingsSave}
+                      onKeyDown={handleNumberKeyDown}
                       className="input-desktop w-[72px] text-right tabular-nums"
                     />
                     <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
@@ -486,7 +527,7 @@ export function CollectionScheduleSubview({
                           onChange={(e) => {
                             const next = [...settings.bookmark_platforms];
                             next[idx] = { ...p, enabled: e.target.checked };
-                            onEditSettings({ ...settings, bookmark_platforms: next });
+                            void onCommitSettings({ ...settings, bookmark_platforms: next });
                           }}
                         />
                       </span>
@@ -508,8 +549,10 @@ export function CollectionScheduleSubview({
                     value={settings.max_bookmarks_per_platform}
                     onChange={(e) => {
                       const v = Math.max(1, Math.min(500, Number(e.target.value) || 1));
-                      onEditSettings({ ...settings, max_bookmarks_per_platform: v });
+                      onScheduleSettingsSave({ ...settings, max_bookmarks_per_platform: v });
                     }}
+                    onBlur={onFlushSettingsSave}
+                    onKeyDown={handleNumberKeyDown}
                     className="input-desktop w-[84px] text-right tabular-nums"
                   />
                 </label>
@@ -606,7 +649,7 @@ export function CollectionScheduleSubview({
                     type="checkbox"
                     checked={settings.diting_auto_update}
                     onChange={(e) =>
-                      onEditSettings({ ...settings, diting_auto_update: e.target.checked })
+                      void onCommitSettings({ ...settings, diting_auto_update: e.target.checked })
                     }
                   />
                   <span>自动更新 Diting</span>
@@ -1653,7 +1696,7 @@ export function CollectionScheduleSubview({
                   <select
                     value={settings.rss_interval_mins ?? 60}
                     onChange={(e) =>
-                      onEditSettings({ ...settings, rss_interval_mins: Number(e.target.value) })
+                      void onCommitSettings({ ...settings, rss_interval_mins: Number(e.target.value) })
                     }
                     className="input-desktop mt-1 w-full text-[12px]"
                   >
@@ -1670,7 +1713,7 @@ export function CollectionScheduleSubview({
                   <select
                     value={settings.bookmark_interval_mins ?? 240}
                     onChange={(e) =>
-                      onEditSettings({
+                      void onCommitSettings({
                         ...settings,
                         bookmark_interval_mins: Number(e.target.value),
                       })
@@ -1690,7 +1733,7 @@ export function CollectionScheduleSubview({
                   <select
                     value={settings.active_search_schedule_mins ?? 720}
                     onChange={(e) =>
-                      onEditSettings({
+                      void onCommitSettings({
                         ...settings,
                         active_search_schedule_mins: Number(e.target.value),
                       })
@@ -1731,7 +1774,7 @@ export function CollectionScheduleSubview({
                     type="checkbox"
                     checked={Boolean(settings.debug_recommendation_log)}
                     onChange={(e) =>
-                      onEditSettings({
+                      void onCommitSettings({
                         ...settings,
                         debug_recommendation_log: e.target.checked,
                       })
@@ -1822,6 +1865,61 @@ export function CollectionScheduleSubview({
             )}
           </section>
         </div>
+      )}
+
+      {/* RSS Feed Delete Confirmation Modal */}
+      {pendingDeleteFeed && (
+        <Modal
+          labelledBy="delete-rss-feed-modal-title"
+          dismissOnBackdrop
+          onDismiss={() => {
+            if (!deletingFeed) setPendingDeleteFeed(null);
+          }}
+        >
+          <div
+            className="w-full max-w-[440px] rounded-[8px] border p-4 shadow-lg"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
+          >
+            <div className="mb-2 flex items-center gap-2">
+              <AlertTriangle size={16} style={{ color: "var(--warning)" }} />
+              <h2 id="delete-rss-feed-modal-title" className="text-[14px] font-semibold">
+                删除 RSS 订阅源
+              </h2>
+            </div>
+            <p className="mb-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
+              确认删除订阅源「<strong style={{ color: "var(--ink)" }}>{pendingDeleteFeed.title}</strong>」？删除后将立即保存并不再抓取该源。
+            </p>
+            <div
+              className="selectable mb-4 truncate rounded-[5px] border px-2.5 py-1.5 font-mono text-[11.5px]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-canvas)",
+                color: "var(--ink-muted)",
+              }}
+              title={pendingDeleteFeed.xml_url}
+            >
+              {pendingDeleteFeed.xml_url}
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingFeed}
+                onClick={() => setPendingDeleteFeed(null)}
+                className="btn-base btn-secondary btn-sm"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingFeed}
+                onClick={() => void handleConfirmDeleteFeed()}
+                className="btn-base btn-danger btn-sm"
+              >
+                {deletingFeed ? "删除中…" : "确认删除"}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

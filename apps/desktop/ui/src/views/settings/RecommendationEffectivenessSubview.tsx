@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useState } from "react";
 import { Ban, Plus, RefreshCw, ShieldOff, TrendingUp } from "lucide-react";
 import {
   addBlockRule,
@@ -29,7 +29,8 @@ interface RecommendationEffectivenessSubviewProps {
   settings: SettingsConfig | null;
   loadingSettings: boolean;
   dailyMaxItems?: number;
-  onEditSettings: (next: SettingsConfig) => void;
+  onScheduleSettingsSave: (next: SettingsConfig) => void;
+  onFlushSettingsSave: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -67,7 +68,8 @@ export function RecommendationEffectivenessSubview({
   settings,
   loadingSettings,
   dailyMaxItems,
-  onEditSettings,
+  onScheduleSettingsSave,
+  onFlushSettingsSave,
   onNotify,
 }: RecommendationEffectivenessSubviewProps) {
   const [effectiveness, setEffectiveness] = useState<RecommenderEffectivenessResponse | null>(null);
@@ -155,13 +157,21 @@ export function RecommendationEffectivenessSubview({
 
   const updateRecommendation = (patch: Partial<SettingsConfig["recommendation"]>) => {
     if (!settings) return;
-    onEditSettings({
+    onScheduleSettingsSave({
       ...settings,
       recommendation: {
         ...settings.recommendation,
         ...patch,
       },
     });
+  };
+
+  const handleNumberKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onFlushSettingsSave();
+      e.currentTarget.blur();
+    }
   };
 
   const sourceRules = blockRules.filter((r) => r.kind === "source");
@@ -379,9 +389,9 @@ export function RecommendationEffectivenessSubview({
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
         >
           <div>
-            <h2 className="text-[14px] font-semibold">全局推荐参数（保存需点击左下角保存按钮）</h2>
+            <h2 className="text-[14px] font-semibold">全局推荐参数</h2>
             <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-              所有 Content Profile 共享同一套全局推荐分公式、预算上限与反馈信号权重。
+              所有 Content Profile 共享同一套全局推荐分公式、预算上限与反馈信号权重；参数合法时输入完毕即自动生效并保存。
             </p>
           </div>
 
@@ -404,6 +414,8 @@ export function RecommendationEffectivenessSubview({
                   const n = Number.parseInt(raw, 10);
                   if (Number.isFinite(n)) updateRecommendation({ prefilter_budget_k: n });
                 }}
+                onBlur={onFlushSettingsSave}
+                onKeyDown={handleNumberKeyDown}
                 className="input-desktop mt-1 w-full tabular-nums"
               />
             </label>
@@ -418,6 +430,8 @@ export function RecommendationEffectivenessSubview({
                   const n = Number.parseInt(e.target.value, 10);
                   if (Number.isFinite(n)) updateRecommendation({ rerank_budget_m: n });
                 }}
+                onBlur={onFlushSettingsSave}
+                onKeyDown={handleNumberKeyDown}
                 className="input-desktop mt-1 w-full tabular-nums"
               />
             </label>
@@ -459,6 +473,8 @@ export function RecommendationEffectivenessSubview({
                         });
                       }
                     }}
+                    onBlur={onFlushSettingsSave}
+                    onKeyDown={handleNumberKeyDown}
                     className="input-desktop mt-1 w-full tabular-nums"
                   />
                   <span className="mt-0.5 block text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
@@ -497,6 +513,8 @@ export function RecommendationEffectivenessSubview({
                         });
                       }
                     }}
+                    onBlur={onFlushSettingsSave}
+                    onKeyDown={handleNumberKeyDown}
                     className="input-desktop mt-1 w-full tabular-nums"
                   />
                 </label>

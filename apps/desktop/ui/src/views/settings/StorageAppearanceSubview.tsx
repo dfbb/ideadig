@@ -585,7 +585,7 @@ export function StorageAppearanceSubview({
                   <div>
                     <h2 className="text-[14px] font-semibold">外观与窗口行为</h2>
                     <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                      所有改动立即生效并自动保存，不影响未保存草稿。
+                      所有改动立即生效并自动保存。
                     </p>
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
