@@ -17,6 +17,7 @@ use crate::gpu::{CachedGpuSampler, GpuSampler};
 use crate::llm_log;
 
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 240;
+const FREE_FALLBACK_TIMEOUT_WITH_PRIMARY: Duration = Duration::from_secs(20);
 const LOCAL_CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_TRANSPORT_ATTEMPTS: usize = 3;
 const TRANSPORT_RETRY_BACKOFFS_MS: [u64; 2] = [800, 2000];
@@ -1033,6 +1034,14 @@ impl LlmClient {
         self.free_llm.as_ref().filter(|f| f.is_enabled())
     }
 
+    fn free_fallback_timeout(&self) -> Duration {
+        if self.has_configured_primary() {
+            self.timeout.min(FREE_FALLBACK_TIMEOUT_WITH_PRIMARY)
+        } else {
+            self.timeout
+        }
+    }
+
     fn uses_local_gpu_pool(&self) -> bool {
         if let Some(local) = self.active_local() {
             is_loopback_url(&local.base_url)
@@ -1254,17 +1263,22 @@ impl LlmClient {
         ));
     }
 
-    async fn try_free_fallback_chat(
+    async fn try_free_fallback_chat<F>(
         &self,
         messages: &[ChatMessage],
         temperature: f64,
         needs_json: bool,
-        last_primary_summary: Option<&str>,
+        tried_local: bool,
+        build_local_messages: F,
+        mut last_primary_summary: Option<String>,
         owned_permit: &mut Option<LlmConcurrencyPermit>,
-    ) -> Result<RawChatCompletion> {
+    ) -> Result<RawChatCompletion>
+    where
+        F: FnOnce(&str) -> Option<Vec<ChatMessage>>,
+    {
         Self::release_all_permits(owned_permit);
         let Some(free) = self.active_free_llm() else {
-            let summary = match last_primary_summary {
+            let summary = match last_primary_summary.as_deref() {
                 Some(p) => format!("primary={p}; free_llm_disabled"),
                 None => "free_llm_disabled".to_owned(),
             };
@@ -1273,10 +1287,18 @@ impl LlmClient {
             }
             return Err(CoreError::Llm(summary));
         };
-        let req = to_free_chat_request(messages, needs_json, temperature, self.timeout);
+        let req = to_free_chat_request(
+            messages,
+            needs_json,
+            temperature,
+            self.free_fallback_timeout(),
+        );
         match free.chat(req).await {
             Ok(resp) => {
-                self.maybe_record_degraded_notice(last_primary_summary, resp.provider_id.as_ref());
+                self.maybe_record_degraded_notice(
+                    last_primary_summary.as_deref(),
+                    resp.provider_id.as_ref(),
+                );
                 Ok(RawChatCompletion {
                     model: format!("free:{}:{}", resp.provider_id, resp.model_id),
                     cleaned: strip_think_tags(&resp.content),
@@ -1285,8 +1307,56 @@ impl LlmClient {
                 })
             }
             Err(free_err) => {
+                if let Some(local) = self.local_primary.as_deref() {
+                    if !tried_local {
+                        let local_uses_gpu = is_loopback_url(&local.base_url);
+                        self.ensure_pool_permit(local_uses_gpu, owned_permit).await;
+                        let custom_msgs = build_local_messages(&local.model);
+                        let local_msgs = custom_msgs.as_deref().unwrap_or(messages);
+                        match send_chat_once(
+                            &local.http,
+                            &local.base_url,
+                            &local.api_key,
+                            &local.model,
+                            "llm.chat.local.recover",
+                            local_msgs,
+                            temperature,
+                        )
+                        .await
+                        {
+                            Ok(completion) if !completion.cleaned.trim().is_empty() => {
+                                local.health.mark_available();
+                                tracing::info!(
+                                    local_base_url = %local.base_url,
+                                    local_model = %local.model,
+                                    "free LLM fallback failed; local primary recovered immediately"
+                                );
+                                return Ok(completion);
+                            }
+                            Ok(completion) => {
+                                let err_summary = completion.empty_content_error_code();
+                                local.health.mark_unavailable(err_summary);
+                                if last_primary_summary.is_none() {
+                                    last_primary_summary = Some(err_summary.to_owned());
+                                }
+                            }
+                            Err(err) => {
+                                let err_summary = summarize_llm_error_sanitized(&err);
+                                local.health.mark_unavailable(&err_summary);
+                                if last_primary_summary.is_none() {
+                                    last_primary_summary = Some(err_summary);
+                                }
+                            }
+                        }
+                    } else {
+                        // Both local primary and free fallback failed on this call: do not keep
+                        // local primary locked out for the probe interval so the next retry (e.g.
+                        // after concurrency backoff) immediately returns to the user's primary LLM.
+                        local.health.mark_available();
+                    }
+                }
                 let free_summary = summarize_free_llm_error(&free_err);
-                let combined = match last_primary_summary {
+                let combined = match last_primary_summary.as_deref() {
                     Some(p) => format!("primary={p}; {free_summary}"),
                     None => free_summary,
                 };
@@ -1306,8 +1376,10 @@ impl LlmClient {
     {
         let mut _permit = None;
         let mut last_primary_summary: Option<String> = None;
+        let mut tried_local = false;
 
         if let Some(local) = self.active_local() {
+            tried_local = true;
             let local_uses_gpu = is_loopback_url(&local.base_url);
             self.ensure_pool_permit(local_uses_gpu, &mut _permit).await;
             let local_messages = build_messages(&local.model);
@@ -1386,7 +1458,9 @@ impl LlmClient {
                 &fallback_messages,
                 0.2,
                 false,
-                last_primary_summary.as_deref(),
+                tried_local,
+                |local_model| Some(build_messages(local_model)),
+                last_primary_summary,
                 &mut _permit,
             )
             .await?;
@@ -1404,8 +1478,10 @@ impl LlmClient {
     ) -> Result<RawChatCompletion> {
         let mut _permit = None;
         let mut last_primary_summary: Option<String> = None;
+        let mut tried_local = false;
 
         if let Some(local) = self.active_local() {
+            tried_local = true;
             let local_uses_gpu = is_loopback_url(&local.base_url);
             self.ensure_pool_permit(local_uses_gpu, &mut _permit).await;
             match send_chat_once(
@@ -1479,7 +1555,9 @@ impl LlmClient {
             messages,
             temperature,
             needs_json,
-            last_primary_summary.as_deref(),
+            tried_local,
+            |_| None,
+            last_primary_summary,
             &mut _permit,
         )
         .await
@@ -1703,8 +1781,10 @@ impl LlmClient {
         let mut owned_permit = None;
         let messages = [ChatMessage::system(system), ChatMessage::user(user)];
         let mut last_primary_summary: Option<String> = None;
+        let mut tried_local = false;
 
         if let Some(local) = self.active_local() {
+            tried_local = true;
             let local_uses_gpu = is_loopback_url(&local.base_url);
             self.ensure_pool_permit(local_uses_gpu, &mut owned_permit)
                 .await;
@@ -1776,10 +1856,47 @@ impl LlmClient {
             return Err(CoreError::Llm(summary));
         };
 
-        let req = to_free_chat_request(&messages, false, 0.3, self.timeout);
+        let req = to_free_chat_request(&messages, false, 0.3, self.free_fallback_timeout());
         let free_stream = match free.chat_stream(req).await {
             Ok(s) => s,
             Err(free_err) => {
+                if let Some(local) = self.local_primary.as_deref() {
+                    if !tried_local {
+                        let local_uses_gpu = is_loopback_url(&local.base_url);
+                        self.ensure_pool_permit(local_uses_gpu, &mut owned_permit)
+                            .await;
+                        match open_primed_stream_rx(
+                            &local.http,
+                            &local.base_url,
+                            &local.api_key,
+                            &local.model,
+                            "llm.stream.local.recover",
+                            &messages,
+                            &mut owned_permit,
+                        )
+                        .await
+                        {
+                            Ok(rx) => {
+                                local.health.mark_available();
+                                tracing::info!(
+                                    local_base_url = %local.base_url,
+                                    local_model = %local.model,
+                                    "free LLM stream fallback failed; local primary recovered immediately"
+                                );
+                                return Ok(rx);
+                            }
+                            Err(err) => {
+                                let err_summary = summarize_llm_error_sanitized(&err);
+                                local.health.mark_unavailable(&err_summary);
+                                if last_primary_summary.is_none() {
+                                    last_primary_summary = Some(err_summary);
+                                }
+                            }
+                        }
+                    } else {
+                        local.health.mark_available();
+                    }
+                }
                 let free_summary = summarize_free_llm_error(&free_err);
                 let combined = match last_primary_summary.as_deref() {
                     Some(p) => format!("primary={p}; {free_summary}"),
@@ -1796,6 +1913,7 @@ impl LlmClient {
             last_primary_summary.as_deref(),
             free_stream.provider_id.as_ref(),
         );
+        let local_health_on_stream_err = self.local_primary.as_ref().map(|l| l.health.clone());
         let (tx, rx) = mpsc::channel(64);
         let mut chunks = free_stream.chunks;
         tokio::spawn(async move {
@@ -1810,6 +1928,9 @@ impl LlmClient {
                         }
                     }
                     Err(err) => {
+                        if let Some(health) = local_health_on_stream_err.as_ref() {
+                            health.mark_available();
+                        }
                         let summary = summarize_free_llm_error(&err);
                         let _ = tx.send(Err(CoreError::Llm(summary))).await;
                         return;

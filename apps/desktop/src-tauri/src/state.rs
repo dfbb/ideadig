@@ -61,6 +61,7 @@ pub use crate::task_coordinator::{
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub const LOCAL_MODEL_PROBE_INTERVAL: Duration = Duration::from_secs(300);
+const LOCAL_MODEL_PROBE_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
 /// Compat shim removed in Wave 6 Ticket 10.
 #[derive(Debug, Error)]
@@ -1361,9 +1362,7 @@ impl AppState {
             auth_header: true,
         };
 
-        let local_healthy =
-            settings.has_local_llm() && self.local_model_health.llm.is_available();
-        let local_provider = local_healthy.then(|| {
+        let configured_local = settings.has_local_llm().then(|| {
             let local_api_key = secrets.get_local_llm_api_key().unwrap_or_default();
             let local_model_id = ensure_openrouter_floor_model(
                 &settings.local_llm_base_url,
@@ -1377,6 +1376,12 @@ impl AppState {
                 api_key: local_api_key,
             }
         });
+        let local_provider = self
+            .local_model_health
+            .llm
+            .is_available()
+            .then(|| configured_local.clone())
+            .flatten();
 
         let free_routes = if settings.free_llm_fallback_enabled {
             self.free_llm.select_agent_routes().await
@@ -1437,7 +1442,7 @@ impl AppState {
                 if settings.free_llm_fallback_enabled
                     && let Some(primary) = free_primary
                 {
-                    Ok((primary, free_secondary))
+                    Ok((primary, configured_local.or(free_secondary)))
                 } else {
                     Ok((cloud_provider, None))
                 }
@@ -2169,6 +2174,7 @@ fn spawn_local_model_probe_thread(
             };
             rt.block_on(async move {
                 let unhealthy_notify = health.unhealthy_notify();
+                let mut backoff_idx = 0usize;
                 loop {
                     if stop.load(Ordering::SeqCst) {
                         break;
@@ -2177,20 +2183,33 @@ fn spawn_local_model_probe_thread(
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if !has_unhealthy_configured_local_models(&paths, &health) {
+                        backoff_idx = 0;
                         tokio::select! {
                             _ = &mut notified => {}
                             _ = stop_notify.notified() => break,
                         }
                         continue;
                     }
+                    let wait = Duration::from_secs(
+                        LOCAL_MODEL_PROBE_BACKOFF_SECS
+                            [backoff_idx.min(LOCAL_MODEL_PROBE_BACKOFF_SECS.len() - 1)],
+                    )
+                    .min(LOCAL_MODEL_PROBE_INTERVAL);
                     tokio::select! {
-                        _ = tokio::time::sleep(LOCAL_MODEL_PROBE_INTERVAL) => {}
+                        _ = tokio::time::sleep(wait) => {}
                         _ = stop_notify.notified() => break,
                     }
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = probe_unhealthy_local_models_once_with(&paths, &secrets, &health).await;
+                    let recovered =
+                        probe_unhealthy_local_models_once_with(&paths, &secrets, &health).await;
+                    if recovered > 0 {
+                        backoff_idx = 0;
+                    } else {
+                        backoff_idx =
+                            (backoff_idx + 1).min(LOCAL_MODEL_PROBE_BACKOFF_SECS.len() - 1);
+                    }
                 }
             });
         });

@@ -807,3 +807,259 @@ async fn chat_stream_fails_over_before_first_chunk_and_returns_error_after_first
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn free_llm_failure_immediately_recovers_to_configured_primary_and_caps_fallback_timeout() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    clear_global_notices();
+
+    let local_up = Arc::new(AtomicBool::new(false));
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let local_stream_mode = Arc::new(AtomicBool::new(false));
+    let local_app = Router::new().route(
+        "/chat/completions",
+        post({
+            let up = Arc::clone(&local_up);
+            let hits = Arc::clone(&local_hits);
+            let stream_mode = Arc::clone(&local_stream_mode);
+            move |Json(payload): Json<Value>| {
+                let up = Arc::clone(&up);
+                let hits = Arc::clone(&hits);
+                let stream_mode = Arc::clone(&stream_mode);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if !up.load(Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(Body::from("local overloaded"))
+                            .expect("503 resp");
+                    }
+                    if stream_mode.load(Ordering::SeqCst) {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"LOCAL_STREAM_BACK\"}}]}\n\ndata: [DONE]\n\n";
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .expect("sse resp");
+                    }
+                    let model = payload["model"].as_str().unwrap_or("");
+                    let body = serde_json::to_vec(&json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": format!("LOCAL_BACK:{model}") }
+                        }]
+                    }))
+                    .expect("json");
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .expect("ok resp")
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local");
+    let local_addr = listener.local_addr().expect("local addr");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, local_app).await;
+    });
+
+    // 1. Degraded to free-llm -> free-llm fails -> immediately recovers to local primary in-call.
+    let free_up = Arc::new(AtomicBool::new(true));
+    let observed_free_timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+    let free_transport = RecordingTransport::with_handler({
+        let up = Arc::clone(&free_up);
+        let timeouts = Arc::clone(&observed_free_timeouts);
+        move |req| {
+            let up = Arc::clone(&up);
+            let timeouts = Arc::clone(&timeouts);
+            Box::pin(async move {
+                timeouts.lock().expect("lock").push(req.timeout);
+                if up.load(Ordering::SeqCst) {
+                    Ok(json_ok_response("FREE_OK"))
+                } else {
+                    Ok(http_from_bytes(503, "text/plain", b"free down".to_vec()))
+                }
+            })
+        }
+    });
+    let free_cfg = FreeLlmConfig {
+        enabled: true,
+        auto_discover: false,
+        cache_dir: None,
+        transient_cooldown_base: Duration::from_secs(60),
+        default_attempt_timeout_cap: Duration::from_secs(60),
+        ..FreeLlmConfig::default()
+    };
+    let free = Arc::new(
+        FreeLlmClient::builder()
+            .config(free_cfg.clone())
+            .transport(Arc::new(free_transport))
+            .discovery_transport(Arc::new(RecordingTransport::ok("DISC")))
+            .health_store(Arc::new(InMemoryHealthStore))
+            .discovery_store(Arc::new(SeededDiscoveryStore(PersistedDiscovery {
+                etag: None,
+                last_checked_ms: 1,
+                endpoints: Vec::new(),
+            })))
+            .build()
+            .expect("build FreeLlmClient"),
+    );
+    let reg = LocalModelHealthRegistry::new();
+    let limiter = LlmConcurrencyLimiter::new(8);
+    let client = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused-cloud")
+        .expect("client")
+        .with_concurrency_limiter(limiter.clone())
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "",
+            "my-local-model",
+            reg.llm.clone(),
+        )
+        .expect("local primary")
+        .with_free_llm(Arc::clone(&free));
+
+    // Local down, free up -> degrades to free and marks local unavailable.
+    assert_eq!(client.chat_text("s", "u").await.expect("free"), "FREE_OK");
+    assert!(!reg.llm.is_available());
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+
+    // Fallback request timeout with configured primary must be fail-fast capped (<= 20s, not 240s).
+    let first_timeout = observed_free_timeouts
+        .lock()
+        .expect("lock")
+        .first()
+        .copied()
+        .expect("recorded timeout");
+    assert!(
+        first_timeout <= Duration::from_secs(20),
+        "expected fail-fast free fallback timeout <= 20s when primary is configured, got {first_timeout:?}"
+    );
+
+    // Local recovers while still marked unavailable; free now fails -> chat_text immediately returns to local.
+    local_up.store(true, Ordering::SeqCst);
+    free_up.store(false, Ordering::SeqCst);
+    assert_eq!(
+        client.chat_text("s", "u").await.expect("recovered local"),
+        "LOCAL_BACK:my-local-model"
+    );
+    assert!(reg.llm.is_available(), "local health must be restored immediately");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 2);
+
+    // Same immediate recovery for chat_messages_for_model and chat_stream.
+    reg.llm.mark_unavailable("stale_error");
+    let got_for_model = client
+        .chat_messages_for_model(|m| vec![ChatMessage::user(format!("for:{m}"))])
+        .await
+        .expect("chat_messages_for_model recovered");
+    assert_eq!(got_for_model, "LOCAL_BACK:my-local-model");
+    assert!(reg.llm.is_available());
+
+    reg.llm.mark_unavailable("stale_error");
+    local_stream_mode.store(true, Ordering::SeqCst);
+    let mut rx = client
+        .chat_stream("s", "u")
+        .await
+        .expect("chat_stream recovered");
+    assert_eq!(
+        rx.recv().await.expect("chunk").expect("ok"),
+        "LOCAL_STREAM_BACK"
+    );
+    assert!(reg.llm.is_available());
+    local_stream_mode.store(false, Ordering::SeqCst);
+
+    // 2. Local fails AND free also fails -> local stays usable for concurrency step-down retry.
+    local_up.store(false, Ordering::SeqCst);
+    let err = client
+        .chat_text("s", "u")
+        .await
+        .expect_err("both local and free failed");
+    assert!(err.to_string().contains("free_llm_exhausted"), "got: {err}");
+    assert!(
+        reg.llm.is_available(),
+        "local primary must not stay locked out when free fallback also failed"
+    );
+    assert_eq!(
+        client.backoff_concurrency_from(8),
+        ConcurrencyBackoff::SteppedDown { prev: 8, next: 6 }
+    );
+
+    // 3. Keyless client (no configured primary) retains full timeout (> 20s).
+    let keyless_timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+    let keyless_transport = RecordingTransport::with_handler({
+        let timeouts = Arc::clone(&keyless_timeouts);
+        move |req| {
+            let timeouts = Arc::clone(&timeouts);
+            Box::pin(async move {
+                timeouts.lock().expect("lock").push(req.timeout);
+                Ok(json_ok_response("KEYLESS_OK"))
+            })
+        }
+    });
+    let keyless = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("keyless")
+        .with_free_llm(Arc::new(
+            FreeLlmClient::builder()
+                .config(free_cfg)
+                .transport(Arc::new(keyless_transport))
+                .discovery_transport(Arc::new(RecordingTransport::ok("DISC")))
+                .health_store(Arc::new(InMemoryHealthStore))
+                .discovery_store(Arc::new(SeededDiscoveryStore(PersistedDiscovery {
+                    etag: None,
+                    last_checked_ms: 1,
+                    endpoints: Vec::new(),
+                })))
+                .build()
+                .expect("build keyless FreeLlmClient"),
+        ));
+    assert_eq!(keyless.chat_text("s", "u").await.expect("keyless"), "KEYLESS_OK");
+    let keyless_timeout = keyless_timeouts
+        .lock()
+        .expect("lock")
+        .first()
+        .copied()
+        .expect("keyless timeout");
+    assert!(
+        keyless_timeout > Duration::from_secs(20),
+        "keyless client should keep full free timeout budget, got {keyless_timeout:?}"
+    );
+
+    // 4. Mid-stream free_llm error re-enables configured local primary for next turn.
+    let drop_free = RecordingTransport::with_handler(|_req| {
+        Box::pin(async move {
+            Ok(sse_http_response(vec![
+                Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"FREE_PARTIAL\"}}]}\n\n".to_vec()),
+                Err(HttpError::Transport("reset")),
+            ]))
+        })
+    });
+    let reg_mid = LocalModelHealthRegistry::new();
+    reg_mid.llm.mark_unavailable("earlier_glitch");
+    let mid_client = LlmClient::new(DEFAULT_OPENROUTER_BASE_URL, "", "unused")
+        .expect("mid_client")
+        .with_local_primary(
+            format!("http://{local_addr}"),
+            "",
+            "my-local-model",
+            reg_mid.llm.clone(),
+        )
+        .expect("local")
+        .with_free_llm(build_free_client(
+            drop_free,
+            RecordingTransport::ok("DISC"),
+            Vec::new(),
+            true,
+        ));
+    let mut rx = mid_client.chat_stream("s", "u").await.expect("free stream");
+    assert_eq!(rx.recv().await.expect("first").expect("ok"), "FREE_PARTIAL");
+    let _ = rx.recv().await.expect("err").expect_err("interrupted");
+    assert!(
+        reg_mid.llm.is_available(),
+        "mid-stream free_llm error must restore local primary availability"
+    );
+
+    srv.abort();
+}
