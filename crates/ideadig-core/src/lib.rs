@@ -143,10 +143,11 @@ pub use studio::{
     DocStudioService, DocumentBlueprint, StudioExportFormat,
 };
 pub use translation::{
-    ContentTranslator, MAX_AUTO_TRANSLATE_CHARS, MAX_TRANSLATE_CHUNK_CHARS,
-    TARGET_TRANSLATE_CHUNK_CHARS, TITLE_TRANSLATE_BATCH_SIZE, TranslatableKind, TranslatedContent,
-    can_offer_item_translation, chunk_markdown_for_translation, is_translatable_source,
-    needs_title_zh_translation, needs_zh_translation, split_arxiv_references_tail,
+    ContentTranslator, MAX_AUTO_TRANSLATE_CHARS, MAX_TRANSLATE_CHUNK_CHARS, RssBackfillResult,
+    RssTranslationNeed, TARGET_TRANSLATE_CHUNK_CHARS, TITLE_TRANSLATE_BATCH_SIZE, TranslatableKind,
+    TranslatedContent, can_offer_item_translation, chunk_markdown_for_translation,
+    is_translatable_source, needs_title_zh_translation, needs_zh_translation,
+    probe_free_translator, rss_row_translation_need, split_arxiv_references_tail,
 };
 pub use wiki::{
     DEFAULT_WIKI_NAME, EMPTY_STANCE_PLACEHOLDER, SECTION_AI_INFERENCE, SECTION_EVOLUTION,

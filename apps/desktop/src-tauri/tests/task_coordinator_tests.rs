@@ -422,6 +422,12 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
         llm.clone(),
     );
 
+    let free_translator = Arc::new(
+        free_translate::FreeTranslator::builder()
+            .build()
+            .expect("build test FreeTranslator"),
+    );
+
     let events = MemoryHostEventAdapter::new();
     let coordinator = Arc::new(TaskCoordinator::new(
         CoordinatorServices {
@@ -432,6 +438,7 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
             social,
             rss,
             llm,
+            free_translator,
             wiki_updater,
             interest_model: model,
             profile_catalog: catalog,

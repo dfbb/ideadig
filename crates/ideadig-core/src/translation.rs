@@ -5,7 +5,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
-use free_translate::{BatchMode, FreeTranslator, LangCode, PlaceholderCodec, Priority, TranslateBatchRequest};
+use std::time::Duration;
+
+use free_translate::{
+    BatchMode, CancellationToken, FreeTranslator, LangCode, PlaceholderCodec, Priority,
+    TranslateBatchRequest, TranslateError, TranslateRequest,
+};
 use ideadig_connectors::{is_arxiv_url, is_youtube_url};
 use regex::Regex;
 use tokio::task::JoinSet;
@@ -25,6 +30,9 @@ pub const TITLE_TRANSLATE_BATCH_SIZE: usize = 25;
 const FREE_BATCH_MAX_SLOTS: usize = 24;
 const MAX_CHUNK_RETRIES: usize = 2;
 const MAX_CONCURRENT_BATCH_ITEMS: usize = 4;
+const MAX_CONCURRENT_RSS_BACKFILL_ITEMS: usize = 2;
+const RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT: usize = 3;
+const FREE_TRANSLATE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LONG_DOC_TRUNCATION_NOTICE: &str = "> *注：原文篇幅超长，以上为核心正文译文；其余部分可切换顶栏「英文原文」或点击「阅读原文」查看。*";
 
@@ -94,6 +102,75 @@ pub fn needs_zh_translation(title: &str, text: &str) -> bool {
     let (cjk, kana_hangul, foreign_alpha) = classify_script_counts(&cleaned);
 
     kana_hangul >= 8 || (foreign_alpha >= 20 && cjk * 4 < foreign_alpha)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RssTranslationNeed {
+    pub needs_body: bool,
+    pub needs_title: bool,
+}
+
+impl RssTranslationNeed {
+    pub fn any(self) -> bool {
+        self.needs_body || self.needs_title
+    }
+}
+
+/// Determines whether an RSS `feed_items` row needs automatic Chinese translation for its body,
+/// title, or both. Already-Chinese rows and already-translated rows return `(false, false)`.
+pub fn rss_row_translation_need(row: &FeedItemRow) -> RssTranslationNeed {
+    let has_translated_text = row
+        .translated_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_translated_title = row
+        .translated_title
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let kind = is_translatable_source(&row.platform, &row.canonical_url)
+        .unwrap_or(TranslatableKind::General);
+
+    let needs_body = !has_translated_text
+        && !row.raw_text.trim().is_empty()
+        && !(kind == TranslatableKind::Youtube && !row.full_text_fetched)
+        && needs_zh_translation(&row.title, &row.raw_text);
+    let needs_title = !has_translated_title && needs_title_zh_translation(&row.title);
+
+    RssTranslationNeed {
+        needs_body,
+        needs_title,
+    }
+}
+
+/// Result summary for a single RSS background backfill batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RssBackfillResult {
+    pub translated: usize,
+    pub failed: usize,
+    pub failed_ids: Vec<String>,
+    pub cancelled: bool,
+    pub stopped_on_unavailable: bool,
+}
+
+/// Sends a minimal synthetic probe to verify that `FreeTranslator` is reachable and returning
+/// valid Chinese output before starting a background RSS backfill pass.
+pub async fn probe_free_translator(
+    free_translator: &FreeTranslator,
+    cancel: Option<CancellationToken>,
+) -> std::result::Result<(), TranslateError> {
+    free_translator
+        .translate(TranslateRequest {
+            text: "Hello".to_owned(),
+            source_lang: LangCode::En,
+            target_lang: LangCode::ZhHans,
+            priority: Priority::Batch,
+            timeout: Some(FREE_TRANSLATE_PROBE_TIMEOUT),
+            accept_unchanged: false,
+            protected_tokens: Vec::new(),
+            cancel,
+        })
+        .await
+        .map(|_| ())
 }
 
 /// Determines whether the reader UI should offer on-demand translation (transcribe + translate
@@ -240,6 +317,17 @@ impl ContentTranslator {
         }
     }
 
+    /// Free-translation-only constructor (never falls back to the user's primary LLM).
+    /// Used by background RSS library backfill so bulk auto-translation never spends paid tokens.
+    pub fn free_only(free_translator: Arc<FreeTranslator>) -> Self {
+        let disabled_llm = LlmClient::new("", "", "")
+            .expect("empty disabled LlmClient must always construct");
+        Self {
+            free_translator,
+            primary_only_llm: disabled_llm,
+        }
+    }
+
     pub async fn translate_item(
         &self,
         kind: TranslatableKind,
@@ -264,10 +352,12 @@ impl ContentTranslator {
             max_chars,
             false,
             Priority::Interactive,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn translate_item_internal(
         &self,
         kind: TranslatableKind,
@@ -276,6 +366,7 @@ impl ContentTranslator {
         max_chars: Option<usize>,
         has_existing_translated_title: bool,
         priority: Priority,
+        cancel: Option<CancellationToken>,
     ) -> Result<TranslatedContent> {
         if title.trim().is_empty() && markdown.trim().is_empty() {
             return Ok(TranslatedContent {
@@ -358,6 +449,9 @@ impl ContentTranslator {
         let mut failed_slot_indices: Vec<usize> = Vec::new();
         let mut first_free_error: Option<String> = None;
         for batch in send_indices.chunks(FREE_BATCH_MAX_SLOTS) {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(CoreError::Llm("translation cancelled".to_owned()));
+            }
             let texts: Vec<String> = batch.iter().map(|&i| slots[i].masked_text.clone()).collect();
             let req = TranslateBatchRequest {
                 texts,
@@ -367,7 +461,7 @@ impl ContentTranslator {
                 batch_mode: BatchMode::Standard,
                 timeout: None,
                 accept_unchanged: false,
-                cancel: None,
+                cancel: cancel.clone(),
             };
             match self.free_translator.translate_batch_slots(req).await {
                 Ok(outcome) => {
@@ -719,6 +813,7 @@ impl ContentTranslator {
                             Some(MAX_AUTO_TRANSLATE_CHARS),
                             already_has_title,
                             Priority::Batch,
+                            None,
                         )
                         .await;
                     (idx, res)
@@ -759,6 +854,236 @@ impl ContentTranslator {
         }
 
         succeeded
+    }
+
+    /// Backfills untranslated RSS library rows (all sources including `TranslatableKind::General`)
+    /// using `Priority::Batch`, supporting cooperative cancellation and stopping early after
+    /// consecutive failures when the free translator becomes unavailable.
+    pub async fn translate_rss_backfill_rows(
+        &self,
+        db: &Database,
+        items: &[FeedItemRow],
+        cancel: Option<CancellationToken>,
+        mut progress_cb: impl FnMut(usize, usize, &FeedItemRow),
+    ) -> RssBackfillResult {
+        let mut body_jobs: Vec<(usize, TranslatableKind)> = Vec::new();
+        let mut title_only_jobs: Vec<usize> = Vec::new();
+
+        for (idx, row) in items.iter().enumerate() {
+            let need = rss_row_translation_need(row);
+            if need.needs_body {
+                let kind = is_translatable_source(&row.platform, &row.canonical_url)
+                    .unwrap_or(TranslatableKind::General);
+                body_jobs.push((idx, kind));
+            } else if need.needs_title {
+                title_only_jobs.push(idx);
+            }
+        }
+
+        let total = body_jobs.len() + title_only_jobs.len();
+        if total == 0 {
+            return RssBackfillResult::default();
+        }
+
+        let mut result = RssBackfillResult::default();
+        let mut done = 0usize;
+        let mut consecutive_failures = 0usize;
+
+        // 1. Batch-translate title-only RSS rows (e.g., empty body or Chinese body with foreign title).
+        for chunk in title_only_jobs.chunks(FREE_BATCH_MAX_SLOTS) {
+            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                result.cancelled = true;
+                return result;
+            }
+            if consecutive_failures >= RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT {
+                result.stopped_on_unavailable = true;
+                return result;
+            }
+
+            let texts: Vec<String> = chunk
+                .iter()
+                .map(|&idx| normalize_single_line_title(&items[idx].title))
+                .collect();
+            let req = TranslateBatchRequest {
+                texts,
+                source_lang: LangCode::Auto,
+                target_lang: LangCode::ZhHans,
+                priority: Priority::Batch,
+                batch_mode: BatchMode::Standard,
+                timeout: None,
+                accept_unchanged: false,
+                cancel: cancel.clone(),
+            };
+            match self.free_translator.translate_batch_slots(req).await {
+                Ok(outcome) => {
+                    let mut updates: Vec<(String, String)> = Vec::new();
+                    let mut chunk_succeeded = 0usize;
+                    for (&idx, slot_res) in chunk.iter().zip(outcome.slots) {
+                        let row = &items[idx];
+                        match slot_res {
+                            Ok(raw) => {
+                                let clean = clean_translated_title_line(&raw);
+                                if !clean.is_empty() {
+                                    updates.push((row.id.clone(), clean));
+                                    chunk_succeeded += 1;
+                                } else {
+                                    result.failed += 1;
+                                    result.failed_ids.push(row.id.clone());
+                                }
+                            }
+                            Err(err) => {
+                                warn!(item_id = %row.id, "RSS backfill title translation failed: {err}");
+                                result.failed += 1;
+                                result.failed_ids.push(row.id.clone());
+                            }
+                        }
+                    }
+                    if !updates.is_empty() {
+                        match db.update_feed_item_translated_titles_batch(&updates) {
+                            Ok(n) => {
+                                result.translated += n;
+                                if chunk_succeeded > 0 {
+                                    consecutive_failures = 0;
+                                }
+                            }
+                            Err(err) => {
+                                warn!("failed to save RSS backfill translated titles: {err}");
+                            }
+                        }
+                    } else if chunk_succeeded == 0 {
+                        consecutive_failures += 1;
+                    }
+                    for &idx in chunk {
+                        done += 1;
+                        progress_cb(done, total, &items[idx]);
+                    }
+                }
+                Err(TranslateError::Cancelled) => {
+                    result.cancelled = true;
+                    return result;
+                }
+                Err(err) => {
+                    warn!("RSS backfill title batch failed: {err}");
+                    consecutive_failures += 1;
+                    for &idx in chunk {
+                        result.failed += 1;
+                        result.failed_ids.push(items[idx].id.clone());
+                        done += 1;
+                        progress_cb(done, total, &items[idx]);
+                    }
+                }
+            }
+        }
+
+        // 2. Translate body (+ title when missing) RSS rows with gentle concurrency.
+        let mut queue: VecDeque<(usize, TranslatableKind)> = body_jobs.into_iter().collect();
+        let mut set: JoinSet<(usize, Result<TranslatedContent>)> = JoinSet::new();
+
+        while !queue.is_empty() || !set.is_empty() {
+            let stop_spawning = cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+                || consecutive_failures >= RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT;
+            if stop_spawning {
+                if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    result.cancelled = true;
+                } else {
+                    result.stopped_on_unavailable = true;
+                }
+                queue.clear();
+            }
+
+            while !stop_spawning && set.len() < MAX_CONCURRENT_RSS_BACKFILL_ITEMS {
+                let Some((idx, kind)) = queue.pop_front() else {
+                    break;
+                };
+                let translator = self.clone();
+                let title = items[idx].title.clone();
+                let raw_text = items[idx].raw_text.clone();
+                let already_has_title = items[idx]
+                    .translated_title
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
+                let item_cancel = cancel.clone();
+                let prio = crate::llm::current_llm_priority();
+                set.spawn(crate::llm::with_llm_priority(prio, async move {
+                    let res = translator
+                        .translate_item_internal(
+                            kind,
+                            &title,
+                            &raw_text,
+                            Some(MAX_AUTO_TRANSLATE_CHARS),
+                            already_has_title,
+                            Priority::Batch,
+                            item_cancel,
+                        )
+                        .await;
+                    (idx, res)
+                }));
+            }
+
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let Ok((idx, res)) = joined else {
+                continue;
+            };
+            done += 1;
+            let row = &items[idx];
+            match res {
+                Ok(translated) => {
+                    let persisted = if !translated.translated_text.trim().is_empty() {
+                        db.update_feed_item_translation(
+                            &row.id,
+                            &row.raw_text,
+                            translated.translated_title.as_deref(),
+                            &translated.translated_text,
+                        )
+                    } else if let Some(zh_title) = translated
+                        .translated_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        db.update_feed_item_translated_titles_batch(&[(
+                            row.id.clone(),
+                            zh_title.to_owned(),
+                        )])
+                        .map(|n| n > 0)
+                    } else {
+                        Ok(false)
+                    };
+                    match persisted {
+                        Ok(true) => {
+                            result.translated += 1;
+                            consecutive_failures = 0;
+                        }
+                        Ok(false) => {
+                            warn!(
+                                item_id = %row.id,
+                                "discarded stale RSS backfill translation because raw_text changed concurrently"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(item_id = %row.id, "failed to save RSS backfill translation: {err}");
+                            result.failed += 1;
+                            result.failed_ids.push(row.id.clone());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        result.cancelled = true;
+                    } else {
+                        warn!(item_id = %row.id, title = %row.title, "RSS backfill translation failed: {err}");
+                        result.failed += 1;
+                        result.failed_ids.push(row.id.clone());
+                        consecutive_failures += 1;
+                    }
+                }
+            }
+            progress_cb(done, total, row);
+        }
+
+        result
     }
 
     async fn translate_single_title(&self, title: &str) -> Option<String> {

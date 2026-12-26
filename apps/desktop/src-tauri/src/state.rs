@@ -630,6 +630,23 @@ impl AppState {
             .reconfigure(build_waterfall_config(paths, settings, secrets));
     }
 
+    pub fn trigger_rss_translation_backfill(
+        &self,
+        reason: &'static str,
+        already_verified: bool,
+        bypass_backoff: bool,
+    ) -> bool {
+        self.coordinator.start_rss_translation_backfill_background(
+            reason,
+            already_verified,
+            bypass_backoff,
+        )
+    }
+
+    pub fn cancel_rss_translation_backfill(&self) {
+        self.coordinator.cancel_rss_translation_backfill();
+    }
+
     pub fn task_coordinator(&self) -> &Arc<TaskCoordinator> {
         &self.coordinator
     }
@@ -899,6 +916,7 @@ impl AppState {
 
         self.restart_watcher(settings.corpus_dirs.clone());
         self.restart_scheduler();
+        self.trigger_rss_translation_backfill("storage_reloaded", false, true);
 
         Ok(())
     }
@@ -1924,7 +1942,7 @@ fn build_coordinator_services(
         Some(wiki_updater.clone()),
         Some((*social).clone()),
     )
-    .with_free_translator(free_translator)
+    .with_free_translator(Arc::clone(&free_translator))
     .with_interest_model(Arc::clone(&interest_model))
     .with_content_profile_catalog(Arc::clone(&profile_catalog));
     let daily_sync = DailySyncService::new(
@@ -1948,6 +1966,7 @@ fn build_coordinator_services(
         social,
         rss,
         llm,
+        free_translator,
         wiki_updater,
         interest_model,
         profile_catalog,

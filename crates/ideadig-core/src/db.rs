@@ -1545,6 +1545,51 @@ impl Database {
         .map_err(Into::into)
     }
 
+    /// Lists untranslated RSS library rows (`is_bookmark = 0 AND platform = 'rss'`) that still
+    /// need Chinese body and/or title translation, skipping already-Chinese rows and `exclude_ids`,
+    /// ordered with recommended (`in_pool = 1`) and newest items first.
+    pub fn list_untranslated_rss_items(
+        &self,
+        limit: usize,
+        exclude_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<FeedItemRow>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
+                    published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
+                    methodology_notes_json, NULL, score_info_gain, matched_node,
+                    NULL, 0, rank_score, is_bookmark, read_state,
+                    in_pool, feed_date, translated_title, translated_text, widget_clicked,
+                    profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
+             FROM feed_items
+             WHERE is_bookmark = 0
+               AND platform = 'rss'
+               AND (
+                    (trim(raw_text) != '' AND (translated_text IS NULL OR trim(translated_text) = ''))
+                    OR (trim(title) != '' AND (translated_title IS NULL OR trim(translated_title) = ''))
+               )
+             ORDER BY in_pool DESC, COALESCE(feed_date, '') DESC, fetched_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_feed_item_row)?;
+        let mut out = Vec::with_capacity(limit.min(64));
+        for row_res in rows {
+            let row = row_res?;
+            if exclude_ids.contains(&row.id) {
+                continue;
+            }
+            if crate::translation::rss_row_translation_need(&row).any() {
+                out.push(row);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Lists retained active-search items (`is_bookmark = 0 AND platform != 'rss'`) whose
     /// `translated_title` is not yet populated, ordered with recommended and newest items first.
     pub fn list_untranslated_active_search_title_items(

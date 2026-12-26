@@ -13,6 +13,7 @@ pub mod types;
 use std::sync::Arc;
 
 pub use client::{FreeTranslator, FreeTranslatorBuilder};
+pub use tokio_util::sync::CancellationToken;
 pub use config::{Tier1Config, Tier1Mode, Tier2Config, Tier3Config, WaterfallConfig};
 pub use error::{EngineError, TranslateError, classify_http_status, parse_retry_after};
 pub use orchestrator::{InFlightDeduper, RECOVERY_CONCURRENCY, WaterfallOrchestrator};
