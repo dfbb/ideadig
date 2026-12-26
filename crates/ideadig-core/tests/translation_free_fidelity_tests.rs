@@ -656,3 +656,140 @@ fn cold_start_service_supports_free_translator() {
     );
     let _svc = ColdStartService::new(paths, db, llm, None, None).with_free_translator(ft);
 }
+
+#[tokio::test]
+async fn rss_backfill_translates_general_rss_and_title_only_without_primary_llm() {
+    use std::collections::HashSet;
+    use ideadig_core::probe_free_translator;
+
+    let db = Database::open_in_memory().unwrap();
+
+    // 1. Recommended English general RSS (body + title).
+    let en_rec = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss_rec_en".to_owned(),
+            canonical_url: "https://simonwillison.net/2026/rust-rss".to_owned(),
+            title: "Building reliable local-first RSS readers in Rust".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "This engineering post explains how local-first RSS readers index articles quickly without cloud sync.".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: false,
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+
+    // 2. Non-recommended English RSS with empty body (title-only).
+    let en_title_only = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss_title_only".to_owned(),
+            canonical_url: "https://news.ycombinator.com/item?id=424242".to_owned(),
+            title: "Show HN: Zero-allocation SQLite query planner".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: String::new(),
+            full_text_fetched: false,
+            is_bookmark: false,
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-24".to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+
+    // 3. Already-Chinese RSS item (must be skipped by list_untranslated_rss_items).
+    let zh_rss = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss_zh_only".to_owned(),
+            canonical_url: "https://example.cn/post/1".to_owned(),
+            title: "深入解析本地向量索引与增量排序架构".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "本文系统介绍本地嵌入式向量模型在桌面端内容推荐管线中的实践与性能调优经验。".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: false,
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+
+    // 4. English bookmark (is_bookmark = true; must NOT be included in RSS library backfill).
+    let _en_bm = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "bm_en_1".to_owned(),
+            canonical_url: "https://blog.example.com/bm".to_owned(),
+            title: "Bookmarked English article on distributed systems".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Distributed consensus protocols require careful failure detector design and timeout bounds.".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: true,
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let empty = HashSet::new();
+    let pending = db.list_untranslated_rss_items(20, &empty).unwrap();
+    let pending_ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(pending_ids, vec![en_rec.as_str(), en_title_only.as_str()]);
+
+    let (ft, _) = build_mock_free_translator(
+        |text| {
+            let zh = if text == "Hello" {
+                "你好"
+            } else if text.contains("Building reliable") {
+                "使用 Rust 构建可靠的本地优先 RSS 阅读器"
+            } else if text.contains("Show HN") {
+                "Show HN：零分配 SQLite 查询规划器"
+            } else {
+                "这篇工程文章介绍了本地优先 RSS 阅读器如何在无云同步情况下快速索引文章。"
+            };
+            (200, json!({ "code": 200, "data": zh }))
+        },
+        None,
+    );
+
+    probe_free_translator(&ft, None).await.expect("probe should succeed");
+
+    let translator = ContentTranslator::free_only(ft);
+    let res = translator
+        .translate_rss_backfill_rows(&db, &pending, None, |_, _, _| {})
+        .await;
+    assert_eq!(res.translated, 2);
+    assert_eq!(res.failed, 0);
+    assert!(!res.cancelled);
+    assert!(!res.stopped_on_unavailable);
+
+    let rec_row = db.get_feed_item(&en_rec).unwrap().unwrap();
+    assert_eq!(
+        rec_row.translated_title.as_deref(),
+        Some("使用 Rust 构建可靠的本地优先 RSS 阅读器")
+    );
+    assert!(
+        rec_row
+            .translated_text
+            .as_deref()
+            .is_some_and(|t| t.contains("本地优先 RSS 阅读器"))
+    );
+
+    let title_only_row = db.get_feed_item(&en_title_only).unwrap().unwrap();
+    assert_eq!(
+        title_only_row.translated_title.as_deref(),
+        Some("Show HN：零分配 SQLite 查询规划器")
+    );
+    assert!(title_only_row.translated_text.is_none());
+
+    let zh_row = db.get_feed_item(&zh_rss).unwrap().unwrap();
+    assert!(zh_row.translated_title.is_none());
+    assert!(zh_row.translated_text.is_none());
+
+    // After backfill, querying again returns empty (zero infinite re-selection).
+    let after = db.list_untranslated_rss_items(20, &empty).unwrap();
+    assert!(after.is_empty());
+}

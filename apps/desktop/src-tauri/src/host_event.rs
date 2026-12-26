@@ -172,6 +172,7 @@ pub enum HostEventMessage {
     },
     ChromeDisconnectPrompt,
     LocalModelHealthChanged,
+    FeedTitlesTranslated,
     AnomalyNotification {
         dedup_key: String,
         title: String,
@@ -323,6 +324,11 @@ impl HostEvent for TauriHostEventAdapter {
             HostEventMessage::LocalModelHealthChanged => {
                 if let Some(app) = maybe_app {
                     let _ = app.emit("local_model_health_changed", ());
+                }
+            }
+            HostEventMessage::FeedTitlesTranslated => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("feed_titles_translated", 1u32);
                 }
             }
             HostEventMessage::AnomalyNotification {

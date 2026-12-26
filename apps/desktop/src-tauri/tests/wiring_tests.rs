@@ -4873,3 +4873,145 @@ async fn ticket10_feedback_blocks_detail_settings_and_effectiveness_wiring() {
 
     state.shutdown_background_tasks();
 }
+
+#[tokio::test]
+async fn test_free_service_ready_auto_translates_untranslated_rss_library() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::run_free_services_test;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(raw.len());
+                let body_str = String::from_utf8_lossy(&raw[hend..]);
+                let src_text = serde_json::from_str::<Value>(&body_str)
+                    .ok()
+                    .and_then(|v| v.get("text")?.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let translated = if src_text == "Hello" {
+                    "你好"
+                } else if src_text.contains("Memory-safe kernel drivers") {
+                    "面向现代操作系统的内存安全内核驱动"
+                } else {
+                    "这是一篇关于使用安全抽象编写内核驱动的中文译文正文。"
+                };
+                let resp_body = serde_json::json!({
+                    "code": 200,
+                    "data": translated
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    let rss_id = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "rss_auto_backfill_1".to_owned(),
+            canonical_url: "https://systems.example.com/memory-safe-drivers".to_owned(),
+            title: "Memory-safe kernel drivers for modern operating systems".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Modern operating systems increasingly adopt safe abstractions to prevent memory corruption bugs in device drivers.".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: false,
+            is_recommended: Some(false),
+            feed_date: Some("2026-12-25".to_owned()),
+            ..Default::default()
+        })
+        .expect("insert rss item")
+        .item_id()
+        .to_owned();
+
+    let test_res = run_free_services_test(&state, None)
+        .await
+        .expect("run_free_services_test");
+    assert!(test_res.translate_ok, "free translation probe should pass");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = state.db().get_feed_item(&rss_id).expect("get").expect("row");
+        if row.translated_title.is_some() && row.translated_text.is_some() {
+            assert_eq!(
+                row.translated_title.as_deref(),
+                Some("面向现代操作系统的内存安全内核驱动")
+            );
+            assert!(
+                row.translated_text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("内核驱动的中文译文正文"))
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background RSS auto-translation after free service test passed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    server.abort();
+    state.shutdown_background_tasks();
+}

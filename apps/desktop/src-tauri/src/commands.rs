@@ -2963,7 +2963,12 @@ pub async fn hydrate_feed_item(
     let (translated_title, translated_text) = if !full_text.trim().is_empty() {
         db.update_feed_item_full_text(&item.id, &full_text)
             .map_err(|e| e.to_string())?;
-        if let Some(kind) = is_translatable_source(&item.platform, &item.canonical_url)
+        let maybe_kind = is_translatable_source(&item.platform, &item.canonical_url).or_else(|| {
+            item.platform
+                .eq_ignore_ascii_case("rss")
+                .then_some(TranslatableKind::General)
+        });
+        if let Some(kind) = maybe_kind
             && needs_zh_translation(&item.title, &full_text)
         {
             let translator = state.content_translator().map_err(|e| e.to_string())?;
@@ -5495,6 +5500,7 @@ pub async fn apply_settings(
     }
 
     let _ = state.refresh_free_service_health().await;
+    state.trigger_rss_translation_backfill("settings_saved", false, true);
     build_settings_dto(state)
 }
 
@@ -6057,6 +6063,10 @@ pub async fn run_free_services_test(
         (llm_ok, llm_latency_ms, llm_tier, llm_provider, llm_message),
     ) = tokio::join!(tr_fut, llm_fut);
 
+    if translate_ok && !has_draft_override {
+        state.trigger_rss_translation_backfill("free_service_test_passed", true, true);
+    }
+
     Ok(FreeServicesTestResult {
         translate_ok,
         translate_latency_ms,
@@ -6104,7 +6114,9 @@ pub async fn reset_free_service_cooldowns(
 ) -> Result<FreeServiceHealthSummary, String> {
     state.free_translator().reset_cooldowns().await;
     state.free_llm().reset_cooldowns().await;
-    Ok(state.refresh_free_service_health().await)
+    let health = state.refresh_free_service_health().await;
+    state.trigger_rss_translation_backfill("cooldowns_reset", false, true);
+    Ok(health)
 }
 
 // 38. check_chrome_bridge
@@ -7369,6 +7381,7 @@ pub async fn clear_rss_feed(
         if rss_st.syncing {
             return Err("RSS 采集正在进行中，请等待完成后再清除 RSS 抓取".to_owned());
         }
+        state.cancel_rss_translation_backfill();
         let res = state
             .db()
             .clear_fetched_rss_items()
@@ -7571,6 +7584,8 @@ pub async fn translate_feed_item(
     if !updated {
         return Err("条目正文在翻译期间已更新，请重新点击翻译".to_owned());
     }
+
+    state.trigger_rss_translation_backfill("manual_translate_succeeded", false, true);
 
     Ok(TranslateItemResult {
         item_id: item.id,

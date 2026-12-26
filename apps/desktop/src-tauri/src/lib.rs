@@ -189,6 +189,7 @@ pub fn run(paths: AppPaths) {
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);
             state.restart_scheduler();
+            state.trigger_rss_translation_backfill("startup", false, true);
 
             app.manage(state);
             widget::sync_desktop_widget_window(app.handle());

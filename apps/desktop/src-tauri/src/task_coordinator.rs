@@ -10,18 +10,20 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
+use free_translate::{CancellationToken, FreeTranslator, TranslateError};
 use ideadig_connectors::{RssConnector, SocialConnector};
 use ideadig_core::{
     AppPaths, BookmarkSyncSummary, ColdStartOptions, ColdStartResult, ColdStartService,
-    ContentProfileCatalog, DailySyncService, DEGRADED_LLM_NOTICE_KEY, Database,
+    ContentProfileCatalog, ContentTranslator, DailySyncService, DEGRADED_LLM_NOTICE_KEY, Database,
     FeedPoolAndFeedback, FilterTrack, InterestDomain, JobRunRow, LlmClient, LlmPriority,
     LocalInterestModel, MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, ORCHESTRATOR_TICK_INTERVAL,
     OrchestratorSnapshot, PersonaEvolutionReport, RecommenderPipeline, SLEEP_WAKE_JUMP_THRESHOLD,
     STARTUP_WAKE_QUIET_DELAY, Settings, SyncProgress, SyncTrigger, WikiStore, WikiUpdater,
     clear_track_filter_logs, evaluate_orchestrator_tick, load_interests, load_settings,
-    take_degraded_llm_notice, take_total_llm_failure, with_llm_priority,
+    probe_free_translator, take_degraded_llm_notice, take_total_llm_failure, with_llm_priority,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -41,6 +43,7 @@ pub struct CoordinatorServices {
     pub social: Arc<SocialConnector>,
     pub rss: RssConnector,
     pub llm: LlmClient,
+    pub free_translator: Arc<FreeTranslator>,
     pub wiki_updater: WikiUpdater,
     pub interest_model: Arc<LocalInterestModel>,
     pub profile_catalog: Arc<ContentProfileCatalog>,
@@ -195,6 +198,7 @@ pub struct TaskCoordinator {
     social: RwLock<Arc<SocialConnector>>,
     rss: RssConnector,
     llm: RwLock<LlmClient>,
+    free_translator: RwLock<Arc<FreeTranslator>>,
     wiki_updater: RwLock<WikiUpdater>,
     interest_model: RwLock<Arc<LocalInterestModel>>,
     profile_catalog: RwLock<Arc<ContentProfileCatalog>>,
@@ -218,6 +222,9 @@ pub struct TaskCoordinator {
     rss_sync_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     active_search_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     bookmark_sync_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    rss_translate_running: Arc<AtomicBool>,
+    rss_translate_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    rss_translate_backoff_until: Arc<Mutex<Option<DateTime<Utc>>>>,
     orchestrator_cancel: Mutex<Option<watch::Sender<bool>>>,
     quiet_until_utc: Mutex<DateTime<Utc>>,
     storage_migration_running: Arc<AtomicBool>,
@@ -242,6 +249,7 @@ impl TaskCoordinator {
             social: RwLock::new(services.social),
             rss: services.rss,
             llm: RwLock::new(services.llm),
+            free_translator: RwLock::new(services.free_translator),
             wiki_updater: RwLock::new(services.wiki_updater),
             interest_model: RwLock::new(services.interest_model),
             profile_catalog: RwLock::new(services.profile_catalog),
@@ -265,6 +273,9 @@ impl TaskCoordinator {
             rss_sync_cancel: Arc::new(Mutex::new(None)),
             active_search_cancel: Arc::new(Mutex::new(None)),
             bookmark_sync_cancel: Arc::new(Mutex::new(None)),
+            rss_translate_running: Arc::new(AtomicBool::new(false)),
+            rss_translate_cancel: Arc::new(Mutex::new(None)),
+            rss_translate_backoff_until: Arc::new(Mutex::new(None)),
             orchestrator_cancel: Mutex::new(None),
             quiet_until_utc: Mutex::new(
                 Utc::now() + ChronoDuration::seconds(STARTUP_WAKE_QUIET_DELAY.as_secs() as i64),
@@ -290,6 +301,10 @@ impl TaskCoordinator {
         *self.wiki_store.write().unwrap_or_else(|p| p.into_inner()) = services.wiki_store;
         *self.social.write().unwrap_or_else(|p| p.into_inner()) = services.social;
         *self.llm.write().unwrap_or_else(|p| p.into_inner()) = services.llm;
+        *self
+            .free_translator
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = services.free_translator;
         *self
             .wiki_updater
             .write()
@@ -1020,6 +1035,11 @@ impl TaskCoordinator {
                         {
                             warn!("orchestrator skipped active search: {err}");
                         }
+                        coord.start_rss_translation_backfill_background(
+                            "scheduler_tick",
+                            false,
+                            false,
+                        );
                     }
                 }
             }
@@ -1035,6 +1055,241 @@ impl TaskCoordinator {
         {
             let _ = tx.send(true);
         }
+        self.cancel_rss_translation_backfill();
+    }
+
+    pub fn is_rss_translation_backfill_running(&self) -> bool {
+        self.rss_translate_running.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_rss_translation_backfill(&self) {
+        if let Some(token) = self
+            .rss_translate_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            token.cancel();
+        }
+    }
+
+    /// Launches a single-flight background worker that translates untranslated RSS library rows
+    /// via `FreeTranslator` (never spending paid primary LLM tokens) once free translation is
+    /// verified reachable.
+    pub fn start_rss_translation_backfill_background(
+        self: &Arc<Self>,
+        reason: &'static str,
+        already_verified: bool,
+        bypass_backoff: bool,
+    ) -> bool {
+        const BATCH_SIZE: usize = 50;
+        const UNAVAILABLE_BACKOFF_SECS: i64 = 300;
+        const UI_REFRESH_EVERY: usize = 5;
+        const UI_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(3);
+
+        if self.is_storage_migration_running() {
+            return false;
+        }
+        if bypass_backoff {
+            *self
+                .rss_translate_backoff_until
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        } else if let Some(until) = *self
+            .rss_translate_backoff_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            && Utc::now() < until
+        {
+            return false;
+        }
+        if self
+            .rss_translate_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+
+        let cancel = CancellationToken::new();
+        *self
+            .rss_translate_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
+
+        struct RssTranslateGuard {
+            running: Arc<AtomicBool>,
+            cancel_slot: Arc<Mutex<Option<CancellationToken>>>,
+        }
+        impl Drop for RssTranslateGuard {
+            fn drop(&mut self) {
+                *self.cancel_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                self.running.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let guard = RssTranslateGuard {
+            running: Arc::clone(&self.rss_translate_running),
+            cancel_slot: Arc::clone(&self.rss_translate_cancel),
+        };
+        let coord = Arc::clone(self);
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let mut failed_ids: HashSet<String> = HashSet::new();
+
+            let db_initial = coord.db();
+            let exclude_initial = failed_ids.clone();
+            let first_batch = match tokio::task::spawn_blocking(move || {
+                db_initial.list_untranslated_rss_items(BATCH_SIZE, &exclude_initial)
+            })
+            .await
+            {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(err)) => {
+                    warn!(reason, "failed to list untranslated RSS items: {err}");
+                    return;
+                }
+                Err(err) => {
+                    warn!(reason, "list_untranslated_rss_items task panicked: {err}");
+                    return;
+                }
+            };
+            if first_batch.is_empty() || cancel.is_cancelled() {
+                return;
+            }
+
+            let free_translator = Arc::clone(
+                &coord
+                    .free_translator
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+
+            if !already_verified {
+                match probe_free_translator(&free_translator, Some(cancel.clone())).await {
+                    Ok(()) => {
+                        *coord
+                            .rss_translate_backoff_until
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        info!(
+                            reason,
+                            pending = first_batch.len(),
+                            "free translator verified; starting automatic RSS library translation"
+                        );
+                    }
+                    Err(TranslateError::Cancelled) => return,
+                    Err(err) => {
+                        *coord
+                            .rss_translate_backoff_until
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(Utc::now() + ChronoDuration::seconds(UNAVAILABLE_BACKOFF_SECS));
+                        info!(
+                            reason,
+                            error = %err,
+                            "RSS auto-translation deferred: free translator unavailable"
+                        );
+                        return;
+                    }
+                }
+            } else {
+                info!(
+                    reason,
+                    pending = first_batch.len(),
+                    "starting automatic RSS library translation backfill"
+                );
+            }
+
+            let translator = ContentTranslator::free_only(free_translator);
+            let mut current_batch = first_batch;
+            let mut total_translated = 0usize;
+            let mut total_failed = 0usize;
+
+            loop {
+                if current_batch.is_empty() || cancel.is_cancelled() {
+                    break;
+                }
+                let db = coord.db();
+                let host_event = Arc::clone(&coord.host_event);
+                let mut processed_since_emit = 0usize;
+                let mut last_emit = Instant::now();
+                let res = translator
+                    .translate_rss_backfill_rows(
+                        &db,
+                        &current_batch,
+                        Some(cancel.clone()),
+                        |_done, _total, _row| {
+                            processed_since_emit += 1;
+                            if processed_since_emit >= UI_REFRESH_EVERY
+                                || last_emit.elapsed() >= UI_REFRESH_MIN_INTERVAL
+                            {
+                                host_event.emit(HostEventMessage::FeedTitlesTranslated);
+                                processed_since_emit = 0;
+                                last_emit = Instant::now();
+                            }
+                        },
+                    )
+                    .await;
+
+                if res.translated > 0 {
+                    coord.host_event.emit(HostEventMessage::FeedTitlesTranslated);
+                }
+                total_translated += res.translated;
+                total_failed += res.failed;
+                for fid in res.failed_ids {
+                    failed_ids.insert(fid);
+                }
+
+                if res.cancelled || cancel.is_cancelled() {
+                    break;
+                }
+                if res.stopped_on_unavailable {
+                    *coord
+                        .rss_translate_backoff_until
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        Some(Utc::now() + ChronoDuration::seconds(UNAVAILABLE_BACKOFF_SECS));
+                    warn!(
+                        reason,
+                        total_translated,
+                        total_failed,
+                        "RSS auto-translation paused after consecutive free-translator failures"
+                    );
+                    break;
+                }
+
+                let db_next = coord.db();
+                let exclude_next = failed_ids.clone();
+                current_batch = match tokio::task::spawn_blocking(move || {
+                    db_next.list_untranslated_rss_items(BATCH_SIZE, &exclude_next)
+                })
+                .await
+                {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        warn!(reason, "failed to load next RSS translation batch: {err}");
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(reason, "next RSS translation batch task panicked: {err}");
+                        break;
+                    }
+                };
+            }
+
+            if total_translated > 0 {
+                info!(
+                    reason,
+                    total_translated,
+                    total_failed,
+                    "automatic RSS library translation backfill completed"
+                );
+            }
+        });
+
+        true
     }
 
     pub fn enqueue_interest_generation_if_idle(
@@ -1419,6 +1674,11 @@ impl TaskCoordinator {
                         completed: 1,
                         total: 1,
                     });
+                    coord.start_rss_translation_backfill_background(
+                        "rss_sync_completed",
+                        false,
+                        true,
+                    );
                 }
                 Some(Err(err)) => {
                     let msg = err.to_string();
