@@ -9,19 +9,19 @@ use axum::routing::post;
 use axum::{Json, Router};
 use free_llm::{FreeLlmClient, FreeLlmConfig};
 use free_translate::{
-    BoxFuture as FtBoxFuture, FreeTranslator, HttpError as FtHttpError,
+    BoxFuture as FtBoxFuture, CancellationToken, FreeTranslator, HttpError as FtHttpError,
     HttpRequest as FtHttpRequest, HttpResponse as FtHttpResponse, HttpTransport as FtHttpTransport,
     Tier1Config, Tier1Mode, Tier2Config, Tier3Config, WaterfallConfig,
 };
 use futures_util::stream;
 use ideadig_core::{
-    ActiveSearchTitleCandidate, AppPaths, ColdStartService, ContentTranslator, Database,
-    LlmClient, NewFeedItem, TranslatableKind, can_offer_item_translation, is_translatable_source,
+    ActiveSearchTitleCandidate, ContentTranslator, Database, LlmClient, NewFeedItem,
+    QUEUE_TITLE_BATCH_MAX, QueueItemOutcome, TranslatableKind, TranslationTier,
+    can_offer_item_translation, is_translatable_source, item_translation_need,
     needs_title_zh_translation, needs_zh_translation,
 };
 use regex::Regex;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 struct MockDeepLxTransport {
     sent_texts: Arc<Mutex<Vec<String>>>,
@@ -645,108 +645,430 @@ async fn batch_titles_via_free_translator_dedupes_by_url_or_uid_not_title() {
 }
 
 #[test]
-fn cold_start_service_supports_free_translator() {
-    let dir = TempDir::new().unwrap();
-    let paths = AppPaths::new(dir.path());
-    let db = Arc::new(Database::open_in_memory().unwrap());
-    let llm = LlmClient::new("https://openrouter.ai/api/v1", "", "unused").unwrap();
-    let (ft, _) = build_mock_free_translator(
-        |_| (200, json!({ "code": 200, "data": "ok" })),
-        None,
+fn item_translation_need_handles_three_sources_skips_zh_and_untranscribed_youtube() {
+    let db = Database::open_in_memory().unwrap();
+    let fetch = |item: NewFeedItem| {
+        let id = db.upsert_feed_item(&item).unwrap().item_id().to_owned();
+        db.get_feed_item(&id).unwrap().unwrap()
+    };
+
+    let active_search = fetch(NewFeedItem {
+        external_id: "tw_1".to_owned(),
+        canonical_url: "https://x.com/alice/status/1".to_owned(),
+        title: "Designing lock-free ring buffers in Rust".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "A practical walkthrough of acquire-release ordering in high-throughput queues.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let need = item_translation_need(&active_search);
+    assert!(need.needs_body);
+    assert!(need.needs_title);
+
+    let rss_body_only = fetch(NewFeedItem {
+        external_id: "rss_1".to_owned(),
+        canonical_url: "https://example.com/rss-body-only".to_owned(),
+        title: "Incremental SQLite indexing".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Incremental indexing reduces write amplification for local-first desktop apps.".to_owned(),
+        full_text_fetched: true,
+        translated_title: Some("增量 SQLite 索引".to_owned()),
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let need = item_translation_need(&rss_body_only);
+    assert!(need.needs_body);
+    assert!(!need.needs_title);
+
+    let bookmark_title_only = fetch(NewFeedItem {
+        external_id: "ax_1".to_owned(),
+        canonical_url: "https://arxiv.org/abs/2601.00001".to_owned(),
+        title: "Compact KV Cache Compression for Edge LLMs".to_owned(),
+        platform: "arxiv".to_owned(),
+        raw_text: String::new(),
+        full_text_fetched: false,
+        is_bookmark: true,
+        ..Default::default()
+    });
+    let need = item_translation_need(&bookmark_title_only);
+    assert!(!need.needs_body);
+    assert!(need.needs_title);
+
+    let zh_rss = fetch(NewFeedItem {
+        external_id: "rss_zh".to_owned(),
+        canonical_url: "https://example.cn/zh-post".to_owned(),
+        title: "深入解析本地向量索引与增量排序架构".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "本文系统介绍本地嵌入式向量模型在桌面端内容推荐管线中的实践与性能调优经验。".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    assert!(!item_translation_need(&zh_rss).any());
+
+    let yt_untranscribed = fetch(NewFeedItem {
+        external_id: "yt_raw".to_owned(),
+        canonical_url: "https://www.youtube.com/watch?v=untranscribed1".to_owned(),
+        title: "Inside Modern Compiler Backends".to_owned(),
+        platform: "youtube".to_owned(),
+        raw_text: "Auto-generated description placeholder before transcript extraction finishes.".to_owned(),
+        full_text_fetched: false,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let need = item_translation_need(&yt_untranscribed);
+    assert!(!need.needs_body);
+    assert!(need.needs_title);
+
+    let yt_transcribed = fetch(NewFeedItem {
+        external_id: "yt_full".to_owned(),
+        canonical_url: "https://www.youtube.com/watch?v=transcribed1".to_owned(),
+        title: "Memory Allocators Explained".to_owned(),
+        platform: "youtube".to_owned(),
+        raw_text: "In this full transcript we compare jemalloc, mimalloc, and slab allocators in detail.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let need = item_translation_need(&yt_transcribed);
+    assert!(need.needs_body);
+    assert!(need.needs_title);
+}
+
+#[test]
+fn list_untranslated_items_enforces_four_tier_sql_predicates_order_and_exclusions() {
+    use std::collections::HashSet;
+
+    let db = Database::open_in_memory().unwrap();
+    let seed = |item: NewFeedItem| db.upsert_feed_item(&item).unwrap().item_id().to_owned();
+
+    // P0: ActiveSearch (`is_bookmark = 0 AND platform != 'rss'`).
+    let as_pool_high = seed(NewFeedItem {
+        external_id: "as_pool_high".to_owned(),
+        canonical_url: "https://www.reddit.com/r/rust/comments/pool_high".to_owned(),
+        title: "Active search pooled high rank".to_owned(),
+        platform: "reddit".to_owned(),
+        raw_text: "Detailed Rust performance benchmark exploring cache locality and SIMD lanes.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        rank_score: 9.0,
+        fetched_at: Some("2026-12-20T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let as_pool_low = seed(NewFeedItem {
+        external_id: "as_pool_low".to_owned(),
+        canonical_url: "https://x.com/user/status/pool_low".to_owned(),
+        title: "Active search pooled low rank".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "Thread discussing async cancellation semantics across structured concurrency tasks.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        rank_score: 5.0,
+        fetched_at: Some("2026-12-25T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let as_nonpool_new = seed(NewFeedItem {
+        external_id: "as_nonpool_new".to_owned(),
+        canonical_url: "https://arxiv.org/abs/2601.10001".to_owned(),
+        title: "Active search non-pool newer".to_owned(),
+        platform: "arxiv".to_owned(),
+        raw_text: String::new(),
+        full_text_fetched: false,
+        is_bookmark: false,
+        is_recommended: Some(false),
+        rank_score: 100.0,
+        fetched_at: Some("2026-12-24T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let as_nonpool_old = seed(NewFeedItem {
+        external_id: "as_nonpool_old".to_owned(),
+        canonical_url: "https://news.ycombinator.com/item?id=10002".to_owned(),
+        title: "Active search non-pool older".to_owned(),
+        platform: "hackernews".to_owned(),
+        raw_text: String::new(),
+        full_text_fetched: false,
+        is_bookmark: false,
+        is_recommended: Some(false),
+        rank_score: 200.0,
+        fetched_at: Some("2026-12-21T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+
+    // P1: RssPool (`is_bookmark = 0 AND platform = 'rss' AND in_pool = 1`).
+    let rp_date_new = seed(NewFeedItem {
+        external_id: "rp_date_new".to_owned(),
+        canonical_url: "https://blog.example.com/rp-new".to_owned(),
+        title: "RSS pool newest date".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Engineering deep dive on write-ahead logging and crash recovery guarantees.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-25".to_owned()),
+        rank_score: 1.0,
+        fetched_at: Some("2026-12-25T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rp_date_old_hi = seed(NewFeedItem {
+        external_id: "rp_date_old_hi".to_owned(),
+        canonical_url: "https://blog.example.com/rp-old-hi".to_owned(),
+        title: "RSS pool older date high score".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Comparative study of columnar storage layouts for analytical workloads.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-24".to_owned()),
+        rank_score: 8.0,
+        fetched_at: Some("2026-12-24T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rp_date_old_lo_newfetch = seed(NewFeedItem {
+        external_id: "rp_date_old_lo_newfetch".to_owned(),
+        canonical_url: "https://blog.example.com/rp-old-lo-newfetch".to_owned(),
+        title: "RSS pool tie rank newer fetch".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Practical notes on building fast incremental full-text search indexes.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-24".to_owned()),
+        rank_score: 2.0,
+        fetched_at: Some("2026-12-24T12:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rp_date_old_lo_oldfetch = seed(NewFeedItem {
+        external_id: "rp_date_old_lo_oldfetch".to_owned(),
+        canonical_url: "https://blog.example.com/rp-old-lo-oldfetch".to_owned(),
+        title: "RSS pool tie rank older fetch".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Understanding tail latency amplification in fan-out RPC services.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-24".to_owned()),
+        rank_score: 2.0,
+        fetched_at: Some("2026-12-24T02:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rp_excluded = seed(NewFeedItem {
+        external_id: "rp_excluded".to_owned(),
+        canonical_url: "https://blog.example.com/rp-excluded".to_owned(),
+        title: "RSS pool excluded id".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "This item must be skipped because its id appears in exclude_ids.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-26".to_owned()),
+        rank_score: 99.0,
+        ..Default::default()
+    });
+    let _rp_zh = seed(NewFeedItem {
+        external_id: "rp_zh".to_owned(),
+        canonical_url: "https://example.cn/rp-zh".to_owned(),
+        title: "深入解析本地向量索引与增量排序架构".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "本文系统介绍本地嵌入式向量模型在桌面端内容推荐管线中的实践与性能调优经验。".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(true),
+        feed_date: Some("2026-12-26".to_owned()),
+        ..Default::default()
+    });
+
+    // P2: Bookmarks (`is_bookmark = 1 AND read_state != 'useless'`).
+    let bm_new = seed(NewFeedItem {
+        external_id: "bm_new".to_owned(),
+        canonical_url: "https://x.com/bob/status/bm_new".to_owned(),
+        title: "Bookmarked newer thread".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "Notes on designing resilient background task queues with generation fences.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: true,
+        read_state: Some("unread".to_owned()),
+        fetched_at: Some("2026-12-25T02:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let bm_old = seed(NewFeedItem {
+        external_id: "bm_old".to_owned(),
+        canonical_url: "https://blog.example.com/bm-old".to_owned(),
+        title: "Bookmarked older RSS entry".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Distributed consensus protocols require careful failure detector bounds.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: true,
+        read_state: Some("read".to_owned()),
+        fetched_at: Some("2026-12-20T02:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let _bm_useless = seed(NewFeedItem {
+        external_id: "bm_useless".to_owned(),
+        canonical_url: "https://x.com/bob/status/bm_useless".to_owned(),
+        title: "Useless bookmark must be ignored".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "Marked useless by the reader so background translation must skip it.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: true,
+        read_state: Some("useless".to_owned()),
+        fetched_at: Some("2026-12-26T02:00:00Z".to_owned()),
+        ..Default::default()
+    });
+
+    // P3: RssRest (`is_bookmark = 0 AND platform = 'rss' AND in_pool = 0`).
+    let rr_date_new = seed(NewFeedItem {
+        external_id: "rr_date_new".to_owned(),
+        canonical_url: "https://news.ycombinator.com/item?id=424242".to_owned(),
+        title: "Show HN: Zero-allocation SQLite query planner".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: String::new(),
+        full_text_fetched: false,
+        is_bookmark: false,
+        is_recommended: Some(false),
+        feed_date: Some("2026-12-25".to_owned()),
+        fetched_at: Some("2026-12-25T01:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rr_date_old_newfetch = seed(NewFeedItem {
+        external_id: "rr_date_old_newfetch".to_owned(),
+        canonical_url: "https://blog.example.com/rr-old-newfetch".to_owned(),
+        title: "RSS rest older date newer fetch".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Detailed walkthrough of memory-mapped B-trees and page cache tuning.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(false),
+        feed_date: Some("2026-12-24".to_owned()),
+        rank_score: 1.0,
+        fetched_at: Some("2026-12-24T12:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    let rr_date_old_oldfetch = seed(NewFeedItem {
+        external_id: "rr_date_old_oldfetch".to_owned(),
+        canonical_url: "https://blog.example.com/rr-old-oldfetch".to_owned(),
+        title: "RSS rest older date older fetch".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Exploring adaptive radix trees for compact in-memory string dictionaries.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        is_recommended: Some(false),
+        feed_date: Some("2026-12-24".to_owned()),
+        rank_score: 99.0,
+        fetched_at: Some("2026-12-24T02:00:00Z".to_owned()),
+        ..Default::default()
+    });
+
+    let mut excluded = HashSet::new();
+    excluded.insert(rp_excluded);
+
+    let p0 = db
+        .list_untranslated_items(TranslationTier::ActiveSearch, &excluded)
+        .unwrap();
+    assert_eq!(
+        p0.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec![
+            as_pool_high.as_str(),
+            as_pool_low.as_str(),
+            as_nonpool_new.as_str(),
+            as_nonpool_old.as_str(),
+        ]
     );
-    let _svc = ColdStartService::new(paths, db, llm, None, None).with_free_translator(ft);
+    assert!(p0[2].title_only && p0[3].title_only);
+    assert!(!p0[0].title_only);
+
+    let p1 = db
+        .list_untranslated_items(TranslationTier::RssPool, &excluded)
+        .unwrap();
+    assert_eq!(
+        p1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec![
+            rp_date_new.as_str(),
+            rp_date_old_hi.as_str(),
+            rp_date_old_lo_newfetch.as_str(),
+            rp_date_old_lo_oldfetch.as_str(),
+        ]
+    );
+
+    let p2 = db
+        .list_untranslated_items(TranslationTier::Bookmarks, &excluded)
+        .unwrap();
+    assert_eq!(
+        p2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec![bm_new.as_str(), bm_old.as_str()]
+    );
+
+    let p3 = db
+        .list_untranslated_items(TranslationTier::RssRest, &excluded)
+        .unwrap();
+    assert_eq!(
+        p3.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec![
+            rr_date_new.as_str(),
+            rr_date_old_newfetch.as_str(),
+            rr_date_old_oldfetch.as_str(),
+        ]
+    );
+    assert!(p3[0].title_only);
+    assert!(!p3[1].title_only);
 }
 
 #[tokio::test]
-async fn rss_backfill_translates_general_rss_and_title_only_without_primary_llm() {
-    use std::collections::HashSet;
-    use ideadig_core::probe_free_translator;
-
+async fn translate_queue_body_writes_skips_deleted_or_mutated_and_aborts_write_on_cancel() {
     let db = Database::open_in_memory().unwrap();
+    let seed_get = |item: NewFeedItem| {
+        let id = db.upsert_feed_item(&item).unwrap().item_id().to_owned();
+        db.get_feed_item(&id).unwrap().unwrap()
+    };
 
-    // 1. Recommended English general RSS (body + title).
-    let en_rec = db
-        .upsert_feed_item(&NewFeedItem {
-            external_id: "rss_rec_en".to_owned(),
-            canonical_url: "https://simonwillison.net/2026/rust-rss".to_owned(),
-            title: "Building reliable local-first RSS readers in Rust".to_owned(),
-            platform: "rss".to_owned(),
-            raw_text: "This engineering post explains how local-first RSS readers index articles quickly without cloud sync.".to_owned(),
-            full_text_fetched: true,
-            is_bookmark: false,
-            is_recommended: Some(true),
-            feed_date: Some("2026-12-25".to_owned()),
-            ..Default::default()
-        })
-        .unwrap()
-        .item_id()
-        .to_owned();
+    let normal_row = seed_get(NewFeedItem {
+        external_id: "body_ok".to_owned(),
+        canonical_url: "https://blog.example.com/body-ok".to_owned(),
+        title: "Building reliable local-first RSS readers in Rust".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "This engineering post explains how local-first RSS readers index articles quickly without cloud sync.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let mutated_row = seed_get(NewFeedItem {
+        external_id: "body_mutated".to_owned(),
+        canonical_url: "https://blog.example.com/body-mutated".to_owned(),
+        title: "SQLite concurrency tuning notes".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Short initial summary paragraph before full text hydration completes.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let deleted_row = seed_get(NewFeedItem {
+        external_id: "body_deleted".to_owned(),
+        canonical_url: "https://blog.example.com/body-deleted".to_owned(),
+        title: "Temporary article removed mid-flight".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "This article will be deleted before persistence runs.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
+    let cancel_row = seed_get(NewFeedItem {
+        external_id: "body_cancel".to_owned(),
+        canonical_url: "https://x.com/alice/status/cancel_body".to_owned(),
+        title: "Cancelled body translation".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "Even if the transport returns HTTP 200 right after cancellation, nothing may be written.".to_owned(),
+        full_text_fetched: true,
+        is_bookmark: false,
+        ..Default::default()
+    });
 
-    // 2. Non-recommended English RSS with empty body (title-only).
-    let en_title_only = db
-        .upsert_feed_item(&NewFeedItem {
-            external_id: "rss_title_only".to_owned(),
-            canonical_url: "https://news.ycombinator.com/item?id=424242".to_owned(),
-            title: "Show HN: Zero-allocation SQLite query planner".to_owned(),
-            platform: "rss".to_owned(),
-            raw_text: String::new(),
-            full_text_fetched: false,
-            is_bookmark: false,
-            is_recommended: Some(false),
-            feed_date: Some("2026-12-24".to_owned()),
-            ..Default::default()
-        })
-        .unwrap()
-        .item_id()
-        .to_owned();
-
-    // 3. Already-Chinese RSS item (must be skipped by list_untranslated_rss_items).
-    let zh_rss = db
-        .upsert_feed_item(&NewFeedItem {
-            external_id: "rss_zh_only".to_owned(),
-            canonical_url: "https://example.cn/post/1".to_owned(),
-            title: "深入解析本地向量索引与增量排序架构".to_owned(),
-            platform: "rss".to_owned(),
-            raw_text: "本文系统介绍本地嵌入式向量模型在桌面端内容推荐管线中的实践与性能调优经验。".to_owned(),
-            full_text_fetched: true,
-            is_bookmark: false,
-            is_recommended: Some(true),
-            feed_date: Some("2026-12-25".to_owned()),
-            ..Default::default()
-        })
-        .unwrap()
-        .item_id()
-        .to_owned();
-
-    // 4. English bookmark (is_bookmark = true; must NOT be included in RSS library backfill).
-    let _en_bm = db
-        .upsert_feed_item(&NewFeedItem {
-            external_id: "bm_en_1".to_owned(),
-            canonical_url: "https://blog.example.com/bm".to_owned(),
-            title: "Bookmarked English article on distributed systems".to_owned(),
-            platform: "rss".to_owned(),
-            raw_text: "Distributed consensus protocols require careful failure detector design and timeout bounds.".to_owned(),
-            full_text_fetched: true,
-            is_bookmark: true,
-            is_recommended: Some(false),
-            feed_date: Some("2026-12-25".to_owned()),
-            ..Default::default()
-        })
-        .unwrap();
-
-    let empty = HashSet::new();
-    let pending = db.list_untranslated_rss_items(20, &empty).unwrap();
-    let pending_ids: Vec<&str> = pending.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(pending_ids, vec![en_rec.as_str(), en_title_only.as_str()]);
-
+    // 1. Normal translation persists title and body.
     let (ft, _) = build_mock_free_translator(
         |text| {
-            let zh = if text == "Hello" {
-                "你好"
-            } else if text.contains("Building reliable") {
+            let zh = if text.contains("Building reliable") {
                 "使用 Rust 构建可靠的本地优先 RSS 阅读器"
-            } else if text.contains("Show HN") {
-                "Show HN：零分配 SQLite 查询规划器"
             } else {
                 "这篇工程文章介绍了本地优先 RSS 阅读器如何在无云同步情况下快速索引文章。"
             };
@@ -754,42 +1076,358 @@ async fn rss_backfill_translates_general_rss_and_title_only_without_primary_llm(
         },
         None,
     );
-
-    probe_free_translator(&ft, None).await.expect("probe should succeed");
-
     let translator = ContentTranslator::free_only(ft);
-    let res = translator
-        .translate_rss_backfill_rows(&db, &pending, None, |_, _, _| {})
-        .await;
-    assert_eq!(res.translated, 2);
-    assert_eq!(res.failed, 0);
-    assert!(!res.cancelled);
-    assert!(!res.stopped_on_unavailable);
-
-    let rec_row = db.get_feed_item(&en_rec).unwrap().unwrap();
     assert_eq!(
-        rec_row.translated_title.as_deref(),
+        translator
+            .translate_queue_body(&db, &normal_row, CancellationToken::new())
+            .await,
+        QueueItemOutcome::Translated
+    );
+    let saved = db.get_feed_item(&normal_row.id).unwrap().unwrap();
+    assert_eq!(
+        saved.translated_title.as_deref(),
         Some("使用 Rust 构建可靠的本地优先 RSS 阅读器")
     );
     assert!(
-        rec_row
+        saved
             .translated_text
             .as_deref()
             .is_some_and(|t| t.contains("本地优先 RSS 阅读器"))
     );
 
-    let title_only_row = db.get_feed_item(&en_title_only).unwrap().unwrap();
+    // 2. Concurrent raw_text mutation returns Skipped without overwriting.
+    db.update_feed_item_full_text(
+        &mutated_row.id,
+        "Much longer hydrated English body explaining WAL checkpoint thresholds and read transactions.",
+    )
+    .unwrap();
     assert_eq!(
-        title_only_row.translated_title.as_deref(),
-        Some("Show HN：零分配 SQLite 查询规划器")
+        translator
+            .translate_queue_body(&db, &mutated_row, CancellationToken::new())
+            .await,
+        QueueItemOutcome::Skipped
     );
-    assert!(title_only_row.translated_text.is_none());
+    assert!(
+        db.get_feed_item(&mutated_row.id)
+            .unwrap()
+            .unwrap()
+            .translated_text
+            .is_none()
+    );
 
-    let zh_row = db.get_feed_item(&zh_rss).unwrap().unwrap();
-    assert!(zh_row.translated_title.is_none());
-    assert!(zh_row.translated_text.is_none());
+    // 3. Deleted row returns Skipped without error.
+    db.clear_fetched_rss_items().unwrap();
+    assert_eq!(
+        translator
+            .translate_queue_body(&db, &deleted_row, CancellationToken::new())
+            .await,
+        QueueItemOutcome::Skipped
+    );
 
-    // After backfill, querying again returns empty (zero infinite re-selection).
-    let after = db.list_untranslated_rss_items(20, &empty).unwrap();
-    assert!(after.is_empty());
+    // 4. Cancellation triggered during an Ok HTTP response aborts DB write.
+    let cancel = CancellationToken::new();
+    let cancel_in_resp = cancel.clone();
+    let (cancel_ft, _) = build_mock_free_translator(
+        move |_| {
+            cancel_in_resp.cancel();
+            (200, json!({ "code": 200, "data": "取消后不应写入的译文" }))
+        },
+        None,
+    );
+    let cancel_translator = ContentTranslator::free_only(cancel_ft);
+    assert_eq!(
+        cancel_translator
+            .translate_queue_body(&db, &cancel_row, cancel)
+            .await,
+        QueueItemOutcome::Cancelled
+    );
+    let untouched = db.get_feed_item(&cancel_row.id).unwrap().unwrap();
+    assert!(untouched.translated_title.is_none());
+    assert!(untouched.translated_text.is_none());
+}
+
+#[tokio::test]
+async fn translate_queue_titles_batches_up_to_12_skips_deleted_and_aborts_write_on_cancel() {
+    let db = Database::open_in_memory().unwrap();
+    let mut rows = Vec::new();
+    for i in 0..(QUEUE_TITLE_BATCH_MAX + 2) {
+        let id = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: format!("title_batch_{i}"),
+                canonical_url: format!("https://example.com/title-batch/{i}"),
+                title: format!("Batch English Title #{i}"),
+                platform: "reddit".to_owned(),
+                raw_text: String::new(),
+                full_text_fetched: false,
+                is_bookmark: false,
+                ..Default::default()
+            })
+            .unwrap()
+            .item_id()
+            .to_owned();
+        rows.push(db.get_feed_item(&id).unwrap().unwrap());
+    }
+
+    // Cancelling on item #12 proves the first 12 items committed as one chunk while the
+    // overflow chunk (#12..#14) was cancelled before any DB write.
+    let cancel = CancellationToken::new();
+    let cancel_in_resp = cancel.clone();
+    let (ft, _) = build_mock_free_translator(
+        move |text| {
+            if text.contains("#12") {
+                cancel_in_resp.cancel();
+            }
+            (200, json!({ "code": 200, "data": format!("中文标题：{text}") }))
+        },
+        None,
+    );
+    let translator = ContentTranslator::free_only(ft);
+    let outcomes = translator.translate_queue_titles(&db, &rows, cancel).await;
+    assert_eq!(outcomes.len(), rows.len());
+    for (idx, (id, outcome)) in outcomes.iter().enumerate() {
+        assert_eq!(id, &rows[idx].id);
+        if idx < QUEUE_TITLE_BATCH_MAX {
+            assert_eq!(outcome, &QueueItemOutcome::Translated);
+            assert!(
+                db.get_feed_item(id)
+                    .unwrap()
+                    .unwrap()
+                    .translated_title
+                    .is_some()
+            );
+        } else {
+            assert_eq!(outcome, &QueueItemOutcome::Cancelled);
+            assert!(
+                db.get_feed_item(id)
+                    .unwrap()
+                    .unwrap()
+                    .translated_title
+                    .is_none()
+            );
+        }
+    }
+
+    // Deleted row returns Skipped while surviving row in the same batch persists.
+    let deleted_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "title_deleted".to_owned(),
+            canonical_url: "https://blog.example.com/title-deleted".to_owned(),
+            title: "Deleted RSS headline".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: String::new(),
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let deleted_row = db.get_feed_item(&deleted_id).unwrap().unwrap();
+    let live_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "title_live".to_owned(),
+            canonical_url: "https://x.com/user/status/title_live".to_owned(),
+            title: "Surviving headline".to_owned(),
+            platform: "twitter".to_owned(),
+            raw_text: String::new(),
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let live_row = db.get_feed_item(&live_id).unwrap().unwrap();
+    db.clear_fetched_rss_items().unwrap();
+
+    let (ft2, _) = build_mock_free_translator(
+        |text| (200, json!({ "code": 200, "data": format!("中文标题：{text}") })),
+        None,
+    );
+    let translator2 = ContentTranslator::free_only(ft2);
+    let mixed = translator2
+        .translate_queue_titles(&db, &[deleted_row, live_row], CancellationToken::new())
+        .await;
+    assert_eq!(mixed[0], (deleted_id, QueueItemOutcome::Skipped));
+    assert_eq!(mixed[1], (live_id.clone(), QueueItemOutcome::Translated));
+    assert_eq!(
+        db.get_feed_item(&live_id)
+            .unwrap()
+            .unwrap()
+            .translated_title
+            .as_deref(),
+        Some("中文标题：Surviving headline")
+    );
+}
+
+#[tokio::test]
+async fn translate_queue_preserves_manual_full_translation_numeric_prefixes_and_cancel_in_db_lock() {
+    let db = Database::open_in_memory().unwrap();
+
+    // 1. Standards #1: background body write must NOT overwrite an existing manual full translation.
+    let manual_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "manual_full_1".to_owned(),
+            canonical_url: "https://example.com/manual-full-1".to_owned(),
+            title: "Long Paper Title".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Detailed original English article body for manual vs background race.".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let stale_row = db.get_feed_item(&manual_id).unwrap().unwrap();
+    // Simulate reader completing full translation concurrently while background request is in flight.
+    db.update_feed_item_translation(
+        &manual_id,
+        &stale_row.raw_text,
+        Some("手动全文标题"),
+        "用户已完成的完整全文译文",
+    )
+    .unwrap();
+    let (ft_body, _) = build_mock_free_translator(
+        |_text| (200, json!({ "code": 200, "data": "后台截断译文" })),
+        None,
+    );
+    let body_out = ContentTranslator::free_only(ft_body)
+        .translate_queue_body(&db, &stale_row, CancellationToken::new())
+        .await;
+    assert_eq!(body_out, QueueItemOutcome::Skipped);
+    let preserved = db.get_feed_item(&manual_id).unwrap().unwrap();
+    assert_eq!(preserved.translated_title.as_deref(), Some("手动全文标题"));
+    assert_eq!(
+        preserved.translated_text.as_deref(),
+        Some("用户已完成的完整全文译文")
+    );
+
+    // 2. Standards #3 & Spec #6: independent title slots preserve legitimate numeric prefixes
+    // (`3.14`, `2.5`) while still stripping bracketed list indices (`[1]`, `【2】`).
+    let num_id_1 = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "num_prefix_1".to_owned(),
+            canonical_url: "https://example.com/num-1".to_owned(),
+            title: "3.14 release notes".to_owned(),
+            platform: "reddit".to_owned(),
+            raw_text: String::new(),
+            full_text_fetched: false,
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let num_id_2 = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "num_prefix_2".to_owned(),
+            canonical_url: "https://example.com/num-2".to_owned(),
+            title: "2.5x speedup".to_owned(),
+            platform: "reddit".to_owned(),
+            raw_text: String::new(),
+            full_text_fetched: false,
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let num_id_3 = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "bracket_prefix_3".to_owned(),
+            canonical_url: "https://example.com/num-3".to_owned(),
+            title: "Bracketed index test".to_owned(),
+            platform: "reddit".to_owned(),
+            raw_text: String::new(),
+            full_text_fetched: false,
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let num_rows = vec![
+        db.get_feed_item(&num_id_1).unwrap().unwrap(),
+        db.get_feed_item(&num_id_2).unwrap().unwrap(),
+        db.get_feed_item(&num_id_3).unwrap().unwrap(),
+    ];
+    let (ft_num, _) = build_mock_free_translator(
+        |text| {
+            let out = if text.contains("3.14") {
+                "3.14 版本发布"
+            } else if text.contains("2.5") {
+                "2.5 倍加速"
+            } else {
+                "[1] 括号序号应被清理"
+            };
+            (200, json!({ "code": 200, "data": out }))
+        },
+        None,
+    );
+    let num_outcomes = ContentTranslator::free_only(ft_num)
+        .translate_queue_titles(&db, &num_rows, CancellationToken::new())
+        .await;
+    assert_eq!(num_outcomes[0].1, QueueItemOutcome::Translated);
+    assert_eq!(num_outcomes[1].1, QueueItemOutcome::Translated);
+    assert_eq!(num_outcomes[2].1, QueueItemOutcome::Translated);
+    assert_eq!(
+        db.get_feed_item(&num_id_1)
+            .unwrap()
+            .unwrap()
+            .translated_title
+            .as_deref(),
+        Some("3.14 版本发布")
+    );
+    assert_eq!(
+        db.get_feed_item(&num_id_2)
+            .unwrap()
+            .unwrap()
+            .translated_title
+            .as_deref(),
+        Some("2.5 倍加速")
+    );
+    assert_eq!(
+        db.get_feed_item(&num_id_3)
+            .unwrap()
+            .unwrap()
+            .translated_title
+            .as_deref(),
+        Some("括号序号应被清理")
+    );
+
+    // 3. Standards #2 & Spec #1: cancel check inside DB lock prevents writes.
+    let cancel_id = db
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "cancel_db_lock".to_owned(),
+            canonical_url: "https://example.com/cancel-db-lock".to_owned(),
+            title: "Should not persist".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "Original body".to_owned(),
+            full_text_fetched: true,
+            is_bookmark: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .item_id()
+        .to_owned();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        db.update_feed_item_translated_title_with_cancel(&cancel_id, "不应写入", &cancelled)
+            .unwrap(),
+        ideadig_core::db::QueueDbWrite::Cancelled
+    );
+    assert_eq!(
+        db.update_feed_item_translation_if_empty_with_cancel(
+            &cancel_id,
+            "Original body",
+            Some("不应写入"),
+            "不应写入正文",
+            &cancelled,
+        )
+        .unwrap(),
+        ideadig_core::db::QueueDbWrite::Cancelled
+    );
+    let untouched = db.get_feed_item(&cancel_id).unwrap().unwrap();
+    assert!(untouched.translated_title.is_none());
+    assert!(untouched.translated_text.is_none());
 }

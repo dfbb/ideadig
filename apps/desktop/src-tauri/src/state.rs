@@ -630,21 +630,23 @@ impl AppState {
             .reconfigure(build_waterfall_config(paths, settings, secrets));
     }
 
-    pub fn trigger_rss_translation_backfill(
+    pub async fn submit_translation(
         &self,
-        reason: &'static str,
-        already_verified: bool,
-        bypass_backoff: bool,
-    ) -> bool {
-        self.coordinator.start_rss_translation_backfill_background(
-            reason,
-            already_verified,
-            bypass_backoff,
-        )
+        trigger: crate::task_coordinator::TranslationTrigger,
+    ) -> Result<crate::task_coordinator::TranslationSubmitResult, String> {
+        self.coordinator.submit_translation(trigger).await
     }
 
-    pub fn cancel_rss_translation_backfill(&self) {
-        self.coordinator.cancel_rss_translation_backfill();
+    pub fn pause_translation(&self) -> u32 {
+        self.coordinator.pause_translation()
+    }
+
+    pub fn evict_translation_source(&self, source: ideadig_core::TranslationSource) -> u32 {
+        self.coordinator.evict_translation_source(source)
+    }
+
+    pub fn translation_snapshot(&self) -> crate::commands::ContentTranslationStatus {
+        self.coordinator.translation_snapshot()
     }
 
     pub fn task_coordinator(&self) -> &Arc<TaskCoordinator> {
@@ -701,6 +703,10 @@ impl AppState {
 
     pub fn try_acquire_storage_migration(&self) -> Result<AtomicFlagGuard, String> {
         self.coordinator.try_acquire_storage_migration()
+    }
+
+    pub fn try_acquire_maintenance_guard(&self) -> Result<AtomicFlagGuard, String> {
+        self.coordinator.try_acquire_maintenance_guard()
     }
 
     /// Hot-reloads all storage-backed handles, services, runtime metadata, watcher, and scheduler
@@ -916,7 +922,6 @@ impl AppState {
 
         self.restart_watcher(settings.corpus_dirs.clone());
         self.restart_scheduler();
-        self.trigger_rss_translation_backfill("storage_reloaded", false, true);
 
         Ok(())
     }
@@ -1171,9 +1176,11 @@ impl AppState {
     /// cold-start reruns.
     pub async fn reset_for_cold_start_rerun(&self) -> Result<(usize, usize, usize), StateError> {
         let _mig_guard = self
-            .try_acquire_storage_migration()
+            .try_acquire_maintenance_guard()
             .map_err(StateError::Busy)?;
         let preserved = self.reset_generated_profile_and_reinit_wiki_locked().await?;
+        self.coordinator
+            .evict_translation_source(ideadig_core::TranslationSource::Bookmarks);
         let (cleared_bm, cleared_docs) = self.db().clear_for_cold_start_reset()?;
         ideadig_core::clear_track_filter_logs(&self.paths(), ideadig_core::FilterTrack::Bookmarks);
         Ok((cleared_bm, cleared_docs, preserved))
@@ -1306,7 +1313,7 @@ impl AppState {
     pub async fn clear_generated_profile_and_wiki(&self) -> Result<(usize, usize), StateError> {
         let (cleared_watched_docs, preserved_custom_keywords) = {
             let _mig_guard = self
-                .try_acquire_storage_migration()
+                .try_acquire_maintenance_guard()
                 .map_err(StateError::Busy)?;
             let preserved = self.reset_generated_profile_and_reinit_wiki_locked().await?;
             let cleared = self.db().clear_generated_profile_db_state()?;
@@ -1656,7 +1663,11 @@ impl AppState {
 
     /// Stops scheduler and corpus directory watcher.
     pub fn stop_scheduler_and_watcher(&self) {
-        self.coordinator.stop_scheduler();
+        if self.coordinator.is_storage_migration_running() {
+            self.coordinator.stop_scheduler_loop_only();
+        } else {
+            self.coordinator.stop_scheduler();
+        }
         if let Some(h) = self
             .watcher_handle
             .lock()
@@ -1942,7 +1953,6 @@ fn build_coordinator_services(
         Some(wiki_updater.clone()),
         Some((*social).clone()),
     )
-    .with_free_translator(Arc::clone(&free_translator))
     .with_interest_model(Arc::clone(&interest_model))
     .with_content_profile_catalog(Arc::clone(&profile_catalog));
     let daily_sync = DailySyncService::new(

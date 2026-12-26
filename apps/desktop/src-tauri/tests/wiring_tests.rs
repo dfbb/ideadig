@@ -266,6 +266,8 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
         "delete_content_profile",
         "import_content_profile",
         "save_content_profiles_config",
+        "trigger_content_translation",
+        "pause_content_translation",
     ];
     for cmd in expected_commands {
         assert!(
@@ -337,6 +339,10 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
 
     let repo_bindings_path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/lib/bindings.ts");
+    if std::env::var("UPDATE_BINDINGS").as_deref() == Ok("1") {
+        fs::write(&repo_bindings_path, &content)
+            .expect("write updated apps/desktop/ui/src/lib/bindings.ts");
+    }
     let committed = fs::read_to_string(&repo_bindings_path)
         .expect("apps/desktop/ui/src/lib/bindings.ts must exist and match build_specta_builder()");
     assert_eq!(
@@ -1272,6 +1278,11 @@ async fn storage_directory_switch_migration_and_live_reload() {
     let initial_paths = AppPaths::new(&bootstrap_dir);
     initial_paths.ensure_dirs().expect("ensure_dirs");
 
+    let mut init_cfg = load_settings(&initial_paths).expect("load initial settings");
+    init_cfg.free_llm_fallback_enabled = false;
+    init_cfg.free_llm_auto_discover = false;
+    save_settings(&initial_paths, &init_cfg).expect("save initial settings");
+
     let secrets = SecretStore::encrypted_file(initial_paths.secrets_path());
     let state = Arc::new(
         AppState::bootstrap(
@@ -1307,7 +1318,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
         .upsert_feed_item(&NewFeedItem {
             external_id: "move_item_1".to_owned(),
             canonical_url: "https://example.com/storage-move-test".to_owned(),
-            title: "Storage Move Test Item".to_owned(),
+            title: "存储目录迁移测试信息流".to_owned(),
             author: Some("bob".to_owned()),
             platform: "zhihu".to_owned(),
             raw_text: "![img](media/e4d909c290d0fb1ca068ffaddf22cbd0.jpg)".to_owned(),
@@ -5013,5 +5024,772 @@ async fn test_free_service_ready_auto_translates_untranslated_rss_library() {
     }
 
     server.abort();
+    state.shutdown_background_tasks();
+}
+
+struct MockDeepLxGate {
+    token: std::sync::Mutex<Option<String>>,
+    was_hit: std::sync::atomic::AtomicBool,
+    hit: tokio::sync::Notify,
+    released: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+impl MockDeepLxGate {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            token: std::sync::Mutex::new(None),
+            was_hit: std::sync::atomic::AtomicBool::new(false),
+            hit: tokio::sync::Notify::new(),
+            released: std::sync::atomic::AtomicBool::new(true),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn set_gate(&self, token: &str) {
+        *self.token.lock().unwrap() = Some(token.to_owned());
+        self.was_hit
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release_gate(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    async fn wait_for_hit(&self) {
+        let notified = self.hit.notified();
+        if !self.was_hit.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+                .await
+                .expect("DeepLX gate should be hit");
+        }
+    }
+}
+
+async fn spawn_mock_deeplx_for_wiring() -> (
+    u16,
+    std::sync::Arc<MockDeepLxGate>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let gate = MockDeepLxGate::new();
+    let gate_srv = std::sync::Arc::clone(&gate);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let gate = std::sync::Arc::clone(&gate_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(raw.len());
+                let body_str = String::from_utf8_lossy(&raw[hend..]);
+                let src_text = serde_json::from_str::<serde_json::Value>(&body_str)
+                    .ok()
+                    .and_then(|v| v.get("text")?.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let active_tok = gate.token.lock().unwrap().clone();
+                if let Some(tok) = active_tok
+                    && src_text.contains(&tok)
+                {
+                    gate.was_hit
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    gate.hit.notify_waiters();
+                    let release_notified = gate.release.notified();
+                    tokio::pin!(release_notified);
+                    release_notified.as_mut().enable();
+                    if !gate.released.load(std::sync::atomic::Ordering::SeqCst) {
+                        release_notified.await;
+                    }
+                }
+                let translated = if src_text == "Hello" {
+                    "你好".to_owned()
+                } else {
+                    format!("译文：{src_text}")
+                };
+                let resp_body = serde_json::json!({
+                    "code": 200,
+                    "data": translated
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (port, gate, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_wiring_item(
+    db: &ideadig_core::Database,
+    id: &str,
+    platform: &str,
+    is_bookmark: bool,
+    in_pool: bool,
+    fetched_at: &str,
+    title: &str,
+    raw_text: &str,
+) {
+    use ideadig_core::NewFeedItem;
+    let out = db
+        .upsert_feed_item(&NewFeedItem {
+            id: Some(id.to_owned()),
+            external_id: format!("ext_{id}"),
+            canonical_url: format!("https://example.com/{id}"),
+            title: title.to_owned(),
+            platform: platform.to_owned(),
+            raw_text: raw_text.to_owned(),
+            full_text_fetched: true,
+            fetched_at: Some(fetched_at.to_owned()),
+            published_at: Some(fetched_at.to_owned()),
+            is_bookmark,
+            is_recommended: Some(in_pool),
+            feed_date: Some("2026-12-26".to_owned()),
+            ..Default::default()
+        })
+        .expect("seed wiring item");
+    assert_eq!(out.item_id(), id);
+}
+
+#[tokio::test]
+async fn trigger_and_pause_content_translation_and_app_status_snapshot() {
+    use std::sync::Arc;
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        ContentTranslationPhase, build_app_status, run_pause_content_translation,
+        run_trigger_content_translation,
+    };
+
+    let (port, _gate, server) = spawn_mock_deeplx_for_wiring().await;
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let mut cfg = load_settings(&paths).expect("load settings");
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save settings");
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let st0 = build_app_status(&state).await.expect("status");
+    assert_eq!(st0.content_translation.phase, ContentTranslationPhase::Idle);
+
+    let trig_empty = run_trigger_content_translation(&state)
+        .await
+        .expect("trigger empty");
+    assert!(trig_empty.accepted);
+    assert_eq!(trig_empty.pending, 0);
+    assert_eq!(trig_empty.message, "已全部翻译");
+
+    let paused = run_pause_content_translation(&state);
+    assert!(paused.accepted);
+    assert_eq!(paused.pending, 0);
+    assert_eq!(paused.message, "已中断内容翻译");
+    let st_paused = build_app_status(&state).await.expect("status paused");
+    assert_eq!(
+        st_paused.content_translation.phase,
+        ContentTranslationPhase::Paused
+    );
+
+    seed_wiring_item(
+        &state.db(),
+        "ipc_item_1",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Rust IPC Translation Check",
+        "Detailed benchmark text for IPC translation check.",
+    );
+    let trig_one = run_trigger_content_translation(&state)
+        .await
+        .expect("trigger one");
+    assert!(trig_one.accepted);
+    assert_eq!(trig_one.pending, 1);
+    assert_eq!(trig_one.message, "已开始翻译 1 篇待译内容");
+    server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn storage_directory_switch_enqueues_new_db_untranslated_items_after_guard_drop() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ideadig_core::{Database, load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        UpdateStorageDirectoryRequest, apply_storage_directory_update,
+    };
+
+    let (port, _gate, server) = spawn_mock_deeplx_for_wiring().await;
+    let tmp = tempdir().expect("tempdir");
+    let bootstrap_dir = tmp.path().join("bootstrap_root");
+    let new_root = tmp.path().join("switched_root");
+
+    let old_paths = AppPaths::new(&bootstrap_dir);
+    old_paths.ensure_dirs().expect("ensure old dirs");
+    let mut old_cfg = load_settings(&old_paths).expect("load old settings");
+    old_cfg.free_llm_fallback_enabled = false;
+    old_cfg.free_llm_auto_discover = false;
+    save_settings(&old_paths, &old_cfg).expect("save old settings");
+    let new_paths = AppPaths::new(&new_root);
+    new_paths.ensure_dirs().expect("ensure new dirs");
+
+    let mut cfg = load_settings(&new_paths).expect("load new settings");
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&new_paths, &cfg).expect("save new settings");
+
+    let new_db = Database::open(&new_paths.db_path()).expect("open new db");
+    seed_wiring_item(
+        &new_db,
+        "switched_item_1",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Switched Root Article",
+        "Detailed benchmark text inside the switched storage directory.",
+    );
+    drop(new_db);
+
+    let state = Arc::new(
+        AppState::bootstrap(
+            old_paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    let _res = apply_storage_directory_update(
+        &state,
+        Some(&bootstrap_dir),
+        UpdateStorageDirectoryRequest {
+            new_path: Some(new_root.display().to_string()),
+            move_existing_contents: false,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("switch storage dir");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(row) = state
+            .db()
+            .get_feed_item("switched_item_1")
+            .expect("get switched item")
+            && row.translated_text.is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Startup translation after storage directory switch"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn clear_rss_and_active_search_succeed_while_translation_running_and_evict_only_target_source()
+{
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ideadig_core::{TranslationSource, load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        ContentTranslationPhase, clear_active_search_feed, clear_rss_feed,
+        run_trigger_content_translation,
+    };
+    use ideadig_desktop_lib::task_coordinator::TranslationTrigger;
+
+    let (port, gate, server) = spawn_mock_deeplx_for_wiring().await;
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let mut cfg = load_settings(&paths).expect("load settings");
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    // 1. Clear RSS while RSS item is actively translating; ActiveSearch + Bookmarks continue.
+    seed_wiring_item(
+        &state.db(),
+        "w_rss_inf",
+        "rss",
+        false,
+        false,
+        "2026-12-26T12:00:00Z",
+        "RSS Inflight GATE_CLR_RSS",
+        "Detailed benchmark text GATE_CLR_RSS.",
+    );
+    seed_wiring_item(
+        &state.db(),
+        "w_rss_q",
+        "rss",
+        false,
+        false,
+        "2026-12-26T11:00:00Z",
+        "RSS Queued",
+        "Detailed benchmark text for queued RSS.",
+    );
+    gate.set_gate("GATE_CLR_RSS");
+    run_trigger_content_translation(&state)
+        .await
+        .expect("start translation");
+    gate.wait_for_hit().await;
+
+    seed_wiring_item(
+        &state.db(),
+        "w_as_keep",
+        "twitter",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Active Search Keep",
+        "Detailed benchmark text for active search keep.",
+    );
+    seed_wiring_item(
+        &state.db(),
+        "w_bm_keep",
+        "twitter",
+        true,
+        false,
+        "2026-12-26T10:00:00Z",
+        "Bookmark Keep",
+        "Detailed benchmark text for bookmark keep.",
+    );
+    state
+        .submit_translation(TranslationTrigger::Collected(
+            TranslationSource::ActiveSearch,
+        ))
+        .await
+        .expect("submit as");
+    state
+        .submit_translation(TranslationTrigger::Collected(TranslationSource::Bookmarks))
+        .await
+        .expect("submit bm");
+
+    let cleared_rss = clear_rss_feed(&state)
+        .await
+        .expect("clear_rss_feed must succeed while translating");
+    assert_eq!(cleared_rss.deleted_items, 2);
+    gate.release_gate();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.translation_snapshot().phase != ContentTranslationPhase::Done {
+        assert!(Instant::now() < deadline, "timed out after clear_rss_feed");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(state.db().get_feed_item("w_rss_inf").unwrap().is_none());
+    assert!(state.db().get_feed_item("w_rss_q").unwrap().is_none());
+    assert!(
+        state
+            .db()
+            .get_feed_item("w_as_keep")
+            .unwrap()
+            .unwrap()
+            .translated_text
+            .is_some()
+    );
+    assert!(
+        state
+            .db()
+            .get_feed_item("w_bm_keep")
+            .unwrap()
+            .unwrap()
+            .translated_text
+            .is_some()
+    );
+
+    // 2. Clear ActiveSearch while ActiveSearch item is actively translating; RSS continues.
+    seed_wiring_item(
+        &state.db(),
+        "w_as_inf",
+        "twitter",
+        false,
+        true,
+        "2026-12-26T12:00:00Z",
+        "Active Search Inflight GATE_CLR_AS",
+        "Detailed benchmark text GATE_CLR_AS.",
+    );
+    seed_wiring_item(
+        &state.db(),
+        "w_as_q",
+        "twitter",
+        false,
+        true,
+        "2026-12-26T11:00:00Z",
+        "Active Search Queued",
+        "Detailed benchmark text for active search queued.",
+    );
+    gate.set_gate("GATE_CLR_AS");
+    run_trigger_content_translation(&state)
+        .await
+        .expect("start second translation");
+    gate.wait_for_hit().await;
+
+    seed_wiring_item(
+        &state.db(),
+        "w_rss_keep",
+        "rss",
+        false,
+        false,
+        "2026-12-26T10:00:00Z",
+        "RSS Keep",
+        "Detailed benchmark text for RSS keep.",
+    );
+    state
+        .submit_translation(TranslationTrigger::Collected(TranslationSource::Rss))
+        .await
+        .expect("submit rss");
+
+    let cleared_as = clear_active_search_feed(&state)
+        .await
+        .expect("clear_active_search_feed must succeed while translating");
+    assert_eq!(cleared_as.deleted_items, 3); // w_as_keep (from phase 1) + w_as_inf + w_as_q
+    gate.release_gate();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.translation_snapshot().phase != ContentTranslationPhase::Done {
+        assert!(
+            Instant::now() < deadline,
+            "timed out after clear_active_search_feed"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(state.db().get_feed_item("w_as_keep").unwrap().is_none());
+    assert!(state.db().get_feed_item("w_as_inf").unwrap().is_none());
+    assert!(state.db().get_feed_item("w_as_q").unwrap().is_none());
+    assert!(
+        state
+            .db()
+            .get_feed_item("w_rss_keep")
+            .unwrap()
+            .unwrap()
+            .translated_text
+            .is_some()
+    );
+
+    server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn apply_settings_triggers_free_service_recovery_only_on_free_translation_config_change() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        ContentTranslationPhase, apply_settings, build_settings_dto, run_pause_content_translation,
+    };
+
+    let (port, _gate, server) = spawn_mock_deeplx_for_wiring().await;
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let mut cfg = load_settings(&paths).expect("load settings");
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    // Unrelated setting change MUST NOT unpause or start translation.
+    seed_wiring_item(
+        &state.db(),
+        "cfg_item_1",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Settings Unrelated Item",
+        "Detailed benchmark text for unrelated setting change.",
+    );
+    run_pause_content_translation(&state);
+    let mut dto = build_settings_dto(&state).expect("build_settings_dto");
+    dto.max_bookmarks_per_platform = 60;
+    let mut dto = apply_settings(&state, dto).await.expect("save unrelated");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.translation_snapshot().phase,
+        ContentTranslationPhase::Paused
+    );
+    assert!(
+        state
+            .db()
+            .get_feed_item("cfg_item_1")
+            .unwrap()
+            .unwrap()
+            .translated_text
+            .is_none()
+    );
+
+    // Helper: pause, apply mutated settings DTO, and verify translation recovers to Done.
+    let wait_done = async |id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if state.translation_snapshot().phase == ContentTranslationPhase::Done
+                && state
+                    .db()
+                    .get_feed_item(id)
+                    .unwrap()
+                    .unwrap()
+                    .translated_text
+                    .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {id}");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    // 1. free_llm_fallback_enabled changed.
+    dto.free_llm_fallback_enabled = true;
+    dto = apply_settings(&state, dto)
+        .await
+        .expect("toggle free_llm_fallback_enabled");
+    wait_done("cfg_item_1").await;
+
+    // 2. free_llm_auto_discover changed.
+    seed_wiring_item(
+        &state.db(),
+        "cfg_item_2",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Settings Auto Discover Item",
+        "Detailed benchmark text for auto discover change.",
+    );
+    run_pause_content_translation(&state);
+    dto.free_llm_fallback_enabled = false;
+    dto.free_llm_auto_discover = true;
+    dto = apply_settings(&state, dto)
+        .await
+        .expect("toggle free_llm_auto_discover");
+    wait_done("cfg_item_2").await;
+
+    // 3. deeplx_urls changed.
+    seed_wiring_item(
+        &state.db(),
+        "cfg_item_3",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Settings DeepLX URL Item",
+        "Detailed benchmark text for deeplx_urls change.",
+    );
+    run_pause_content_translation(&state);
+    dto.deeplx_urls = vec![format!("http://127.0.0.1:{port}/translate?v=2")];
+    dto = apply_settings(&state, dto).await.expect("change deeplx_urls");
+    wait_done("cfg_item_3").await;
+
+    // 4. deeplx_token_input provided.
+    seed_wiring_item(
+        &state.db(),
+        "cfg_item_4",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Settings DeepLX Token Item",
+        "Detailed benchmark text for deeplx_token_input.",
+    );
+    run_pause_content_translation(&state);
+    dto.deeplx_token_input = Some("tok-123".to_owned());
+    let _ = apply_settings(&state, dto)
+        .await
+        .expect("provide deeplx_token_input");
+    wait_done("cfg_item_4").await;
+
+    // 5. Spec #2: free services test with frontend-shaped unchanged draft (deeplx_urls matching
+    // saved config, no draft token) must still trigger FreeServiceRecovered.
+    seed_wiring_item(
+        &state.db(),
+        "cfg_item_5",
+        "rss",
+        false,
+        true,
+        "2026-12-26T10:00:00Z",
+        "Unchanged Draft Test Recovery Item",
+        "Detailed benchmark text for unchanged draft test recovery.",
+    );
+    run_pause_content_translation(&state);
+    let saved_dto = build_settings_dto(&state).expect("build_settings_dto");
+    let test_res = ideadig_desktop_lib::commands::run_free_services_test(
+        &state,
+        Some(ideadig_desktop_lib::commands::TestFreeServicesRequest {
+            deeplx_urls: Some(saved_dto.deeplx_urls.clone()),
+            deeplx_token_input: None,
+        }),
+    )
+    .await
+    .expect("run_free_services_test");
+    assert!(test_res.translate_ok);
+    wait_done("cfg_item_5").await;
+
+    server.abort();
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn clear_profile_and_same_dir_storage_preserve_paused_translation() {
+    use std::sync::Arc;
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        ContentTranslationPhase, UpdateStorageDirectoryRequest, apply_storage_directory_update,
+        run_pause_content_translation,
+    };
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let mut cfg = load_settings(&paths).expect("load settings");
+    cfg.llm_base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.free_llm_fallback_enabled = false;
+    cfg.free_llm_auto_discover = false;
+    save_settings(&paths, &cfg).expect("save settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("bootstrap"),
+    );
+
+    run_pause_content_translation(&state);
+    assert_eq!(
+        state.translation_snapshot().phase,
+        ContentTranslationPhase::Paused
+    );
+
+    state
+        .clear_generated_profile_and_wiki()
+        .await
+        .expect("clear_generated_profile_and_wiki");
+    assert_eq!(
+        state.translation_snapshot().phase,
+        ContentTranslationPhase::Paused
+    );
+
+    let bootstrap_dir = tempdir().expect("bootstrap dir");
+    let same_dir = apply_storage_directory_update(
+        &state,
+        Some(bootstrap_dir.path()),
+        UpdateStorageDirectoryRequest {
+            new_path: Some(state.paths().root.to_string_lossy().to_string()),
+            move_existing_contents: false,
+            restart_if_needed: false,
+        },
+    )
+    .await
+    .expect("same-dir storage update");
+    assert_eq!(
+        same_dir.app_status.content_translation.phase,
+        ContentTranslationPhase::Paused
+    );
+
+    // Failed storage migration (e.g. target conflict) must also preserve Paused on old DB.
+    let conflict_dir = tempdir().expect("conflict dir");
+    std::fs::create_dir_all(conflict_dir.path().join("db")).expect("mkdir db");
+    std::fs::write(conflict_dir.path().join("db").join("ideadig.db"), b"conflict")
+        .expect("seed conflicting ideadig.db");
+    let failed_mig = apply_storage_directory_update(
+        &state,
+        Some(bootstrap_dir.path()),
+        UpdateStorageDirectoryRequest {
+            new_path: Some(conflict_dir.path().to_string_lossy().to_string()),
+            move_existing_contents: true,
+            restart_if_needed: false,
+        },
+    )
+    .await;
+    assert!(failed_mig.is_err(), "target conflict should fail migration");
+    assert_eq!(
+        state.translation_snapshot().phase,
+        ContentTranslationPhase::Paused,
+        "failed storage migration must preserve user Paused state"
+    );
+
     state.shutdown_background_tasks();
 }

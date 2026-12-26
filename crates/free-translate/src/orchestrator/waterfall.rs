@@ -718,10 +718,14 @@ async fn run_tier2_stage(
     };
     let mut permit = permit;
 
+    let strict_privacy = matches!(req.batch_mode, BatchMode::StrictPrivacy);
     let engines = inner.tier2_engines_snapshot();
     let supporting: Vec<Arc<dyn TranslationEngine>> = engines
         .into_iter()
-        .filter(|e| e.supports_direction(&req.source_lang, &req.target_lang))
+        .filter(|e| {
+            (!strict_privacy || e.id() != "mymemory")
+                && e.supports_direction(&req.source_lang, &req.target_lang)
+        })
         .collect();
     if supporting.is_empty() {
         summaries.tier2 = "no-supported-engines".to_string();
@@ -1121,6 +1125,8 @@ async fn run_tier3_stage(
     let mut retry_indices: Vec<usize> = Vec::new();
     let mut stage_parts = Vec::new();
 
+    let allow_unvetted = !matches!(req.batch_mode, BatchMode::StrictPrivacy);
+
     if texts.len() > 1 {
         match inner
             .tier3
@@ -1130,6 +1136,7 @@ async fn run_tier3_stage(
                 &req.target_lang,
                 budget,
                 Some(cancel.clone()),
+                allow_unvetted,
             )
             .await
         {
@@ -1205,7 +1212,14 @@ async fn run_tier3_stage(
                     return (orig_idx, None);
                 }
                 let res = tier3
-                    .translate_scalar(&src, &source_lang, &target_lang, rem, Some(branch_cancel))
+                    .translate_scalar(
+                        &src,
+                        &source_lang,
+                        &target_lang,
+                        rem,
+                        Some(branch_cancel),
+                        allow_unvetted,
+                    )
                     .await;
                 let out = match res {
                     Ok(ok) => {

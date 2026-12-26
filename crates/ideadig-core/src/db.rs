@@ -5,11 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Local, Utc};
+use free_translate::CancellationToken;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
+
+/// Outcome of a cancellation-aware background translation DB write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueDbWrite {
+    Written,
+    Skipped,
+    Cancelled,
+}
 
 mod articles;
 mod feedback;
@@ -1545,19 +1554,35 @@ impl Database {
         .map_err(Into::into)
     }
 
-    /// Lists untranslated RSS library rows (`is_bookmark = 0 AND platform = 'rss'`) that still
-    /// need Chinese body and/or title translation, skipping already-Chinese rows and `exclude_ids`,
-    /// ordered with recommended (`in_pool = 1`) and newest items first.
-    pub fn list_untranslated_rss_items(
+    /// Scans an entire translation priority tier for rows that still need Chinese body and/or
+    /// title translation, skipping already-Chinese rows, untranscribed YouTube bodies, and
+    /// `exclude_ids`, returning lightweight [`crate::translation_queue::QueueEntry`] records.
+    pub fn list_untranslated_items(
         &self,
-        limit: usize,
+        tier: crate::translation_queue::TranslationTier,
         exclude_ids: &std::collections::HashSet<String>,
-    ) -> Result<Vec<FeedItemRow>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+    ) -> Result<Vec<crate::translation_queue::QueueEntry>> {
+        use crate::translation_queue::{QueueEntry, TranslationTier};
+
+        let (source_predicate, order_by) = match tier {
+            TranslationTier::ActiveSearch => (
+                "is_bookmark = 0 AND platform != 'rss'",
+                "in_pool DESC, CASE WHEN in_pool = 1 THEN rank_score END DESC, fetched_at DESC",
+            ),
+            TranslationTier::RssPool => (
+                "is_bookmark = 0 AND platform = 'rss' AND in_pool = 1",
+                "COALESCE(feed_date, '') DESC, rank_score DESC, fetched_at DESC",
+            ),
+            TranslationTier::Bookmarks => (
+                "is_bookmark = 1 AND read_state != 'useless'",
+                "fetched_at DESC",
+            ),
+            TranslationTier::RssRest => (
+                "is_bookmark = 0 AND platform = 'rss' AND in_pool = 0",
+                "COALESCE(feed_date, '') DESC, fetched_at DESC",
+            ),
+        };
+        let sql = format!(
             "SELECT id, source_id, external_id, canonical_url, cluster_id, title, author, platform,
                     published_at, fetched_at, raw_text, full_text_fetched, summary_md, recommend_reason,
                     methodology_notes_json, NULL, score_info_gain, matched_node,
@@ -1565,26 +1590,30 @@ impl Database {
                     in_pool, feed_date, translated_title, translated_text, widget_clicked,
                     profile_id, profile_score, profile_reason, tags_json, enrichment_blocks_json, summary_one_liner
              FROM feed_items
-             WHERE is_bookmark = 0
-               AND platform = 'rss'
+             WHERE {source_predicate}
                AND (
                     (trim(raw_text) != '' AND (translated_text IS NULL OR trim(translated_text) = ''))
                     OR (trim(title) != '' AND (translated_title IS NULL OR trim(translated_title) = ''))
                )
-             ORDER BY in_pool DESC, COALESCE(feed_date, '') DESC, fetched_at DESC",
-        )?;
+             ORDER BY {order_by}"
+        );
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_feed_item_row)?;
-        let mut out = Vec::with_capacity(limit.min(64));
+        let mut out = Vec::new();
         for row_res in rows {
             let row = row_res?;
             if exclude_ids.contains(&row.id) {
                 continue;
             }
-            if crate::translation::rss_row_translation_need(&row).any() {
-                out.push(row);
-                if out.len() >= limit {
-                    break;
-                }
+            let need = crate::translation::item_translation_need(&row);
+            if need.any() {
+                out.push(QueueEntry {
+                    id: row.id,
+                    tier,
+                    title: row.title,
+                    title_only: !need.needs_body && need.needs_title,
+                });
             }
         }
         Ok(out)
@@ -1649,6 +1678,36 @@ impl Database {
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Persists a single background-translated title after checking `cancel` inside the SQLite
+    /// connection lock, avoiding writes after cancellation or overwriting existing titles.
+    pub fn update_feed_item_translated_title_with_cancel(
+        &self,
+        id: &str,
+        zh_title: &str,
+        cancel: &CancellationToken,
+    ) -> Result<QueueDbWrite> {
+        let clean = zh_title.trim();
+        if clean.is_empty() {
+            return Ok(QueueDbWrite::Skipped);
+        }
+        let conn = self.lock_conn()?;
+        if cancel.is_cancelled() {
+            return Ok(QueueDbWrite::Cancelled);
+        }
+        let affected = conn.execute(
+            "UPDATE feed_items
+             SET translated_title = ?2
+             WHERE id = ?1
+               AND (translated_title IS NULL OR trim(translated_title) = '')",
+            params![id, clean],
+        )?;
+        Ok(if affected > 0 {
+            QueueDbWrite::Written
+        } else {
+            QueueDbWrite::Skipped
+        })
     }
 
     pub fn query_feed(&self, filter: &FeedFilter) -> Result<Vec<FeedItemRow>> {
@@ -2082,6 +2141,40 @@ impl Database {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Background queue body write: checks `cancel` inside the SQLite connection lock and writes
+    /// only when `raw_text` still matches and `translated_text` is still empty, preserving any
+    /// concurrent full translation or translated title.
+    pub fn update_feed_item_translation_if_empty_with_cancel(
+        &self,
+        id: &str,
+        expected_raw_text: &str,
+        translated_title: Option<&str>,
+        translated_text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<QueueDbWrite> {
+        let conn = self.lock_conn()?;
+        if cancel.is_cancelled() {
+            return Ok(QueueDbWrite::Cancelled);
+        }
+        let clean_title = translated_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let affected = conn.execute(
+            "UPDATE feed_items
+             SET translated_title = COALESCE(NULLIF(trim(translated_title), ''), ?2),
+                 translated_text = ?3
+             WHERE id = ?1
+               AND raw_text = ?4
+               AND (translated_text IS NULL OR trim(translated_text) = '')",
+            params![id, clean_title, translated_text, expected_raw_text],
+        )?;
+        Ok(if affected > 0 {
+            QueueDbWrite::Written
+        } else {
+            QueueDbWrite::Skipped
+        })
     }
 
     pub fn update_feed_item_rank(&self, id: &str, rank_score: f64) -> Result<()> {

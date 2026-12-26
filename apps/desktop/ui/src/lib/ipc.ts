@@ -26,6 +26,8 @@ import type {
   ClearGeneratedProfileResult,
   ColdStartResult,
   ContentProfilesStateDto,
+  ContentTranslationActionResult,
+  ContentTranslationEvent,
   CorpusHit,
   CorpusSearchRequest,
   CreateDocBlueprintRequest,
@@ -146,7 +148,7 @@ function transport(): TransportAdapter {
 const toVoid = (p: Promise<null>): Promise<void> => p.then(() => undefined);
 
 // ---------------------------------------------------------------------------
-// 88 commands aligned 1:1 with tauri-specta generated bindings.ts
+// 90 commands aligned 1:1 with tauri-specta generated bindings.ts
 // ---------------------------------------------------------------------------
 
 export const getAppStatus = (): Promise<AppStatus> => transport().getAppStatus();
@@ -351,6 +353,10 @@ export const importContentProfile = (dir: string): Promise<ContentProfilesStateD
 export const saveContentProfilesConfig = (
   state: ContentProfilesStateDto
 ): Promise<ContentProfilesStateDto> => transport().saveContentProfilesConfig(state);
+export const triggerContentTranslation = (): Promise<ContentTranslationActionResult> =>
+  transport().triggerContentTranslation();
+export const pauseContentTranslation = (): Promise<ContentTranslationActionResult> =>
+  transport().pauseContentTranslation();
 
 // ---------------------------------------------------------------------------
 // Date helpers
@@ -426,6 +432,8 @@ export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>
   subscribeEvent("widget_open_feed_item", h);
 export const onFeedTitlesTranslated = (h: () => void) =>
   subscribeEvent("feed_titles_translated", () => h());
+export const onContentTranslationProgress = (h: (ev: ContentTranslationEvent) => void) =>
+  subscribeEvent("content_translation_progress", h);
 export const onAnomalyNotification = (h: (ev: AnomalyNotificationEvent) => void) =>
   subscribeEvent("anomaly_notification", h);
 

@@ -347,6 +347,8 @@ pub struct AppStatus {
     pub chrome_unauthenticated_platforms: Vec<String>,
     #[serde(default)]
     pub pending_chrome_disconnect_dialog: bool,
+    #[serde(default)]
+    pub content_translation: ContentTranslationStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -2048,6 +2050,65 @@ pub struct SyncProgressEvent {
     pub total: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentTranslationPhase {
+    #[default]
+    Idle,
+    Running,
+    Backoff,
+    Paused,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationTierDto {
+    ActiveSearch,
+    RssPool,
+    Bookmarks,
+    RssRest,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TranslationTierCounts {
+    pub active_search: u32,
+    pub rss_pool: u32,
+    pub bookmarks: u32,
+    pub rss_rest: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ContentTranslationStatus {
+    #[serde(default)]
+    pub seq: u32,
+    pub phase: ContentTranslationPhase,
+    pub run_id: Option<String>,
+    pub completed: u32,
+    pub total: u32,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub active_tier: Option<TranslationTierDto>,
+    pub current_title: Option<String>,
+    pub remaining: TranslationTierCounts,
+    pub backoff_until: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ContentTranslationEvent {
+    pub stage: String,
+    pub detail: String,
+    pub level: String,
+    pub status: ContentTranslationStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ContentTranslationActionResult {
+    pub accepted: bool,
+    pub pending: u32,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct WikiEvolvedEvent {
     pub commit_oid: String,
@@ -2203,6 +2264,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         compute_next_scheduled_run(&snapshot, Some(state.quiet_until_utc()))
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string());
     let chrome_alert = state.chrome_alert_snapshot();
+    let content_translation = state.translation_snapshot();
 
     Ok(AppStatus {
         initialized: interests_ready || corpus_count > 0 || wiki_page_count > 0,
@@ -2235,6 +2297,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         extension_connected: bridge.extension_connected,
         chrome_unauthenticated_platforms: chrome_alert.unauthenticated_platforms,
         pending_chrome_disconnect_dialog: chrome_alert.pending_disconnect_dialog,
+        content_translation,
     })
 }
 
@@ -5265,6 +5328,13 @@ pub async fn apply_settings(
     let prev_local_asr_base_url = core_settings.local_asr_base_url.clone();
     let prev_local_asr_model = core_settings.local_asr_model.clone();
     let prev_deeplx_urls = split_deeplx_urls(&core_settings.deeplx_urls);
+    let prev_free_llm_fallback_enabled = core_settings.free_llm_fallback_enabled;
+    let prev_free_llm_auto_discover = core_settings.free_llm_auto_discover;
+    let deeplx_token_provided = settings
+        .deeplx_token_input
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     core_settings.llm_base_url = settings.llm_base_url.clone();
     core_settings.llm_model = settings.llm_model.clone();
     core_settings.asr_base_url = settings.asr_base_url.clone();
@@ -5500,7 +5570,20 @@ pub async fn apply_settings(
     }
 
     let _ = state.refresh_free_service_health().await;
-    state.trigger_rss_translation_backfill("settings_saved", false, true);
+    let free_translation_config_changed = core_settings.deeplx_urls != prev_deeplx_urls
+        || deeplx_token_provided
+        || core_settings.free_llm_fallback_enabled != prev_free_llm_fallback_enabled
+        || core_settings.free_llm_auto_discover != prev_free_llm_auto_discover;
+    if free_translation_config_changed {
+        let state_tq = Arc::clone(state);
+        tokio::spawn(async move {
+            let _ = state_tq
+                .submit_translation(
+                    crate::task_coordinator::TranslationTrigger::FreeServiceRecovered,
+                )
+                .await;
+        });
+    }
     build_settings_dto(state)
 }
 
@@ -5941,7 +6024,8 @@ pub async fn run_free_services_test(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let has_draft_override = draft_urls.is_some() || draft_token.is_some();
+    let has_draft_override =
+        draft_urls.as_ref().is_some_and(|urls| urls != &saved_urls) || draft_token.is_some();
 
     let probe_translator = if has_draft_override {
         let allow_saved_token = match &draft_urls {
@@ -6064,7 +6148,14 @@ pub async fn run_free_services_test(
     ) = tokio::join!(tr_fut, llm_fut);
 
     if translate_ok && !has_draft_override {
-        state.trigger_rss_translation_backfill("free_service_test_passed", true, true);
+        let coord = Arc::clone(state.task_coordinator());
+        tokio::spawn(async move {
+            let _ = coord
+                .submit_translation(
+                    crate::task_coordinator::TranslationTrigger::FreeServiceRecovered,
+                )
+                .await;
+        });
     }
 
     Ok(FreeServicesTestResult {
@@ -6115,7 +6206,12 @@ pub async fn reset_free_service_cooldowns(
     state.free_translator().reset_cooldowns().await;
     state.free_llm().reset_cooldowns().await;
     let health = state.refresh_free_service_health().await;
-    state.trigger_rss_translation_backfill("cooldowns_reset", false, true);
+    let state_tq = Arc::clone(state.inner());
+    tokio::spawn(async move {
+        let _ = state_tq
+            .submit_translation(crate::task_coordinator::TranslationTrigger::FreeServiceRecovered)
+            .await;
+    });
     Ok(health)
 }
 
@@ -6881,7 +6977,7 @@ pub async fn apply_storage_directory_update(
     bootstrap_dir: Option<&Path>,
     req: UpdateStorageDirectoryRequest,
 ) -> Result<UpdateStorageDirectoryResult, String> {
-    let _migration_guard = state.try_acquire_storage_migration()?;
+    let _migration_guard = state.try_acquire_maintenance_guard()?;
 
     let bootstrap_dir_buf = bootstrap_dir
         .map(Path::to_path_buf)
@@ -6941,6 +7037,8 @@ pub async fn apply_storage_directory_update(
             new_dir.display()
         ));
     }
+
+    state.task_coordinator().cancel_translation_queue_for_migration();
 
     let old_exports_dir = old_paths.exports_dir();
     let new_exports_dir = new_paths.exports_dir();
@@ -7069,6 +7167,14 @@ pub async fn apply_storage_directory_update(
     } else {
         0
     };
+
+    drop(_migration_guard);
+    let state_tq = Arc::clone(state);
+    tokio::spawn(async move {
+        let _ = state_tq
+            .submit_translation(crate::task_coordinator::TranslationTrigger::Startup)
+            .await;
+    });
 
     let requires_restart = true;
     let directories = build_storage_directories_status(&new_paths, &bootstrap_dir_buf);
@@ -7381,7 +7487,7 @@ pub async fn clear_rss_feed(
         if rss_st.syncing {
             return Err("RSS 采集正在进行中，请等待完成后再清除 RSS 抓取".to_owned());
         }
-        state.cancel_rss_translation_backfill();
+        state.evict_translation_source(ideadig_core::TranslationSource::Rss);
         let res = state
             .db()
             .clear_fetched_rss_items()
@@ -7428,6 +7534,7 @@ pub async fn clear_active_search_feed(
         if search_st.syncing {
             return Err("6 平台主动搜索正在进行中，请等待完成后再清除主动搜索内容".to_owned());
         }
+        state.evict_translation_source(ideadig_core::TranslationSource::ActiveSearch);
         let deleted = state
             .db()
             .clear_fetched_active_search_items()
@@ -7584,8 +7691,6 @@ pub async fn translate_feed_item(
     if !updated {
         return Err("条目正文在翻译期间已更新，请重新点击翻译".to_owned());
     }
-
-    state.trigger_rss_translation_backfill("manual_translate_succeeded", false, true);
 
     Ok(TranslateItemResult {
         item_id: item.id,
@@ -7811,6 +7916,49 @@ pub async fn save_content_profiles_config(
 // tauri-specta Builder & TypeScript export
 // ---------------------------------------------------------------------------
 
+/// Manually clears pause/backoff/failure skips, rescans all four tiers, and starts translation.
+pub async fn run_trigger_content_translation(
+    state: &Arc<AppState>,
+) -> Result<ContentTranslationActionResult, String> {
+    let res = state
+        .submit_translation(crate::task_coordinator::TranslationTrigger::Manual)
+        .await?;
+    let message = if res.pending > 0 {
+        format!("已开始翻译 {} 篇待译内容", res.pending)
+    } else {
+        "已全部翻译".to_owned()
+    };
+    Ok(ContentTranslationActionResult {
+        accepted: true,
+        pending: res.pending,
+        message,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn trigger_content_translation(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentTranslationActionResult, String> {
+    run_trigger_content_translation(state.inner()).await
+}
+
+/// Pauses the background content translation queue, cancels in-flight work, and clears queued items.
+pub fn run_pause_content_translation(state: &Arc<AppState>) -> ContentTranslationActionResult {
+    let pending = state.pause_translation();
+    ContentTranslationActionResult {
+        accepted: true,
+        pending,
+        message: "已中断内容翻译".to_owned(),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pause_content_translation(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ContentTranslationActionResult, String> {
+    Ok(run_pause_content_translation(state.inner()))
+}
+
 /// Builds the `tauri-specta` builder with all IdeaDig IPC commands registered.
 pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
     SpectaBuilder::<tauri::Wry>::new().commands(collect_commands![
@@ -7902,6 +8050,8 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         delete_content_profile,
         import_content_profile,
         save_content_profiles_config,
+        trigger_content_translation,
+        pause_content_translation,
     ])
 }
 

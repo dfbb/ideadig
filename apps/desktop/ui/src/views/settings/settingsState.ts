@@ -2,13 +2,16 @@ import type {
   AddBlockRuleRequest,
   BlockRuleKindDto,
   ContentProfilesStateDto,
+  ContentTranslationStatus,
   DailyMetricsDto,
   EffectivenessSummaryDto,
   FeedbackSignalWeightsDto,
   GlobalRankWeightsDto,
   RecommendationConfigDto,
   SettingsConfig,
+  SyncLogEntry,
   TestFreeServicesRequest,
+  TranslationTierDto,
   VersionDiffDto,
 } from "../../lib/types";
 
@@ -467,7 +470,66 @@ export const LOG_STAGE_LABELS: Record<string, string> = {
   interest_gen: "关注点生成",
   cold_start: "冷启动",
   daily_sync: "RSS 采集",
+  tq_enqueue: "入队",
+  tq_probe: "连通性探测",
+  tq_start: "开始翻译",
+  tq_item: "单篇完成",
+  tq_titles: "标题批完成",
+  tq_failed: "单篇失败",
+  tq_backoff: "冷却退避",
+  tq_preempt: "优先级切换",
+  tq_completed: "本轮完成",
+  tq_paused: "已中断",
+  tq_evicted: "来源清除",
+  tq_idle: "已全部翻译",
+  tq_cancelled: "已取消",
 };
+
+export type SyncLogCategory = SyncLogEntry["category"];
+
+export const TRANSLATION_TIER_LABELS: Record<TranslationTierDto, string> = {
+  active_search: "主动搜索",
+  rss_pool: "RSS 推荐",
+  bookmarks: "外部收藏",
+  rss_rest: "RSS 其余",
+};
+
+export function formatBackoffUntilTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function selectLatestTranslationStatus(
+  current: ContentTranslationStatus | null | undefined,
+  incoming: ContentTranslationStatus | null | undefined
+): ContentTranslationStatus | null {
+  if (!current) return incoming ?? null;
+  if (!incoming) return current;
+  return incoming.seq >= current.seq ? incoming : current;
+}
+
+export function resolveSyncLogCategory(
+  entry: Pick<SyncLogEntry, "job_id" | "stage"> & { category?: SyncLogCategory }
+): SyncLogCategory {
+  if (entry.category) return entry.category;
+  if (entry.stage.startsWith("tq_")) return "content_translation";
+  if (
+    entry.job_id === "interest_gen" ||
+    entry.stage === "cold_start" ||
+    INTEREST_PIPELINE_STAGES.some((s) => s.id === entry.stage)
+  ) {
+    return "interest_gen";
+  }
+  if (entry.stage === "active_search") return "active_search";
+  if (entry.stage === "bookmarks" || entry.stage === "bookmark_sync") {
+    return "bookmark_sync";
+  }
+  return "daily_sync";
+}
 
 export function normalizeDir(value: string): string {
   const trimmed = value.trim();

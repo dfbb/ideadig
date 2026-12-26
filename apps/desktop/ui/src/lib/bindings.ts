@@ -94,6 +94,8 @@ export const commands = {
 	deleteContentProfile: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<ContentProfilesStateDto_Serialize>("delete_content_profile", { id }, options),
 	importContentProfile: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<ContentProfilesStateDto_Serialize>("import_content_profile", { dir }, options),
 	saveContentProfilesConfig: (state: ContentProfilesStateDto_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ContentProfilesStateDto_Serialize>("save_content_profiles_config", { state }, options),
+	triggerContentTranslation: (options?: InvokeOptions) => __TAURI_INVOKE<ContentTranslationActionResult>("trigger_content_translation", undefined, options),
+	pauseContentTranslation: (options?: InvokeOptions) => __TAURI_INVOKE<ContentTranslationActionResult>("pause_content_translation", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -222,6 +224,7 @@ export type AppStatus_Deserialize = {
 	extension_connected?: boolean,
 	chrome_unauthenticated_platforms?: string[],
 	pending_chrome_disconnect_dialog?: boolean,
+	content_translation?: ContentTranslationStatus_Deserialize,
 };
 
 export type AppStatus_Serialize = {
@@ -255,6 +258,7 @@ export type AppStatus_Serialize = {
 	extension_connected: boolean,
 	chrome_unauthenticated_platforms: string[],
 	pending_chrome_disconnect_dialog: boolean,
+	content_translation: ContentTranslationStatus_Serialize,
 };
 
 export type BackgroundTaskStartResult = {
@@ -486,6 +490,44 @@ export type ContentProfilesStateDto_Serialize = {
 	max_topic_ratio: number | null,
 	profiles: ContentProfileDto_Serialize[],
 	load_errors: string[],
+};
+
+export type ContentTranslationActionResult = {
+	accepted: boolean,
+	pending: number,
+	message: string,
+};
+
+export type ContentTranslationPhase = "idle" | "running" | "backoff" | "paused" | "done";
+
+export type ContentTranslationStatus = ContentTranslationStatus_Serialize | ContentTranslationStatus_Deserialize;
+
+export type ContentTranslationStatus_Deserialize = {
+	seq?: number,
+	phase: ContentTranslationPhase,
+	run_id?: string | null,
+	completed: number,
+	total: number,
+	succeeded: number,
+	failed: number,
+	active_tier?: TranslationTierDto | null,
+	current_title?: string | null,
+	remaining: TranslationTierCounts,
+	backoff_until?: string | null,
+};
+
+export type ContentTranslationStatus_Serialize = {
+	seq: number,
+	phase: ContentTranslationPhase,
+	run_id: string | null,
+	completed: number,
+	total: number,
+	succeeded: number,
+	failed: number,
+	active_tier: TranslationTierDto | null,
+	current_title: string | null,
+	remaining: TranslationTierCounts,
+	backoff_until: string | null,
 };
 
 export type CorpusHitDto = {
@@ -1924,6 +1966,15 @@ export type TranslateItemResult_Serialize = {
 	full_text: string,
 	full_text_fetched: boolean,
 };
+
+export type TranslationTierCounts = {
+	active_search: number,
+	rss_pool: number,
+	bookmarks: number,
+	rss_rest: number,
+};
+
+export type TranslationTierDto = "active_search" | "rss_pool" | "bookmarks" | "rss_rest";
 
 export type TriggerActiveSearchRequest = TriggerActiveSearchRequest_Serialize | TriggerActiveSearchRequest_Deserialize;
 

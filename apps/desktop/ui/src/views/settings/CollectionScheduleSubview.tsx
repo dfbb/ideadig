@@ -19,6 +19,7 @@ import type {
   ChromeBridgeDiagnostics,
   CollectionTaskKind,
   ContentProfileDto,
+  ContentTranslationStatus,
   InterestGenerationEvent,
   JobRunRecord,
   SettingsConfig,
@@ -28,9 +29,13 @@ import type {
 import {
   ACTIVE_SEARCH_PIPELINE_STAGES,
   type CollectionTab,
+  formatBackoffUntilTime,
   INTEREST_PIPELINE_STAGES,
   LOG_STAGE_LABELS,
+  resolveSyncLogCategory,
   RSS_PIPELINE_STAGES,
+  type SyncLogCategory,
+  TRANSLATION_TIER_LABELS,
 } from "./settingsState";
 
 const OPENCLI_EXTENSION_STORE_URL =
@@ -85,6 +90,9 @@ interface CollectionScheduleSubviewProps {
   liveActiveSearchProgress?: SyncProgressEvent | null;
   liveBookmarkProgress?: SyncProgressEvent | null;
   liveInterestProgress?: InterestGenerationEvent | null;
+  translationStatus?: ContentTranslationStatus | null;
+  translationActionPending?: boolean;
+  translationIdleHint?: boolean;
   syncLogs?: SyncLogEntry[];
   jobRuns: JobRunRecord[];
   loadingJobs: boolean;
@@ -102,6 +110,8 @@ interface CollectionScheduleSubviewProps {
   onClearSyncLogs?: () => void;
   onTriggerRssSync?: () => void;
   onTriggerActiveSearch?: () => void;
+  onTriggerTranslation?: () => void;
+  onPauseTranslation?: () => void;
   onRefreshJobs: () => void;
   onNotify: (msg: string) => void;
 }
@@ -130,6 +140,9 @@ export function CollectionScheduleSubview({
   liveActiveSearchProgress = null,
   liveBookmarkProgress = null,
   liveInterestProgress = null,
+  translationStatus = null,
+  translationActionPending = false,
+  translationIdleHint = false,
   syncLogs = [],
   jobRuns,
   loadingJobs,
@@ -147,12 +160,12 @@ export function CollectionScheduleSubview({
   onClearSyncLogs,
   onTriggerRssSync,
   onTriggerActiveSearch,
+  onTriggerTranslation,
+  onPauseTranslation,
   onRefreshJobs,
   onNotify,
 }: CollectionScheduleSubviewProps) {
-  const [logFilter, setLogFilter] = useState<
-    "all" | "interest_gen" | "daily_sync" | "active_search" | "bookmark_sync"
-  >("all");
+  const [logFilter, setLogFilter] = useState<"all" | SyncLogCategory>("all");
 
   const handleOpenExtensionStore = async () => {
     try {
@@ -1323,31 +1336,191 @@ export function CollectionScheduleSubview({
             })()}
           </section>
 
+          {/* Content translation queue track */}
+          {(() => {
+            const phase = translationStatus?.phase ?? "idle";
+            const isIdle = phase === "idle";
+            const isRunning = phase === "running";
+            const isBackoff = phase === "backoff";
+            const isPaused = phase === "paused";
+            const isDone = phase === "done";
+            const showIdleHint = translationIdleHint && (isIdle || isDone);
+            const remaining = translationStatus?.remaining ?? {
+              active_search: 0,
+              rss_pool: 0,
+              bookmarks: 0,
+              rss_rest: 0,
+            };
+            const remainingTotal =
+              remaining.active_search +
+              remaining.rss_pool +
+              remaining.bookmarks +
+              remaining.rss_rest;
+            const total = translationStatus?.total ?? 0;
+            const completed = translationStatus?.completed ?? 0;
+            const succeeded = translationStatus?.succeeded ?? 0;
+            const failed = translationStatus?.failed ?? 0;
+            const pct =
+              total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : isDone ? 100 : 0;
+            const backoffTime = formatBackoffUntilTime(translationStatus?.backoff_until);
+            const canPause =
+              !translationActionPending && (isRunning || isBackoff || remainingTotal > 0);
+            const dotColor = showIdleHint
+              ? "var(--success)"
+              : isRunning
+                ? "var(--accent)"
+                : isBackoff
+                  ? "var(--warning)"
+                  : isDone
+                    ? "var(--success)"
+                    : "var(--ink-muted)";
+            const barColor = showIdleHint
+              ? "var(--success)"
+              : isBackoff
+                ? "var(--warning)"
+                : isDone
+                  ? "var(--success)"
+                  : isPaused
+                    ? "var(--ink-muted)"
+                    : "var(--accent)";
+            const badgeText = showIdleHint
+              ? "已全部翻译"
+              : isRunning
+                ? "翻译中"
+                : isBackoff
+                  ? backoffTime
+                    ? `冷却中 · ${backoffTime} 恢复`
+                    : "冷却中"
+                  : isPaused
+                    ? "已中断"
+                    : isDone
+                      ? `已完成 · 成功 ${succeeded} / 失败 ${failed}`
+                      : "空闲";
+            const counterText =
+              total > 0
+                ? `${completed}/${total} (${pct}%)`
+                : showIdleHint
+                  ? "已全部翻译"
+                  : isDone
+                    ? "已完成"
+                    : isBackoff
+                      ? "冷却中"
+                      : isPaused
+                        ? "已中断"
+                        : "空闲";
+            return (
+              <section
+                className="space-y-3 rounded-[6px] border p-4"
+                style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-[14px] font-semibold">内容翻译进度（独立线程）</h2>
+                    <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                      仅使用免费翻译服务，按 主动搜索 &gt; RSS 推荐 &gt; 外部收藏 &gt; RSS 其余 依次翻译标题与正文。
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(
+                        isRunning ||
+                          translationActionPending ||
+                          switchingDir ||
+                          !onTriggerTranslation
+                      )}
+                      onClick={onTriggerTranslation}
+                      className="btn-base btn-primary btn-sm"
+                    >
+                      <Play size={12} className={isRunning ? "animate-pulse" : ""} />
+                      <span>{isRunning ? "翻译中…" : "立即翻译"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={Boolean(!canPause || !onPauseTranslation)}
+                      onClick={onPauseTranslation}
+                      className="btn-base btn-secondary btn-sm"
+                      style={
+                        canPause
+                          ? { borderColor: "var(--danger)", color: "var(--danger)" }
+                          : undefined
+                      }
+                    >
+                      <Square size={12} />
+                      <span>中断</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                      <span className="shrink-0 font-medium">{badgeText}</span>
+                    </div>
+                    <span
+                      className="shrink-0 font-mono text-[11.5px] tabular-nums"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      {counterText}
+                    </span>
+                  </div>
+                  <div
+                    className="h-2 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: "var(--bg-subtle)" }}
+                  >
+                    <div
+                      className="h-full transition-all duration-200"
+                      style={{ width: `${pct}%`, backgroundColor: barColor }}
+                    />
+                  </div>
+                  {isRunning &&
+                    (translationStatus?.active_tier || translationStatus?.current_title) && (
+                      <div
+                        className="truncate text-[12px]"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        {translationStatus.active_tier && (
+                          <span className="mr-1.5 font-medium" style={{ color: "var(--ink)" }}>
+                            [{TRANSLATION_TIER_LABELS[translationStatus.active_tier]}]
+                          </span>
+                        )}
+                        <span>{translationStatus.current_title ?? ""}</span>
+                      </div>
+                    )}
+                  <div
+                    className="text-[11.5px] tabular-nums"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    主动搜索 {remaining.active_search} · RSS 推荐 {remaining.rss_pool} · 外部收藏{" "}
+                    {remaining.bookmarks} · RSS 其余 {remaining.rss_rest}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
+
           {/* Live streaming logs */}
           {(() => {
-            const resolveCategory = (
-              entry: SyncLogEntry
-            ): "interest_gen" | "daily_sync" | "active_search" | "bookmark_sync" => {
-              if (entry.category) return entry.category;
-              if (
-                entry.job_id === "interest_gen" ||
-                entry.stage === "cold_start" ||
-                INTEREST_PIPELINE_STAGES.some((s) => s.id === entry.stage)
-              ) {
-                return "interest_gen";
-              }
-              if (entry.stage === "active_search") return "active_search";
-              if (entry.stage === "bookmarks" || entry.stage === "bookmark_sync") {
-                return "bookmark_sync";
-              }
-              return "daily_sync";
-            };
-            const interestLogCount = syncLogs.filter((e) => resolveCategory(e) === "interest_gen").length;
-            const rssLogCount = syncLogs.filter((e) => resolveCategory(e) === "daily_sync").length;
-            const searchLogCount = syncLogs.filter((e) => resolveCategory(e) === "active_search").length;
-            const bookmarkLogCount = syncLogs.filter((e) => resolveCategory(e) === "bookmark_sync").length;
+            const interestLogCount = syncLogs.filter(
+              (e) => resolveSyncLogCategory(e) === "interest_gen"
+            ).length;
+            const rssLogCount = syncLogs.filter(
+              (e) => resolveSyncLogCategory(e) === "daily_sync"
+            ).length;
+            const searchLogCount = syncLogs.filter(
+              (e) => resolveSyncLogCategory(e) === "active_search"
+            ).length;
+            const bookmarkLogCount = syncLogs.filter(
+              (e) => resolveSyncLogCategory(e) === "bookmark_sync"
+            ).length;
+            const translationLogCount = syncLogs.filter(
+              (e) => resolveSyncLogCategory(e) === "content_translation"
+            ).length;
             const filteredLogs = syncLogs.filter((entry) =>
-              logFilter === "all" ? true : resolveCategory(entry) === logFilter
+              logFilter === "all" ? true : resolveSyncLogCategory(entry) === logFilter
             );
             return (
               <section className="space-y-2">
@@ -1363,6 +1536,7 @@ export function CollectionScheduleSubview({
                         { id: "daily_sync", label: `RSS 采集 (${rssLogCount})` },
                         { id: "active_search", label: `主动搜索 (${searchLogCount})` },
                         { id: "bookmark_sync", label: `平台收藏 (${bookmarkLogCount})` },
+                        { id: "content_translation", label: `内容翻译 (${translationLogCount})` },
                       ] as const
                     ).map((tab) => (
                       <button
@@ -1400,13 +1574,13 @@ export function CollectionScheduleSubview({
                 >
                   {filteredLogs.length === 0 ? (
                     <div style={{ color: "var(--ink-muted)" }}>
-                      暂无匹配的实时日志。触发关注点生成、RSS 采集、6 平台主动搜索或抓取社媒收藏后，将在此实时输出各阶段进度与报错详情。
+                      暂无匹配的实时日志。触发关注点生成、RSS 采集、6 平台主动搜索、抓取社媒收藏或内容翻译后，将在此实时输出各阶段进度与报错详情。
                     </div>
                   ) : (
                     <div className="space-y-1">
                       {[...filteredLogs].reverse().map((entry) => {
                         const stageLabel = LOG_STAGE_LABELS[entry.stage] ?? entry.stage;
-                        const isInterest = resolveCategory(entry) === "interest_gen";
+                        const isInterest = resolveSyncLogCategory(entry) === "interest_gen";
                         return (
                           <div key={entry.id} className="flex items-start gap-2">
                             <span className="shrink-0 tabular-nums" style={{ color: "var(--ink-muted)" }}>
