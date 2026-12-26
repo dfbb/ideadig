@@ -30,6 +30,8 @@ import type {
 import { computeWidgetMinSize } from "./desktopShell";
 import type {
   AnomalyNotificationEvent,
+  ContentTranslationEvent,
+  ContentTranslationStatus,
   GuiFeedReadStateEvent,
   InterestGenerationEvent,
   JobErrorEvent,
@@ -64,6 +66,7 @@ export type PreviewEventMap = {
   gui_feed_read_state: GuiFeedReadStateEvent;
   widget_open_feed_item: WidgetOpenItemEvent;
   feed_titles_translated: number;
+  content_translation_progress: ContentTranslationEvent;
   anomaly_notification: AnomalyNotificationEvent;
 };
 
@@ -74,6 +77,27 @@ export type PreviewEventEmitter = <K extends keyof PreviewEventMap>(
 
 const MAX_RETAINED_VERSIONS = 30;
 const PREVIEW_DATA_ROOT_DEFAULT = "~/Library/Application Support/IdeaDig";
+
+function createDefaultTranslationStatus(): ContentTranslationStatus {
+  return {
+    seq: 0,
+    phase: "idle",
+    run_id: null,
+    completed: 0,
+    total: 0,
+    succeeded: 0,
+    failed: 0,
+    active_tier: null,
+    current_title: null,
+    remaining: {
+      active_search: 0,
+      rss_pool: 0,
+      bookmarks: 0,
+      rss_rest: 0,
+    },
+    backoff_until: null,
+  };
+}
 
 function formatLocalDate(d: Date): string {
   const yyyy = d.getFullYear();
@@ -679,6 +703,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
   let previewBlockRules: BlockRuleDto_Serialize[] = [];
   const exposureKeys = new Set<string>();
   let effectiveInteractionsSincePersona = 2;
+  let previewTranslationSeq = 0;
 
   let previewInterests: InterestsConfigDto_Serialize = {
     custom_keywords: [],
@@ -1243,6 +1268,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
         extension_connected: true,
         chrome_unauthenticated_platforms: [],
         pending_chrome_disconnect_dialog: false,
+        content_translation: createDefaultTranslationStatus(),
       };
     },
 
@@ -2262,6 +2288,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
           extension_connected: true,
           chrome_unauthenticated_platforms: [],
           pending_chrome_disconnect_dialog: false,
+          content_translation: createDefaultTranslationStatus(),
         },
         settings: structuredClone(previewSettings),
         moved_items_count: movedItemsCount,
@@ -2633,6 +2660,47 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
         }),
       };
       return structuredClone(previewContentProfiles);
+    },
+
+    async triggerContentTranslation() {
+      previewTranslationSeq += 1;
+      const status: ContentTranslationStatus = {
+        ...createDefaultTranslationStatus(),
+        seq: previewTranslationSeq,
+        phase: "done",
+        run_id: `preview-tq-${Date.now()}`,
+      };
+      emitLocalEvent("content_translation_progress", {
+        stage: "tq_idle",
+        detail: "已全部翻译",
+        level: "info",
+        status,
+      });
+      return {
+        accepted: true,
+        pending: 0,
+        message: "已全部翻译",
+      };
+    },
+
+    async pauseContentTranslation() {
+      previewTranslationSeq += 1;
+      const status: ContentTranslationStatus = {
+        ...createDefaultTranslationStatus(),
+        seq: previewTranslationSeq,
+        phase: "paused",
+      };
+      emitLocalEvent("content_translation_progress", {
+        stage: "tq_paused",
+        detail: "已中断内容翻译",
+        level: "info",
+        status,
+      });
+      return {
+        accepted: true,
+        pending: 0,
+        message: "已中断内容翻译",
+      };
     },
   };
 }

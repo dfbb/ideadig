@@ -189,7 +189,12 @@ pub fn run(paths: AppPaths) {
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);
             state.restart_scheduler();
-            state.trigger_rss_translation_backfill("startup", false, true);
+            let state_tq = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = state_tq
+                    .submit_translation(crate::task_coordinator::TranslationTrigger::Startup)
+                    .await;
+            });
 
             app.manage(state);
             widget::sync_desktop_widget_window(app.handle());

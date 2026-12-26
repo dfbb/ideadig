@@ -102,6 +102,7 @@ impl Tier3LlmAdapter {
         target_lang: &LangCode,
         timeout: Duration,
         cancel: Option<CancellationToken>,
+        allow_unvetted: bool,
     ) -> Result<Tier3ScalarSuccess, Tier3Error> {
         let Some(client) = self.client.as_ref() else {
             return Err(unavailable_error(
@@ -118,9 +119,18 @@ impl Tier3LlmAdapter {
         let started = Instant::now();
         let prompt = build_scalar_prompt(text, source_lang, target_lang);
         let codepoints = measure_len(text, ChunkUnit::Codepoints);
+        let profile = if allow_unvetted {
+            LlmTaskProfile::ShortScalar { codepoints }
+        } else {
+            LlmTaskProfile::LongGeneral {
+                needs_json: false,
+                estimated_input_chars: codepoints,
+                allow_unvetted_discovered: false,
+            }
+        };
         let req = ChatRequest {
             messages: vec![ChatMessage::user(prompt)],
-            profile: LlmTaskProfile::ShortScalar { codepoints },
+            profile,
             max_tokens: None,
             temperature: Some(0.0),
             tools: None,
@@ -142,6 +152,7 @@ impl Tier3LlmAdapter {
         target_lang: &LangCode,
         timeout: Duration,
         cancel: Option<CancellationToken>,
+        allow_unvetted: bool,
     ) -> Result<Tier3BatchSuccess, Tier3Error> {
         let Some(client) = self.client.as_ref() else {
             return Err(unavailable_error(
@@ -167,7 +178,14 @@ impl Tier3LlmAdapter {
         }
         if texts.len() == 1 {
             let res = self
-                .translate_scalar(&texts[0], source_lang, target_lang, timeout, cancel)
+                .translate_scalar(
+                    &texts[0],
+                    source_lang,
+                    target_lang,
+                    timeout,
+                    cancel,
+                    allow_unvetted,
+                )
                 .await?;
             return Ok(Tier3BatchSuccess {
                 texts: vec![res.text],
@@ -203,6 +221,7 @@ impl Tier3LlmAdapter {
                         target_lang,
                         remaining,
                         cancel.clone(),
+                        allow_unvetted,
                     )
                     .await?;
                 last_provider = res.provider_id;
@@ -218,16 +237,25 @@ impl Tier3LlmAdapter {
                     .iter()
                     .map(|s| measure_len(s, ChunkUnit::Codepoints))
                     .sum();
+                let profile = if allow_unvetted {
+                    LlmTaskProfile::BatchTranslation {
+                        segment_count: chunk.len(),
+                        total_codepoints,
+                    }
+                } else {
+                    LlmTaskProfile::LongGeneral {
+                        needs_json: false,
+                        estimated_input_chars: total_codepoints,
+                        allow_unvetted_discovered: false,
+                    }
+                };
                 let req = ChatRequest {
                     messages: vec![ChatMessage::user(build_compact_batch_prompt(
                         chunk,
                         source_lang,
                         target_lang,
                     ))],
-                    profile: LlmTaskProfile::BatchTranslation {
-                        segment_count: chunk.len(),
-                        total_codepoints,
-                    },
+                    profile,
                     max_tokens: None,
                     temperature: Some(0.0),
                     tools: None,
@@ -282,16 +310,25 @@ impl Tier3LlmAdapter {
                 .iter()
                 .map(|s| measure_len(s, ChunkUnit::Codepoints))
                 .sum();
+            let profile = if allow_unvetted {
+                LlmTaskProfile::BatchTranslation {
+                    segment_count: chunk.len(),
+                    total_codepoints,
+                }
+            } else {
+                LlmTaskProfile::LongGeneral {
+                    needs_json: false,
+                    estimated_input_chars: total_codepoints,
+                    allow_unvetted_discovered: false,
+                }
+            };
             let req = ChatRequest {
                 messages: vec![ChatMessage::user(build_sentinel_prompt(
                     &batch.prompt_text,
                     source_lang,
                     target_lang,
                 ))],
-                profile: LlmTaskProfile::BatchTranslation {
-                    segment_count: chunk.len(),
-                    total_codepoints,
-                },
+                profile,
                 max_tokens: None,
                 temperature: Some(0.0),
                 tools: None,

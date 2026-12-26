@@ -191,6 +191,9 @@ pub enum Priority {
 pub enum BatchMode {
     #[default]
     Standard,
+    /// Excludes crowdsourced short-sentence engines (MyMemory, AI Horde, Pollinations) and
+    /// auto-discovered unvetted free-LLM endpoints per ADR 0001.
+    StrictPrivacy,
     Document,
     Image {
         label_slots: Option<Vec<usize>>,

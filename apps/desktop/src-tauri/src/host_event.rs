@@ -11,8 +11,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::commands::{
-    InterestGenerationEvent, InterestGenerationEventKind, JobErrorEvent, JobKind,
-    SyncProgressEvent, WikiEvolvedEvent,
+    ContentTranslationEvent, InterestGenerationEvent, InterestGenerationEventKind, JobErrorEvent,
+    JobKind, SyncProgressEvent, WikiEvolvedEvent,
 };
 use crate::notify_os;
 
@@ -173,6 +173,7 @@ pub enum HostEventMessage {
     ChromeDisconnectPrompt,
     LocalModelHealthChanged,
     FeedTitlesTranslated,
+    ContentTranslation(ContentTranslationEvent),
     AnomalyNotification {
         dedup_key: String,
         title: String,
@@ -329,6 +330,11 @@ impl HostEvent for TauriHostEventAdapter {
             HostEventMessage::FeedTitlesTranslated => {
                 if let Some(app) = maybe_app {
                     let _ = app.emit("feed_titles_translated", 1u32);
+                }
+            }
+            HostEventMessage::ContentTranslation(event) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("content_translation_progress", event);
                 }
             }
             HostEventMessage::AnomalyNotification {

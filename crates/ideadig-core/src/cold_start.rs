@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use free_translate::FreeTranslator;
 use ideadig_connectors::{
     RawFeedItem, SocialConnector, derive_non_url_title_from_markdown, is_bare_url_title,
 };
@@ -31,8 +30,7 @@ use crate::config::{
 use crate::content_profile::ContentProfileCatalog;
 use crate::daily_sync::SyncProgress;
 use crate::db::{
-    CorpusDocRow, Database, FeedFilter, FeedItemRow, JobRunRow, NewCorpusDoc, NewFeedItem,
-    UpsertOutcome,
+    CorpusDocRow, Database, FeedFilter, JobRunRow, NewCorpusDoc, NewFeedItem, UpsertOutcome,
 };
 use crate::dedupe::{canonicalize_url, dedupe_and_cluster};
 use crate::error::{CoreError, Result};
@@ -43,7 +41,6 @@ use crate::paths::AppPaths;
 use crate::prompts::{
     p01_cold_start_doc_map, p02_cold_start_doc_map_merge, p02_cold_start_profile_reduce,
 };
-use crate::translation::{ContentTranslator, is_translatable_source, needs_zh_translation};
 use crate::wiki::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, WikiUpdater};
 
 const DEFAULT_MAP_BATCH_SIZE: usize = 4;
@@ -200,7 +197,6 @@ pub struct ColdStartService {
     paths: AppPaths,
     db: Arc<Database>,
     llm: LlmClient,
-    free_translator: Option<Arc<FreeTranslator>>,
     wiki_updater: Option<WikiUpdater>,
     social: Option<SocialConnector>,
     interest_model: Option<Arc<LocalInterestModel>>,
@@ -219,18 +215,11 @@ impl ColdStartService {
             paths,
             db,
             llm,
-            free_translator: None,
             wiki_updater,
             social,
             interest_model: None,
             profile_catalog: None,
         }
-    }
-
-    /// Injects the shared [`FreeTranslator`] used for background bookmark auto-translation.
-    pub fn with_free_translator(mut self, free_translator: Arc<FreeTranslator>) -> Self {
-        self.free_translator = Some(free_translator);
-        self
     }
 
     /// Attaches the local interest model so cold-start completion initializes the Rocchio
@@ -631,71 +620,6 @@ impl ColdStartService {
                         }
                     }
                 }
-            }
-        }
-
-        // Auto-translate newly synced or still-untranslated English Twitter / YouTube / arXiv bookmarks.
-        let mut seen_translate_ids = std::collections::HashSet::new();
-        let mut bookmarks_to_translate: Vec<FeedItemRow> = Vec::new();
-        for id in &synced_bookmark_ids {
-            if seen_translate_ids.insert(id.clone())
-                && let Ok(Some(row)) = self.db.get_feed_item(id)
-                && row.translated_text.is_none()
-                && is_translatable_source(&row.platform, &row.canonical_url).is_some()
-                && needs_zh_translation(&row.title, &row.raw_text)
-            {
-                bookmarks_to_translate.push(row);
-            }
-        }
-        if let Ok(existing_bms) = self.db.query_feed(&FeedFilter {
-            is_bookmark: Some(true),
-            exclude_useless: true,
-            limit: Some(MAX_BOOKMARKS_HARD_CAP),
-            ..Default::default()
-        }) {
-            for row in existing_bms {
-                if row.translated_text.is_none()
-                    && is_translatable_source(&row.platform, &row.canonical_url).is_some()
-                    && needs_zh_translation(&row.title, &row.raw_text)
-                    && seen_translate_ids.insert(row.id.clone())
-                {
-                    bookmarks_to_translate.push(row);
-                }
-            }
-        }
-        if !bookmarks_to_translate.is_empty() {
-            if let Some(ft) = &self.free_translator {
-                let total = bookmarks_to_translate.len();
-                emit_progress(
-                    &progress,
-                    "bookmark_cluster",
-                    0,
-                    total,
-                    format!("正在翻译英文收藏 (0/{total})…"),
-                );
-                let translator =
-                    ContentTranslator::with_free_translator(Arc::clone(ft), self.llm.clone());
-                let progress_ref = &progress;
-                let translated = translator
-                    .translate_feed_rows(&self.db, &bookmarks_to_translate, |done, total, _| {
-                        emit_progress(
-                            progress_ref,
-                            "bookmark_cluster",
-                            done,
-                            total,
-                            format!("正在翻译英文收藏 ({done}/{total})…"),
-                        );
-                    })
-                    .await;
-                info!(
-                    translated,
-                    total, "bookmark EN->ZH translation completed"
-                );
-            } else {
-                warn!(
-                    count = bookmarks_to_translate.len(),
-                    "skipping bookmark EN->ZH auto-translation because no FreeTranslator is configured"
-                );
             }
         }
 

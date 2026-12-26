@@ -332,7 +332,7 @@ test("Slice 3: previewAdapter retains 30 persona/rule versions, computes diffs/r
   assert.deepEqual(jevKeys, []);
 });
 
-test("Slice 4: ipc exposes and dispatches all 88 bindings.ts commands with exact Rust invoke names", async () => {
+test("Slice 4: ipc exposes and dispatches all 90 bindings.ts commands with exact Rust invoke names", async () => {
   const bindingsSrc = fs.readFileSync(path.join(libDir, "bindings.ts"), "utf8");
   const start = bindingsSrc.indexOf("export const commands = {");
   const end = bindingsSrc.indexOf("\n};", start);
@@ -340,7 +340,7 @@ test("Slice 4: ipc exposes and dispatches all 88 bindings.ts commands with exact
   const entries = [...block.matchAll(/^\t(\w+): .*?__TAURI_INVOKE<[^>]+>\("([^"]+)"/gm)].map(
     (m) => ({ fnName: m[1], rustCmd: m[2] })
   );
-  assert.equal(entries.length, 88);
+  assert.equal(entries.length, 90);
   assert.equal("markWidgetItemClicked" in ipc, false);
 
   await withTauriMock(async (calls) => {
@@ -493,4 +493,68 @@ test("Slice 6: free services IPC, previewAdapter origin-isolated DeepLX draft, a
   const resetHealth = await adapter.resetFreeServiceCooldowns();
   assert.equal(resetHealth.free_translate_cooling_count, 0);
   assert.equal(resetHealth.free_llm_cooling_count, 0);
+});
+
+test("Slice 7: content translation IPC subscriptions, AppStatus default, and previewAdapter events", async () => {
+  await withTauriMock(async (calls) => {
+    await ipc.triggerContentTranslation();
+    await ipc.pauseContentTranslation();
+    assert.deepEqual(calls, [
+      { cmd: "trigger_content_translation", args: {} },
+      { cmd: "pause_content_translation", args: {} },
+    ]);
+  });
+
+  const received = [];
+  const unlisten = await ipc.onContentTranslationProgress((ev) => received.push(ev));
+  assert.equal(typeof unlisten, "function");
+  unlisten();
+
+  const emitted = [];
+  const adapter = createPreviewAdapter((event, payload) => emitted.push({ event, payload }));
+  const status = await adapter.getAppStatus();
+  assert.deepEqual(status.content_translation, {
+    seq: 0,
+    phase: "idle",
+    run_id: null,
+    completed: 0,
+    total: 0,
+    succeeded: 0,
+    failed: 0,
+    active_tier: null,
+    current_title: null,
+    remaining: {
+      active_search: 0,
+      rss_pool: 0,
+      bookmarks: 0,
+      rss_rest: 0,
+    },
+    backoff_until: null,
+  });
+
+  const updated = await adapter.updateStorageDirectory({
+    new_path: "/tmp/preview-tq",
+    move_existing_contents: false,
+    restart_if_needed: false,
+  });
+  assert.deepEqual(updated.app_status.content_translation, status.content_translation);
+
+  const trig = await adapter.triggerContentTranslation();
+  assert.equal(trig.accepted, true);
+  assert.equal(trig.pending, 0);
+  assert.equal(trig.message, "已全部翻译");
+
+  const paused = await adapter.pauseContentTranslation();
+  assert.equal(paused.accepted, true);
+  assert.equal(paused.message, "已中断内容翻译");
+
+  assert.equal(emitted.length, 2);
+  assert.equal(emitted[0].event, "content_translation_progress");
+  assert.equal(emitted[0].payload.stage, "tq_idle");
+  assert.equal(emitted[0].payload.level, "info");
+  assert.equal(emitted[0].payload.status.seq, 1);
+  assert.equal(emitted[1].event, "content_translation_progress");
+  assert.equal(emitted[1].payload.stage, "tq_paused");
+  assert.equal(emitted[1].payload.status.phase, "paused");
+  assert.equal(emitted[1].payload.status.seq, 2);
 });

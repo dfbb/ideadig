@@ -532,23 +532,23 @@ html:not([data-window-kind="widget"]) .text-\[10\.5px\] {
 }
 
 html:not([data-window-kind="widget"]) .text-\[11px\] {
-  font-size: calc(11px * var(--ui-font-scale, 1));
+  font-size: max(11px, calc(11px * var(--ui-font-scale, 1)));
 }
 
 html:not([data-window-kind="widget"]) .text-\[11\.5px\] {
-  font-size: calc(11.5px * var(--ui-font-scale, 1));
+  font-size: max(11px, calc(11.5px * var(--ui-font-scale, 1)));
 }
 
 html:not([data-window-kind="widget"]) .text-\[12px\] {
-  font-size: calc(12px * var(--ui-font-scale, 1));
+  font-size: max(11px, calc(12px * var(--ui-font-scale, 1)));
 }
 
 html:not([data-window-kind="widget"]) .text-\[12\.5px\] {
-  font-size: calc(12.5px * var(--ui-font-scale, 1));
+  font-size: max(11px, calc(12.5px * var(--ui-font-scale, 1)));
 }
 
 html:not([data-window-kind="widget"]) .text-\[13px\] {
-  font-size: calc(13px * var(--ui-font-scale, 1));
+  font-size: max(11px, calc(13px * var(--ui-font-scale, 1)));
 }
 
 html:not([data-window-kind="widget"]) .text-\[13\.5px\] {

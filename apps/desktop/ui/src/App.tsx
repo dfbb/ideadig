@@ -6,6 +6,7 @@ import { Modal } from "./components/Modal";
 import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
 import { invalidateContentProfileNames } from "./lib/contentProfiles";
+import { selectLatestTranslationStatus } from "./views/settings/settingsState";
 import {
   applyTheme,
   applyUiTypography,
@@ -26,6 +27,7 @@ import {
   onAnomalyNotification,
   onBookmarkSyncProgress,
   onChromeDisconnectPrompt,
+  onContentTranslationProgress,
   onFeedTitlesTranslated,
   onInterestGeneration,
   onJobError,
@@ -41,6 +43,7 @@ import {
 } from "./lib/ipc";
 import type {
   AppStatus,
+  ContentTranslationStatus,
   FeedFocusRequest,
   FeedItem,
   InterestGenerationEvent,
@@ -98,6 +101,7 @@ export function App() {
   const [liveInterestProgress, setLiveInterestProgress] = useState<InterestGenerationEvent | null>(
     null
   );
+  const [liveTranslation, setLiveTranslation] = useState<ContentTranslationStatus | null>(null);
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [settingsSectionSeed, setSettingsSectionSeed] = useState<
     "sources" | "progress" | "corpus" | "models" | "appearance" | "schedule" | null
@@ -133,12 +137,33 @@ export function App() {
       .then((st) => {
         if (request !== statusRequest.current) return;
         setStatus((prev) => {
-          const sameValue = (a: unknown, b: unknown) =>
-            a === b ||
-            (Array.isArray(a) &&
-              Array.isArray(b) &&
-              a.length === b.length &&
-              a.every((v, i) => v === b[i]));
+          const sameValue = (a: unknown, b: unknown): boolean => {
+            if (a === b) return true;
+            if (Array.isArray(a) && Array.isArray(b)) {
+              return a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
+            }
+            if (
+              a &&
+              b &&
+              typeof a === "object" &&
+              typeof b === "object" &&
+              !Array.isArray(a) &&
+              !Array.isArray(b)
+            ) {
+              const ka = Object.keys(a as Record<string, unknown>);
+              const kb = Object.keys(b as Record<string, unknown>);
+              return (
+                ka.length === kb.length &&
+                ka.every((k) =>
+                  sameValue(
+                    (a as Record<string, unknown>)[k],
+                    (b as Record<string, unknown>)[k]
+                  )
+                )
+              );
+            }
+            return false;
+          };
           if (
             prev &&
             (Object.keys(st) as (keyof AppStatus)[]).every((key) =>
@@ -272,6 +297,7 @@ export function App() {
       setLiveActiveSearchProgress(null);
       setLiveBookmarkProgress(null);
       setLiveInterestProgress(null);
+      setLiveTranslation(null);
       setTheme(nextSettings.theme);
       applyTheme(nextSettings.theme);
       applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size ?? 13);
@@ -452,6 +478,24 @@ export function App() {
         setRefreshToken((n) => n + 1);
         refreshStatus();
       }
+    }).then(register);
+
+    onContentTranslationProgress((ev) => {
+      setLiveTranslation((prev) => selectLatestTranslationStatus(prev, ev.status));
+      setSyncLogs((prev) => [
+        ...prev.slice(-399),
+        {
+          id: `tq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          job_id: ev.status.run_id ?? "content_translation",
+          category: "content_translation",
+          stage: ev.stage,
+          detail: ev.detail,
+          completed: ev.status.completed,
+          total: ev.status.total,
+          level: ev.level,
+        },
+      ]);
     }).then(register);
 
     onWikiEvolved((ev) => {
@@ -819,6 +863,7 @@ export function App() {
                   liveActiveSearchProgress={liveActiveSearchProgress}
                   liveBookmarkProgress={liveBookmarkProgress}
                   liveInterestProgress={liveInterestProgress}
+                  liveTranslation={liveTranslation}
                   syncLogs={syncLogs}
                   refreshToken={refreshToken}
                   onClearSyncLogs={() => setSyncLogs([])}

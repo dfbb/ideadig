@@ -22,16 +22,15 @@ use crate::dedupe::canonicalize_url;
 use crate::error::{CoreError, Result};
 use crate::llm::{ChatMessage, ConcurrencyBackoff, LlmClient, LlmConcurrencyPermit};
 use crate::prompts::{p19_translate_en_zh_system, p19_translate_en_zh_user};
+use crate::translation_queue::QUEUE_TITLE_BATCH_MAX;
 
 pub const TARGET_TRANSLATE_CHUNK_CHARS: usize = 5_000;
 pub const MAX_TRANSLATE_CHUNK_CHARS: usize = 6_800;
 pub const MAX_AUTO_TRANSLATE_CHARS: usize = 120_000;
 pub const TITLE_TRANSLATE_BATCH_SIZE: usize = 25;
+pub const QUEUE_CONSECUTIVE_FAILURE_LIMIT: usize = 3;
 const FREE_BATCH_MAX_SLOTS: usize = 24;
 const MAX_CHUNK_RETRIES: usize = 2;
-const MAX_CONCURRENT_BATCH_ITEMS: usize = 4;
-const MAX_CONCURRENT_RSS_BACKFILL_ITEMS: usize = 2;
-const RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT: usize = 3;
 const FREE_TRANSLATE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LONG_DOC_TRUNCATION_NOTICE: &str = "> *注：原文篇幅超长，以上为核心正文译文；其余部分可切换顶栏「英文原文」或点击「阅读原文」查看。*";
@@ -105,20 +104,21 @@ pub fn needs_zh_translation(title: &str, text: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RssTranslationNeed {
+pub struct ItemTranslationNeed {
     pub needs_body: bool,
     pub needs_title: bool,
 }
 
-impl RssTranslationNeed {
+impl ItemTranslationNeed {
     pub fn any(self) -> bool {
         self.needs_body || self.needs_title
     }
 }
 
-/// Determines whether an RSS `feed_items` row needs automatic Chinese translation for its body,
-/// title, or both. Already-Chinese rows and already-translated rows return `(false, false)`.
-pub fn rss_row_translation_need(row: &FeedItemRow) -> RssTranslationNeed {
+/// Determines whether a `feed_items` row needs background Chinese translation for its body,
+/// title, or both across all sources (active search, RSS, bookmarks). Already-Chinese rows,
+/// already-translated rows, and untranscribed YouTube bodies are skipped.
+pub fn item_translation_need(row: &FeedItemRow) -> ItemTranslationNeed {
     let has_translated_text = row
         .translated_text
         .as_deref()
@@ -136,20 +136,19 @@ pub fn rss_row_translation_need(row: &FeedItemRow) -> RssTranslationNeed {
         && needs_zh_translation(&row.title, &row.raw_text);
     let needs_title = !has_translated_title && needs_title_zh_translation(&row.title);
 
-    RssTranslationNeed {
+    ItemTranslationNeed {
         needs_body,
         needs_title,
     }
 }
 
-/// Result summary for a single RSS background backfill batch.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RssBackfillResult {
-    pub translated: usize,
-    pub failed: usize,
-    pub failed_ids: Vec<String>,
-    pub cancelled: bool,
-    pub stopped_on_unavailable: bool,
+/// Outcome of translating and persisting a single item via the background translation queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueItemOutcome {
+    Translated,
+    Failed(String),
+    Skipped,
+    Cancelled,
 }
 
 /// Sends a minimal synthetic probe to verify that `FreeTranslator` is reachable and returning
@@ -352,6 +351,7 @@ impl ContentTranslator {
             max_chars,
             false,
             Priority::Interactive,
+            BatchMode::Standard,
             None,
         )
         .await
@@ -366,6 +366,7 @@ impl ContentTranslator {
         max_chars: Option<usize>,
         has_existing_translated_title: bool,
         priority: Priority,
+        batch_mode: BatchMode,
         cancel: Option<CancellationToken>,
     ) -> Result<TranslatedContent> {
         if title.trim().is_empty() && markdown.trim().is_empty() {
@@ -458,7 +459,7 @@ impl ContentTranslator {
                 source_lang: LangCode::Auto,
                 target_lang: LangCode::ZhHans,
                 priority,
-                batch_mode: BatchMode::Standard,
+                batch_mode: batch_mode.clone(),
                 timeout: None,
                 accept_unchanged: false,
                 cancel: cancel.clone(),
@@ -762,328 +763,201 @@ impl ContentTranslator {
         Ok(strip_optional_body_tags(raw.trim()))
     }
 
-    /// Translates a slice of feed rows, persisting each successful translation to SQLite and
-    /// reporting completion progress via `progress_cb(done, total, item)`.
-    pub async fn translate_feed_rows(
+    /// Translates a single queue item's body (and title when missing) using `Priority::Batch`.
+    /// Checks `cancel.is_cancelled()` after translation and before any DB write so cancelled runs
+    /// never persist stale output; missing rows or concurrently mutated `raw_text` return `Skipped`.
+    pub async fn translate_queue_body(
         &self,
         db: &Database,
-        items: &[FeedItemRow],
-        mut progress_cb: impl FnMut(usize, usize, &FeedItemRow),
-    ) -> usize {
-        let eligible: Vec<(usize, TranslatableKind)> = items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, row)| {
-                let kind = is_translatable_source(&row.platform, &row.canonical_url)?;
-                if kind == TranslatableKind::Youtube && !row.full_text_fetched {
-                    return None;
-                }
-                Some((idx, kind))
-            })
-            .collect();
-        let total = eligible.len();
-        if total == 0 {
-            return 0;
+        row: &FeedItemRow,
+        cancel: CancellationToken,
+    ) -> QueueItemOutcome {
+        if cancel.is_cancelled() {
+            return QueueItemOutcome::Cancelled;
         }
-
-        let mut queue: VecDeque<(usize, TranslatableKind)> = eligible.into_iter().collect();
-        let mut set: JoinSet<(usize, Result<TranslatedContent>)> = JoinSet::new();
-        let mut done = 0usize;
-        let mut succeeded = 0usize;
-
-        while !queue.is_empty() || !set.is_empty() {
-            while set.len() < MAX_CONCURRENT_BATCH_ITEMS {
-                let Some((idx, kind)) = queue.pop_front() else {
-                    break;
-                };
-                let translator = self.clone();
-                let title = items[idx].title.clone();
-                let raw_text = items[idx].raw_text.clone();
-                let already_has_title = items[idx]
+        let kind = is_translatable_source(&row.platform, &row.canonical_url)
+            .unwrap_or(TranslatableKind::General);
+        let has_translated_title = row
+            .translated_title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let batch_mode = if row.is_bookmark {
+            BatchMode::StrictPrivacy
+        } else {
+            BatchMode::Standard
+        };
+        let res = self
+            .translate_item_internal(
+                kind,
+                &row.title,
+                &row.raw_text,
+                Some(MAX_AUTO_TRANSLATE_CHARS),
+                has_translated_title,
+                Priority::Batch,
+                batch_mode,
+                Some(cancel.clone()),
+            )
+            .await;
+        if cancel.is_cancelled() {
+            return QueueItemOutcome::Cancelled;
+        }
+        match res {
+            Ok(translated) => {
+                if !translated.translated_text.trim().is_empty() {
+                    match db.update_feed_item_translation_if_empty_with_cancel(
+                        &row.id,
+                        &row.raw_text,
+                        translated.translated_title.as_deref(),
+                        &translated.translated_text,
+                        &cancel,
+                    ) {
+                        Ok(crate::db::QueueDbWrite::Written) => QueueItemOutcome::Translated,
+                        Ok(crate::db::QueueDbWrite::Skipped) => QueueItemOutcome::Skipped,
+                        Ok(crate::db::QueueDbWrite::Cancelled) => QueueItemOutcome::Cancelled,
+                        Err(err) => QueueItemOutcome::Failed(err.to_string()),
+                    }
+                } else if let Some(zh_title) = translated
                     .translated_title
                     .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty());
-                let prio = crate::llm::current_llm_priority();
-                set.spawn(crate::llm::with_llm_priority(prio, async move {
-                    let res = translator
-                        .translate_item_internal(
-                            kind,
-                            &title,
-                            &raw_text,
-                            Some(MAX_AUTO_TRANSLATE_CHARS),
-                            already_has_title,
-                            Priority::Batch,
-                            None,
-                        )
-                        .await;
-                    (idx, res)
-                }));
-            }
-
-            let Some(joined) = set.join_next().await else {
-                break;
-            };
-            let Ok((idx, res)) = joined else {
-                continue;
-            };
-            done += 1;
-            let row = &items[idx];
-            match res {
-                Ok(translated) => match db.update_feed_item_translation(
-                    &row.id,
-                    &row.raw_text,
-                    translated.translated_title.as_deref(),
-                    &translated.translated_text,
-                ) {
-                    Ok(true) => succeeded += 1,
-                    Ok(false) => {
-                        warn!(
-                            item_id = %row.id,
-                            "discarded stale P19 translation because raw_text was upgraded concurrently"
-                        );
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match db.update_feed_item_translated_title_with_cancel(
+                        &row.id,
+                        zh_title,
+                        &cancel,
+                    ) {
+                        Ok(crate::db::QueueDbWrite::Written) => QueueItemOutcome::Translated,
+                        Ok(crate::db::QueueDbWrite::Skipped) => QueueItemOutcome::Skipped,
+                        Ok(crate::db::QueueDbWrite::Cancelled) => QueueItemOutcome::Cancelled,
+                        Err(err) => QueueItemOutcome::Failed(err.to_string()),
                     }
-                    Err(err) => {
-                        warn!(item_id = %row.id, "failed to save translation: {err}");
-                    }
-                },
-                Err(err) => {
-                    warn!(item_id = %row.id, title = %row.title, "P19 translation failed: {err}");
+                } else {
+                    QueueItemOutcome::Skipped
                 }
             }
-            progress_cb(done, total, row);
+            Err(err) => QueueItemOutcome::Failed(err.to_string()),
         }
-
-        succeeded
     }
 
-    /// Backfills untranslated RSS library rows (all sources including `TranslatableKind::General`)
-    /// using `Priority::Batch`, supporting cooperative cancellation and stopping early after
-    /// consecutive failures when the free translator becomes unavailable.
-    pub async fn translate_rss_backfill_rows(
+    /// Batch-translates title-only queue rows (at most `QUEUE_TITLE_BATCH_MAX` slots per request)
+    /// using `Priority::Batch`. Checks `cancel.is_cancelled()` inside each DB write lock and
+    /// persists each translated title individually without stripping legitimate numeric prefixes.
+    pub async fn translate_queue_titles(
         &self,
         db: &Database,
-        items: &[FeedItemRow],
-        cancel: Option<CancellationToken>,
-        mut progress_cb: impl FnMut(usize, usize, &FeedItemRow),
-    ) -> RssBackfillResult {
-        let mut body_jobs: Vec<(usize, TranslatableKind)> = Vec::new();
-        let mut title_only_jobs: Vec<usize> = Vec::new();
-
-        for (idx, row) in items.iter().enumerate() {
-            let need = rss_row_translation_need(row);
-            if need.needs_body {
-                let kind = is_translatable_source(&row.platform, &row.canonical_url)
-                    .unwrap_or(TranslatableKind::General);
-                body_jobs.push((idx, kind));
-            } else if need.needs_title {
-                title_only_jobs.push(idx);
-            }
+        rows: &[FeedItemRow],
+        cancel: CancellationToken,
+    ) -> Vec<(String, QueueItemOutcome)> {
+        if rows.is_empty() {
+            return Vec::new();
         }
-
-        let total = body_jobs.len() + title_only_jobs.len();
-        if total == 0 {
-            return RssBackfillResult::default();
-        }
-
-        let mut result = RssBackfillResult::default();
-        let mut done = 0usize;
-        let mut consecutive_failures = 0usize;
-
-        // 1. Batch-translate title-only RSS rows (e.g., empty body or Chinese body with foreign title).
-        for chunk in title_only_jobs.chunks(FREE_BATCH_MAX_SLOTS) {
-            if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                result.cancelled = true;
-                return result;
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(QUEUE_TITLE_BATCH_MAX) {
+            if cancel.is_cancelled() {
+                outcomes.extend(
+                    rows[outcomes.len()..]
+                        .iter()
+                        .map(|r| (r.id.clone(), QueueItemOutcome::Cancelled)),
+                );
+                return outcomes;
             }
-            if consecutive_failures >= RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT {
-                result.stopped_on_unavailable = true;
-                return result;
-            }
-
             let texts: Vec<String> = chunk
                 .iter()
-                .map(|&idx| normalize_single_line_title(&items[idx].title))
+                .map(|row| normalize_single_line_title(&row.title))
                 .collect();
+            let batch_mode = if chunk.iter().any(|r| r.is_bookmark) {
+                BatchMode::StrictPrivacy
+            } else {
+                BatchMode::Standard
+            };
             let req = TranslateBatchRequest {
                 texts,
                 source_lang: LangCode::Auto,
                 target_lang: LangCode::ZhHans,
                 priority: Priority::Batch,
-                batch_mode: BatchMode::Standard,
+                batch_mode,
                 timeout: None,
                 accept_unchanged: false,
-                cancel: cancel.clone(),
+                cancel: Some(cancel.clone()),
             };
-            match self.free_translator.translate_batch_slots(req).await {
+            let batch_res = self.free_translator.translate_batch_slots(req).await;
+            if cancel.is_cancelled() {
+                outcomes.extend(
+                    rows[outcomes.len()..]
+                        .iter()
+                        .map(|r| (r.id.clone(), QueueItemOutcome::Cancelled)),
+                );
+                return outcomes;
+            }
+            match batch_res {
                 Ok(outcome) => {
-                    let mut updates: Vec<(String, String)> = Vec::new();
-                    let mut chunk_succeeded = 0usize;
-                    for (&idx, slot_res) in chunk.iter().zip(outcome.slots) {
-                        let row = &items[idx];
-                        match slot_res {
-                            Ok(raw) => {
-                                let clean = clean_translated_title_line(&raw);
-                                if !clean.is_empty() {
-                                    updates.push((row.id.clone(), clean));
-                                    chunk_succeeded += 1;
+                    let mut slots = outcome.slots.into_iter();
+                    for row in chunk {
+                        if cancel.is_cancelled() {
+                            outcomes.extend(
+                                rows[outcomes.len()..]
+                                    .iter()
+                                    .map(|r| (r.id.clone(), QueueItemOutcome::Cancelled)),
+                            );
+                            return outcomes;
+                        }
+                        let item_outcome = match slots.next() {
+                            Some(Ok(raw)) => {
+                                let clean = clean_slot_translated_title(&raw);
+                                if clean.is_empty() {
+                                    QueueItemOutcome::Failed("empty translated title".to_owned())
                                 } else {
-                                    result.failed += 1;
-                                    result.failed_ids.push(row.id.clone());
+                                    match db.update_feed_item_translated_title_with_cancel(
+                                        &row.id,
+                                        &clean,
+                                        &cancel,
+                                    ) {
+                                        Ok(crate::db::QueueDbWrite::Written) => {
+                                            QueueItemOutcome::Translated
+                                        }
+                                        Ok(crate::db::QueueDbWrite::Skipped) => {
+                                            QueueItemOutcome::Skipped
+                                        }
+                                        Ok(crate::db::QueueDbWrite::Cancelled) => {
+                                            outcomes.extend(
+                                                rows[outcomes.len()..]
+                                                    .iter()
+                                                    .map(|r| {
+                                                        (r.id.clone(), QueueItemOutcome::Cancelled)
+                                                    }),
+                                            );
+                                            return outcomes;
+                                        }
+                                        Err(err) => QueueItemOutcome::Failed(err.to_string()),
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                warn!(item_id = %row.id, "RSS backfill title translation failed: {err}");
-                                result.failed += 1;
-                                result.failed_ids.push(row.id.clone());
+                            Some(Err(err)) => QueueItemOutcome::Failed(err.to_string()),
+                            None => {
+                                QueueItemOutcome::Failed("missing translation slot".to_owned())
                             }
-                        }
-                    }
-                    if !updates.is_empty() {
-                        match db.update_feed_item_translated_titles_batch(&updates) {
-                            Ok(n) => {
-                                result.translated += n;
-                                if chunk_succeeded > 0 {
-                                    consecutive_failures = 0;
-                                }
-                            }
-                            Err(err) => {
-                                warn!("failed to save RSS backfill translated titles: {err}");
-                            }
-                        }
-                    } else if chunk_succeeded == 0 {
-                        consecutive_failures += 1;
-                    }
-                    for &idx in chunk {
-                        done += 1;
-                        progress_cb(done, total, &items[idx]);
+                        };
+                        outcomes.push((row.id.clone(), item_outcome));
                     }
                 }
                 Err(TranslateError::Cancelled) => {
-                    result.cancelled = true;
-                    return result;
+                    outcomes.extend(
+                        rows[outcomes.len()..]
+                            .iter()
+                            .map(|r| (r.id.clone(), QueueItemOutcome::Cancelled)),
+                    );
+                    return outcomes;
                 }
                 Err(err) => {
-                    warn!("RSS backfill title batch failed: {err}");
-                    consecutive_failures += 1;
-                    for &idx in chunk {
-                        result.failed += 1;
-                        result.failed_ids.push(items[idx].id.clone());
-                        done += 1;
-                        progress_cb(done, total, &items[idx]);
+                    let msg = err.to_string();
+                    for row in chunk {
+                        outcomes.push((row.id.clone(), QueueItemOutcome::Failed(msg.clone())));
                     }
                 }
             }
         }
-
-        // 2. Translate body (+ title when missing) RSS rows with gentle concurrency.
-        let mut queue: VecDeque<(usize, TranslatableKind)> = body_jobs.into_iter().collect();
-        let mut set: JoinSet<(usize, Result<TranslatedContent>)> = JoinSet::new();
-
-        while !queue.is_empty() || !set.is_empty() {
-            let stop_spawning = cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
-                || consecutive_failures >= RSS_BACKFILL_CONSECUTIVE_FAILURE_LIMIT;
-            if stop_spawning {
-                if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                    result.cancelled = true;
-                } else {
-                    result.stopped_on_unavailable = true;
-                }
-                queue.clear();
-            }
-
-            while !stop_spawning && set.len() < MAX_CONCURRENT_RSS_BACKFILL_ITEMS {
-                let Some((idx, kind)) = queue.pop_front() else {
-                    break;
-                };
-                let translator = self.clone();
-                let title = items[idx].title.clone();
-                let raw_text = items[idx].raw_text.clone();
-                let already_has_title = items[idx]
-                    .translated_title
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty());
-                let item_cancel = cancel.clone();
-                let prio = crate::llm::current_llm_priority();
-                set.spawn(crate::llm::with_llm_priority(prio, async move {
-                    let res = translator
-                        .translate_item_internal(
-                            kind,
-                            &title,
-                            &raw_text,
-                            Some(MAX_AUTO_TRANSLATE_CHARS),
-                            already_has_title,
-                            Priority::Batch,
-                            item_cancel,
-                        )
-                        .await;
-                    (idx, res)
-                }));
-            }
-
-            let Some(joined) = set.join_next().await else {
-                break;
-            };
-            let Ok((idx, res)) = joined else {
-                continue;
-            };
-            done += 1;
-            let row = &items[idx];
-            match res {
-                Ok(translated) => {
-                    let persisted = if !translated.translated_text.trim().is_empty() {
-                        db.update_feed_item_translation(
-                            &row.id,
-                            &row.raw_text,
-                            translated.translated_title.as_deref(),
-                            &translated.translated_text,
-                        )
-                    } else if let Some(zh_title) = translated
-                        .translated_title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        db.update_feed_item_translated_titles_batch(&[(
-                            row.id.clone(),
-                            zh_title.to_owned(),
-                        )])
-                        .map(|n| n > 0)
-                    } else {
-                        Ok(false)
-                    };
-                    match persisted {
-                        Ok(true) => {
-                            result.translated += 1;
-                            consecutive_failures = 0;
-                        }
-                        Ok(false) => {
-                            warn!(
-                                item_id = %row.id,
-                                "discarded stale RSS backfill translation because raw_text changed concurrently"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(item_id = %row.id, "failed to save RSS backfill translation: {err}");
-                            result.failed += 1;
-                            result.failed_ids.push(row.id.clone());
-                        }
-                    }
-                }
-                Err(err) => {
-                    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                        result.cancelled = true;
-                    } else {
-                        warn!(item_id = %row.id, title = %row.title, "RSS backfill translation failed: {err}");
-                        result.failed += 1;
-                        result.failed_ids.push(row.id.clone());
-                        consecutive_failures += 1;
-                    }
-                }
-            }
-            progress_cb(done, total, row);
-        }
-
-        result
+        outcomes
     }
 
     async fn translate_single_title(&self, title: &str) -> Option<String> {
@@ -2403,6 +2277,30 @@ fn format_numbered_title_batch<'a>(titles: impl IntoIterator<Item = &'a str>) ->
         .map(|(i, t)| format!("[{}] {}", i + 1, t.trim()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Cleans an independent slot-translated title: strips optional wrapper tags and bracketed
+/// index markers (`[1]`, `【2】`) while preserving legitimate numeric prefixes (`3.14 版本发布`,
+/// `2.5 倍加速`).
+fn clean_slot_translated_title(raw_line: &str) -> String {
+    static RE_BRACKET_MARKER: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE_TAG: OnceLock<Regex> = OnceLock::new();
+    let re_marker = RE_BRACKET_MARKER.get_or_init(|| {
+        Regex::new(r"^\s*(?:\[\d+\]|【\d+】)\s*").expect("bracket marker")
+    });
+    let re_tag = RE_TITLE_TAG.get_or_init(|| {
+        Regex::new(r"(?is)^<(?:title_zh|target_title)>\s*(.*?)\s*</(?:title_zh|target_title)>$")
+            .expect("title tag")
+    });
+
+    let mut s = raw_line.trim().to_owned();
+    if let Some(caps) = re_tag.captures(&s)
+        && let Some(inner) = caps.get(1)
+    {
+        s = inner.as_str().trim().to_owned();
+    }
+    s = re_marker.replace(&s, "").trim().to_owned();
+    normalize_single_line_title(&s)
 }
 
 fn clean_translated_title_line(raw_line: &str) -> String {

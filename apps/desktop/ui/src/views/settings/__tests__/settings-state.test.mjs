@@ -399,3 +399,99 @@ test("Slice 6: DeepLX URL parsing, free services draft builder, and content-tran
     }
   );
 });
+
+test("Slice 7: content translation tq_* labels, tier labels, backoff HH:MM formatting, and log category resolution", () => {
+  const expectedTqLabels = {
+    tq_enqueue: "入队",
+    tq_probe: "连通性探测",
+    tq_start: "开始翻译",
+    tq_item: "单篇完成",
+    tq_titles: "标题批完成",
+    tq_failed: "单篇失败",
+    tq_backoff: "冷却退避",
+    tq_preempt: "优先级切换",
+    tq_completed: "本轮完成",
+    tq_paused: "已中断",
+    tq_evicted: "来源清除",
+    tq_idle: "已全部翻译",
+    tq_cancelled: "已取消",
+  };
+  for (const [key, label] of Object.entries(expectedTqLabels)) {
+    assert.equal(state.LOG_STAGE_LABELS[key], label, `LOG_STAGE_LABELS[${key}]`);
+  }
+
+  assert.deepEqual(state.TRANSLATION_TIER_LABELS, {
+    active_search: "主动搜索",
+    rss_pool: "RSS 推荐",
+    bookmarks: "外部收藏",
+    rss_rest: "RSS 其余",
+  });
+
+  assert.equal(
+    state.formatBackoffUntilTime(new Date(2026, 11, 26, 14, 5, 0).toISOString()),
+    "14:05"
+  );
+  assert.equal(
+    state.formatBackoffUntilTime(new Date(2026, 11, 26, 8, 9, 0).toISOString()),
+    "08:09"
+  );
+  assert.equal(state.formatBackoffUntilTime(null), null);
+  assert.equal(state.formatBackoffUntilTime(undefined), null);
+  assert.equal(state.formatBackoffUntilTime(""), null);
+  assert.equal(state.formatBackoffUntilTime("not-a-date"), null);
+
+  assert.equal(
+    state.resolveSyncLogCategory({
+      category: "content_translation",
+      job_id: "r1",
+      stage: "tq_item",
+    }),
+    "content_translation"
+  );
+  assert.equal(
+    state.resolveSyncLogCategory({ job_id: "r1", stage: "tq_preempt" }),
+    "content_translation"
+  );
+  assert.equal(
+    state.resolveSyncLogCategory({ job_id: "interest_gen", stage: "doc_map" }),
+    "interest_gen"
+  );
+  assert.equal(
+    state.resolveSyncLogCategory({ job_id: "j1", stage: "active_search" }),
+    "active_search"
+  );
+  assert.equal(
+    state.resolveSyncLogCategory({ job_id: "j2", stage: "bookmarks" }),
+    "bookmark_sync"
+  );
+  assert.equal(
+    state.resolveSyncLogCategory({ job_id: "j3", stage: "dedupe" }),
+    "daily_sync"
+  );
+
+  const runningOld = {
+    seq: 5,
+    phase: "running",
+    run_id: "r1",
+    completed: 1,
+    total: 5,
+    succeeded: 1,
+    failed: 0,
+    active_tier: "rss_pool",
+    current_title: "Old",
+    remaining: { active_search: 0, rss_pool: 3, bookmarks: 0, rss_rest: 0 },
+    backoff_until: null,
+  };
+  const pausedNew = {
+    ...runningOld,
+    seq: 6,
+    phase: "paused",
+    active_tier: null,
+    current_title: null,
+    remaining: { active_search: 0, rss_pool: 0, bookmarks: 0, rss_rest: 0 },
+  };
+  assert.deepEqual(state.selectLatestTranslationStatus(pausedNew, runningOld), pausedNew);
+  assert.deepEqual(state.selectLatestTranslationStatus(runningOld, pausedNew), pausedNew);
+  assert.deepEqual(state.selectLatestTranslationStatus(null, pausedNew), pausedNew);
+  assert.deepEqual(state.selectLatestTranslationStatus(pausedNew, null), pausedNew);
+});

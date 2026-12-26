@@ -26,6 +26,7 @@ import {
   listJobRuns,
   onLocalModelHealthChanged,
   onUiPrefsUpdated,
+  pauseContentTranslation,
   pickDirectory,
   restartApp,
   runColdStart,
@@ -33,6 +34,7 @@ import {
   saveContentProfilesConfig,
   saveSettings,
   syncSocialBookmarks,
+  triggerContentTranslation,
   triggerPlatformLogin,
   updateStorageDirectory,
   updateUiAppearance,
@@ -43,6 +45,7 @@ import type {
   CollectionTaskKind,
   ContentProfileDto,
   ContentProfilesStateDto,
+  ContentTranslationStatus,
   InterestGenerationEvent,
   JobRunRecord,
   SettingsConfig,
@@ -67,6 +70,7 @@ import {
   mergeDirtyFlags,
   normalizeDir,
   resolveInitialSubview,
+  selectLatestTranslationStatus,
   SETTINGS_SUBVIEWS,
   type SettingsDraftFlags,
   type SettingsSection,
@@ -109,6 +113,7 @@ interface SettingsViewProps {
   liveActiveSearchProgress?: SyncProgressEvent | null;
   liveBookmarkProgress?: SyncProgressEvent | null;
   liveInterestProgress?: InterestGenerationEvent | null;
+  liveTranslation?: ContentTranslationStatus | null;
   syncLogs?: SyncLogEntry[];
   refreshToken?: number;
   onClearSyncLogs?: () => void;
@@ -149,6 +154,7 @@ export function SettingsView({
   liveActiveSearchProgress = null,
   liveBookmarkProgress = null,
   liveInterestProgress = null,
+  liveTranslation = null,
   syncLogs = [],
   refreshToken = 0,
   onClearSyncLogs,
@@ -239,6 +245,22 @@ export function SettingsView({
   const [clearingProfileWiki, setClearingProfileWiki] = useState(false);
   const [cancellingTask, setCancellingTask] = useState<CollectionTaskKind | null>(null);
   const [pendingResetAction, setPendingResetAction] = useState<PendingResetAction | null>(null);
+  const [translationActionPending, setTranslationActionPending] = useState(false);
+  const [translationIdleHint, setTranslationIdleHint] = useState(false);
+  const translationIdleTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (translationIdleTimerRef.current !== null) {
+        window.clearTimeout(translationIdleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const translationStatus = selectLatestTranslationStatus(
+    status?.content_translation ?? null,
+    liveTranslation
+  );
 
   // Storage / Corpus / Skills state
   const [storageDirs, setStorageDirs] = useState<StorageDirectoriesStatus | null>(null);
@@ -990,6 +1012,47 @@ export function SettingsView({
     }
   };
 
+  const handleTriggerTranslation = useCallback(async () => {
+    if (translationActionPending || translationStatus?.phase === "running" || switchingDir) {
+      return;
+    }
+    setTranslationActionPending(true);
+    try {
+      const res = await triggerContentTranslation();
+      onNotify(res.message);
+      if (translationIdleTimerRef.current !== null) {
+        window.clearTimeout(translationIdleTimerRef.current);
+        translationIdleTimerRef.current = null;
+      }
+      if (res.pending === 0) {
+        setTranslationIdleHint(true);
+        translationIdleTimerRef.current = window.setTimeout(() => {
+          setTranslationIdleHint(false);
+          translationIdleTimerRef.current = null;
+        }, 3000);
+      } else {
+        setTranslationIdleHint(false);
+      }
+    } catch (err) {
+      onNotify(`启动内容翻译失败：${String(err)}`);
+    } finally {
+      setTranslationActionPending(false);
+    }
+  }, [translationActionPending, translationStatus?.phase, switchingDir, onNotify]);
+
+  const handlePauseTranslation = useCallback(async () => {
+    if (translationActionPending) return;
+    setTranslationActionPending(true);
+    try {
+      const res = await pauseContentTranslation();
+      onNotify(res.message);
+    } catch (err) {
+      onNotify(`中断内容翻译失败：${String(err)}`);
+    } finally {
+      setTranslationActionPending(false);
+    }
+  }, [translationActionPending, onNotify]);
+
   const openResetIfIdle = (e: MouseEvent<HTMLButtonElement>, action: PendingResetAction) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1313,6 +1376,9 @@ export function SettingsView({
                 liveActiveSearchProgress={liveActiveSearchProgress}
                 liveBookmarkProgress={liveBookmarkProgress}
                 liveInterestProgress={liveInterestProgress}
+                translationStatus={translationStatus}
+                translationActionPending={translationActionPending}
+                translationIdleHint={translationIdleHint}
                 syncLogs={syncLogs}
                 jobRuns={jobRuns}
                 loadingJobs={loadingJobs}
@@ -1342,6 +1408,8 @@ export function SettingsView({
                 onClearSyncLogs={onClearSyncLogs}
                 onTriggerRssSync={onTriggerRssSync}
                 onTriggerActiveSearch={onTriggerActiveSearch}
+                onTriggerTranslation={() => void handleTriggerTranslation()}
+                onPauseTranslation={() => void handlePauseTranslation()}
                 onRefreshJobs={() => void handleRefreshJobs()}
                 onNotify={onNotify}
               />

@@ -27,6 +27,9 @@ export type {
   ContentProfileDto_Serialize as ContentProfileDto,
   ContentProfileRulesDto_Serialize as ContentProfileRulesDto,
   ContentProfilesStateDto_Serialize as ContentProfilesStateDto,
+  ContentTranslationActionResult,
+  ContentTranslationPhase,
+  ContentTranslationStatus_Serialize as ContentTranslationStatus,
   CorpusHitDto as CorpusHit,
   CorpusOrigin,
   CorpusSearchRequest_Deserialize as CorpusSearchRequest,
@@ -133,6 +136,8 @@ export type {
   ThemeMode,
   TranslateItemRequest,
   TranslateItemResult_Serialize as TranslateItemResult,
+  TranslationTierCounts,
+  TranslationTierDto,
   TriggerActiveSearchRequest_Deserialize as TriggerActiveSearchRequest,
   TriggerDailySyncRequest_Deserialize as TriggerDailySyncRequest,
   TriggerPlatformLoginRequest,
@@ -165,7 +170,13 @@ export type {
   WritingStyleProfile,
 } from "./bindings";
 
-import type { JobKind, ReadState, SlideOutlineItemDto, WidgetOpenItemEvent } from "./bindings";
+import type {
+  ContentTranslationStatus_Serialize as ContentTranslationStatus,
+  JobKind,
+  ReadState,
+  SlideOutlineItemDto,
+  WidgetOpenItemEvent,
+} from "./bindings";
 
 // ---------------------------------------------------------------------------
 // Pure frontend view & host event types (not exported as specta command DTOs)
@@ -189,7 +200,12 @@ export interface SyncLogEntry {
   id: string;
   timestamp: string;
   job_id: string;
-  category: "daily_sync" | "active_search" | "bookmark_sync" | "interest_gen";
+  category:
+    | "daily_sync"
+    | "active_search"
+    | "bookmark_sync"
+    | "interest_gen"
+    | "content_translation";
   stage: string;
   detail: string;
   completed: number;
@@ -271,4 +287,11 @@ export interface AnomalyNotificationEvent {
   dedup_key: string;
   title: string;
   body: string;
+}
+
+export interface ContentTranslationEvent {
+  stage: string;
+  detail: string;
+  level: "info" | "warn" | "error";
+  status: ContentTranslationStatus;
 }

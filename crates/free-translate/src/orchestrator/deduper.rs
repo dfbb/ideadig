@@ -31,6 +31,7 @@ pub fn sha256_request_key(
     hash_str(&mut hasher, target_lang.canonical_tag());
     match batch_mode {
         BatchMode::Standard => hash_str(&mut hasher, "std"),
+        BatchMode::StrictPrivacy => hash_str(&mut hasher, "strict"),
         BatchMode::Document => hash_str(&mut hasher, "doc"),
         BatchMode::Image { label_slots } => {
             hash_str(&mut hasher, "img");
