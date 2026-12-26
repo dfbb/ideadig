@@ -557,3 +557,71 @@ export function buildTestFreeServicesDraft(
     deeplx_token_input: trimmedToken ? trimmedToken : null,
   };
 }
+
+function extractUrlOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function hasUrlOriginChanged(prevUrl: string, nextUrl: string): boolean {
+  const prevTrimmed = prevUrl.trim();
+  const nextTrimmed = nextUrl.trim();
+  if (!prevTrimmed || prevTrimmed === nextTrimmed) return false;
+  if (!nextTrimmed) return true;
+  const prevOrigin = extractUrlOrigin(prevTrimmed);
+  const nextOrigin = extractUrlOrigin(nextTrimmed);
+  if (prevOrigin && nextOrigin) return prevOrigin !== nextOrigin;
+  return prevTrimmed !== nextTrimmed;
+}
+
+export function validateContentProfilesRules(
+  state: ContentProfilesStateDto
+): { valid: boolean; error: string | null } {
+  if (!Number.isInteger(state.daily_max_items) || state.daily_max_items < 1 || state.daily_max_items > 500) {
+    return { valid: false, error: "每日总上限须为 1–500 的整数" };
+  }
+  const ratio = state.max_topic_ratio ?? 0.25;
+  if (!Number.isFinite(ratio) || ratio < 0.05 || ratio > 1) {
+    return { valid: false, error: "单话题占比上限须在 0.05–1 之间" };
+  }
+  for (const p of state.profiles) {
+    const label = p.display_name || p.name || p.id;
+    const r = p.rules;
+    if (r.min_score != null && (!Number.isFinite(r.min_score) || r.min_score < 0 || r.min_score > 10)) {
+      return { valid: false, error: `${label} 的最低通过分须在 0–10 之间` };
+    }
+    if (
+      r.decay_half_life_days != null &&
+      (!Number.isFinite(r.decay_half_life_days) || r.decay_half_life_days < 0.5 || r.decay_half_life_days > 365)
+    ) {
+      return { valid: false, error: `${label} 的半衰期须在 0.5–365 天之间` };
+    }
+    if (!Number.isInteger(r.tools_max_requests) || r.tools_max_requests < 0 || r.tools_max_requests > 3) {
+      return { valid: false, error: `${label} 的单条最大请求数须为 0–3 的整数` };
+    }
+    if (
+      r.quota_max_daily_items != null &&
+      (!Number.isInteger(r.quota_max_daily_items) || r.quota_max_daily_items < 1 || r.quota_max_daily_items > 500)
+    ) {
+      return { valid: false, error: `${label} 的每日上限须为 1–500 的整数` };
+    }
+    if (
+      r.quota_max_topic_ratio != null &&
+      (!Number.isFinite(r.quota_max_topic_ratio) || r.quota_max_topic_ratio < 0.05 || r.quota_max_topic_ratio > 1)
+    ) {
+      return { valid: false, error: `${label} 的单话题占比须在 0.05–1 之间` };
+    }
+    if (
+      r.quota_max_per_source != null &&
+      (!Number.isInteger(r.quota_max_per_source) || r.quota_max_per_source < 1 || r.quota_max_per_source > 500)
+    ) {
+      return { valid: false, error: `${label} 的单来源上限须为 1–500 的整数` };
+    }
+  }
+  return { valid: true, error: null };
+}

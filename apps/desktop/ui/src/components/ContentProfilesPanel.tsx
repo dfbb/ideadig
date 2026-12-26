@@ -1,23 +1,41 @@
-import { type ReactNode, useState } from "react";
-import { AlertCircle, ChevronRight, Copy, FolderInput, RotateCcw, Trash2 } from "lucide-react";
+import { type KeyboardEvent, type ReactNode, useState } from "react";
+import { AlertCircle, ChevronRight, Copy, FolderInput, Pencil, RotateCcw, Trash2 } from "lucide-react";
 import type { ContentProfileDto, ContentProfileRulesDto, ContentProfilesStateDto } from "../lib/types";
 import { Modal } from "./Modal";
+
+type PromptDocField = "match_md" | "analysis_md" | "enrichment_md";
+
+interface PromptEditModalState {
+  profileId: string;
+  profileLabel: string;
+  isBuiltin: boolean;
+  field: PromptDocField;
+  title: string;
+  filename: string;
+  draft: string;
+}
+
+const PROMPT_DOCS: Array<{ field: PromptDocField; title: string; filename: string }> = [
+  { field: "match_md", title: "路由规则", filename: "match.md" },
+  { field: "analysis_md", title: "打分规则", filename: "analysis.md" },
+  { field: "enrichment_md", title: "富化规则", filename: "enrichment.md" },
+];
 
 export interface ContentProfilesPanelProps {
   state: ContentProfilesStateDto;
   selectedId: string | null;
   onSelectId: (id: string) => void;
-  onStateChange: (next: ContentProfilesStateDto) => void;
-  onEditPrompts: (
+  onCommitRules: (next: ContentProfilesStateDto) => void;
+  onScheduleRulesSave: (next: ContentProfilesStateDto) => void;
+  onFlushRulesSave: () => void;
+  onSavePrompt: (
     id: string,
     patch: Partial<Pick<ContentProfileDto, "match_md" | "analysis_md" | "enrichment_md">>
-  ) => void;
+  ) => Promise<void>;
   onClone: (sourceId: string, newId: string, newName: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onImport: () => Promise<void>;
-  saving?: boolean;
-  dirtyPromptIds?: ReadonlySet<string>;
-  rulesDirty?: boolean;
+  rulesValidationError?: string | null;
   renderScoringRulesSection?: (profileId: string) => ReactNode;
 }
 
@@ -61,13 +79,14 @@ export function ContentProfilesPanel({
   state,
   selectedId,
   onSelectId,
-  onStateChange,
-  onEditPrompts,
+  onCommitRules,
+  onScheduleRulesSave,
+  onFlushRulesSave,
+  onSavePrompt,
   onClone,
   onDelete,
   onImport,
-  saving = false,
-  dirtyPromptIds,
+  rulesValidationError = null,
   renderScoringRulesSection,
 }: ContentProfilesPanelProps) {
   const [cloneSource, setCloneSource] = useState<ContentProfileDto | null>(null);
@@ -75,20 +94,66 @@ export function ContentProfilesPanel({
   const [cloneName, setCloneName] = useState("");
   const [cloneError, setCloneError] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ContentProfileDto | null>(null);
+  const [promptModal, setPromptModal] = useState<PromptEditModalState | null>(null);
+  const [promptModalError, setPromptModalError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
   const selected =
     state.profiles.find((p) => p.id === selectedId) ?? state.profiles[0] ?? null;
   const enabledProfiles = state.profiles.filter((p) => p.rules.enabled);
-  const disabled = saving || actionBusy;
+  const disabled = actionBusy;
 
-  const updateRules = (profileId: string, patch: Partial<ContentProfileRulesDto>) => {
-    onStateChange({
-      ...state,
-      profiles: state.profiles.map((p) =>
-        p.id === profileId ? { ...p, rules: { ...p.rules, ...patch } } : p
-      ),
+  const buildRulesState = (profileId: string, patch: Partial<ContentProfileRulesDto>) => ({
+    ...state,
+    profiles: state.profiles.map((p) =>
+      p.id === profileId ? { ...p, rules: { ...p.rules, ...patch } } : p
+    ),
+  });
+
+  const commitProfileRules = (profileId: string, patch: Partial<ContentProfileRulesDto>) => {
+    onCommitRules(buildRulesState(profileId, patch));
+  };
+
+  const scheduleProfileRules = (profileId: string, patch: Partial<ContentProfileRulesDto>) => {
+    onScheduleRulesSave(buildRulesState(profileId, patch));
+  };
+
+  const handleNumberKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onFlushRulesSave();
+      e.currentTarget.blur();
+    }
+  };
+
+  const openPromptModal = (
+    profile: ContentProfileDto,
+    doc: { field: PromptDocField; title: string; filename: string }
+  ) => {
+    setPromptModalError(null);
+    setPromptModal({
+      profileId: profile.id,
+      profileLabel: profile.display_name || profile.name,
+      isBuiltin: profile.origin === "builtin",
+      field: doc.field,
+      title: doc.title,
+      filename: doc.filename,
+      draft: profile[doc.field],
     });
+  };
+
+  const submitPromptModal = async () => {
+    if (!promptModal || actionBusy) return;
+    setPromptModalError(null);
+    setActionBusy(true);
+    try {
+      await onSavePrompt(promptModal.profileId, { [promptModal.field]: promptModal.draft });
+      setPromptModal(null);
+    } catch (err) {
+      setPromptModalError(String(err));
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const openCloneDialog = (profile: ContentProfileDto) => {
@@ -147,7 +212,7 @@ export function ContentProfilesPanel({
   };
 
   return (
-    <div inert={saving} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Global quota bar */}
       <div
         className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 border-b px-5 py-2 text-[12px]"
@@ -162,7 +227,7 @@ export function ContentProfilesPanel({
             disabled={disabled || enabledProfiles.length === 0}
             value={state.default_profile}
             onChange={(e) =>
-              onStateChange({ ...state, default_profile: e.target.value })
+              onCommitRules({ ...state, default_profile: e.target.value })
             }
           >
             {enabledProfiles.map((p) => (
@@ -188,9 +253,11 @@ export function ContentProfilesPanel({
             onChange={(e) => {
               const v = parseRequiredInt(e.target.value);
               if (v !== undefined) {
-                onStateChange({ ...state, daily_max_items: v });
+                onScheduleRulesSave({ ...state, daily_max_items: v });
               }
             }}
+            onBlur={onFlushRulesSave}
+            onKeyDown={handleNumberKeyDown}
           />
           <span style={{ color: "var(--ink-muted)" }}>条</span>
         </label>
@@ -210,15 +277,33 @@ export function ContentProfilesPanel({
             onChange={(e) => {
               const v = parseRequiredFloat(e.target.value);
               if (v !== undefined) {
-                onStateChange({ ...state, max_topic_ratio: v });
+                onScheduleRulesSave({ ...state, max_topic_ratio: v });
               }
             }}
+            onBlur={onFlushRulesSave}
+            onKeyDown={handleNumberKeyDown}
           />
           <span className="tabular-nums" style={{ color: "var(--ink-muted)" }}>
             （约 {Math.ceil(state.daily_max_items * (state.max_topic_ratio ?? 0.25))} 条/话题）
           </span>
         </label>
       </div>
+
+      {/* Rules validation error banner */}
+      {rulesValidationError && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b px-5 py-1.5 text-[12px]"
+          style={{
+            borderColor: "var(--danger)",
+            backgroundColor: "var(--danger-soft)",
+            color: "var(--danger)",
+          }}
+        >
+          <AlertCircle size={13} className="shrink-0" />
+          <span>{rulesValidationError}（修正后将自动保存）</span>
+        </div>
+      )}
 
       {/* Load errors banner */}
       {state.load_errors.length > 0 && (
@@ -254,7 +339,6 @@ export function ContentProfilesPanel({
               const isSelected = selected?.id === profile.id;
               const isDefault = state.default_profile === profile.id;
               const meta = getOriginMeta(profile.origin);
-              const promptDirty = dirtyPromptIds?.has(profile.id) ?? false;
 
               return (
                 <div
@@ -273,13 +357,6 @@ export function ContentProfilesPanel({
                       <span className="truncate font-medium" style={{ color: "var(--ink)" }}>
                         {profile.display_name || profile.name}
                       </span>
-                      {promptDirty && (
-                        <span
-                          className="h-[6px] w-[6px] shrink-0 rounded-full"
-                          style={{ backgroundColor: "var(--accent)" }}
-                          title="提示词有未保存更改"
-                        />
-                      )}
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5">
                       <span
@@ -302,7 +379,7 @@ export function ContentProfilesPanel({
                     title={isDefault ? "请先在上方切换默认 Profile 后再停用" : "启用或停用该 Profile"}
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) =>
-                      updateRules(profile.id, { enabled: e.target.checked })
+                      commitProfileRules(profile.id, { enabled: e.target.checked })
                     }
                     className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
                   />
@@ -445,8 +522,10 @@ export function ContentProfilesPanel({
                           value={selected.rules.min_score ?? ""}
                           onChange={(e) => {
                             const v = parseOptionalFloat(e.target.value);
-                            if (v !== undefined) updateRules(selected.id, { min_score: v });
+                            if (v !== undefined) scheduleProfileRules(selected.id, { min_score: v });
                           }}
+                          onBlur={onFlushRulesSave}
+                          onKeyDown={handleNumberKeyDown}
                         />
                       </label>
                       <label className="flex flex-col gap-1">
@@ -462,9 +541,11 @@ export function ContentProfilesPanel({
                           onChange={(e) => {
                             const v = parseRequiredFloat(e.target.value);
                             if (v !== undefined) {
-                              updateRules(selected.id, { decay_half_life_days: v });
+                              scheduleProfileRules(selected.id, { decay_half_life_days: v });
                             }
                           }}
+                          onBlur={onFlushRulesSave}
+                          onKeyDown={handleNumberKeyDown}
                         />
                       </label>
                     </div>
@@ -482,7 +563,7 @@ export function ContentProfilesPanel({
                           disabled={disabled}
                           checked={selected.rules.tools_web_search}
                           onChange={(e) =>
-                            updateRules(selected.id, { tools_web_search: e.target.checked })
+                            commitProfileRules(selected.id, { tools_web_search: e.target.checked })
                           }
                           className="h-3.5 w-3.5 accent-[var(--accent)]"
                         />
@@ -494,7 +575,7 @@ export function ContentProfilesPanel({
                           disabled={disabled}
                           checked={selected.rules.tools_history_search}
                           onChange={(e) =>
-                            updateRules(selected.id, { tools_history_search: e.target.checked })
+                            commitProfileRules(selected.id, { tools_history_search: e.target.checked })
                           }
                           className="h-3.5 w-3.5 accent-[var(--accent)]"
                         />
@@ -514,11 +595,13 @@ export function ContentProfilesPanel({
                         onChange={(e) => {
                           const v = parseRequiredInt(e.target.value);
                           if (v !== undefined) {
-                            updateRules(selected.id, {
+                            scheduleProfileRules(selected.id, {
                               tools_max_requests: Math.max(0, Math.min(3, v)),
                             });
                           }
                         }}
+                        onBlur={onFlushRulesSave}
+                        onKeyDown={handleNumberKeyDown}
                       />
                     </label>
                   </div>
@@ -543,9 +626,11 @@ export function ContentProfilesPanel({
                           onChange={(e) => {
                             const v = parseOptionalInt(e.target.value);
                             if (v !== undefined) {
-                              updateRules(selected.id, { quota_max_daily_items: v });
+                              scheduleProfileRules(selected.id, { quota_max_daily_items: v });
                             }
                           }}
+                          onBlur={onFlushRulesSave}
+                          onKeyDown={handleNumberKeyDown}
                         />
                       </label>
                       <label className="flex flex-col gap-1">
@@ -562,9 +647,11 @@ export function ContentProfilesPanel({
                           onChange={(e) => {
                             const v = parseOptionalFloat(e.target.value);
                             if (v !== undefined) {
-                              updateRules(selected.id, { quota_max_topic_ratio: v });
+                              scheduleProfileRules(selected.id, { quota_max_topic_ratio: v });
                             }
                           }}
+                          onBlur={onFlushRulesSave}
+                          onKeyDown={handleNumberKeyDown}
                         />
                       </label>
                       <label className="flex flex-col gap-1">
@@ -581,9 +668,11 @@ export function ContentProfilesPanel({
                           onChange={(e) => {
                             const v = parseOptionalInt(e.target.value);
                             if (v !== undefined) {
-                              updateRules(selected.id, { quota_max_per_source: v });
+                              scheduleProfileRules(selected.id, { quota_max_per_source: v });
                             }
                           }}
+                          onBlur={onFlushRulesSave}
+                          onKeyDown={handleNumberKeyDown}
                         />
                       </label>
                     </div>
@@ -593,59 +682,48 @@ export function ContentProfilesPanel({
 
               {renderScoringRulesSection && renderScoringRulesSection(selected.id)}
 
-              {/* Prompt Markdown editors */}
-              <section className="space-y-3.5">
-                <h3 className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
-                  Prompt 策略文档
-                </h3>
-
-                <label className="block space-y-1">
-                  <span className="text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-                    路由规则（<code className="font-mono text-[11.5px]">match.md</code>）
+              {/* Prompt Markdown documents (edit via confirmation modal) */}
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
+                    Prompt 策略文档
+                  </h3>
+                  <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                    点击「编辑」在对话框中修改并确认保存
                   </span>
-                  <textarea
-                    rows={6}
-                    disabled={disabled}
-                    aria-label="match.md 编辑区"
-                    value={selected.match_md}
-                    onChange={(e) =>
-                      onEditPrompts(selected.id, { match_md: e.target.value })
-                    }
-                    className="textarea-desktop w-full font-mono text-[12.5px] leading-relaxed"
-                  />
-                </label>
+                </div>
 
-                <label className="block space-y-1">
-                  <span className="text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-                    打分规则（<code className="font-mono text-[11.5px]">analysis.md</code>）
-                  </span>
-                  <textarea
-                    rows={8}
-                    disabled={disabled}
-                    aria-label="analysis.md 编辑区"
-                    value={selected.analysis_md}
-                    onChange={(e) =>
-                      onEditPrompts(selected.id, { analysis_md: e.target.value })
-                    }
-                    className="textarea-desktop w-full font-mono text-[12.5px] leading-relaxed"
-                  />
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-                    富化规则（<code className="font-mono text-[11.5px]">enrichment.md</code>）
-                  </span>
-                  <textarea
-                    rows={10}
-                    disabled={disabled}
-                    aria-label="enrichment.md 编辑区"
-                    value={selected.enrichment_md}
-                    onChange={(e) =>
-                      onEditPrompts(selected.id, { enrichment_md: e.target.value })
-                    }
-                    className="textarea-desktop w-full font-mono text-[12.5px] leading-relaxed"
-                  />
-                </label>
+                {PROMPT_DOCS.map((doc) => (
+                  <div
+                    key={doc.field}
+                    className="rounded-[6px] border"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                  >
+                    <div
+                      className="flex items-center justify-between gap-2 border-b px-3 py-2"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <span className="text-[12px] font-medium" style={{ color: "var(--ink-secondary)" }}>
+                        {doc.title}（<code className="font-mono text-[11.5px]">{doc.filename}</code>）
+                      </span>
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => openPromptModal(selected, doc)}
+                        className="btn-base btn-secondary btn-sm"
+                      >
+                        <Pencil size={11} />
+                        <span>编辑</span>
+                      </button>
+                    </div>
+                    <pre
+                      className="selectable m-0 max-h-[160px] overflow-auto whitespace-pre-wrap break-words px-3 py-2.5 font-mono text-[12px] leading-relaxed"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      {selected[doc.field] || "（空）"}
+                    </pre>
+                  </div>
+                ))}
               </section>
 
               {/* Read-only definition_json disclosure */}
@@ -750,6 +828,73 @@ export function ContentProfilesPanel({
                 className="btn-base btn-primary btn-sm"
               >
                 {actionBusy ? "创建中…" : "确认克隆"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Prompt Edit Confirmation Modal */}
+      {promptModal && (
+        <Modal
+          labelledBy="cp-prompt-modal-title"
+          onDismiss={() => {
+            if (!actionBusy) setPromptModal(null);
+          }}
+        >
+          <div
+            className="w-full max-w-[760px] rounded-[8px] border p-4 shadow-lg"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
+          >
+            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+              <h2 id="cp-prompt-modal-title" className="text-[14px] font-semibold">
+                编辑 {promptModal.profileLabel} · {promptModal.title}（
+                <code className="font-mono text-[12.5px]">{promptModal.filename}</code>）
+              </h2>
+              {promptModal.isBuiltin && (
+                <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                  保存后将生成本地覆盖副本，可随时「恢复内置」
+                </span>
+              )}
+            </div>
+            <textarea
+              rows={16}
+              autoFocus
+              disabled={actionBusy}
+              aria-label={`${promptModal.filename} 编辑区`}
+              value={promptModal.draft}
+              onChange={(e) =>
+                setPromptModal((prev) => (prev ? { ...prev, draft: e.target.value } : prev))
+              }
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  void submitPromptModal();
+                }
+              }}
+              className="textarea-desktop w-full font-mono text-[12.5px] leading-relaxed"
+            />
+            {promptModalError && (
+              <div role="alert" className="mt-2 text-[12px]" style={{ color: "var(--danger)" }}>
+                {promptModalError}
+              </div>
+            )}
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => setPromptModal(null)}
+                className="btn-base btn-secondary btn-sm"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => void submitPromptModal()}
+                className="btn-base btn-primary btn-sm"
+              >
+                {actionBusy ? "保存中…" : "确认并保存"}
               </button>
             </div>
           </div>

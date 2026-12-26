@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -6,9 +6,11 @@ import {
   Cpu,
   KeyRound,
   Languages,
+  Pencil,
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
+import { Modal } from "../../components/Modal";
 import {
   discoverFreeLlmEndpoints,
   resetFreeServiceCooldowns,
@@ -20,16 +22,97 @@ import type {
   FreeServicesTestResult,
   SettingsConfig,
 } from "../../lib/types";
-import { buildTestFreeServicesDraft, parseDeeplxUrlsText } from "./settingsState";
+import {
+  buildTestFreeServicesDraft,
+  hasUrlOriginChanged,
+  parseDeeplxUrlsText,
+} from "./settingsState";
 
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENROUTER_LLM_MODEL = "qwen/qwen4-35b-a3b:floor";
 const DEFAULT_OPENROUTER_ASR_MODEL = "cohere/transcribe-2-nano:floor";
 
+type EndpointSlot = "external_llm" | "external_asr" | "local_llm" | "local_asr";
+
+interface EndpointEditDraft {
+  slot: EndpointSlot;
+  baseUrl: string;
+  model: string;
+  apiKeyInput: string;
+}
+
+interface DeeplxEditDraft {
+  urlsText: string;
+  tokenInput: string;
+}
+
+const ENDPOINT_META: Record<
+  EndpointSlot,
+  {
+    title: string;
+    urlLabel: string;
+    modelLabel: string;
+    keyLabel: string;
+    urlPlaceholder: string;
+    modelPlaceholder: string;
+    keyPlaceholder: string;
+    unconfiguredKeyHint: string;
+    savedMessage: string;
+  }
+> = {
+  external_llm: {
+    title: "外部主推理模型（LLM）",
+    urlLabel: "Base URL",
+    modelLabel: "模型 ID",
+    keyLabel: "LLM API Key",
+    urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
+    modelPlaceholder: DEFAULT_OPENROUTER_LLM_MODEL,
+    keyPlaceholder: "输入 LLM 独立密钥以更新本地加密配置…",
+    unconfiguredKeyHint: "未配置",
+    savedMessage: "已保存外部主推理模型配置",
+  },
+  external_asr: {
+    title: "外部语音转写（ASR）",
+    urlLabel: "ASR Base URL",
+    modelLabel: "ASR 模型 ID",
+    keyLabel: "OpenRouter ASR API Key",
+    urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
+    modelPlaceholder: DEFAULT_OPENROUTER_ASR_MODEL,
+    keyPlaceholder: "输入 OpenRouter ASR 密钥以更新本地加密配置…",
+    unconfiguredKeyHint: "未配置，主模型使用 OpenRouter 时自动复用",
+    savedMessage: "已保存外部语音转写配置",
+  },
+  local_llm: {
+    title: "本地主推理模型（LLM）",
+    urlLabel: "Base URL",
+    modelLabel: "模型 ID",
+    keyLabel: "本地 LLM API Key",
+    urlPlaceholder: "http://127.0.0.1:11434/v1（留空使用外部模型）",
+    modelPlaceholder: "例如 qwen3:14b（留空使用外部模型）",
+    keyPlaceholder: "输入本地 LLM 密钥以更新本地加密配置…",
+    unconfiguredKeyHint: "未配置，本地服务无需鉴权时可留空",
+    savedMessage: "已保存本地主推理模型配置",
+  },
+  local_asr: {
+    title: "本地语音转写（ASR）",
+    urlLabel: "ASR Base URL",
+    modelLabel: "ASR 模型 ID",
+    keyLabel: "本地 ASR API Key",
+    urlPlaceholder: "http://127.0.0.1:8080/v1（留空使用外部模型）",
+    modelPlaceholder: "例如 whisper-large-v3-turbo（留空使用外部模型）",
+    keyPlaceholder: "输入本地 ASR 密钥以更新本地加密配置…",
+    unconfiguredKeyHint: "未配置，本地服务无需鉴权时可留空",
+    savedMessage: "已保存本地语音转写配置",
+  },
+};
+
 interface ModelsConnectionSubviewProps {
   settings: SettingsConfig | null;
   loadingSettings: boolean;
-  onEditSettings: (next: SettingsConfig) => void;
+  onCommitSettings: (
+    next: SettingsConfig,
+    opts?: { successMessage?: string; errorMessage?: string }
+  ) => Promise<boolean>;
   onPatchSettings: (updater: (prev: SettingsConfig) => SettingsConfig) => void;
   onNotify: (msg: string) => void;
 }
@@ -107,7 +190,7 @@ function renderLocalModelError(
 export function ModelsConnectionSubview({
   settings,
   loadingSettings,
-  onEditSettings,
+  onCommitSettings,
   onPatchSettings,
   onNotify,
 }: ModelsConnectionSubviewProps) {
@@ -122,14 +205,9 @@ export function ModelsConnectionSubview({
   const [resettingFree, setResettingFree] = useState(false);
   const [freeTestResult, setFreeTestResult] = useState<FreeServicesTestResult | null>(null);
   const [freeActionMessage, setFreeActionMessage] = useState<string | null>(null);
-  const savedDeeplxKey = settings?.deeplx_urls.join("\n") ?? "";
-  const [deeplxUrlsDraft, setDeeplxUrlsDraft] = useState(savedDeeplxKey);
-
-  useEffect(() => {
-    setDeeplxUrlsDraft((prev) =>
-      parseDeeplxUrlsText(prev).join("\n") === savedDeeplxKey ? prev : savedDeeplxKey
-    );
-  }, [savedDeeplxKey]);
+  const [editingEndpoint, setEditingEndpoint] = useState<EndpointEditDraft | null>(null);
+  const [editingDeeplx, setEditingDeeplx] = useState<DeeplxEditDraft | null>(null);
+  const [savingModal, setSavingModal] = useState(false);
 
   if (!settings) {
     return (
@@ -149,6 +227,133 @@ export function ModelsConnectionSubview({
   const freeHealth = settings.free_service_health;
   const freeBusy = testingFree || discoveringFree || resettingFree;
 
+  const openEndpointModal = (slot: EndpointSlot) => {
+    if (slot === "external_llm") {
+      setEditingEndpoint({
+        slot,
+        baseUrl: settings.llm_base_url,
+        model: settings.llm_model,
+        apiKeyInput: "",
+      });
+    } else if (slot === "external_asr") {
+      setEditingEndpoint({
+        slot,
+        baseUrl: settings.asr_base_url,
+        model: settings.asr_model,
+        apiKeyInput: "",
+      });
+    } else if (slot === "local_llm") {
+      setEditingEndpoint({
+        slot,
+        baseUrl: settings.local_llm_base_url,
+        model: settings.local_llm_model,
+        apiKeyInput: "",
+      });
+    } else {
+      setEditingEndpoint({
+        slot,
+        baseUrl: settings.local_asr_base_url,
+        model: settings.local_asr_model,
+        apiKeyInput: "",
+      });
+    }
+  };
+
+  const getSlotSavedState = (slot: EndpointSlot) => {
+    switch (slot) {
+      case "external_llm":
+        return {
+          baseUrl: settings.llm_base_url,
+          model: settings.llm_model,
+          keyConfigured: settings.llm_api_key_configured,
+        };
+      case "external_asr":
+        return {
+          baseUrl: settings.asr_base_url,
+          model: settings.asr_model,
+          keyConfigured: settings.asr_api_key_configured,
+        };
+      case "local_llm":
+        return {
+          baseUrl: settings.local_llm_base_url,
+          model: settings.local_llm_model,
+          keyConfigured: settings.local_llm_api_key_configured,
+        };
+      case "local_asr":
+        return {
+          baseUrl: settings.local_asr_base_url,
+          model: settings.local_asr_model,
+          keyConfigured: settings.local_asr_api_key_configured,
+        };
+    }
+  };
+
+  const submitEndpointModal = async () => {
+    if (!editingEndpoint || savingModal) return;
+    const { slot, baseUrl, model, apiKeyInput } = editingEndpoint;
+    const meta = ENDPOINT_META[slot];
+    let next: SettingsConfig = settings;
+    if (slot === "external_llm") {
+      next = {
+        ...settings,
+        llm_base_url: baseUrl.trim(),
+        llm_model: model.trim(),
+        llm_api_key_input: apiKeyInput.trim() || undefined,
+      };
+    } else if (slot === "external_asr") {
+      next = {
+        ...settings,
+        asr_base_url: baseUrl.trim(),
+        asr_model: model.trim(),
+        asr_api_key_input: apiKeyInput.trim() || undefined,
+      };
+    } else if (slot === "local_llm") {
+      next = {
+        ...settings,
+        local_llm_base_url: baseUrl.trim(),
+        local_llm_model: model.trim(),
+        local_llm_api_key_input: apiKeyInput.trim() || undefined,
+      };
+    } else {
+      next = {
+        ...settings,
+        local_asr_base_url: baseUrl.trim(),
+        local_asr_model: model.trim(),
+        local_asr_api_key_input: apiKeyInput.trim() || undefined,
+      };
+    }
+    setSavingModal(true);
+    try {
+      const ok = await onCommitSettings(next, {
+        successMessage: meta.savedMessage,
+        errorMessage: `保存${meta.title}失败`,
+      });
+      if (ok) setEditingEndpoint(null);
+    } finally {
+      setSavingModal(false);
+    }
+  };
+
+  const submitDeeplxModal = async () => {
+    if (!editingDeeplx || savingModal) return;
+    const urls = parseDeeplxUrlsText(editingDeeplx.urlsText);
+    const next: SettingsConfig = {
+      ...settings,
+      deeplx_urls: urls,
+      deeplx_token_input: editingDeeplx.tokenInput.trim() || undefined,
+    };
+    setSavingModal(true);
+    try {
+      const ok = await onCommitSettings(next, {
+        successMessage: "已保存自建 DeepLX 配置",
+        errorMessage: "保存自建 DeepLX 配置失败",
+      });
+      if (ok) setEditingDeeplx(null);
+    } finally {
+      setSavingModal(false);
+    }
+  };
+
   const handleTestConnectivity = async () => {
     const tier = modelTierTab;
     setTestingApi(true);
@@ -158,10 +363,10 @@ export function ModelsConnectionSubview({
         target_tier: tier,
         llm_base_url: isLocal ? settings.local_llm_base_url : settings.llm_base_url,
         llm_model: isLocal ? settings.local_llm_model : settings.llm_model,
-        llm_api_key_input: isLocal ? settings.local_llm_api_key_input : settings.llm_api_key_input,
+        llm_api_key_input: null,
         asr_base_url: isLocal ? settings.local_asr_base_url : settings.asr_base_url,
         asr_model: isLocal ? settings.local_asr_model : settings.asr_model,
-        asr_api_key_input: isLocal ? settings.local_asr_api_key_input : settings.asr_api_key_input,
+        asr_api_key_input: null,
       });
       setConnectivityByTier((prev) => ({ ...prev, [tier]: res }));
       if (isLocal) {
@@ -188,8 +393,8 @@ export function ModelsConnectionSubview({
     setTestingFree(true);
     try {
       const draft = buildTestFreeServicesDraft({
-        deeplx_urls: parseDeeplxUrlsText(deeplxUrlsDraft),
-        deeplx_token_input: settings.deeplx_token_input,
+        deeplx_urls: settings.deeplx_urls,
+        deeplx_token_input: undefined,
       });
       const res = await testFreeServices(draft);
       setFreeTestResult(res);
@@ -336,102 +541,84 @@ export function ModelsConnectionSubview({
             className="space-y-2.5 rounded-[6px] border p-4"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
-            <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                Base URL
-                <input
-                  type="text"
-                  value={settings.llm_base_url}
-                  onChange={(e) => onEditSettings({ ...settings, llm_base_url: e.target.value })}
-                  spellCheck={false}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                模型 ID
-                <input
-                  type="text"
-                  value={settings.llm_model}
-                  onChange={(e) => onEditSettings({ ...settings, llm_model: e.target.value })}
-                  spellCheck={false}
-                  placeholder={DEFAULT_OPENROUTER_LLM_MODEL}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
+              <button
+                type="button"
+                onClick={() => openEndpointModal("external_llm")}
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Pencil size={11} />
+                <span>修改配置</span>
+              </button>
             </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  LLM API Key（
-                  {settings.llm_api_key_configured ? "已加密保存，留空保持不变" : "未配置"}）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.llm_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, llm_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入 LLM 独立密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
+            <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Base URL</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.llm_base_url}>
+                  {settings.llm_base_url || "未配置"}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>模型 ID</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.llm_model}>
+                  {settings.llm_model || DEFAULT_OPENROUTER_LLM_MODEL}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>LLM API Key</div>
+                <div
+                  className="mt-0.5 inline-flex items-center gap-1"
+                  style={{ color: settings.llm_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
+                >
+                  <KeyRound size={11} />
+                  <span>{settings.llm_api_key_configured ? "已加密保存" : "未配置"}</span>
+                </div>
+              </div>
+            </div>
           </section>
 
           <section
             className="space-y-2.5 rounded-[6px] border p-4"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
-            <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                ASR Base URL
-                <input
-                  type="text"
-                  value={settings.asr_base_url}
-                  onChange={(e) => onEditSettings({ ...settings, asr_base_url: e.target.value })}
-                  spellCheck={false}
-                  placeholder={DEFAULT_OPENROUTER_BASE_URL}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                ASR 模型 ID
-                <input
-                  type="text"
-                  value={settings.asr_model}
-                  onChange={(e) => onEditSettings({ ...settings, asr_model: e.target.value })}
-                  spellCheck={false}
-                  placeholder={DEFAULT_OPENROUTER_ASR_MODEL}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
+              <button
+                type="button"
+                onClick={() => openEndpointModal("external_asr")}
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Pencil size={11} />
+                <span>修改配置</span>
+              </button>
             </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  OpenRouter ASR API Key（
-                  {settings.asr_api_key_configured
-                    ? "已加密保存，留空保持不变"
-                    : "未配置，主模型使用 OpenRouter 时自动复用"}
-                  ）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.asr_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, asr_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入 OpenRouter ASR 密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
+            <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR Base URL</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.asr_base_url}>
+                  {settings.asr_base_url || DEFAULT_OPENROUTER_BASE_URL}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR 模型 ID</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.asr_model}>
+                  {settings.asr_model || DEFAULT_OPENROUTER_ASR_MODEL}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>OpenRouter ASR Key</div>
+                <div
+                  className="mt-0.5 inline-flex items-center gap-1"
+                  style={{ color: settings.asr_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
+                >
+                  <KeyRound size={11} />
+                  <span>
+                    {settings.asr_api_key_configured ? "已加密保存" : "未配置（主模型同源自动复用）"}
+                  </span>
+                </div>
+              </div>
+            </div>
           </section>
         </>
       ) : (
@@ -441,63 +628,47 @@ export function ModelsConnectionSubview({
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
-              {renderLocalModelStatusBadge(
-                localLlmConfigured,
-                settings.local_llm_available,
-                settings.local_llm_last_error
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
+                {renderLocalModelStatusBadge(
+                  localLlmConfigured,
+                  settings.local_llm_available,
+                  settings.local_llm_last_error
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => openEndpointModal("local_llm")}
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Pencil size={11} />
+                <span>修改配置</span>
+              </button>
             </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                Base URL
-                <input
-                  type="text"
-                  value={settings.local_llm_base_url}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_llm_base_url: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="http://127.0.0.1:11434/v1（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                模型 ID
-                <input
-                  type="text"
-                  value={settings.local_llm_model}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_llm_model: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="例如 qwen3:14b（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
+            <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Base URL</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.local_llm_base_url}>
+                  {settings.local_llm_base_url || "未配置（使用外部模型）"}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>模型 ID</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.local_llm_model}>
+                  {settings.local_llm_model || "未配置"}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>本地 LLM API Key</div>
+                <div
+                  className="mt-0.5 inline-flex items-center gap-1"
+                  style={{ color: settings.local_llm_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
+                >
+                  <KeyRound size={11} />
+                  <span>{settings.local_llm_api_key_configured ? "已加密保存" : "未配置（无需鉴权可留空）"}</span>
+                </div>
+              </div>
             </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  本地 LLM API Key（
-                  {settings.local_llm_api_key_configured
-                    ? "已加密保存，留空保持不变"
-                    : "未配置，本地服务无需鉴权时可留空"}
-                  ）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.local_llm_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, local_llm_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入本地 LLM 密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
             {renderLocalModelError(
               localLlmConfigured,
               settings.local_llm_available,
@@ -510,63 +681,47 @@ export function ModelsConnectionSubview({
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
-              {renderLocalModelStatusBadge(
-                localAsrConfigured,
-                settings.local_asr_available,
-                settings.local_asr_last_error
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
+                {renderLocalModelStatusBadge(
+                  localAsrConfigured,
+                  settings.local_asr_available,
+                  settings.local_asr_last_error
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => openEndpointModal("local_asr")}
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Pencil size={11} />
+                <span>修改配置</span>
+              </button>
             </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <label className="block text-[12px]">
-                ASR Base URL
-                <input
-                  type="text"
-                  value={settings.local_asr_base_url}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_asr_base_url: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="http://127.0.0.1:8080/v1（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block text-[12px]">
-                ASR 模型 ID
-                <input
-                  type="text"
-                  value={settings.local_asr_model}
-                  onChange={(e) =>
-                    onEditSettings({ ...settings, local_asr_model: e.target.value })
-                  }
-                  spellCheck={false}
-                  placeholder="例如 whisper-large-v3-turbo（留空使用外部模型）"
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
+            <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR Base URL</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.local_asr_base_url}>
+                  {settings.local_asr_base_url || "未配置（使用外部模型）"}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR 模型 ID</div>
+                <div className="selectable mt-0.5 truncate font-mono" title={settings.local_asr_model}>
+                  {settings.local_asr_model || "未配置"}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>本地 ASR API Key</div>
+                <div
+                  className="mt-0.5 inline-flex items-center gap-1"
+                  style={{ color: settings.local_asr_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
+                >
+                  <KeyRound size={11} />
+                  <span>{settings.local_asr_api_key_configured ? "已加密保存" : "未配置（无需鉴权可留空）"}</span>
+                </div>
+              </div>
             </div>
-            <label className="block text-[12px]">
-              <span className="flex items-center gap-1.5">
-                <KeyRound size={12} />
-                <span>
-                  本地 ASR API Key（
-                  {settings.local_asr_api_key_configured
-                    ? "已加密保存，留空保持不变"
-                    : "未配置，本地服务无需鉴权时可留空"}
-                  ）
-                </span>
-              </span>
-              <input
-                type="password"
-                value={settings.local_asr_api_key_input ?? ""}
-                onChange={(e) =>
-                  onEditSettings({ ...settings, local_asr_api_key_input: e.target.value })
-                }
-                autoComplete="off"
-                placeholder="输入本地 ASR 密钥以更新本地加密配置…"
-                className="input-desktop mt-1 w-full font-mono text-[12px]"
-              />
-            </label>
             {renderLocalModelError(
               localAsrConfigured,
               settings.local_asr_available,
@@ -701,7 +856,10 @@ export function ModelsConnectionSubview({
               type="checkbox"
               checked={settings.free_llm_fallback_enabled}
               onChange={(e) =>
-                onEditSettings({ ...settings, free_llm_fallback_enabled: e.target.checked })
+                void onCommitSettings({
+                  ...settings,
+                  free_llm_fallback_enabled: e.target.checked,
+                })
               }
             />
             <span>启用免费 LLM 兜底（未配置主模型或主模型故障时自动接管）</span>
@@ -711,51 +869,56 @@ export function ModelsConnectionSubview({
               type="checkbox"
               checked={settings.free_llm_auto_discover}
               onChange={(e) =>
-                onEditSettings({ ...settings, free_llm_auto_discover: e.target.checked })
+                void onCommitSettings({
+                  ...settings,
+                  free_llm_auto_discover: e.target.checked,
+                })
               }
             />
             <span>启用端点自动发现（周期性探针验活公开免注册端点，仅用于公开外文翻译）</span>
           </label>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <label className="block text-[12px]">
-            自建 DeepLX 地址（可选，逗号或换行分隔）
-            <textarea
-              rows={2}
-              value={deeplxUrlsDraft}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setDeeplxUrlsDraft(raw);
-                onEditSettings({ ...settings, deeplx_urls: parseDeeplxUrlsText(raw) });
-              }}
-              spellCheck={false}
-              placeholder="https://deeplx.example.com/translate（留空跳过首层）"
-              className="textarea-desktop mt-1 w-full font-mono text-[12px]"
-            />
-          </label>
-          <label className="block text-[12px]">
-            <span className="flex items-center gap-1.5">
-              <KeyRound size={12} />
-              <span>
-                DeepLX Token（
-                {settings.deeplx_token_configured
-                  ? "已加密保存，留空保持不变"
-                  : "可选，跨源变更地址时自动清除旧 Token"}
-                ）
-              </span>
-            </span>
-            <input
-              type="password"
-              value={settings.deeplx_token_input ?? ""}
-              onChange={(e) =>
-                onEditSettings({ ...settings, deeplx_token_input: e.target.value })
+        <div
+          className="rounded-[5px] border px-3 py-2.5 text-[12px]"
+          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">自建 DeepLX（可选首层）</span>
+            <button
+              type="button"
+              onClick={() =>
+                setEditingDeeplx({
+                  urlsText: settings.deeplx_urls.join("\n"),
+                  tokenInput: "",
+                })
               }
-              autoComplete="off"
-              placeholder="输入自建 DeepLX 访问令牌…"
-              className="input-desktop mt-1 w-full font-mono text-[12px]"
-            />
-          </label>
+              className="btn-base btn-secondary btn-sm"
+            >
+              <Pencil size={11} />
+              <span>配置 DeepLX</span>
+            </button>
+          </div>
+          <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="min-w-0">
+              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>地址列表</div>
+              <div className="selectable mt-0.5 truncate font-mono" title={settings.deeplx_urls.join(", ")}>
+                {settings.deeplx_urls.length > 0
+                  ? settings.deeplx_urls.join(" , ")
+                  : "未配置（跳过首层）"}
+              </div>
+            </div>
+            <div className="min-w-0">
+              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>DeepLX Token</div>
+              <div
+                className="mt-0.5 inline-flex items-center gap-1"
+                style={{ color: settings.deeplx_token_configured ? "var(--success)" : "var(--ink-muted)" }}
+              >
+                <KeyRound size={11} />
+                <span>{settings.deeplx_token_configured ? "已加密保存" : "未配置"}</span>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -841,6 +1004,213 @@ export function ModelsConnectionSubview({
           </div>
         )}
       </section>
+
+      {/* Model Endpoint Edit Confirmation Modal */}
+      {editingEndpoint && (() => {
+        const meta = ENDPOINT_META[editingEndpoint.slot];
+        const savedSlot = getSlotSavedState(editingEndpoint.slot);
+        const willDropKey =
+          savedSlot.keyConfigured &&
+          !editingEndpoint.apiKeyInput.trim() &&
+          hasUrlOriginChanged(savedSlot.baseUrl, editingEndpoint.baseUrl);
+        return (
+          <Modal
+            labelledBy="endpoint-config-modal-title"
+            dismissOnBackdrop
+            onDismiss={() => {
+              if (!savingModal) setEditingEndpoint(null);
+            }}
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitEndpointModal();
+              }}
+              className="w-full max-w-[500px] rounded-[8px] border p-4 shadow-lg"
+              style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
+            >
+              <h2 id="endpoint-config-modal-title" className="mb-3 text-[14px] font-semibold">
+                修改 {meta.title}
+              </h2>
+              <div className="space-y-3 text-[12px]">
+                <label className="block">
+                  {meta.urlLabel}
+                  <input
+                    type="text"
+                    autoFocus
+                    disabled={savingModal}
+                    value={editingEndpoint.baseUrl}
+                    onChange={(e) =>
+                      setEditingEndpoint((prev) =>
+                        prev ? { ...prev, baseUrl: e.target.value } : prev
+                      )
+                    }
+                    spellCheck={false}
+                    placeholder={meta.urlPlaceholder}
+                    className="input-desktop mt-1 w-full font-mono text-[12px]"
+                  />
+                </label>
+                <label className="block">
+                  {meta.modelLabel}
+                  <input
+                    type="text"
+                    disabled={savingModal}
+                    value={editingEndpoint.model}
+                    onChange={(e) =>
+                      setEditingEndpoint((prev) =>
+                        prev ? { ...prev, model: e.target.value } : prev
+                      )
+                    }
+                    spellCheck={false}
+                    placeholder={meta.modelPlaceholder}
+                    className="input-desktop mt-1 w-full font-mono text-[12px]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="flex items-center gap-1.5">
+                    <KeyRound size={12} />
+                    <span>
+                      {meta.keyLabel}（
+                      {savedSlot.keyConfigured
+                        ? "已加密保存，留空保持不变"
+                        : meta.unconfiguredKeyHint}
+                      ）
+                    </span>
+                  </span>
+                  <input
+                    type="password"
+                    disabled={savingModal}
+                    value={editingEndpoint.apiKeyInput}
+                    onChange={(e) =>
+                      setEditingEndpoint((prev) =>
+                        prev ? { ...prev, apiKeyInput: e.target.value } : prev
+                      )
+                    }
+                    autoComplete="off"
+                    placeholder={meta.keyPlaceholder}
+                    className="input-desktop mt-1 w-full font-mono text-[12px]"
+                  />
+                </label>
+                {willDropKey && (
+                  <div
+                    className="flex items-start gap-2 rounded-[5px] border px-2.5 py-2 text-[11.5px]"
+                    style={{
+                      borderColor: "var(--warning)",
+                      backgroundColor: "var(--warning-soft)",
+                      color: "var(--warning)",
+                    }}
+                  >
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                    <span>检测到 Base URL 跨源变更且未填写新密钥，确认保存后将自动清除旧密钥。</span>
+                  </div>
+                )}
+              </div>
+              <div className="mt-4 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={savingModal}
+                  onClick={() => setEditingEndpoint(null)}
+                  className="btn-base btn-secondary btn-sm"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingModal}
+                  className="btn-base btn-primary btn-sm"
+                >
+                  {savingModal ? "保存中…" : "确认并保存"}
+                </button>
+              </div>
+            </form>
+          </Modal>
+        );
+      })()}
+
+      {/* DeepLX Edit Confirmation Modal */}
+      {editingDeeplx && (
+        <Modal
+          labelledBy="deeplx-config-modal-title"
+          dismissOnBackdrop
+          onDismiss={() => {
+            if (!savingModal) setEditingDeeplx(null);
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitDeeplxModal();
+            }}
+            className="w-full max-w-[500px] rounded-[8px] border p-4 shadow-lg"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
+          >
+            <h2 id="deeplx-config-modal-title" className="mb-3 text-[14px] font-semibold">
+              配置自建 DeepLX
+            </h2>
+            <div className="space-y-3 text-[12px]">
+              <label className="block">
+                自建 DeepLX 地址（逗号或换行分隔，留空跳过首层）
+                <textarea
+                  rows={3}
+                  autoFocus
+                  disabled={savingModal}
+                  value={editingDeeplx.urlsText}
+                  onChange={(e) =>
+                    setEditingDeeplx((prev) =>
+                      prev ? { ...prev, urlsText: e.target.value } : prev
+                    )
+                  }
+                  spellCheck={false}
+                  placeholder="https://deeplx.example.com/translate"
+                  className="textarea-desktop mt-1 w-full font-mono text-[12px]"
+                />
+              </label>
+              <label className="block">
+                <span className="flex items-center gap-1.5">
+                  <KeyRound size={12} />
+                  <span>
+                    DeepLX Token（
+                    {settings.deeplx_token_configured
+                      ? "已加密保存，留空保持不变"
+                      : "可选，跨源变更地址时自动清除旧 Token"}
+                    ）
+                  </span>
+                </span>
+                <input
+                  type="password"
+                  disabled={savingModal}
+                  value={editingDeeplx.tokenInput}
+                  onChange={(e) =>
+                    setEditingDeeplx((prev) =>
+                      prev ? { ...prev, tokenInput: e.target.value } : prev
+                    )
+                  }
+                  autoComplete="off"
+                  placeholder="输入自建 DeepLX 访问令牌…"
+                  className="input-desktop mt-1 w-full font-mono text-[12px]"
+                />
+              </label>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingModal}
+                onClick={() => setEditingDeeplx(null)}
+                className="btn-base btn-secondary btn-sm"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingModal}
+                className="btn-base btn-primary btn-sm"
+              >
+                {savingModal ? "保存中…" : "确认并保存"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

@@ -500,3 +500,74 @@ test("Slice 7: content translation tq_* labels, tier labels, backoff HH:MM forma
   assert.deepEqual(state.selectLatestTranslationStatus(null, pausedNew), pausedNew);
   assert.deepEqual(state.selectLatestTranslationStatus(pausedNew, null), pausedNew);
 });
+
+test("Slice 7: URL origin change detection and Content Profile rules validation for auto-save", () => {
+  assert.equal(
+    state.hasUrlOriginChanged("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v2"),
+    false
+  );
+  assert.equal(
+    state.hasUrlOriginChanged("https://openrouter.ai/api/v1", "https://api.openai.com/v1"),
+    true
+  );
+  assert.equal(state.hasUrlOriginChanged("https://openrouter.ai/api/v1", ""), true);
+  assert.equal(state.hasUrlOriginChanged("", "https://api.openai.com/v1"), false);
+
+  const validCp = {
+    default_profile: "tech-news",
+    daily_max_items: 30,
+    max_topic_ratio: 0.25,
+    load_errors: [],
+    profiles: [
+      {
+        id: "tech-news",
+        name: "Tech News",
+        display_name: "科技新闻",
+        origin: "builtin",
+        definition_json: "{}",
+        match_md: "",
+        analysis_md: "",
+        enrichment_md: "",
+        rules: {
+          enabled: true,
+          min_score: 6.5,
+          decay_half_life_days: 3,
+          tools_web_search: true,
+          tools_history_search: false,
+          tools_max_requests: 2,
+          quota_max_daily_items: 10,
+          quota_max_topic_ratio: 0.3,
+          quota_max_per_source: 5,
+        },
+      },
+    ],
+  };
+  assert.equal(state.validateContentProfilesRules(validCp).valid, true);
+
+  assert.equal(
+    state.validateContentProfilesRules({ ...validCp, daily_max_items: 0 }).valid,
+    false
+  );
+  assert.equal(
+    state.validateContentProfilesRules({ ...validCp, max_topic_ratio: 1.5 }).valid,
+    false
+  );
+  assert.equal(
+    state.validateContentProfilesRules({
+      ...validCp,
+      profiles: [
+        { ...validCp.profiles[0], rules: { ...validCp.profiles[0].rules, min_score: 12 } },
+      ],
+    }).valid,
+    false
+  );
+  assert.equal(
+    state.validateContentProfilesRules({
+      ...validCp,
+      profiles: [
+        { ...validCp.profiles[0], rules: { ...validCp.profiles[0].rules, decay_half_life_days: 0.1 } },
+      ],
+    }).valid,
+    false
+  );
+});
