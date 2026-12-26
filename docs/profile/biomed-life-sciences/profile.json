@@ -1,0 +1,36 @@
+{
+  "id": "biomed-life-sciences",
+  "name": "Biomedicine & Life Sciences",
+  "display_names": {
+    "zh": "医药与生命科学"
+  },
+  "match": "match.md",
+  "analysis": "analysis.md",
+  "content": {
+    "analysis_max_chars": 12000,
+    "enrichment_max_chars": 20000,
+    "sampling": "head-middle-tail"
+  },
+  "enrichment": {
+    "prompt": "enrichment.md",
+    "blocks": [
+      {
+        "id": "summary",
+        "type": "section",
+        "tools": [],
+        "primary": true
+      },
+      {
+        "id": "evidence",
+        "type": "section",
+        "tools": ["web_search"]
+      },
+      {
+        "id": "clinical_impact",
+        "type": "section",
+        "tools": ["web_search"],
+        "optional": true
+      }
+    ]
+  }
+}

@@ -437,6 +437,7 @@ export const INTEREST_PIPELINE_STAGES: Array<{ id: string; label: string }> = [
   { id: "doc_map", label: "P01 分批提取" },
   { id: "profile_reduce", label: "P02 归约关注点" },
   { id: "wiki_seed", label: "Wiki 演化" },
+  { id: "rss_classify", label: "RSS 源分类" },
   { id: "finalize", label: "生成完成" },
 ];
 
@@ -465,6 +466,8 @@ export const LOG_STAGE_LABELS: Record<string, string> = {
   doc_map: "P01 提取",
   profile_reduce: "P02 归约",
   wiki_seed: "Wiki 演化",
+  interest_bootstrap: "画像初始化",
+  rss_classify: "RSS 源分类",
   finalize: "关注点完成",
   interest_queue: "更新队列",
   interest_gen: "关注点生成",

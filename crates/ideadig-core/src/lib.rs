@@ -29,7 +29,7 @@ pub use cold_start::{
     BookmarkSyncSummary, BootstrapReport, ColdStartCheckpoint, ColdStartOptions, ColdStartResult,
     ColdStartService, DiffLineKind, DirectionSkeleton, InterestDomain, InterestNodeSkeleton,
     InterestsSkeleton, PERSONA_EVOLVE_MIN_INTERACTIONS, PendingCandidateSkeleton,
-    PersonaEvolutionReport, ReconcileCorpusReport, TextDiffLine, VersionDiff,
+    PersonaEvolutionReport, ReconcileCorpusReport, RssClassifySummary, TextDiffLine, VersionDiff,
     merge_preserved_interests,
 };
 pub use config::{

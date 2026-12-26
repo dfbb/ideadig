@@ -1068,6 +1068,50 @@ impl Database {
         Ok(())
     }
 
+    /// Updates ONLY `config_json` for a source row without touching sync cursors, ETags, or enabled state.
+    pub fn update_source_config_json(&self, id: &str, config_json: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE sources SET config_json = ?2 WHERE id = ?1",
+            params![id, config_json],
+        )?;
+        Ok(())
+    }
+
+    /// Returns up to `per_source` recent non-empty article titles per source ID for source classification hints.
+    pub fn list_recent_titles_for_sources(
+        &self,
+        source_ids: &[String],
+        per_source: usize,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if source_ids.is_empty() || per_source == 0 {
+            return Ok(out);
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT title FROM feed_items
+             WHERE source_id = ?1 AND TRIM(title) != ''
+             ORDER BY COALESCE(published_at, fetched_at) DESC
+             LIMIT ?2",
+        )?;
+        for sid in source_ids {
+            let rows = stmt.query_map(params![sid, per_source as i64], |r| r.get::<_, String>(0))?;
+            let mut titles = Vec::new();
+            for row in rows {
+                let t = row?;
+                let trimmed = t.trim();
+                if !trimmed.is_empty() && !titles.iter().any(|existing| existing == trimmed) {
+                    titles.push(trimmed.to_owned());
+                }
+            }
+            if !titles.is_empty() {
+                out.insert(sid.clone(), titles);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_source_skip_until(&self, kind: &str) -> Result<HashMap<String, String>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(

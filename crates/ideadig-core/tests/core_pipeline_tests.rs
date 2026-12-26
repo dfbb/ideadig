@@ -4201,3 +4201,176 @@ async fn pipeline_cross_round_l3_event_cluster_mounts_secondary_without_llm_or_r
     assert!(!related[0].in_pool);
     assert_eq!(related[0].cluster_primary_id.as_deref(), Some(primary_id.as_str()));
 }
+
+#[tokio::test]
+async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("dirs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+    let catalog = Arc::new(
+        ideadig_core::ContentProfileCatalog::load(paths.clone(), None).expect("catalog"),
+    );
+
+    // 1) Unclassified RSS feed (should be classified -> ai-research, with sample title passed to LLM).
+    db.upsert_source(&SourceRow {
+        id: "rss_paper".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "PaperAgent",
+            "xml_url": "https://example.com/paper.xml",
+            "html_url": "https://example.com/paper",
+            "category": "AI Papers"
+        })
+        .to_string(),
+        cursor: None,
+        etag: Some("etag-paper".to_owned()),
+        last_modified: Some("Mon, 26 Dec 2026 00:00:00 GMT".to_owned()),
+        enabled: true,
+        last_sync_at: Some("2026-12-26T00:00:00Z".to_owned()),
+        last_error: None,
+    })
+    .expect("upsert rss_paper");
+    db.upsert_feed_item(&NewFeedItem {
+        source_id: Some("rss_paper".to_owned()),
+        platform: "rss".to_owned(),
+        external_id: "p1".to_owned(),
+        canonical_url: "https://example.com/paper/1".to_owned(),
+        title: "Scaling Sparse Attention to 1M Context".to_owned(),
+        author: None,
+        published_at: Some("2026-12-25T10:00:00Z".to_owned()),
+        raw_text: "paper abstract".to_owned(),
+        full_text_fetched: false,
+        is_bookmark: false,
+        feed_date: Some("2026-12-26".to_owned()),
+        ..Default::default()
+    })
+    .expect("seed feed item");
+
+    // 2) Manually routed RSS feed (valid enabled profile -> must NOT be overwritten or sent to LLM).
+    db.upsert_source(&SourceRow {
+        id: "rss_manual".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "Custom Blog",
+            "xml_url": "https://example.com/manual.xml",
+            "profile_route": "hardware"
+        })
+        .to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss_manual");
+
+    // 3) RSS feed pointing to disabled profile (flightsim-news -> must be re-classified).
+    db.upsert_source(&SourceRow {
+        id: "rss_stale".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "Biotech Weekly",
+            "xml_url": "https://example.com/bio.xml",
+            "profile_route": "flightsim-news"
+        })
+        .to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss_stale");
+
+    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_prompts_clone = Arc::clone(&seen_prompts);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let prompts_store = Arc::clone(&seen_prompts_clone);
+            async move {
+                let user_msg = body["messages"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                prompts_store.lock().unwrap().push(user_msg.clone());
+                let resp_json = json!({
+                    "results": [
+                        { "index": 0, "source_id": "rss_paper", "profile_id": "ai-research" },
+                        { "index": 1, "source_id": "rss_stale", "profile_id": "biomed-life-sciences" }
+                    ]
+                });
+                Json(json!({
+                    "choices": [{
+                        "message": { "content": resp_json.to_string() }
+                    }]
+                }))
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(format!("{base_url}/v1"), "test-key", "test-model")
+        .expect("llm")
+        .without_free_fallback();
+
+    let svc = ColdStartService::new(paths, Arc::clone(&db), llm, None, None)
+        .with_content_profile_catalog(catalog);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let summary = svc
+        .classify_rss_sources(Some(tx))
+        .await
+        .expect("classify_rss_sources");
+
+    assert_eq!(summary.total_rss, 3);
+    assert_eq!(summary.already_classified, 1);
+    assert_eq!(summary.classified, 2);
+    assert_eq!(summary.failed, 0);
+
+    let captured = seen_prompts.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].contains("Scaling Sparse Attention to 1M Context"));
+    assert!(!captured[0].contains("rss_manual"));
+    assert!(captured[0].contains("ai-creator"));
+    assert!(captured[0].contains("AI创作者"));
+    assert!(captured[0].contains("biomed-life-sciences"));
+
+    let sources = db.list_sources(Some("rss")).expect("list rss");
+    let by_id: std::collections::HashMap<String, SourceRow> =
+        sources.into_iter().map(|s| (s.id.clone(), s)).collect();
+
+    let paper = &by_id["rss_paper"];
+    let paper_cfg: Value = serde_json::from_str(&paper.config_json).expect("paper json");
+    assert_eq!(paper_cfg["profile_route"], "ai-research");
+    assert_eq!(paper_cfg["title"], "PaperAgent");
+    assert_eq!(paper_cfg["category"], "AI Papers");
+    assert_eq!(paper.etag.as_deref(), Some("etag-paper"));
+    assert_eq!(
+        paper.last_modified.as_deref(),
+        Some("Mon, 26 Dec 2026 00:00:00 GMT")
+    );
+
+    let manual_cfg: Value =
+        serde_json::from_str(&by_id["rss_manual"].config_json).expect("manual json");
+    assert_eq!(manual_cfg["profile_route"], "hardware");
+
+    let stale_cfg: Value =
+        serde_json::from_str(&by_id["rss_stale"].config_json).expect("stale json");
+    assert_eq!(stale_cfg["profile_route"], "biomed-life-sciences");
+
+    let mut stages = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        stages.push(ev.stage);
+    }
+    assert!(stages.iter().all(|s| s == "rss_classify"));
+    assert!(!stages.is_empty());
+}

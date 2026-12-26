@@ -710,7 +710,7 @@ export function CollectionScheduleSubview({
               <div>
                 <h2 className="text-[14px] font-semibold">关注点生成进度（排他单例）</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  展示本地文档扫描、社媒收藏聚类、P01 分批提取、P02 归约与初始 Wiki 演化的实时进度与排队状态。
+                  展示本地文档扫描、社媒收藏聚类、P01 分批提取、P02 归约、初始 Wiki 演化与导入 RSS 源自动分类的实时进度与排队状态。
                 </p>
               </div>
               <div className="flex items-center gap-2">

@@ -48,14 +48,30 @@ max_daily_items = 15
     let catalog = ContentProfileCatalog::load(paths.clone(), None).expect("load catalog");
     let snap = catalog.snapshot();
     assert!(snap.load_errors.is_empty(), "errors: {:?}", snap.load_errors);
-    assert_eq!(snap.profiles.len(), 5);
+    assert_eq!(snap.profiles.len(), 12);
     assert!(snap.profiles.iter().all(|p| p.origin == ContentProfileOrigin::Builtin));
+    assert_eq!(
+        snap.profiles
+            .iter()
+            .find(|p| p.definition.id == "ai-creator")
+            .unwrap()
+            .definition
+            .display_name(),
+        "AI创作者"
+    );
 
     // Single source of truth for half-life (override, built-ins, None/unknown default 7.0).
     assert_eq!(catalog.half_life_days(Some("tech-news")), 4.0);
     assert_eq!(catalog.half_life_days(Some("tech-blog")), 21.0);
     assert_eq!(catalog.half_life_days(Some("finance-news")), 2.0);
     assert_eq!(catalog.half_life_days(Some("ai-creator")), 5.0);
+    assert_eq!(catalog.half_life_days(Some("ai-research")), 14.0);
+    assert_eq!(catalog.half_life_days(Some("open-source")), 10.0);
+    assert_eq!(catalog.half_life_days(Some("content-industry")), 7.0);
+    assert_eq!(catalog.half_life_days(Some("hardware")), 7.0);
+    assert_eq!(catalog.half_life_days(Some("biomed-life-sciences")), 14.0);
+    assert_eq!(catalog.half_life_days(Some("politics-economy")), 3.0);
+    assert_eq!(catalog.half_life_days(Some("world-news")), 2.0);
     assert_eq!(catalog.half_life_days(Some("flightsim-news")), 7.0);
     assert_eq!(catalog.half_life_days(None), 7.0);
     assert_eq!(catalog.half_life_days(Some("does-not-exist")), 7.0);

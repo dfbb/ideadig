@@ -457,6 +457,11 @@ test("Slice 7: content translation tq_* labels, tier labels, backoff HH:MM forma
     "interest_gen"
   );
   assert.equal(
+    state.resolveSyncLogCategory({ job_id: "any", stage: "rss_classify" }),
+    "interest_gen"
+  );
+  assert.equal(state.LOG_STAGE_LABELS.rss_classify, "RSS 源分类");
+  assert.equal(
     state.resolveSyncLogCategory({ job_id: "j1", stage: "active_search" }),
     "active_search"
   );

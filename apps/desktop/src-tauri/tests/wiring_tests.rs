@@ -4221,8 +4221,8 @@ fn tauri_conf_bundles_all_builtin_content_profile_files() {
     found_files.sort();
     assert_eq!(
         found_files.len(),
-        20,
-        "expected 20 built-in files under docs/profile/*/*, found {found_files:?}"
+        48,
+        "expected 48 built-in files under docs/profile/*/*, found {found_files:?}"
     );
     for (profile_id, file_name) in found_files {
         let key = format!("../../../docs/profile/{profile_id}/{file_name}");
@@ -4258,8 +4258,16 @@ async fn content_profile_commands_crud_and_route_purge() {
 
     let catalog = state.profile_catalog();
     let initial = content_profiles_state_dto(&state);
-    assert_eq!(initial.profiles.len(), 5);
+    assert_eq!(initial.profiles.len(), 12);
     assert!(initial.load_errors.is_empty());
+    assert_eq!(
+        initial
+            .profiles
+            .iter()
+            .find(|p| p.id == "ai-creator")
+            .map(|p| p.display_name.as_str()),
+        Some("AI创作者")
+    );
 
     // Cannot delete default builtin profile, but can delete non-default builtin profile.
     assert!(catalog.delete_profile("tech-news", &state.db()).is_err());
