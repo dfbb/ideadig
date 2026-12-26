@@ -1,8 +1,8 @@
 {
   "id": "ai-creator",
-  "name": "AI Creator Radar",
+  "name": "AI Creator",
   "display_names": {
-    "zh": "AI创作者雷达",
+    "zh": "AI创作者",
     "ru": "ИИ для авторов"
   },
   "match": "match.md",

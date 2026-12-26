@@ -396,7 +396,14 @@ export function SettingsView({
                 rss_feeds: prev.rss_feeds.map((f) => {
                   const updated = feeds.get(f.id);
                   return updated
-                    ? { ...f, last_sync_at: updated.last_sync_at, last_error: updated.last_error }
+                    ? {
+                        ...f,
+                        last_sync_at: updated.last_sync_at,
+                        last_error: updated.last_error,
+                        profile_route: !settingsDirtyRef.current
+                          ? updated.profile_route
+                          : (f.profile_route ?? updated.profile_route),
+                      }
                     : f;
                 }),
               }

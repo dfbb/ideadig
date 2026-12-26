@@ -897,6 +897,83 @@ pub fn builtin_default_policy(id: &str) -> Option<ContentProfilePolicy> {
             },
             quota: ProfileQuotaRules::default(),
         },
+        "ai-research" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(7.0),
+            decay_half_life_days: 14.0,
+            tools: ProfileToolRules {
+                web_search: false,
+                history_search: false,
+                max_requests: 0,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "open-source" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(6.5),
+            decay_half_life_days: 10.0,
+            tools: ProfileToolRules {
+                web_search: false,
+                history_search: false,
+                max_requests: 0,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "content-industry" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(6.5),
+            decay_half_life_days: 7.0,
+            tools: ProfileToolRules {
+                web_search: true,
+                history_search: false,
+                max_requests: 2,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "hardware" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(7.0),
+            decay_half_life_days: 7.0,
+            tools: ProfileToolRules {
+                web_search: true,
+                history_search: true,
+                max_requests: 2,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "biomed-life-sciences" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(7.0),
+            decay_half_life_days: 14.0,
+            tools: ProfileToolRules {
+                web_search: true,
+                history_search: false,
+                max_requests: 2,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "politics-economy" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(7.0),
+            decay_half_life_days: 3.0,
+            tools: ProfileToolRules {
+                web_search: true,
+                history_search: true,
+                max_requests: 2,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
+        "world-news" => ContentProfilePolicy {
+            enabled: true,
+            min_score: Some(7.0),
+            decay_half_life_days: 2.0,
+            tools: ProfileToolRules {
+                web_search: true,
+                history_search: true,
+                max_requests: 2,
+            },
+            quota: ProfileQuotaRules::default(),
+        },
         "flightsim-news" => ContentProfilePolicy {
             enabled: false,
             min_score: Some(7.0),
@@ -913,13 +990,20 @@ pub fn builtin_default_policy(id: &str) -> Option<ContentProfilePolicy> {
     Some(policy)
 }
 
-/// Returns the default decay half-life map (in days) for all 5 built-in profiles.
+/// Returns the default decay half-life map (in days) for all 12 built-in profiles.
 pub fn builtin_default_half_lives() -> HashMap<String, f64> {
     [
         "tech-news",
         "tech-blog",
         "finance-news",
         "ai-creator",
+        "ai-research",
+        "open-source",
+        "content-industry",
+        "hardware",
+        "biomed-life-sciences",
+        "politics-economy",
+        "world-news",
         "flightsim-news",
     ]
     .into_iter()
@@ -938,6 +1022,13 @@ pub fn default_block_title(block_id: &str) -> &str {
         "why_now" => "为何值得关注",
         "content_angle" => "选题切入点",
         "what_it_means_for_simmers" => "玩家行动参考",
+        "method" => "方法与突破",
+        "limitations" => "局限与复现",
+        "highlights" => "核心能力与差异",
+        "adoption" => "上手与生态",
+        "specs_and_bench" => "规格与实测",
+        "evidence" => "研究证据",
+        "clinical_impact" => "临床与产业影响",
         other => other,
     }
 }
@@ -1404,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_all_five_builtin_profiles() {
+    fn loads_all_twelve_builtin_profiles() {
         let tmp = tempdir().unwrap();
         let paths = AppPaths::new(tmp.path());
         let (registry, errors) = ContentProfileRegistry::load(&paths, None).unwrap();
@@ -1414,6 +1505,13 @@ mod tests {
             "tech-blog",
             "finance-news",
             "ai-creator",
+            "ai-research",
+            "open-source",
+            "content-industry",
+            "hardware",
+            "biomed-life-sciences",
+            "politics-economy",
+            "world-news",
             "flightsim-news",
         ] {
             let p = registry.profiles.get(id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1422,7 +1520,8 @@ mod tests {
             assert!(!p.analysis_md.is_empty());
             assert!(!p.enrichment_md.is_empty());
         }
-        assert_eq!(registry.profiles.len(), 5);
+        assert_eq!(registry.profiles["ai-creator"].definition.display_name(), "AI创作者");
+        assert_eq!(registry.profiles.len(), 12);
     }
 
     #[test]

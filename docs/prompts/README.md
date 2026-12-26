@@ -39,6 +39,7 @@
 | P25 | `P25_understand_and_score_batch.md` | 批量**理解与评分**（≤ 8 篇/批） | 普通 LLM | 纯 JSON（`P25BatchOutput`） |
 | P26 | `P26_llm_rerank_batch.md` | 批量**精排**（≤ 15 篇/批） | 普通 LLM | 纯 JSON（`P26BatchOutput`） |
 | P27 | `P27_interest_profile_evolve.md` | **兴趣画像**与**个性化评分规则**演化 | 普通 LLM | 纯 JSON（`P27EvolveOutput`） |
+| P28 | `P28_rss_source_profile_classify.md` | 冷启动 / 关注点生成（导入 RSS 源分类） | 普通 LLM | 纯 JSON（`P28BatchOutput`） |
 
 > **已下线编号**：原 `P04` / `P05`（旧相关性评估及其降级批量提示词）独立文档已删除；原 `P20`（主动搜索标题批量翻译，现由**免费翻译服务**首选 + `ContentTranslator` 内联单向补译取代，Rust `P20_*` 常量已清理）、`P21`（Profile 批量分类）、`P22`（Profile 单篇评分）、`P23`（Profile 话题去重）已下线（由 `P25` 合并与本地三层去重取代）。
 
