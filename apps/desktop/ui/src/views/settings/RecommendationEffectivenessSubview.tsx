@@ -1,5 +1,5 @@
 import { type KeyboardEvent, useCallback, useEffect, useState } from "react";
-import { Ban, Plus, RefreshCw, ShieldOff, TrendingUp } from "lucide-react";
+import { Ban, Plus, RefreshCw, RotateCcw, ShieldOff, TrendingUp } from "lucide-react";
 import {
   addBlockRule,
   getRecommenderEffectiveness,
@@ -18,6 +18,8 @@ import {
   buildDailyTrendSeries,
   buildEffectivenessCards,
   computeWeightShares,
+  DEFAULT_FEEDBACK_WEIGHTS,
+  DEFAULT_RANK_WEIGHTS,
   formatDiversityMetric,
   formatEffectivenessRate,
   normalizeBlockRuleInput,
@@ -52,10 +54,10 @@ const FEEDBACK_WEIGHT_FIELDS: Array<{
   { key: "external_bookmark", label: "外部收藏", polarity: "强正 · 默认 1.0" },
   { key: "effective_read", label: "有效阅读", polarity: "中正 · 默认 0.6" },
   { key: "click", label: "仅点击（含小组件）", polarity: "弱正 · 默认 0.2" },
-  { key: "disagree", label: "反对", polarity: "弱正 · 默认 0.2" },
-  { key: "dislike", label: "点踩", polarity: "强负 · 默认 1.0" },
-  { key: "not_interested", label: "不感兴趣", polarity: "强负+话题惩罚 · 默认 1.5" },
-  { key: "ignored_impression", label: "曝光 48h 未点击", polarity: "弱负 · 默认 0.05" },
+  { key: "disagree", label: "记录反方观点", polarity: "弱正（深度互动）· 默认 0.2" },
+  { key: "dislike", label: "点踩（降权强度）", polarity: "负向惩罚 · 默认 1.0" },
+  { key: "not_interested", label: "不感兴趣（降权强度）", polarity: "强负+降话题 · 默认 1.5" },
+  { key: "ignored_impression", label: "曝光 48h 未点击", polarity: "轻微负向 · 默认 0.05" },
 ];
 
 function parseNonNegFloat(raw: string): number | null {
@@ -233,33 +235,6 @@ export function RecommendationEffectivenessSubview({
           </div>
         ) : (
           <div className="space-y-3">
-            {/* 7d vs 30d quick comparison strip */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {(
-                [
-                  { label: "近 7 天汇总", data: effectiveness.last_7_days },
-                  { label: "近 30 天汇总", data: effectiveness.last_30_days },
-                ] as const
-              ).map(({ label, data }) => (
-                <div
-                  key={label}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-[5px] border px-3 py-2 text-[11.5px] tabular-nums"
-                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-                >
-                  <span className="font-semibold" style={{ color: "var(--ink)" }}>
-                    {label}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" style={{ color: "var(--ink-secondary)" }}>
-                    <span>赞 {formatEffectivenessRate(data.like_rate)}</span>
-                    <span>踩 {formatEffectivenessRate(data.dislike_rate)}</span>
-                    <span>有效读 {formatEffectivenessRate(data.effective_read_rate)}</span>
-                    <span>去重比 {formatDiversityMetric(data.avg_topic_dedup_ratio)}</span>
-                    <span>余弦距 {formatDiversityMetric(data.avg_pairwise_cosine_distance)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-
             {/* 5 detailed metric cards for selected window */}
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
               {activeCards.map((card) => (
@@ -388,22 +363,125 @@ export function RecommendationEffectivenessSubview({
           className="space-y-4 rounded-[6px] border p-4"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
         >
-          <div>
-            <h2 className="text-[14px] font-semibold">全局推荐参数</h2>
-            <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-              所有 Content Profile 共享同一套全局推荐分公式、预算上限与反馈信号权重；参数合法时输入完毕即自动生效并保存。
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] font-semibold">全局推荐参数</h2>
+              <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                所有内容分类共享同一套推荐分公式、预算上限与反馈信号权重；参数合法时输入完毕即自动生效并保存。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                updateRecommendation({
+                  prefilter_budget_k: null,
+                  rerank_budget_m: 60,
+                  rank_weights: { ...DEFAULT_RANK_WEIGHTS },
+                  feedback_weights: { ...DEFAULT_FEEDBACK_WEIGHTS },
+                });
+                onFlushSettingsSave();
+                onNotify("已恢复推荐参数默认值");
+              }}
+              className="btn-base btn-secondary btn-sm shrink-0"
+              title="将预算与全部权重一键恢复为系统默认推荐值"
+            >
+              <RotateCcw size={12} />
+              <span>恢复默认</span>
+            </button>
           </div>
 
+          {/* 3 human-friendly strategy presets */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {[
+              {
+                name: "精选专注",
+                desc: "更看重内容质量与核心兴趣，减少跨界探索",
+                weights: {
+                  quality: 0.35,
+                  local_interest: 0.25,
+                  llm_semantic: 0.25,
+                  info_gain: 0.1,
+                  exploration: 0.05,
+                },
+                rerankM: 45,
+              },
+              {
+                name: "均衡推荐（默认）",
+                desc: "兼顾质量、兴趣匹配、信息增量与适度探索",
+                weights: { ...DEFAULT_RANK_WEIGHTS },
+                rerankM: 60,
+              },
+              {
+                name: "广泛探索",
+                desc: "放大信息增量与潜在兴趣探索，打破信息茧房",
+                weights: {
+                  quality: 0.2,
+                  local_interest: 0.15,
+                  llm_semantic: 0.2,
+                  info_gain: 0.25,
+                  exploration: 0.2,
+                },
+                rerankM: 80,
+              },
+            ].map((preset) => {
+              const isMatch =
+                Math.abs(rec.rank_weights.quality - preset.weights.quality) < 0.01 &&
+                Math.abs(rec.rank_weights.exploration - preset.weights.exploration) < 0.01 &&
+                Math.abs(rec.rank_weights.info_gain - preset.weights.info_gain) < 0.01;
+              return (
+                <button
+                  key={preset.name}
+                  type="button"
+                  onClick={() => {
+                    updateRecommendation({
+                      rerank_budget_m: preset.rerankM,
+                      rank_weights: preset.weights,
+                    });
+                    onFlushSettingsSave();
+                    onNotify(`已切换推荐策略为「${preset.name}」`);
+                  }}
+                  className="rounded-[6px] border p-2.5 text-left transition-colors hover:border-[var(--accent)]"
+                  style={{
+                    borderColor: isMatch ? "var(--accent)" : "var(--border)",
+                    backgroundColor: isMatch ? "var(--accent-soft)" : "var(--bg-surface)",
+                  }}
+                >
+                  <div className="text-[12.5px] font-semibold" style={{ color: isMatch ? "var(--accent)" : "var(--ink)" }}>
+                    {preset.name}
+                  </div>
+                  <div className="mt-0.5 text-[11px] leading-snug" style={{ color: "var(--ink-secondary)" }}>
+                    {preset.desc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Advanced K/M & 14 numeric weights tucked inside progressive disclosure */}
+          <details
+            open={!validation.valid}
+            className="group rounded-[5px] border"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+          >
+            <summary
+              className="flex items-center justify-between gap-2 px-3 py-2 text-[12.5px] font-medium"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <span>高级算法参数（初筛/精排预算与 14 项权重）</span>
+              <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                按需展开微调
+              </span>
+            </summary>
+            <div className="space-y-4 border-t p-3" style={{ borderColor: "var(--border)" }}>
           {/* K / M budgets */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="block text-[12px]">
-              <span className="font-medium">单日向量初筛预算 K（留空 = daily_max × 5）</span>
+              <span className="font-medium">单日向量初筛预算 K（留空则自动取每日推荐上限的 5 倍）</span>
               <input
                 type="number"
                 min={1}
                 step={1}
-                placeholder={dailyMaxItems ? `默认 ${dailyMaxItems * 5}` : "默认 daily_max × 5"}
+                placeholder={dailyMaxItems ? `默认 ${dailyMaxItems * 5}` : "默认自动（每日上限 × 5）"}
                 value={settings.recommendation.prefilter_budget_k ?? ""}
                 onChange={(e) => {
                   const raw = e.target.value.trim();
@@ -521,6 +599,8 @@ export function RecommendationEffectivenessSubview({
               ))}
             </div>
           </div>
+            </div>
+          </details>
 
           {!validation.valid && (
             <div

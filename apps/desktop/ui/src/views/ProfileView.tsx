@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useEffectEvent, useState } from "react";
-import { Check, Pencil, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowRight, Check, Pencil, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
+import type { NotifyFn } from "../App";
 import {
   acceptInterestCandidate,
   getInterests,
@@ -15,12 +16,15 @@ import type {
   ProfileConfig,
   ProfileSuggestion,
 } from "../lib/types";
+import type { SettingsSection } from "./settings/settingsState";
 import { formatShortcut, isPlatformMod } from "../lib/desktopShell";
 import { MarkdownView } from "../components/MarkdownView";
+import { Modal } from "../components/Modal";
 
 interface ProfileViewProps {
   onDirtyChange: (dirty: boolean) => void;
-  onNotify: (msg: string) => void;
+  onJumpSettings?: (section: SettingsSection) => void;
+  onNotify: NotifyFn;
   refreshToken?: number;
 }
 
@@ -55,9 +59,14 @@ function renderSuggestionKindLabel(kind: ProfileSuggestion["kind"]): string {
 }
 
 export function ProfileView({
-  onDirtyChange, onNotify, refreshToken = 0,
+  onDirtyChange, onJumpSettings, onNotify, refreshToken = 0,
 }: ProfileViewProps) {
   const [tab, setTab] = useState<ProfileTab>("interests");
+  const [confirmDelete, setConfirmDelete] = useState<{
+    title: string;
+    detail: string;
+    run: () => void;
+  } | null>(null);
   const [interests, setInterests] = useState<InterestsConfig | null>(null);
   const [loadingInterests, setLoadingInterests] = useState(true);
   const [profile, setProfile] = useState<ProfileConfig | null>(null);
@@ -393,6 +402,13 @@ export function ProfileView({
     setProfile(next);
   };
 
+  const currentTabDirty =
+    tab === "interests"
+      ? interestsDirty
+      : tab === "profile"
+        ? profileDirty
+        : methodologyModified;
+
   return (
     <div className="flex h-full min-h-0 flex-col" style={{ backgroundColor: "var(--bg-surface)" }}>
       {/* Top tab strip */}
@@ -422,7 +438,7 @@ export function ProfileView({
             onClick={() => setTab("profile")}
             className="segmented-item"
           >
-            <span>用户立场（Wiki / Studio）</span>
+            <span>个人立场与风格</span>
             {pendingSugCount > 0 && (
               <span className="tabular-nums font-semibold" style={{ color: "var(--accent)" }}>
                 ({pendingSugCount})
@@ -436,15 +452,15 @@ export function ProfileView({
             onClick={() => setTab("methodology")}
             className="segmented-item"
           >
-            <span>思维方法论（methodology.md）</span>
+            <span>思维方法论</span>
           </button>
         </div>
 
-        {(tab !== "methodology" || editingMethodology) && (
+        {currentTabDirty || saving ? (
           <button
             type="button"
             data-save
-            title={formatShortcut("Mod+S")}
+            title={`保存当前页更改 (${formatShortcut("Mod+S")})`}
             disabled={saving || activeTabLoading}
             onClick={() => {
               if (tab === "interests") void handleSaveInterests();
@@ -456,13 +472,21 @@ export function ProfileView({
             <Save size={12} />
             <span>{saving ? "保存中…" : "保存更改"}</span>
           </button>
+        ) : (
+          <span
+            className="inline-flex items-center gap-1 text-[12px]"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            <Check size={12} style={{ color: "var(--success)" }} />
+            <span>已保存</span>
+          </span>
         )}
       </div>
 
       {/* Tab 1: Interests */}
       {tab === "interests" && !interests && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingInterests ? "正在加载兴趣方向骨架（interests.yaml）…" : "暂未读取到兴趣方向配置"}
+          {loadingInterests ? "正在加载兴趣方向配置…" : "暂未读取到兴趣方向配置"}
         </div>
       )}
       {tab === "interests" && interests && (
@@ -529,9 +553,17 @@ export function ProfileView({
             {/* Directions & Keyword Card Grid */}
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">兴趣方向骨架</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[14px] font-semibold">兴趣方向骨架</h2>
+                  <span
+                    className="rounded-[3px] px-1.5 py-[1px] text-[11px]"
+                    style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
+                  >
+                    生效范围：推荐召回与主动搜索
+                  </span>
+                </div>
                 <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  仅维护结构骨架（方向与节点），不设手工节点权重；偏好轻重由本地兴趣模型与自然语言兴趣画像自动学习。
+                  只需维护你关注的方向与关键词，推荐权重会根据你的阅读反馈自动学习。
                 </p>
               </div>
               <button
@@ -576,12 +608,7 @@ export function ProfileView({
                 </div>
               </div>
 
-              <div
-                className="grid gap-2"
-                style={{
-                  gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
-                }}
-              >
+              <div className="flex flex-wrap items-center gap-2">
                 {(interests.custom_keywords ?? []).map((node) => {
                   const isEditing =
                     editingKeyword?.dirId === CUSTOM_KEYWORDS_DIR_ID &&
@@ -592,7 +619,7 @@ export function ProfileView({
                     return (
                       <div
                         key={node.id}
-                        className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                        className="flex min-h-[32px] w-[220px] items-center gap-1 rounded-[6px] border px-2 py-0.5"
                         style={{
                           borderColor: "var(--accent)",
                           backgroundColor: "var(--bg-surface)",
@@ -664,15 +691,15 @@ export function ProfileView({
                           isNew: false,
                         })
                       }
-                      className="flex min-h-[38px] w-full items-center rounded-[6px] border px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                      className="inline-flex min-h-[32px] items-center rounded-[6px] border px-3 py-1 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                       style={{
                         borderColor: "var(--border)",
                         backgroundColor: "var(--bg-surface)",
                         color: "var(--ink)",
                       }}
-                      title="点击编辑关键词"
+                      title="点击编辑或删除关键词"
                     >
-                      <span className="line-clamp-2 break-words text-[12.5px] font-medium leading-snug">
+                      <span className="text-[12.5px] font-medium leading-snug">
                         {node.name}
                       </span>
                     </button>
@@ -681,7 +708,7 @@ export function ProfileView({
 
                 {editingKeyword?.dirId === CUSTOM_KEYWORDS_DIR_ID && editingKeyword.isNew ? (
                   <div
-                    className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                    className="flex min-h-[32px] w-[220px] items-center gap-1 rounded-[6px] border px-2 py-0.5"
                     style={{
                       borderColor: "var(--accent)",
                       backgroundColor: "var(--bg-surface)",
@@ -728,14 +755,13 @@ export function ProfileView({
                       disabled={saving}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleDeleteKeyword();
+                        setEditingKeyword(null);
                       }}
                       className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
-                      style={{ color: "var(--danger)" }}
-                      title="取消删除"
-                      aria-label="取消删除"
+                      title="取消添加 (Esc)"
+                      aria-label="取消添加"
                     >
-                      <Trash2 size={12} />
+                      <X size={12} />
                     </button>
                   </div>
                 ) : (
@@ -749,7 +775,7 @@ export function ProfileView({
                         isNew: true,
                       })
                     }
-                    className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-[6px] border border-dashed px-3 py-2 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    className="inline-flex min-h-[32px] items-center justify-center gap-1 rounded-[6px] border border-dashed px-2.5 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                     style={{
                       borderColor: "var(--border-strong)",
                       color: "var(--ink-muted)",
@@ -765,10 +791,20 @@ export function ProfileView({
 
             {interests.directions.length === 0 && (
               <div
-                className="rounded-[6px] border border-dashed p-6 text-center text-[12.5px]"
+                className="flex flex-col items-center gap-2.5 rounded-[6px] border border-dashed p-6 text-center text-[12.5px]"
                 style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
               >
-                暂无关注方向与关键词。请先在「采集与设置」中生成关注点，或点击右上角「新增方向」手动添加。
+                <div>暂无关注方向与关键词。可自动从你的个人文档与收藏中提炼，或点击右上角「新增方向」手动添加。</div>
+                {onJumpSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpSettings("corpus")}
+                    className="btn-base btn-secondary btn-sm"
+                  >
+                    <span>前往目录与关注点配置</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
               </div>
             )}
 
@@ -795,7 +831,9 @@ export function ProfileView({
                           next[dIdx] = { ...dir, name: e.target.value };
                           editInterests({ ...interests, directions: next });
                         }}
-                        className="input-desktop w-[220px] font-semibold"
+                        aria-label="兴趣方向名称"
+                        className="w-[220px] rounded-[5px] border border-transparent bg-transparent px-2 py-1 text-[13.5px] font-semibold transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                        style={{ color: "var(--ink)" }}
                       />
                       <input
                         type="text"
@@ -805,18 +843,26 @@ export function ProfileView({
                           next[dIdx] = { ...dir, description: e.target.value };
                           editInterests({ ...interests, directions: next });
                         }}
-                        placeholder="方向描述…"
-                        className="input-desktop flex-1 min-w-[200px]"
+                        aria-label="兴趣方向描述"
+                        placeholder="添加方向描述…"
+                        className="min-w-[200px] flex-1 rounded-[5px] border border-transparent bg-transparent px-2 py-1 text-[12.5px] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+                        style={{ color: "var(--ink-secondary)" }}
                       />
                       <button
                         type="button"
                         onClick={() => {
-                          if (editingKeyword?.dirId === dir.id) {
-                            setEditingKeyword(null);
-                          }
-                          editInterests({
-                            ...interests,
-                            directions: interests.directions.filter((_, i) => i !== dIdx),
+                          setConfirmDelete({
+                            title: `删除兴趣方向「${dir.name || "未命名方向"}」？`,
+                            detail: `将一并移除该方向下的 ${dir.nodes.length} 个关键词。删除后需点击右上角「保存更改」生效。`,
+                            run: () => {
+                              if (editingKeyword?.dirId === dir.id) {
+                                setEditingKeyword(null);
+                              }
+                              editInterests({
+                                ...interests,
+                                directions: interests.directions.filter((_, i) => i !== dIdx),
+                              });
+                            },
                           });
                         }}
                         className="btn-base btn-ghost btn-sm px-1.5"
@@ -827,12 +873,7 @@ export function ProfileView({
                       </button>
                     </div>
 
-                    <div
-                      className="grid gap-2"
-                      style={{
-                        gridTemplateColumns: "repeat(auto-fill, minmax(195px, 1fr))",
-                      }}
-                    >
+                    <div className="flex flex-wrap items-center gap-2">
                       {dir.nodes.map((node) => {
                         const isEditing =
                           editingKeyword?.dirId === dir.id &&
@@ -843,7 +884,7 @@ export function ProfileView({
                           return (
                             <div
                               key={node.id}
-                              className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                              className="flex min-h-[32px] w-[220px] items-center gap-1 rounded-[6px] border px-2 py-0.5"
                               style={{
                                 borderColor: "var(--accent)",
                                 backgroundColor: "var(--bg-surface)",
@@ -915,15 +956,15 @@ export function ProfileView({
                                 isNew: false,
                               })
                             }
-                            className="flex min-h-[38px] w-full items-center rounded-[6px] border px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                            className="inline-flex min-h-[32px] items-center rounded-[6px] border px-3 py-1 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
                             style={{
                               borderColor: "var(--border)",
                               backgroundColor: "var(--bg-surface)",
                               color: "var(--ink)",
                             }}
-                            title="点击编辑关键词"
+                            title="点击编辑或删除关键词"
                           >
-                            <span className="line-clamp-2 break-words text-[12.5px] font-medium leading-snug">
+                            <span className="text-[12.5px] font-medium leading-snug">
                               {node.name}
                             </span>
                           </button>
@@ -932,7 +973,7 @@ export function ProfileView({
 
                       {isAddingInDir ? (
                         <div
-                          className="flex min-h-[38px] items-center gap-1 rounded-[6px] border px-2 py-1"
+                          className="flex min-h-[32px] w-[220px] items-center gap-1 rounded-[6px] border px-2 py-0.5"
                           style={{
                             borderColor: "var(--accent)",
                             backgroundColor: "var(--bg-surface)",
@@ -979,14 +1020,13 @@ export function ProfileView({
                             disabled={saving}
                             onClick={(e) => {
                               e.stopPropagation();
-                              void handleDeleteKeyword();
+                              setEditingKeyword(null);
                             }}
                             className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
-                            style={{ color: "var(--danger)" }}
-                            title="取消删除"
-                            aria-label="取消删除"
+                            title="取消添加 (Esc)"
+                            aria-label="取消添加"
                           >
-                            <Trash2 size={12} />
+                            <X size={12} />
                           </button>
                         </div>
                       ) : (
@@ -1000,7 +1040,7 @@ export function ProfileView({
                               isNew: true,
                             })
                           }
-                          className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-[6px] border border-dashed px-3 py-2 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                          className="inline-flex min-h-[32px] items-center justify-center gap-1 rounded-[6px] border border-dashed px-2.5 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                           style={{
                             borderColor: "var(--border-strong)",
                             color: "var(--ink-muted)",
@@ -1008,7 +1048,7 @@ export function ProfileView({
                           }}
                         >
                           <Plus size={13} />
-                          <span>增加关键词</span>
+                          <span>添加关键词</span>
                         </button>
                       )}
                     </div>
@@ -1023,21 +1063,34 @@ export function ProfileView({
       {/* Tab 2: Cognitive Profile & Stances */}
       {tab === "profile" && !profile && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingProfile ? "正在加载用户立场（仅供 Wiki 与 Studio 使用）…" : "暂未读取到用户立场配置"}
+          {loadingProfile ? "正在加载个人立场与风格…" : "暂未读取到个人立场配置"}
         </div>
       )}
       {tab === "profile" && profile && (
         <div inert={saving} className="scroll-region flex-1 px-6 py-5">
           <div className="mx-auto w-full max-w-[1440px] space-y-5">
             <div
-              className="rounded-[6px] border px-3.5 py-2.5 text-[12px]"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-3.5 py-2.5 text-[12px]"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--bg-canvas)",
                 color: "var(--ink-secondary)",
               }}
             >
-              此页维护你的世界观、观点立场与写作风格，<strong>仅服务于 Wiki 与 Studio</strong>，完全不参与推荐排序；推荐偏好请在「兴趣方向」与「设置 → 内容配置 → 兴趣画像」中管理。
+              <span>
+                此页维护你的世界观、观点立场与写作风格，<strong>服务于个人知识库、知识对话与创作台</strong>（不影响阅读流排序）。
+              </span>
+              {onJumpSettings && (
+                <button
+                  type="button"
+                  onClick={() => onJumpSettings("content_profiles")}
+                  className="btn-base btn-ghost btn-sm shrink-0"
+                  style={{ color: "var(--accent)" }}
+                >
+                  <span>管理推荐兴趣画像</span>
+                  <ArrowRight size={11} />
+                </button>
+              )}
             </div>
 
             {/* Pending profile_suggestions banner */}
@@ -1050,7 +1103,7 @@ export function ProfileView({
                 }}
               >
                 <div className="mb-2 text-[12.5px] font-semibold" style={{ color: "var(--layer-stance)" }}>
-                  WikiUpdater 提炼的用户立场更新建议（AI 绝不静默覆写 profile.yaml）
+                  AI 提炼的立场更新建议（需你手动采纳后才生效）
                 </div>
                 <div className="space-y-2">
                   {profile.pending_suggestions
@@ -1294,14 +1347,13 @@ export function ProfileView({
                         disabled={saving}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleDeleteStance();
+                          setEditingStance(null);
                         }}
                         className="btn-base btn-ghost btn-sm px-2"
-                        style={{ color: "var(--danger)" }}
-                        title="取消删除"
-                        aria-label="取消删除"
+                        title="取消添加 (Esc)"
+                        aria-label="取消添加"
                       >
-                        <Trash2 size={13} />
+                        <X size={13} />
                       </button>
                     </div>
                   </div>
@@ -1334,6 +1386,8 @@ export function ProfileView({
               <div>
                 <h2 className="mb-2 text-[13.5px] font-semibold">信息筛选与判断标准</h2>
                 <textarea
+                  aria-label="信息筛选与判断标准"
+                  placeholder="每行填写一条你的判断标准或检验原则…"
                   rows={5}
                   value={profile.criteria.join("\n")}
                   onChange={(e) =>
@@ -1377,10 +1431,10 @@ export function ProfileView({
         </div>
       )}
 
-      {/* Tab 3: Single-page methodology.md viewer with source edit/save toggle */}
+      {/* Tab 3: Single-page methodology viewer with source edit / split preview */}
       {tab === "methodology" && loadingMethodology && !methodologyMd && (
         <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          正在加载思维方法论（methodology.md）…
+          正在加载思维方法论…
         </div>
       )}
       {tab === "methodology" && (!loadingMethodology || methodologyMd) && (
@@ -1391,27 +1445,29 @@ export function ProfileView({
           >
             <div className="flex items-center gap-2">
               <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
-                Markdown 编辑区（config/methodology.md）
+                思维方法论（Markdown，供深度分析与知识对话调用）
               </span>
               <button
                 type="button"
                 disabled={saving}
                 aria-pressed={editingMethodology}
-                onClick={() => setEditingMethodology(true)}
+                onClick={() => setEditingMethodology((v) => !v)}
                 className={`btn-base btn-sm ${editingMethodology ? "btn-primary" : "btn-secondary"}`}
               >
                 <Pencil size={12} />
-                <span>编辑</span>
+                <span>{editingMethodology ? "完成编辑（返回预览）" : "编辑内容"}</span>
               </button>
-              {editingMethodology && (
+              {methodologyModified && (
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={() => void handleSaveMethodology()}
-                  className="btn-base btn-primary btn-sm"
+                  onClick={() => {
+                    setMethodologyMd(savedMethodology);
+                    setEditingMethodology(false);
+                  }}
+                  className="btn-base btn-ghost btn-sm"
                 >
-                  <Save size={12} />
-                  <span>{saving ? "保存中…" : "保存"}</span>
+                  放弃未保存修改
                 </button>
               )}
             </div>
@@ -1421,14 +1477,24 @@ export function ProfileView({
           </div>
 
           {editingMethodology ? (
-            <textarea
-              autoFocus
-              aria-label="思维方法论 Markdown 编辑区"
-              value={methodologyMd}
-              onChange={(e) => setMethodologyMd(e.target.value)}
-              className="scroll-region flex-1 resize-none border-0 bg-transparent px-6 py-5 font-mono text-[13px] leading-relaxed focus-visible:outline-offset-[-2px]"
-              style={{ color: "var(--ink)" }}
-            />
+            <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0" style={{ borderColor: "var(--border)" }}>
+              <textarea
+                autoFocus
+                aria-label="思维方法论 Markdown 编辑区"
+                value={methodologyMd}
+                onChange={(e) => setMethodologyMd(e.target.value)}
+                className="scroll-region h-full resize-none border-0 bg-transparent px-6 py-5 font-mono text-[13px] leading-relaxed focus-visible:outline-offset-[-2px]"
+                style={{ color: "var(--ink)" }}
+              />
+              <div
+                className="scroll-region h-full px-6 py-5"
+                style={{ backgroundColor: "var(--bg-canvas)" }}
+              >
+                <div className="mx-auto max-w-[760px]">
+                  <MarkdownView markdown={methodologyPreview} className="prose-article" />
+                </div>
+              </div>
+            </div>
           ) : (
             <div
               className="scroll-region flex-1 px-6 py-5"
@@ -1440,6 +1506,49 @@ export function ProfileView({
             </div>
           )}
         </div>
+      )}
+
+      {confirmDelete && (
+        <Modal
+          labelledBy="profile-delete-confirm-title"
+          dismissOnBackdrop
+          onDismiss={() => setConfirmDelete(null)}
+        >
+          <div
+            className="w-full max-w-[420px] rounded-[8px] border p-4 shadow-lg"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+            }}
+          >
+            <h2 id="profile-delete-confirm-title" className="mb-1.5 text-[14px] font-semibold">
+              {confirmDelete.title}
+            </h2>
+            <p className="mb-4 text-[12.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
+              {confirmDelete.detail}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(null)}
+                className="btn-base btn-secondary"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = confirmDelete.run;
+                  setConfirmDelete(null);
+                  fn();
+                }}
+                className="btn-base btn-danger"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
     </div>
   );

@@ -48,6 +48,9 @@ test("Slice 1: 5 subviews cover all 7 legacy SettingsSection routes and merge pe
   assert.deepEqual(state.resolveInitialSubview("content_profiles"), {
     subview: "content_profiles",
   });
+  assert.deepEqual(state.resolveInitialSubview("recommendation"), {
+    subview: "recommendation",
+  });
   assert.deepEqual(state.resolveInitialSubview("corpus"), {
     subview: "storage_appearance",
     storageTab: "corpus",

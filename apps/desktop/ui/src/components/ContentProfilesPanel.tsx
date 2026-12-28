@@ -835,12 +835,29 @@ export function ContentProfilesPanel({
       )}
 
       {/* Prompt Edit Confirmation Modal */}
-      {promptModal && (
+      {promptModal && (() => {
+        const activeP = state?.profiles.find((p) => p.id === promptModal.profileId);
+        const origText = activeP
+          ? promptModal.field === "match_md"
+            ? activeP.match_md
+            : promptModal.field === "analysis_md"
+              ? activeP.analysis_md
+              : activeP.enrichment_md
+          : "";
+        const isDirtyPrompt = promptModal.draft !== origText;
+        const tryClosePromptModal = () => {
+          if (actionBusy) return;
+          if (isDirtyPrompt && !promptModalError?.includes("再次点击")) {
+            setPromptModalError("内容已修改尚未保存，再次点击「取消」或按 Esc 将放弃修改。");
+            return;
+          }
+          setPromptModalError("");
+          setPromptModal(null);
+        };
+        return (
         <Modal
           labelledBy="cp-prompt-modal-title"
-          onDismiss={() => {
-            if (!actionBusy) setPromptModal(null);
-          }}
+          onDismiss={tryClosePromptModal}
         >
           <div
             className="w-full max-w-[760px] rounded-[8px] border p-4 shadow-lg"
@@ -863,9 +880,10 @@ export function ContentProfilesPanel({
               disabled={actionBusy}
               aria-label={`${promptModal.filename} 编辑区`}
               value={promptModal.draft}
-              onChange={(e) =>
-                setPromptModal((prev) => (prev ? { ...prev, draft: e.target.value } : prev))
-              }
+              onChange={(e) => {
+                setPromptModalError("");
+                setPromptModal((prev) => (prev ? { ...prev, draft: e.target.value } : prev));
+              }}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
                   e.preventDefault();
@@ -883,7 +901,7 @@ export function ContentProfilesPanel({
               <button
                 type="button"
                 disabled={actionBusy}
-                onClick={() => setPromptModal(null)}
+                onClick={tryClosePromptModal}
                 className="btn-base btn-secondary btn-sm"
               >
                 取消
@@ -899,7 +917,8 @@ export function ContentProfilesPanel({
             </div>
           </div>
         </Modal>
-      )}
+        );
+      })()}
 
       {/* Delete / Restore confirm modal */}
       {confirmTarget && (

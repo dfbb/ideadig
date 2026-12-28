@@ -55,6 +55,7 @@ export function VersionHistoryPanel({
   const [diff, setDiff] = useState<VersionDiffDto | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [rollingBack, setRollingBack] = useState<number | null>(null);
+  const [confirmRollbackVer, setConfirmRollbackVer] = useState<number | null>(null);
 
   useEffect(() => {
     const active = capped.find((v) => v.is_active)?.version ?? capped[0]?.version ?? null;
@@ -182,18 +183,14 @@ export function VersionHistoryPanel({
             {capped.map((v) => {
               const isSelected = selected?.version === v.version;
               return (
-                <div
+                <button
                   key={v.version}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => handleSelectVersion(v.version)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      handleSelectVersion(v.version);
-                    }
+                  type="button"
+                  onClick={() => {
+                    setConfirmRollbackVer(null);
+                    handleSelectVersion(v.version);
                   }}
-                  className="list-row border-b px-2.5 py-2 text-[12px] last:border-b-0"
+                  className="list-row block w-full border-b px-2.5 py-2 text-left text-[12px] last:border-b-0"
                   style={{
                     borderColor: "var(--border)",
                     boxShadow: isSelected ? "inset 3px 0 var(--accent)" : undefined,
@@ -214,35 +211,20 @@ export function VersionHistoryPanel({
                         </span>
                       )}
                     </div>
-                    {!v.is_active && (
-                      <button
-                        type="button"
-                        disabled={rollingBack !== null || busy}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleRollback(v.version);
-                        }}
-                        className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        style={{ color: "var(--accent)" }}
-                      >
-                        <RotateCcw size={11} />
-                        <span>{rollingBack === v.version ? "回滚中…" : "回滚"}</span>
-                      </button>
-                    )}
                   </div>
                   <div
                     className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] tabular-nums"
                     style={{ color: "var(--ink-muted)" }}
                   >
                     <span>{v.created_at.slice(0, 16).replace("T", " ")}</span>
-                    <span>基线 n={v.effective_n_baseline}</span>
+                    <span>交互基线 {v.effective_n_baseline} 篇</span>
                   </div>
                   {v.trigger_reason && (
                     <div className="mt-0.5 truncate text-[11px]" style={{ color: "var(--ink-secondary)" }}>
                       {v.trigger_reason}
                     </div>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>
@@ -262,15 +244,42 @@ export function VersionHistoryPanel({
                     </span>
                   </div>
                   {!selected.is_active && (
-                    <button
-                      type="button"
-                      disabled={rollingBack !== null || busy}
-                      onClick={() => void handleRollback(selected.version)}
-                      className="btn-base btn-secondary btn-sm"
-                    >
-                      <RotateCcw size={11} />
-                      <span>{rollingBack === selected.version ? "回滚中…" : "回滚至此版本"}</span>
-                    </button>
+                    confirmRollbackVer === selected.version ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11.5px]" style={{ color: "var(--warning)" }}>
+                          确认回滚至 v{selected.version}？
+                        </span>
+                        <button
+                          type="button"
+                          disabled={rollingBack !== null || busy}
+                          onClick={() => setConfirmRollbackVer(null)}
+                          className="btn-base btn-ghost btn-sm"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={rollingBack !== null || busy}
+                          onClick={() => {
+                            setConfirmRollbackVer(null);
+                            void handleRollback(selected.version);
+                          }}
+                          className="btn-base btn-primary btn-sm"
+                        >
+                          {rollingBack === selected.version ? "回滚中…" : "确认回滚"}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={rollingBack !== null || busy}
+                        onClick={() => setConfirmRollbackVer(selected.version)}
+                        className="btn-base btn-secondary btn-sm"
+                      >
+                        <RotateCcw size={11} />
+                        <span>回滚至此版本</span>
+                      </button>
+                    )
                   )}
                 </div>
                 <pre

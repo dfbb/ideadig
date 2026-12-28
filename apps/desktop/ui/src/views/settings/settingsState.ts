@@ -18,6 +18,7 @@ import type {
 export type SettingsSection =
   | "sources"
   | "content_profiles"
+  | "recommendation"
   | "progress"
   | "corpus"
   | "models"
@@ -65,6 +66,8 @@ export function resolveInitialSubview(
       return { subview: "models" };
     case "content_profiles":
       return { subview: "content_profiles" };
+    case "recommendation":
+      return { subview: "recommendation" };
     case "corpus":
       return { subview: "storage_appearance", storageTab: "corpus" };
     case "appearance":

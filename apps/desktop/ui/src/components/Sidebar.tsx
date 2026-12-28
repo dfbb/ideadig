@@ -2,10 +2,13 @@ import { useEffect, useState } from "react";
 import {
   BookOpen,
   Compass,
+  HelpCircle,
   MessageSquareText,
   Moon,
+  PanelLeftClose,
   PenTool,
   Rss,
+  Search,
   Settings,
   Sun,
   UserCheck,
@@ -21,6 +24,10 @@ interface SidebarProps {
   theme: ThemePreference;
   onToggleTheme: () => void;
   onOpenChromeDiagnostics?: () => void;
+  onOpenCommandPalette?: () => void;
+  onOpenShortcuts?: () => void;
+  onOpenCorpus?: () => void;
+  onToggleCollapse?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -34,7 +41,7 @@ const NAV_ITEMS: Array<{
   { id: "chat", label: "知识对话", shortcut: "Mod+3", icon: MessageSquareText },
   { id: "studio", label: "创作台", shortcut: "Mod+4", icon: PenTool },
   { id: "profile", label: "认知与兴趣", shortcut: "Mod+5", icon: UserCheck },
-  { id: "settings", label: "采集与设置", shortcut: "Mod+6", icon: Settings },
+  { id: "settings", label: "采集与设置", shortcut: "Mod+,", icon: Settings },
 ];
 
 export function Sidebar({
@@ -45,6 +52,10 @@ export function Sidebar({
   theme,
   onToggleTheme,
   onOpenChromeDiagnostics,
+  onOpenCommandPalette,
+  onOpenShortcuts,
+  onOpenCorpus,
+  onToggleCollapse,
 }: SidebarProps) {
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" && window.matchMedia
@@ -65,15 +76,15 @@ export function Sidebar({
   const unauthPlatforms = status?.chrome_unauthenticated_platforms ?? [];
   const cookieExpired = Boolean(engineConnected && unauthPlatforms.length > 0);
   const engineLabel = status?.diting_running
-    ? "Diting 就绪"
+    ? "采集引擎就绪"
     : engineConnected
       ? "Chrome 已连接"
-      : "浏览器引擎离线";
+      : "采集引擎离线";
   const engineTooltip = status?.diting_running
-    ? `Diting v${status.diting_version ?? "unknown"} 运行中 · Chrome 扩展${status.extension_connected ? "已连接" : "未连接（按需回退）"}`
+    ? `内置采集引擎（Diting v${status.diting_version ?? "unknown"}）运行中 · Chrome 扩展${status.extension_connected ? "已连接" : "未连接（按需回退）"}`
     : engineConnected
       ? "Chrome 扩展桥已连接"
-      : "浏览器引擎离线，点击前往采集配置诊断";
+      : "浏览器采集引擎离线，点击前往采集配置诊断";
 
   return (
     <aside
@@ -101,12 +112,47 @@ export function Sidebar({
           <Compass size={15} style={{ color: "var(--accent)" }} />
           <span data-tauri-drag-region>IdeaDig</span>
         </div>
+        {onToggleCollapse && (
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title={`收起侧边栏 (${formatShortcut("Mod+\\")})`}
+            aria-label="收起侧边栏"
+            className="btn-base btn-ghost btn-sm px-1"
+          >
+            <PanelLeftClose size={13} />
+          </button>
+        )}
       </div>
+
+      {/* Global quick-jump / command palette trigger */}
+      {onOpenCommandPalette && (
+        <div className="shrink-0 px-2 pt-2">
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            title={`快速跳转工作区、设置或检索内容 (${formatShortcut("Mod+K")})`}
+            className="flex w-full items-center justify-between gap-2 rounded-[5px] border px-2 py-1 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+            style={{
+              height: "28px",
+              borderColor: "var(--border-strong)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--ink-muted)",
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Search size={12} className="shrink-0" />
+              <span className="truncate">快速跳转 / 检索</span>
+            </span>
+            <kbd className="kbd-hint shrink-0">{formatShortcut("Mod+K")}</kbd>
+          </button>
+        </div>
+      )}
 
       {/* Primary navigation */}
       <nav
         aria-label="主工作区导航"
-        className="scroll-region flex-1 space-y-0.5 px-2 py-2.5"
+        className="scroll-region flex-1 space-y-0.5 px-2 py-2"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -147,6 +193,7 @@ export function Sidebar({
                 )}
                 {unreadBadge !== null && (
                   <span
+                    title={`全日期累计未读推荐 ${unreadBadge} 篇`}
                     className="tabular-nums rounded px-1.5 py-0.5 text-[11px] font-medium"
                     style={{
                       backgroundColor: selected
@@ -174,8 +221,22 @@ export function Sidebar({
         }}
       >
         <div className="mb-2 flex items-center justify-between tabular-nums">
-          <span>语料 {status?.corpus_count ?? 0}</span>
-          <span>知识页 {status?.wiki_page_count ?? 0}</span>
+          <button
+            type="button"
+            onClick={onOpenCorpus}
+            title="前往个人语料与存储目录配置"
+            className="rounded px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]"
+          >
+            语料 {status?.corpus_count ?? 0}
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectView("wiki")}
+            title="前往个人知识库"
+            className="rounded px-1 py-0.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink)]"
+          >
+            知识页 {status?.wiki_page_count ?? 0}
+          </button>
         </div>
         <div className="flex items-center justify-between gap-1.5">
           {bridgeDisconnected || cookieExpired ? (
@@ -222,15 +283,28 @@ export function Sidebar({
               <span className="truncate">{engineLabel}</span>
             </span>
           )}
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            title="切换浅色/深色外观"
-            className="btn-base btn-ghost btn-sm px-1.5"
-            aria-label="切换浅色或深色主题"
-          >
-            {resolvedDark ? <Sun size={13} /> : <Moon size={13} />}
-          </button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onOpenShortcuts && (
+              <button
+                type="button"
+                onClick={onOpenShortcuts}
+                title="键盘快捷键一览 (?)"
+                className="btn-base btn-ghost btn-sm px-1.5"
+                aria-label="键盘快捷键一览"
+              >
+                <HelpCircle size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              title="切换浅色/深色外观"
+              className="btn-base btn-ghost btn-sm px-1.5"
+              aria-label="切换浅色或深色主题"
+            >
+              {resolvedDark ? <Sun size={13} /> : <Moon size={13} />}
+            </button>
+          </div>
         </div>
       </div>
     </aside>

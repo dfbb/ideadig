@@ -17,8 +17,17 @@ const NODE_COLORS: Record<WikiPageType, string> = {
   opportunity: "var(--layer-infer)",
 };
 
+const NODE_LEGEND: Array<{ type: WikiPageType; label: string }> = [
+  { type: "direction", label: "方向" },
+  { type: "claim", label: "主张" },
+  { type: "concept", label: "概念" },
+  { type: "contradiction", label: "矛盾" },
+  { type: "opportunity", label: "机会" },
+  { type: "digest", label: "摘要" },
+];
+
 const RELATION_LABELS: Record<WikiEdgeRelation, string> = {
-  related: "关联",
+  related: "",
   builds_on: "构建于",
   supports: "支持",
   contradicts: "矛盾",
@@ -118,15 +127,17 @@ export function WikiGraphPanel({
                   strokeDasharray={isContra ? "4 3" : undefined}
                   opacity={highlighted ? 0.95 : 0.55}
                 />
-                <text
-                  x={mx}
-                  y={my - 3}
-                  textAnchor="middle"
-                  fontSize="9"
-                  fill="var(--ink-muted)"
-                >
-                  {RELATION_LABELS[edge.relation]}
-                </text>
+                {RELATION_LABELS[edge.relation] && (
+                  <text
+                    x={mx}
+                    y={my - 3}
+                    textAnchor="middle"
+                    fontSize="9"
+                    fill={isContra ? "var(--danger)" : "var(--ink-muted)"}
+                  >
+                    {RELATION_LABELS[edge.relation]}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -136,7 +147,7 @@ export function WikiGraphPanel({
             const isHover = node.id === hoveredId;
             const stroke = NODE_COLORS[node.page_type] ?? "var(--accent)";
             const chars = Array.from(node.title);
-            const max = layout.nodes.length > 6 ? 7 : 9;
+            const max = isActive ? 12 : layout.nodes.length > 6 ? 8 : 10;
             const shortTitle = chars.length > max ? `${chars.slice(0, max).join("")}…` : node.title;
             return (
               <g
@@ -181,11 +192,24 @@ export function WikiGraphPanel({
         </svg>
       </div>
 
+      {/* Compact node-type color legend */}
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+        {NODE_LEGEND.map((item) => (
+          <span key={item.type} className="inline-flex items-center gap-1">
+            <span
+              className="inline-block h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: NODE_COLORS[item.type] }}
+            />
+            <span>{item.label}</span>
+          </span>
+        ))}
+      </div>
+
       {/* Node list for reliable keyboard access */}
       <div className="space-y-1">
         <div className="text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
-          {graph.nodes.length} 个节点 · {graph.edges.length} 条关联
-          {graph.nodes.length > layout.nodes.length && ` · 图中显示 ${layout.nodes.length} 个节点`}
+          {graph.nodes.length} 个关联节点 · {graph.edges.length} 条关系
+          {graph.nodes.length > layout.nodes.length && ` · 图中显示 ${layout.nodes.length} 个`}
         </div>
         {graph.nodes.map((node) => {
           const confidence = pagesById.get(node.id)?.confidence ?? node.confidence;
@@ -202,11 +226,15 @@ export function WikiGraphPanel({
                 className="inline-block h-2 w-2 shrink-0 rounded-full"
                 style={{ backgroundColor: NODE_COLORS[node.page_type] }}
               />
-              <span className="truncate">{node.title}</span>
+              <span className="truncate" title={node.title}>{node.title}</span>
             </span>
             {confidence != null && (
-              <span className="shrink-0 pl-1 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                {Math.round(confidence * 100)}%
+              <span
+                className="shrink-0 pl-1.5 text-[10.5px] tabular-nums"
+                style={{ color: "var(--ink-muted)" }}
+                title="AI 综合把握度"
+              >
+                把握度 {Math.round(confidence * 100)}%
               </span>
             )}
           </button>

@@ -1,34 +1,54 @@
+import { useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   ChevronLeft,
   ChevronRight,
   Clock,
+  PanelLeftOpen,
   RefreshCw,
   Sparkles,
 } from "lucide-react";
+import { formatShortcut } from "../lib/desktopShell";
 import { getTodayLocalDate, shiftLocalDate } from "../lib/ipc";
 import type {
   AppStatus,
+  ContentTranslationStatus,
   InterestGenerationEvent,
+  SyncLogEntry,
   SyncProgressEvent,
   ViewId,
 } from "../lib/types";
+import { ActivityPopover } from "./ActivityPopover";
 
 interface SyncStatusPillProps {
   activeView: ViewId;
   feedDate?: string;
   onChangeFeedDate?: (nextDate: string) => void;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onGoBack?: () => void;
+  onGoForward?: () => void;
   status: AppStatus | null;
   liveProgress: SyncProgressEvent | null;
   liveActiveSearchProgress?: SyncProgressEvent | null;
   liveBookmarkProgress?: SyncProgressEvent | null;
   liveInterestProgress?: InterestGenerationEvent | null;
+  liveTranslation?: ContentTranslationStatus | null;
+  syncLogs?: SyncLogEntry[];
   syncing: boolean;
   activeSearchRunning?: boolean;
   bookmarkSyncRunning?: boolean;
   onTriggerSync: () => void;
+  onTriggerRssSync?: () => void;
+  onTriggerActiveSearch?: () => void;
+  onTriggerBookmarkSync?: () => void;
   onOpenSyncProgress?: () => void;
   onOpenInterestSetup?: () => void;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
 }
 
 const VIEW_TITLES: Record<ViewId, string> = {
@@ -72,25 +92,51 @@ export function SyncStatusPill({
   activeView,
   feedDate,
   onChangeFeedDate,
+  canGoBack = false,
+  canGoForward = false,
+  onGoBack,
+  onGoForward,
   status,
   liveProgress,
   liveActiveSearchProgress = null,
   liveBookmarkProgress = null,
   liveInterestProgress = null,
+  liveTranslation = null,
+  syncLogs = [],
   syncing,
   activeSearchRunning = false,
   bookmarkSyncRunning = false,
   onTriggerSync,
+  onTriggerRssSync,
+  onTriggerActiveSearch,
+  onTriggerBookmarkSync,
   onOpenSyncProgress,
   onOpenInterestSetup,
+  sidebarCollapsed = false,
+  onToggleSidebar,
 }: SyncStatusPillProps) {
+  const [activityOpen, setActivityOpen] = useState(false);
+  const activityBtnRef = useRef<HTMLButtonElement>(null);
   const allTracksRunning = syncing && activeSearchRunning && bookmarkSyncRunning;
+  const translationActive = Boolean(
+    liveTranslation &&
+      (liveTranslation.phase === "running" ||
+        liveTranslation.remaining.active_search +
+          liveTranslation.remaining.rss_pool +
+          liveTranslation.remaining.bookmarks +
+          liveTranslation.remaining.rss_rest >
+          0)
+  );
   const tracks = [
     { running: syncing, name: "RSS", progress: liveProgress, stage: status?.sync_stage },
     { running: activeSearchRunning, name: "搜索", progress: liveActiveSearchProgress, stage: status?.active_search_stage },
     { running: bookmarkSyncRunning, name: "收藏", progress: liveBookmarkProgress, stage: status?.bookmark_sync_stage },
   ].filter((track) => track.running);
-  const running = tracks.length > 0 || status?.interest_gen_running || status?.persona_evolve_running;
+  const running =
+    tracks.length > 0 ||
+    translationActive ||
+    status?.interest_gen_running ||
+    status?.persona_evolve_running;
   const scheduled = status?.next_scheduled_sync;
   const date = scheduled && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.test(scheduled)
     ? new Date(scheduled.replace(" ", "T").replace(" UTC", ":00Z")) : null;
@@ -101,14 +147,51 @@ export function SyncStatusPill({
   return (
     <header
       data-tauri-drag-region
-      className="chrome flex shrink-0 items-center justify-between whitespace-nowrap border-b px-4"
+      className={`chrome flex shrink-0 items-center justify-between whitespace-nowrap border-b pr-4 ${
+        sidebarCollapsed ? "titlebar-mac-gutter" : "pl-4"
+      }`}
       style={{
         height: "var(--titlebar-h)",
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
     >
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
+        {sidebarCollapsed && onToggleSidebar && (
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            className="btn-base btn-ghost btn-sm px-1.5"
+            aria-label="展开侧边栏"
+            title={`展开侧边栏 (${formatShortcut("Mod+\\")})`}
+          >
+            <PanelLeftOpen size={14} />
+          </button>
+        )}
+        {(canGoBack || canGoForward) && onGoBack && onGoForward && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              disabled={!canGoBack}
+              onClick={onGoBack}
+              className="btn-base btn-ghost btn-sm px-1"
+              aria-label="返回上一个视图"
+              title={`返回上一个视图 (${formatShortcut("Mod+[")})`}
+            >
+              <ArrowLeft size={13} />
+            </button>
+            <button
+              type="button"
+              disabled={!canGoForward}
+              onClick={onGoForward}
+              className="btn-base btn-ghost btn-sm px-1"
+              aria-label="前进到下一个视图"
+              title={`前进到下一个视图 (${formatShortcut("Mod+]")})`}
+            >
+              <ArrowRight size={13} />
+            </button>
+          </div>
+        )}
         <h1
           data-tauri-drag-region
           className="shrink-0 truncate text-[14px] font-semibold tracking-tight"
@@ -158,7 +241,7 @@ export function SyncStatusPill({
         {tracks.length > 0 && (
           <button
             type="button"
-            onClick={onOpenSyncProgress}
+            onClick={() => setActivityOpen((prev) => !prev)}
             title={tracks.map(({ name, progress, stage }) =>
               name + " · " + (progress?.detail || stage || "进行中")).join("\n")}
             className="btn-base btn-ghost btn-sm min-w-0 tabular-nums"
@@ -261,6 +344,30 @@ export function SyncStatusPill({
         )}
 
         <button
+          ref={activityBtnRef}
+          type="button"
+          onClick={() => setActivityOpen((prev) => !prev)}
+          aria-expanded={activityOpen}
+          title="查看后台采集、翻译进度与最近动态"
+          className="btn-base btn-ghost btn-sm relative px-2"
+          aria-label="后台任务与进度"
+        >
+          <Activity size={13} style={{ color: running ? "var(--accent)" : "var(--ink-secondary)" }} />
+          <span
+            className="text-[12px]"
+            style={{ color: running ? "var(--accent)" : "var(--ink-secondary)" }}
+          >
+            {running ? "运行中" : "动态"}
+          </span>
+          {running && (
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: "var(--accent)" }}
+            />
+          )}
+        </button>
+
+        <button
           type="button"
           onClick={onTriggerSync}
           disabled={allTracksRunning}
@@ -278,6 +385,26 @@ export function SyncStatusPill({
           <span>{allTracksRunning ? "全部同步中" : "立即同步"}</span>
         </button>
       </div>
+
+      <ActivityPopover
+        open={activityOpen}
+        onClose={() => setActivityOpen(false)}
+        triggerRef={activityBtnRef}
+        status={status}
+        syncing={syncing}
+        activeSearchRunning={activeSearchRunning}
+        bookmarkSyncRunning={bookmarkSyncRunning}
+        liveProgress={liveProgress}
+        liveActiveSearchProgress={liveActiveSearchProgress}
+        liveBookmarkProgress={liveBookmarkProgress}
+        liveInterestProgress={liveInterestProgress}
+        liveTranslation={liveTranslation}
+        syncLogs={syncLogs}
+        onTriggerRssSync={() => onTriggerRssSync?.()}
+        onTriggerActiveSearch={() => onTriggerActiveSearch?.()}
+        onTriggerBookmarkSync={() => onTriggerBookmarkSync?.()}
+        onOpenFullProgress={() => onOpenSyncProgress?.()}
+      />
     </header>
   );
 }

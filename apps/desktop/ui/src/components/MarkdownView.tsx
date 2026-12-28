@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openExternalPath } from "../lib/ipc";
@@ -7,6 +7,8 @@ interface MarkdownViewProps {
   markdown: string;
   epistemicLayers?: boolean;
   onSelectWikiId?: (wikiId: string) => void;
+  onSelectSourceId?: (sourceId: string) => void;
+  resolveWikiLabel?: (target: string) => string;
   className?: string;
 }
 
@@ -22,21 +24,31 @@ interface MarkdownSection {
 function classifyHeading(heading: string): { layer: LayerKind; label: string | null } {
   const upper = heading.toUpperCase();
   if (upper.includes("[FACT]") || heading.includes("客观事实")) {
-    return { layer: "fact", label: "客观事实 [FACT]" };
+    return { layer: "fact", label: "客观事实" };
   }
   if (upper.includes("[EXT_VIEW]") || heading.includes("外部观点")) {
-    return { layer: "ext", label: "外部观点 [EXT_VIEW]" };
+    return { layer: "ext", label: "外部观点" };
   }
   if (upper.includes("[MY_STANCE]") || heading.includes("个人立场")) {
-    return { layer: "stance", label: "个人立场 [MY_STANCE]" };
+    return { layer: "stance", label: "个人立场" };
   }
   if (upper.includes("[AI_INFERENCE]") || heading.includes("方法论推论") || heading.includes("AI 推论")) {
-    return { layer: "infer", label: "AI 推论 [AI_INFERENCE]" };
+    return { layer: "infer", label: "AI 推论" };
   }
   if (heading.includes("观点演化记录")) {
     return { layer: "history", label: "观点演化记录" };
   }
   return { layer: "plain", label: null };
+}
+
+function humanizeWikiSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^W:/i, "")
+    .replace(/\.md$/i, "");
+  const parts = cleaned.split("/");
+  const leaf = parts[parts.length - 1] || cleaned;
+  return leaf.replace(/[-_]+/g, " ");
 }
 
 function splitIntoEpistemicSections(md: string): MarkdownSection[] {
@@ -62,11 +74,38 @@ function splitIntoEpistemicSections(md: string): MarkdownSection[] {
   return sections;
 }
 
-// Convert [[wiki/path]] and [W:wiki/path] references into markdown links with ideadig-wiki: scheme
-function preprocessCitations(md: string): string {
-  return md
-    .replace(/\[\[([^\]]+)\]\]/g, (_, target: string) => `[${target}](ideadig-wiki:${encodeURIComponent(target.trim())})`)
-    .replace(/\[W:([^\]]+)\]/g, (_, target: string) => `[W:${target}](ideadig-wiki:${encodeURIComponent(target.trim())})`);
+// Convert [[wiki/path]], [W:wiki/path], bare W:dir/slug, and [S1] footnotes into interactive markdown links
+function preprocessCitations(
+  md: string,
+  enableSourceLinks: boolean,
+  resolveWikiLabel?: (target: string) => string
+): string {
+  const labelFor = (target: string) =>
+    resolveWikiLabel ? resolveWikiLabel(target) : humanizeWikiSlug(target);
+  let out = md
+    .replace(/`?wiki_propose_evolution`?/g, "**提交知识库演化提案**")
+    .replace(/\[\[([^\]]+)\]\]/g, (_, target: string) => {
+      const clean = target.trim();
+      return `[${labelFor(clean)}](ideadig-wiki:${encodeURIComponent(clean)})`;
+    })
+    .replace(/\[W:([^\]]+)\]/g, (_, target: string) => {
+      const clean = target.trim();
+      return `[${labelFor(clean)}](ideadig-wiki:${encodeURIComponent(clean)})`;
+    })
+    .replace(
+      /(^|[\s(（，、：:])W:([a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)+)/g,
+      (_, prefix: string, target: string) => {
+        const clean = target.trim();
+        return `${prefix}[${labelFor(clean)}](ideadig-wiki:${encodeURIComponent(clean)})`;
+      }
+    );
+  if (enableSourceLinks) {
+    out = out.replace(
+      /\[(S\d+)\](?!\()/g,
+      (_, sid: string) => `[${sid}](ideadig-source:${encodeURIComponent(sid)})`
+    );
+  }
+  return out;
 }
 
 function resolveMediaImageSrc(src?: string): string | undefined {
@@ -128,66 +167,93 @@ export const MarkdownView = memo(function MarkdownView({
   markdown,
   epistemicLayers = false,
   onSelectWikiId,
+  onSelectSourceId,
+  resolveWikiLabel,
   className = "",
 }: MarkdownViewProps) {
-  const components = {
-    a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
-      if (href && href.startsWith("ideadig-wiki:")) {
-        if (!onSelectWikiId) return <span>{children}</span>;
-        let target: string;
-        try {
-          target = decodeURIComponent(href.slice("ideadig-wiki:".length));
-        } catch {
-          return <span>{children}</span>;
+  const components = useMemo(
+    () => ({
+      a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
+        if (href && href.startsWith("ideadig-wiki:")) {
+          if (!onSelectWikiId) return <span>{children}</span>;
+          let target: string;
+          try {
+            target = decodeURIComponent(href.slice("ideadig-wiki:".length));
+          } catch {
+            return <span>{children}</span>;
+          }
+          return (
+            <button
+              type="button"
+              onClick={() => onSelectWikiId(target)}
+              title={`跳转到知识页：${target}`}
+              className="mx-0.5 inline-flex items-center rounded px-1.5 py-[0.5px] text-[12px] font-medium transition-opacity hover:opacity-85"
+              style={{
+                backgroundColor: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+            >
+              {children}
+            </button>
+          );
         }
+        if (href && href.startsWith("ideadig-source:")) {
+          let sid: string;
+          try {
+            sid = decodeURIComponent(href.slice("ideadig-source:".length));
+          } catch {
+            return <span>{children}</span>;
+          }
+          return (
+            <button
+              type="button"
+              onClick={() => onSelectSourceId?.(sid)}
+              title={`查看出处 ${sid}`}
+              className="mx-0.5 inline-flex items-center rounded px-1 py-0 align-super font-mono text-[10.5px] font-semibold transition-opacity hover:opacity-85"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                color: "var(--accent)",
+              }}
+            >
+              {children}
+            </button>
+          );
+        }
+        if (href && (href.startsWith("http://") || href.startsWith("https://"))) {
+          return (
+            <a
+              href={href}
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalPath({ target: href });
+              }}
+            >
+              {children}
+            </a>
+          );
+        }
+        return <span>{children}</span>;
+      },
+      img: ({ src, alt }: { src?: string; alt?: string }) => {
+        const resolvedSrc = resolveMediaImageSrc(src);
+        if (!resolvedSrc) return null;
         return (
-          <button
-            type="button"
-            onClick={() => onSelectWikiId?.(target)}
-            className="inline-flex items-center rounded px-1 py-0 text-[12px] font-medium"
+          <img
+            src={resolvedSrc}
+            alt={alt ?? ""}
+            loading="lazy"
+            draggable={false}
+            className="my-2.5 block max-h-[460px] max-w-full rounded-[6px] border object-contain"
             style={{
-              backgroundColor: "var(--accent-soft)",
-              color: "var(--accent)",
-              fontFamily: "var(--font-mono)",
+              borderColor: "var(--border)",
+              backgroundColor: "var(--bg-canvas)",
             }}
-          >
-            {children}
-          </button>
+          />
         );
-      }
-      if (href && (href.startsWith("http://") || href.startsWith("https://"))) {
-        return (
-          <a
-            href={href}
-            onClick={(e) => {
-              e.preventDefault();
-              void openExternalPath({ target: href });
-            }}
-          >
-            {children}
-          </a>
-        );
-      }
-      return <span>{children}</span>;
-    },
-    img: ({ src, alt }: { src?: string; alt?: string }) => {
-      const resolvedSrc = resolveMediaImageSrc(src);
-      if (!resolvedSrc) return null;
-      return (
-        <img
-          src={resolvedSrc}
-          alt={alt ?? ""}
-          loading="lazy"
-          draggable={false}
-          className="my-2.5 block max-h-[460px] max-w-full rounded-[6px] border object-contain"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "var(--bg-canvas)",
-          }}
-        />
-      );
-    },
-  };
+      },
+    }),
+    [onSelectWikiId, onSelectSourceId]
+  );
 
   if (!epistemicLayers) {
     return (
@@ -197,7 +263,7 @@ export const MarkdownView = memo(function MarkdownView({
           urlTransform={IDENTITY_URL_TRANSFORM}
           components={components}
         >
-          {preprocessCitations(markdown)}
+          {preprocessCitations(markdown, Boolean(onSelectSourceId), resolveWikiLabel)}
         </ReactMarkdown>
       </div>
     );
@@ -217,7 +283,7 @@ export const MarkdownView = memo(function MarkdownView({
                 urlTransform={IDENTITY_URL_TRANSFORM}
                 components={components}
               >
-                {preprocessCitations(combined)}
+                {preprocessCitations(combined, Boolean(onSelectSourceId), resolveWikiLabel)}
               </ReactMarkdown>
             </div>
           );
@@ -237,7 +303,7 @@ export const MarkdownView = memo(function MarkdownView({
               urlTransform={IDENTITY_URL_TRANSFORM}
               components={components}
             >
-              {preprocessCitations(sec.body)}
+              {preprocessCitations(sec.body, Boolean(onSelectSourceId), resolveWikiLabel)}
             </ReactMarkdown>
           </section>
         );

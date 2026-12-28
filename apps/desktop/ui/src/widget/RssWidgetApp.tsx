@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { emit } from "@tauri-apps/api/event";
+import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import {
   applyTheme,
   computeWidgetItemsPerPage,
   computeWidgetMinSize,
   formatWidgetItemSourceTitle,
+  isTauriRuntime,
   isWidgetActiveSearchOnDate,
   isWidgetRssPublishedOnDate,
   normalizeThemePreference,
@@ -30,6 +33,8 @@ import {
   openWidgetItemInMain,
   recordWidgetClick,
   resizeDesktopWidget,
+  shiftLocalDate,
+  triggerDailySync,
 } from "../lib/ipc";
 import type { ReadState, UiPrefsConfig, WidgetFeedMode } from "../lib/types";
 
@@ -132,7 +137,9 @@ export default function RssWidgetApp() {
   );
 
   const [items, setItems] = useState<WidgetEntry[]>([]);
+  const [displayDate, setDisplayDate] = useState<string>(() => getTodayLocalDate());
   const [loading, setLoading] = useState(true);
+  const [syncTriggered, setSyncTriggered] = useState(false);
   const [lastUpdatedLabel, setLastUpdatedLabel] = useState(() => formatUpdatedLabel(new Date()));
   const [pageIndex, setPageIndex] = useState(0);
   const [hovered, setHovered] = useState(false);
@@ -425,49 +432,49 @@ export default function RssWidgetApp() {
       setLoading(true);
     }
     try {
-      let mapped: WidgetEntry[];
-      if (targetMode === "recommended") {
-        let rssMap = rssSourceTitlesRef.current;
-        if (!rssMap) {
-          rssMap = await getSettings()
-            .then((cfg) => new Map(cfg.rss_feeds.map((f) => [f.id, f.title])))
-            .catch(() => new Map<string, string>());
-          rssSourceTitlesRef.current = rssMap;
+      const loadForDate = async (targetDate: string): Promise<WidgetEntry[]> => {
+        if (targetMode === "recommended") {
+          let rssMap = rssSourceTitlesRef.current;
+          if (!rssMap) {
+            rssMap = await getSettings()
+              .then((cfg) => new Map(cfg.rss_feeds.map((f) => [f.id, f.title])))
+              .catch(() => new Map<string, string>());
+            rssSourceTitlesRef.current = rssMap;
+          }
+          const rows = await listFeed({
+            tab: "recommended",
+            date: targetDate,
+            platform: null,
+            query: null,
+            limit: 500,
+          });
+          return rows
+            .filter(
+              (r) =>
+                !r.is_bookmark &&
+                (r.platform.toLowerCase() === "rss"
+                  ? isWidgetRssPublishedOnDate(r.published_at, r.fetched_at, targetDate)
+                  : isWidgetActiveSearchOnDate(r.feed_date, r.fetched_at, targetDate))
+            )
+            .map((r) => ({
+              id: r.id,
+              title: r.title,
+              translated_title: r.translated_title,
+              source_title: formatWidgetItemSourceTitle(
+                r.platform,
+                rssMap.get(r.source_id),
+                r.author
+              ),
+              url: r.canonical_url,
+              read_state: r.read_state,
+              clickedInWidget: Boolean(r.widget_clicked),
+            }));
         }
-        const rows = await listFeed({
-          tab: "recommended",
-          date: today,
-          platform: null,
-          query: null,
-          limit: 500,
-        });
-        mapped = rows
-          .filter(
-            (r) =>
-              !r.is_bookmark &&
-              (r.platform.toLowerCase() === "rss"
-                ? isWidgetRssPublishedOnDate(r.published_at, r.fetched_at, today)
-                : isWidgetActiveSearchOnDate(r.feed_date, r.fetched_at, today))
-          )
-          .map((r) => ({
-            id: r.id,
-            title: r.title,
-            translated_title: r.translated_title,
-            source_title: formatWidgetItemSourceTitle(
-              r.platform,
-              rssMap.get(r.source_id),
-              r.author
-            ),
-            url: r.canonical_url,
-            read_state: r.read_state,
-            clickedInWidget: Boolean(r.widget_clicked),
-          }));
-      } else {
         const [rssRows, activeRows] = await Promise.all([
-          listRssDirectoryTree({ date: today, query: null }),
+          listRssDirectoryTree({ date: targetDate, query: null }),
           listFeed({
             tab: "active_search",
-            date: today,
+            date: targetDate,
             platform: null,
             query: null,
             limit: 500,
@@ -478,7 +485,7 @@ export default function RssWidgetApp() {
         const seenUrls = new Set<string>();
         const normalizeUrlKey = (rawUrl: string) => rawUrl.trim().replace(/\/+$/, "");
         for (const r of rssRows) {
-          if (!isWidgetRssPublishedOnDate(r.published_at, r.fetched_at, today)) continue;
+          if (!isWidgetRssPublishedOnDate(r.published_at, r.fetched_at, targetDate)) continue;
           const urlKey = normalizeUrlKey(r.url);
           if (seenIds.has(r.id) || (urlKey && seenUrls.has(urlKey))) continue;
           seenIds.add(r.id);
@@ -500,7 +507,7 @@ export default function RssWidgetApp() {
           if (
             r.is_bookmark ||
             r.platform.toLowerCase() === "rss" ||
-            !isWidgetActiveSearchOnDate(r.feed_date, r.fetched_at, today)
+            !isWidgetActiveSearchOnDate(r.feed_date, r.fetched_at, targetDate)
           ) {
             continue;
           }
@@ -522,23 +529,50 @@ export default function RssWidgetApp() {
           });
         }
         combined.sort((a, b) => b.sortMs - a.sortMs);
-        mapped = combined.map((c) => c.entry);
-      }
-      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
-      lastLoadedDateRef.current = today;
-      const dismissed = dismissedIdsRef.current;
-      const pendingFlush = pendingFlushIdsRef.current;
-      const nextEntries: WidgetEntry[] = [];
-      let stillHasPending = false;
-      for (const r of mapped) {
-        const wasClickedInWidget = r.clickedInWidget || dismissed.has(r.id);
-        if (!wasClickedInWidget) {
-          nextEntries.push(r);
-        } else if (pendingFlush.has(r.id)) {
-          stillHasPending = true;
-          nextEntries.push(r.clickedInWidget ? r : { ...r, clickedInWidget: true });
+        return combined.map((c) => c.entry);
+      };
+
+      const filterActive = (raw: WidgetEntry[]) => {
+        const dismissed = dismissedIdsRef.current;
+        const pendingFlush = pendingFlushIdsRef.current;
+        const filtered: WidgetEntry[] = [];
+        let stillHasPending = false;
+        for (const r of raw) {
+          const wasClickedInWidget = r.clickedInWidget || dismissed.has(r.id);
+          if (!wasClickedInWidget) {
+            filtered.push(r);
+          } else if (pendingFlush.has(r.id)) {
+            stillHasPending = true;
+            filtered.push(r.clickedInWidget ? r : { ...r, clickedInWidget: true });
+          }
+        }
+        return { filtered, stillHasPending };
+      };
+
+      let resolvedDate = today;
+      let mapped = await loadForDate(today);
+      let { filtered: nextEntries, stillHasPending } = filterActive(mapped);
+
+      // Mirror main window smart fallback: if today has no unread items yet, look back up to 7 days
+      if (nextEntries.length === 0) {
+        for (let d = 1; d <= 7; d++) {
+          const probeDate = shiftLocalDate(today, -d);
+          const probeMapped = await loadForDate(probeDate);
+          const probeResult = filterActive(probeMapped);
+          if (probeResult.filtered.length > 0) {
+            resolvedDate = probeDate;
+            mapped = probeMapped;
+            nextEntries = probeResult.filtered;
+            stillHasPending = probeResult.stillHasPending;
+            break;
+          }
         }
       }
+
+      if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+      lastLoadedDateRef.current = today;
+      setDisplayDate(resolvedDate);
+      const pendingFlush = pendingFlushIdsRef.current;
       if (!stillHasPending && pendingFlush.size > 0) {
         pendingFlush.clear();
         setHasPendingFlush(false);
@@ -1097,14 +1131,58 @@ export default function RssWidgetApp() {
 
         {visibleSlots.length === 0 ? (
           <div
-            className="flex flex-1 items-center justify-center px-4 text-center"
+            className="flex flex-1 flex-col items-center justify-center gap-3 px-5 text-center"
             style={{ fontSize: emptyFontSize, color: metaColor }}
           >
-            {loading
-              ? "加载中…"
-              : widgetFeedMode === "recommended"
-                ? "今日暂无推荐订阅与搜索条目"
-                : "今日暂无未读订阅与搜索条目"}
+            <div>
+              {loading
+                ? "加载中…"
+                : widgetFeedMode === "recommended"
+                  ? "近期暂无未读推荐条目"
+                  : "近期暂无未读订阅与搜索条目"}
+            </div>
+            {!loading && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSyncTriggered(true);
+                    void triggerDailySync({ force: true })
+                      .catch(() => undefined)
+                      .finally(() => {
+                        window.setTimeout(() => setSyncTriggered(false), 2500);
+                      });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[6px] border px-2.5 py-1 text-[11.5px] font-medium transition-opacity hover:opacity-85"
+                  style={{
+                    borderColor: dividerColor,
+                    color: titleColor,
+                    backgroundColor: rowHoverBg,
+                  }}
+                >
+                  <RefreshCw size={11} className={syncTriggered ? "animate-spin" : ""} />
+                  <span>{syncTriggered ? "已启动同步" : "立即同步"}</span>
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isTauriRuntime()) void emit("widget-show-main");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[6px] border px-2.5 py-1 text-[11.5px] transition-opacity hover:opacity-85"
+                  style={{
+                    borderColor: dividerColor,
+                    color: metaColor,
+                  }}
+                >
+                  <ExternalLink size={11} />
+                  <span>打开主窗口</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           visibleSlots.map((slot, idx) => {
@@ -1117,6 +1195,7 @@ export default function RssWidgetApp() {
               <button
                 key={entry.id}
                 type="button"
+                title="左键打开原文 · 右键在 IdeaDig 主窗口中深度阅读"
                 onClick={(e) => handleItemClick(e, entry)}
                 onContextMenu={(e) => handleItemContextMenu(e, entry)}
                 className="group flex w-full shrink-0 items-start gap-2 px-4 text-left transition-colors"
@@ -1178,25 +1257,97 @@ export default function RssWidgetApp() {
         className="flex shrink-0 items-center justify-between gap-2 pl-4 pr-6"
         style={{ height: metrics.footerHeight }}
       >
-        <span
-          className="shrink-0 font-medium tracking-tight pointer-events-none"
-          style={{
-            fontSize: Math.max(10.5, Math.round(widgetFontSize * 0.78 * 10) / 10),
-            color: metaColor,
-          }}
-        >
-          ideadig
-        </span>
-        <span
-          className="truncate tabular-nums pointer-events-none"
-          style={{
-            fontSize: Math.max(10.5, Math.round(widgetFontSize * 0.78 * 10) / 10),
-            color: metaColor,
-          }}
-        >
-          {totalPages > 1 ? `${safePageIndex + 1}/${totalPages} · ` : ""}
-          {lastUpdatedLabel}
-        </span>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (isTauriRuntime()) void emit("widget-show-main");
+            }}
+            title="点击打开 IdeaDig 主窗口"
+            className="shrink-0 font-semibold tracking-tight transition-opacity hover:opacity-80"
+            style={{
+              fontSize: Math.max(10.5, Math.round(widgetFontSize * 0.78 * 10) / 10),
+              color: metaColor,
+            }}
+          >
+            IdeaDig
+          </button>
+          {displayDate !== getTodayLocalDate() && items.length > 0 && (
+            <span
+              title={`今日暂无新内容，已自动展示最近更新的 ${displayDate}`}
+              className="rounded px-1 py-[1px] tabular-nums"
+              style={{
+                fontSize: Math.max(9.5, Math.round(widgetFontSize * 0.68 * 10) / 10),
+                backgroundColor: rowHoverBg,
+                color: metaColor,
+              }}
+            >
+              {displayDate.slice(5).replace("-", "/")}
+            </span>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {hovered && totalPages > 1 && (
+            <>
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  advancePage(-1);
+                }}
+                aria-label="上一页"
+                title="上一页"
+                className="rounded p-0.5 transition-opacity hover:opacity-80"
+                style={{ color: metaColor }}
+              >
+                <ChevronLeft size={12} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  advancePage(1);
+                }}
+                aria-label="下一页"
+                title="下一页"
+                className="rounded p-0.5 transition-opacity hover:opacity-80"
+                style={{ color: metaColor }}
+              >
+                <ChevronRight size={12} />
+              </button>
+            </>
+          )}
+          {hovered && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void fetchWidgetItems(widgetFeedModeRef.current, false);
+              }}
+              aria-label="刷新列表"
+              title="刷新小组件列表"
+              className="rounded p-0.5 transition-opacity hover:opacity-80"
+              style={{ color: metaColor }}
+            >
+              <RefreshCw size={11} />
+            </button>
+          )}
+          <span
+            className="truncate tabular-nums pointer-events-none"
+            style={{
+              fontSize: Math.max(10.5, Math.round(widgetFontSize * 0.78 * 10) / 10),
+              color: metaColor,
+            }}
+          >
+            {totalPages > 1 ? `${safePageIndex + 1}/${totalPages} · ` : ""}
+            更新 {lastUpdatedLabel.split(" ")[1] ?? lastUpdatedLabel}
+          </span>
+        </div>
       </footer>
 
       {/* Bottom-right 18x18 resize grip (fixed top-left anchor) */}

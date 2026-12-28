@@ -123,6 +123,81 @@ interface CollectionScheduleSubviewProps {
   onNotify: (msg: string) => void;
 }
 
+const PLATFORM_DISPLAY_NAMES: Record<string, string> = {
+  twitter: "Twitter / X",
+  zhihu: "知乎",
+  weibo: "微博",
+  reddit: "Reddit",
+  hn: "Hacker News",
+  arxiv: "arXiv",
+  youtube: "YouTube",
+};
+
+function formatPlatformName(platform: string): string {
+  return PLATFORM_DISPLAY_NAMES[platform.toLowerCase()] ?? platform.toUpperCase();
+}
+
+function formatLoginStatusMessage(message: string): string {
+  if (message === "logged_in") return "会话有效（已登录）";
+  if (message === "not_logged_in") return "未登录";
+  return message;
+}
+
+const JOB_KIND_ZH: Record<string, string> = {
+  daily_sync: "每日推荐同步",
+  rss_sync: "RSS 同步",
+  bookmark_sync: "社媒收藏同步",
+  active_search: "主动搜索",
+  cold_start: "冷启动关注点",
+  persona_evolve: "兴趣画像演化",
+  content_translation: "后台内容翻译",
+};
+
+const JOB_STATUS_ZH: Record<string, string> = {
+  succeeded: "已完成",
+  failed: "失败",
+  running: "运行中",
+  cancelled: "已取消",
+};
+
+function formatJobStatsSummary(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "—";
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const parts: string[] = [];
+      if (typeof obj.trigger === "string") {
+        const triggerMap: Record<string, string> = {
+          scheduled: "定时触发",
+          manual: "手动触发",
+          startup: "启动补抓",
+          catch_up: "启动补抓",
+        };
+        parts.push(triggerMap[obj.trigger] ?? obj.trigger);
+      }
+      if (typeof obj.rss_fetched === "number") parts.push(`RSS 抓取 ${obj.rss_fetched}`);
+      if (typeof obj.search_fetched === "number") parts.push(`主动搜索 ${obj.search_fetched}`);
+      if (typeof obj.bookmarks_fetched === "number") parts.push(`收藏同步 ${obj.bookmarks_fetched}`);
+      if (typeof obj.fetched_count === "number") parts.push(`新增抓取 ${obj.fetched_count}`);
+      if (typeof obj.total_bookmarks === "number") parts.push(`累计收藏 ${obj.total_bookmarks}`);
+      if (typeof obj.selected_count === "number") parts.push(`入选推荐 ${obj.selected_count}`);
+      if (typeof obj.new_items === "number") parts.push(`新条目 ${obj.new_items}`);
+      if (typeof obj.deduped_count === "number") parts.push(`去重 ${obj.deduped_count}`);
+      if (typeof obj.stage === "string" && obj.stage) parts.push(`阶段 ${obj.stage}`);
+      if (parts.length > 0) return parts.join(" · ");
+      const compactKeys = Object.entries(obj)
+        .filter(([k, v]) => k !== "job_id" && (typeof v === "number" || typeof v === "string" || typeof v === "boolean"))
+        .slice(0, 4)
+        .map(([k, v]) => `${k}: ${String(v)}`);
+      if (compactKeys.length > 0) return compactKeys.join(" · ");
+    } catch {
+      // fall back to raw string
+    }
+  }
+  return trimmed;
+}
+
 export function CollectionScheduleSubview({
   activeTab,
   onTabChange,
@@ -175,6 +250,8 @@ export function CollectionScheduleSubview({
   onNotify,
 }: CollectionScheduleSubviewProps) {
   const [logFilter, setLogFilter] = useState<"all" | SyncLogCategory>("all");
+  const [rssFilter, setRssFilter] = useState("");
+  const [rssExpanded, setRssExpanded] = useState(false);
   const [pendingDeleteFeed, setPendingDeleteFeed] = useState<
     SettingsConfig["rss_feeds"][number] | null
   >(null);
@@ -260,97 +337,200 @@ export function CollectionScheduleSubview({
       {activeTab === "sources" && settings && (
         <>
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-[14px] font-semibold">RSS 订阅源与 OPML 导入</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  当前共 {settings.rss_feeds.length} 个订阅源，支持条件请求（ETag / Last-Modified）。
+                  {`共 ${settings.rss_feeds.length} 个订阅源（已启用 ${settings.rss_feeds.filter((f) => f.enabled).length} 个）。`}
                 </p>
               </div>
-              <label className="btn-base btn-secondary">
-                <Upload size={12} />
-                <span>导入 OPML 文件</span>
-                <input
-                  type="file"
-                  accept=".opml,.xml"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) onOpmlFile(file);
-                  }}
-                />
-              </label>
+              <div className="flex items-center gap-2">
+                {settings.rss_feeds.length > 6 && (
+                  <div className="search-field relative flex items-center">
+                    <Search
+                      size={12}
+                      className="pointer-events-none absolute left-2.5"
+                      style={{ color: "var(--ink-muted)" }}
+                    />
+                    <input
+                      type="text"
+                      value={rssFilter}
+                      onChange={(e) => setRssFilter(e.target.value)}
+                      placeholder="筛选订阅源…"
+                      aria-label="筛选 RSS 订阅源"
+                      className="input-desktop w-[184px] text-[12px]"
+                      style={{ height: "26px" }}
+                    />
+                  </div>
+                )}
+                <label className="btn-base btn-secondary">
+                  <Upload size={12} />
+                  <span>导入 OPML 文件</span>
+                  <input
+                    type="file"
+                    accept=".opml,.xml"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) onOpmlFile(file);
+                    }}
+                  />
+                </label>
+              </div>
             </div>
 
-            <div
-              className="max-h-[220px] overflow-auto rounded-[6px] border"
-              style={{ borderColor: "var(--border)" }}
-            >
-              {settings.rss_feeds.map((feed, idx) => {
-                const currentRoute = feed.profile_route ?? "";
-                const enabledProfiles = contentProfilesList.filter((p) => p.rules.enabled);
-                const currentProfile = currentRoute
-                  ? contentProfilesList.find((p) => p.id === currentRoute)
-                  : undefined;
-                const isDisabledRoute = Boolean(currentProfile && !currentProfile.rules.enabled);
-                return (
-                  <div
-                    key={feed.id}
-                    className="flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[12.5px] last:border-b-0"
-                    style={{ borderColor: "var(--border)" }}
-                  >
-                    <label className="flex min-w-0 flex-1 items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={feed.enabled}
-                        onChange={(e) => {
-                          const next = [...settings.rss_feeds];
-                          next[idx] = { ...feed, enabled: e.target.checked };
-                          void onCommitSettings({ ...settings, rss_feeds: next });
-                        }}
-                      />
-                      <Rss size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                      <span className="truncate font-medium">{feed.title}</span>
-                      <span className="selectable truncate font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                        {feed.xml_url}
-                      </span>
-                    </label>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <select
-                        aria-label={`${feed.title} 的内容 Profile 路由`}
-                        value={currentRoute}
-                        onChange={(e) => {
-                          const next = [...settings.rss_feeds];
-                          next[idx] = { ...feed, profile_route: e.target.value || null };
-                          void onCommitSettings({ ...settings, rss_feeds: next });
-                        }}
-                        className="input-desktop h-[22px] w-[112px] py-0 text-[11.5px]"
-                      >
-                        <option value="">自动</option>
-                        {isDisabledRoute && currentProfile && (
-                          <option value={currentProfile.id} disabled>
-                            {currentProfile.display_name || currentProfile.name}（已停用）
-                          </option>
-                        )}
-                        {enabledProfiles.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.display_name || p.name}
-                          </option>
-                        ))}
-                      </select>
+            {(() => {
+              const q = rssFilter.trim().toLowerCase();
+              const indexed = settings.rss_feeds
+                .map((feed, idx) => ({ feed, idx }))
+                .filter(
+                  ({ feed }) =>
+                    !q ||
+                    feed.title.toLowerCase().includes(q) ||
+                    feed.xml_url.toLowerCase().includes(q)
+                );
+              const DEFAULT_VISIBLE = 8;
+              const visibleFeeds =
+                q || rssExpanded ? indexed : indexed.slice(0, DEFAULT_VISIBLE);
+              const hiddenCount = indexed.length - visibleFeeds.length;
+              return (
+                <div
+                  className="overflow-hidden rounded-[6px] border"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  {visibleFeeds.length > 0 && (
+                    <div
+                      className="flex items-center justify-between border-b px-3 py-1 text-[11px] font-medium"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--bg-canvas)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      <span>订阅源与站点</span>
+                      <span className="pr-7">内容分类路由</span>
+                    </div>
+                  )}
+                  <div className="max-h-[300px] overflow-auto">
+                  {visibleFeeds.length === 0 ? (
+                    <div className="px-3 py-4 text-center text-[12px]" style={{ color: "var(--ink-muted)" }}>
+                      {q ? "未找到匹配的订阅源。" : "暂无 RSS 订阅源，可点击右上角导入 OPML 文件。"}
+                    </div>
+                  ) : (
+                    visibleFeeds.map(({ feed, idx }) => {
+                      const currentRoute = feed.profile_route ?? "";
+                      const enabledProfiles = contentProfilesList.filter((p) => p.rules.enabled);
+                      const currentProfile = currentRoute
+                        ? contentProfilesList.find((p) => p.id === currentRoute)
+                        : undefined;
+                      const isDisabledRoute = Boolean(
+                        currentProfile && !currentProfile.rules.enabled
+                      );
+                      const hostLabel = (() => {
+                        try {
+                          return new URL(feed.xml_url).hostname.replace(/^www\./, "");
+                        } catch {
+                          return feed.xml_url;
+                        }
+                      })();
+                      return (
+                        <div
+                          key={feed.id}
+                          className="group flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[12.5px] last:border-b-0"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <label className="flex min-w-0 flex-1 items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={feed.enabled}
+                              onChange={(e) => {
+                                const next = [...settings.rss_feeds];
+                                next[idx] = { ...feed, enabled: e.target.checked };
+                                void onCommitSettings({ ...settings, rss_feeds: next });
+                              }}
+                            />
+                            <Rss size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                            <span className="truncate font-medium">{feed.title}</span>
+                            <span
+                              className="truncate text-[11px]"
+                              style={{ color: "var(--ink-muted)" }}
+                              title={feed.xml_url}
+                            >
+                              {hostLabel}
+                            </span>
+                          </label>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <select
+                              aria-label={`${feed.title} 的内容分类路由`}
+                              title="指定此订阅源归属的内容分类，默认由 AI 自动匹配"
+                              value={currentRoute}
+                              onChange={(e) => {
+                                const next = [...settings.rss_feeds];
+                                next[idx] = { ...feed, profile_route: e.target.value || null };
+                                void onCommitSettings({ ...settings, rss_feeds: next });
+                              }}
+                              className="input-desktop h-[22px] w-[124px] py-0 text-[11.5px]"
+                            >
+                              <option value="">自动匹配</option>
+                              {isDisabledRoute && currentProfile && (
+                                <option value={currentProfile.id} disabled>
+                                  {currentProfile.display_name || currentProfile.name}（已停用）
+                                </option>
+                              )}
+                              {enabledProfiles.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.display_name || p.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeleteFeed(feed)}
+                              className="btn-base btn-ghost btn-sm px-1 opacity-45 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                              title="删除此订阅源"
+                              aria-label="删除订阅源"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  </div>
+                  {hiddenCount > 0 && (
+                    <div
+                      className="border-t px-3 py-1.5 text-center"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                    >
                       <button
                         type="button"
-                        onClick={() => setPendingDeleteFeed(feed)}
-                        className="btn-base btn-ghost btn-sm px-1"
-                        aria-label="删除订阅源"
+                        onClick={() => setRssExpanded(true)}
+                        className="btn-base btn-ghost btn-sm text-[12px]"
+                        style={{ color: "var(--accent)" }}
                       >
-                        <Trash2 size={12} />
+                        展开剩余 {hiddenCount} 个订阅源（共 {indexed.length} 个）
                       </button>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  )}
+                  {!q && rssExpanded && indexed.length > DEFAULT_VISIBLE && (
+                    <div
+                      className="border-t px-3 py-1.5 text-center"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setRssExpanded(false)}
+                        className="btn-base btn-ghost btn-sm text-[12px]"
+                        style={{ color: "var(--ink-muted)" }}
+                      >
+                        收起列表
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </section>
 
           <section
@@ -358,7 +538,12 @@ export function CollectionScheduleSubview({
             style={{ borderColor: "var(--border)" }}
           >
             <div>
-              <h3 className="mb-2 text-[13px] font-semibold">6 平台主动搜索开关</h3>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <h3 className="text-[13px] font-semibold">6 平台主动搜索开关</h3>
+                <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  右侧指定内容分类
+                </span>
+              </div>
               <div className="space-y-1.5">
                 {settings.active_search_platforms.map((p, idx) => {
                   const currentRoute = p.profile_route ?? "";
@@ -385,19 +570,20 @@ export function CollectionScheduleSubview({
                             void onCommitSettings({ ...settings, active_search_platforms: next });
                           }}
                         />
-                        <span className="font-medium uppercase">{p.platform}</span>
+                        <span className="font-medium">{formatPlatformName(p.platform)}</span>
                       </label>
                       <select
-                        aria-label={`${p.platform} 的内容 Profile 路由`}
+                        aria-label={`${p.platform} 的内容分类路由`}
+                        title="指定此平台归属的内容分类，默认自动匹配"
                         value={currentRoute}
                         onChange={(e) => {
                           const next = [...settings.active_search_platforms];
                           next[idx] = { ...p, profile_route: e.target.value || null };
                           void onCommitSettings({ ...settings, active_search_platforms: next });
                         }}
-                        className="input-desktop h-[22px] w-[112px] shrink-0 py-0 text-[11.5px]"
+                        className="input-desktop h-[22px] w-[124px] shrink-0 py-0 text-[11.5px]"
                       >
-                        <option value="">自动</option>
+                        <option value="">自动匹配</option>
                         {isDisabledRoute && currentProfile && (
                           <option value={currentProfile.id} disabled>
                             {currentProfile.display_name || currentProfile.name}（已停用）
@@ -469,7 +655,7 @@ export function CollectionScheduleSubview({
 
             <div>
               <div className="mb-2 flex items-center justify-between gap-2">
-                <h3 className="text-[13px] font-semibold">4 平台外部收藏同步与硬上限</h3>
+                <h3 className="text-[13px] font-semibold">4 平台外部收藏同步</h3>
                 <button
                   type="button"
                   disabled={syncingBookmarks}
@@ -492,7 +678,7 @@ export function CollectionScheduleSubview({
                         : p.platform === "zhihu"
                           ? "全部收藏夹"
                           : p.platform === "reddit"
-                            ? "Saved"
+                            ? "已保存帖子"
                             : "";
                   const stat = settings.bookmark_platform_stats?.find(
                     (s) => s.platform === p.platform
@@ -506,21 +692,6 @@ export function CollectionScheduleSubview({
                       style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        <span className="font-medium uppercase">{p.platform}</span>
-                        {scopeHint && (
-                          <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                            {scopeHint}
-                          </span>
-                        )}
-                      </span>
-                      <span className="flex shrink-0 items-center gap-2.5">
-                        <span
-                          className="font-mono text-[11.5px] tabular-nums"
-                          style={{ color: "var(--ink-secondary)" }}
-                          title={`已抓取 ${fetchedCount} 条 / 平台收藏总数 ${remoteTotal ?? "尚未获取"}`}
-                        >
-                          {fetchedCount}/{remoteTotal ?? "—"}
-                        </span>
                         <input
                           type="checkbox"
                           checked={p.enabled}
@@ -530,6 +701,19 @@ export function CollectionScheduleSubview({
                             void onCommitSettings({ ...settings, bookmark_platforms: next });
                           }}
                         />
+                        <span className="font-medium">{formatPlatformName(p.platform)}</span>
+                        {scopeHint && (
+                          <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            {scopeHint}
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        className="shrink-0 text-[11.5px] tabular-nums"
+                        style={{ color: "var(--ink-secondary)" }}
+                        title={`历史已缓存 ${fetchedCount} 条 / 平台收藏总数 ${remoteTotal ?? "尚未获取"}（单次同步拉取上限受下方配置约束，历史记录会保留）`}
+                      >
+                        已存 {fetchedCount} / {remoteTotal ?? "—"}
                       </span>
                     </label>
                   );
@@ -537,11 +721,11 @@ export function CollectionScheduleSubview({
               </div>
 
               <div
-                className="mt-3 rounded-[5px] border p-3"
+                className="mt-3 space-y-1.5 rounded-[5px] border p-3"
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
               >
                 <label className="flex items-center justify-between text-[12.5px]">
-                  <span>每平台收藏拉取上限（硬上限 ≤ 500）</span>
+                  <span>单次同步拉取上限（≤ 500）</span>
                   <input
                     type="number"
                     min={1}
@@ -556,6 +740,9 @@ export function CollectionScheduleSubview({
                     className="input-desktop w-[84px] text-right tabular-nums"
                   />
                 </label>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  每次增量抓取最多拉取该上限条数；历史已保存记录会累计保留。
+                </div>
               </div>
             </div>
           </section>
@@ -573,17 +760,6 @@ export function CollectionScheduleSubview({
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={syncingBookmarks}
-                  onClick={onSyncBookmarksClick}
-                  onContextMenu={onSyncBookmarksContextMenu}
-                  title="按住 Ctrl 点击可清空已抓取收藏并重新抓取"
-                  className="btn-base btn-primary"
-                >
-                  <Bookmark size={12} />
-                  <span>{syncingBookmarks ? "抓取中…" : "抓取社媒收藏"}</span>
-                </button>
                 <button
                   type="button"
                   disabled={checkingChrome}
@@ -716,10 +892,12 @@ export function CollectionScheduleSubview({
                             <XCircle size={15} style={{ color: "var(--danger)" }} />
                           )}
                           <div>
-                            <div className="text-[13px] font-semibold uppercase">{p.platform}</div>
+                            <div className="text-[13px] font-semibold">
+                              {formatPlatformName(p.platform)}
+                            </div>
                             <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
                               {p.account_hint ? `${p.account_hint} · ` : ""}
-                              {p.message}
+                              {formatLoginStatusMessage(p.message)}
                             </div>
                           </div>
                         </div>
@@ -1295,17 +1473,28 @@ export function CollectionScheduleSubview({
                   独立抓取 Twitter / 知乎 / 微博 / Reddit 外部收藏与点赞并作为强正样本入库，不进入推荐排序。
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={syncingBookmarks}
-                onClick={onSyncBookmarksClick}
-                onContextMenu={onSyncBookmarksContextMenu}
-                title="按住 Ctrl 点击可清空已抓取收藏并重新抓取"
-                className="btn-base btn-primary btn-sm"
-              >
-                <Bookmark size={12} className={syncingBookmarks ? "animate-pulse" : ""} />
-                <span>{syncingBookmarks ? "抓取收藏中…" : "抓取社媒收藏"}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={syncingBookmarks || anyCollectionRunning || switchingDir}
+                  onClick={() => onRequestReset("bookmarks")}
+                  title="清空本地已抓取的外部收藏并重新全量抓取"
+                  className="btn-base btn-secondary btn-sm"
+                >
+                  <Trash2 size={12} />
+                  <span>清空重抓</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingBookmarks}
+                  onClick={onSyncBookmarksClick}
+                  onContextMenu={onSyncBookmarksContextMenu}
+                  className="btn-base btn-primary btn-sm"
+                >
+                  <Bookmark size={12} className={syncingBookmarks ? "animate-pulse" : ""} />
+                  <span>{syncingBookmarks ? "抓取收藏中…" : "抓取社媒收藏"}</span>
+                </button>
+              </div>
             </div>
             {(() => {
               const isFailed = liveBookmarkProgress?.stage === "failed";
@@ -1689,7 +1878,7 @@ export function CollectionScheduleSubview({
               className="space-y-3 rounded-[6px] border p-4"
               style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
             >
-              <h2 className="text-[14px] font-semibold">四轨自动调度周期</h2>
+              <h2 className="text-[14px] font-semibold">自动调度周期</h2>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="block text-[12px]">
                   RSS 每日采集与推荐
@@ -1811,13 +2000,13 @@ export function CollectionScheduleSubview({
                 正在加载后台任务日志…
               </div>
             ) : (
-              <div className="overflow-hidden rounded-[6px] border" style={{ borderColor: "var(--border)" }}>
-                <table className="w-full border-collapse text-[12px]">
+              <div className="overflow-x-auto rounded-[6px] border" style={{ borderColor: "var(--border)" }}>
+                <table className="w-full table-fixed border-collapse text-[12px]">
                   <thead>
                     <tr style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-secondary)" }}>
-                      <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>任务类型</th>
-                      <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>状态</th>
-                      <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>时间</th>
+                      <th className="w-[124px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>任务类型</th>
+                      <th className="w-[72px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>状态</th>
+                      <th className="w-[104px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>时间</th>
                       <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>摘要 / 错误</th>
                     </tr>
                   </thead>
@@ -1830,11 +2019,20 @@ export function CollectionScheduleSubview({
                       </tr>
                     )}
                     {jobRuns.map((job) => (
-                      <tr key={job.id} className="border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-                        <td className="px-3 py-2 font-mono">{job.job_kind}</td>
-                        <td className="px-3 py-2">
+                      <tr key={job.id} className="border-b align-top last:border-b-0" style={{ borderColor: "var(--border)" }}>
+                        <td className="whitespace-nowrap px-3 py-2 font-medium" title={job.job_kind}>
+                          {JOB_KIND_ZH[job.job_kind] ?? job.job_kind}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2">
                           <span
+                            className="inline-flex items-center rounded px-1.5 py-[1px] text-[11px] font-medium"
                             style={{
+                              backgroundColor:
+                                job.status === "succeeded"
+                                  ? "var(--success-soft)"
+                                  : job.status === "failed"
+                                    ? "var(--danger-soft)"
+                                    : "var(--accent-soft)",
                               color:
                                 job.status === "succeeded"
                                   ? "var(--success)"
@@ -1843,16 +2041,16 @@ export function CollectionScheduleSubview({
                                     : "var(--accent)",
                             }}
                           >
-                            {job.status}
+                            {JOB_STATUS_ZH[job.status] ?? job.status}
                           </span>
                         </td>
-                        <td className="px-3 py-2 tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                        <td className="whitespace-nowrap px-3 py-2 tabular-nums" style={{ color: "var(--ink-muted)" }}>
                           {job.started_at.slice(5, 16).replace("T", " ")}
                         </td>
-                        <td className="selectable px-3 py-2">
-                          <div>{job.stats_summary}</div>
+                        <td className="selectable break-words px-3 py-2 [overflow-wrap:anywhere]">
+                          <div className="leading-snug">{formatJobStatsSummary(job.stats_summary)}</div>
                           {job.error_summary && (
-                            <div role="alert" style={{ color: "var(--danger)" }}>
+                            <div role="alert" className="mt-1 break-all text-[11.5px] leading-snug" style={{ color: "var(--danger)" }}>
                               {job.error_summary}
                             </div>
                           )}

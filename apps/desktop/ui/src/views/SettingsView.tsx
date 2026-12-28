@@ -1,5 +1,5 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowRight, Check, FolderSync } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, CheckCircle2, Circle, FolderSync, Search, X } from "lucide-react";
 import { Modal } from "../components/Modal";
 import { invalidateContentProfileNames } from "../lib/contentProfiles";
 import {
@@ -127,6 +127,28 @@ function isPresetFontFamily(value: string): boolean {
 }
 
 const AUTO_SAVE_DEBOUNCE_MS = 500;
+
+const SETTINGS_SEARCH_INDEX: Array<{
+  id: string;
+  label: string;
+  subview: SettingsSubviewId;
+  collectionTab?: CollectionTab;
+  storageTab?: StorageAppearanceTab;
+  keywords: string;
+}> = [
+  { id: "q-rss", label: "RSS 订阅源与 OPML 导入", subview: "collection", collectionTab: "sources", keywords: "rss opml feed 订阅 导入 路由" },
+  { id: "q-search", label: "6 平台主动搜索配额", subview: "collection", collectionTab: "sources", keywords: "active search 主动搜索 twitter reddit zhihu weibo hn arxiv 配额 间隔" },
+  { id: "q-browser", label: "浏览器引擎与平台登录诊断", subview: "collection", collectionTab: "sources", keywords: "chrome diting browser opencli 19825 浏览器 登录 诊断 扩展" },
+  { id: "q-progress", label: "采集进度、翻译队列与实时日志", subview: "collection", collectionTab: "progress", keywords: "progress log translate coldstart 进度 日志 翻译 冷启动 关注点" },
+  { id: "q-schedule", label: "定时调度与推荐调试日志", subview: "collection", collectionTab: "schedule", keywords: "schedule cron debug filter 定时 调度 调试 推荐日志" },
+  { id: "q-models", label: "外部/本地 AI 模型与免费兜底", subview: "models", keywords: "llm api key openai openrouter ollama lmstudio asr whisper deeplx free 模型 翻译 免费 兜底" },
+  { id: "q-profiles", label: "内容分类 Profile 与提示词", subview: "content_profiles", keywords: "profile horizon prompt match analysis enrichment 内容配置 分类 提示词" },
+  { id: "q-persona", label: "兴趣画像演化与版本回滚", subview: "content_profiles", keywords: "persona version rollback 画像 版本 回滚 演化" },
+  { id: "q-eff", label: "推荐效果指标与趋势", subview: "recommendation", keywords: "effectiveness metrics trend diversity 推荐效果 点赞率 趋势 多样性" },
+  { id: "q-weights", label: "全局推荐权重与屏蔽规则", subview: "recommendation", keywords: "rank weight feedback block k m 权重 屏蔽 来源 话题" },
+  { id: "q-storage", label: "数据目录与个人写作目录", subview: "storage_appearance", storageTab: "corpus", keywords: "data dir storage corpus skills 目录 存储 文档 语料 技能" },
+  { id: "q-appearance", label: "主题外观、字体与桌面悬浮组件", subview: "storage_appearance", storageTab: "appearance", keywords: "theme dark light font widget tray 主题 浅色 深色 字体 桌面组件 托盘" },
+];
 
 export function SettingsView({
   isActive = true,
@@ -1391,64 +1413,256 @@ export function SettingsView({
     );
   };
 
+  const [settingsSearch, setSettingsSearch] = useState("");
+  const settingsSearchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        if (document.querySelector('[aria-modal="true"]')) return;
+        e.preventDefault();
+        settingsSearchRef.current?.focus();
+        settingsSearchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isActive]);
+
+  const settingsSearchHits = useMemo(() => {
+    const q = settingsSearch.trim().toLowerCase();
+    if (!q) return [];
+    const rank = (item: (typeof SETTINGS_SEARCH_INDEX)[number]) => {
+      const lbl = item.label.toLowerCase();
+      if (lbl.startsWith(q)) return 0;
+      if (lbl.includes(q)) return 1;
+      return 2;
+    };
+    return SETTINGS_SEARCH_INDEX.filter((item) =>
+      `${item.label} ${item.keywords}`.toLowerCase().includes(q)
+    ).sort((a, b) => rank(a) - rank(b));
+  }, [settingsSearch]);
+
+  const jumpToSearchHit = (hit: (typeof SETTINGS_SEARCH_INDEX)[number]) => {
+    flushSettingsSave();
+    void flushContentProfilesRulesSave();
+    setSubview(hit.subview);
+    if (hit.collectionTab) setCollectionTab(hit.collectionTab);
+    if (hit.storageTab) setStorageTab(hit.storageTab);
+    setSettingsSearch("");
+  };
+
+  const readinessItems = useMemo(() => {
+    if (!status) return [];
+    const modelConfigured = Boolean(
+      settings &&
+        (settings.llm_api_key_configured ||
+          settings.local_llm_available ||
+          settings.local_llm_model.trim().length > 0)
+    );
+    return [
+      {
+        id: "model",
+        done: modelConfigured,
+        label: modelConfigured ? "AI 模型 / 兜底已就绪" : "待配置 AI 模型",
+        jump: () => {
+          setSubview("models");
+        },
+      },
+      {
+        id: "interests",
+        done: Boolean(status.interests_ready || status.corpus_count > 0),
+        label: status.interests_ready ? "兴趣基线已就绪" : "待建立个人语料/兴趣",
+        jump: () => {
+          setSubview("storage_appearance");
+          setStorageTab("corpus");
+        },
+      },
+      {
+        id: "rss",
+        done: Boolean(settings && settings.rss_feeds.some((f) => f.enabled)),
+        label:
+          settings && settings.rss_feeds.length > 0
+            ? `已配置 ${settings.rss_feeds.filter((f) => f.enabled).length} 个 RSS`
+            : "待导入 RSS 订阅",
+        jump: () => {
+          setSubview("collection");
+          setCollectionTab("sources");
+        },
+      },
+      {
+        id: "engine",
+        done: Boolean(status.diting_running || status.chrome_bridge_connected),
+        label:
+          status.diting_running || status.chrome_bridge_connected
+            ? "采集引擎在线"
+            : "采集引擎未就绪",
+        jump: () => {
+          setSubview("collection");
+          setCollectionTab("sources");
+        },
+      },
+    ];
+  }, [status, settings]);
+  const showReadinessBar = readinessItems.some((item) => !item.done);
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
-      {/* Left 5-subview nav */}
+      {/* Left 5-subview nav + instant settings search */}
       <div
-        className="chrome flex w-[216px] shrink-0 flex-col justify-between border-r p-2.5"
+        className="chrome flex w-[220px] shrink-0 flex-col justify-between border-r p-2.5"
         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
       >
-        <div className="space-y-0.5">
-          {SETTINGS_SUBVIEWS.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              aria-selected={subview === s.id}
-              onClick={() => {
-                flushSettingsSave();
-                void flushContentProfilesRulesSave();
-                setSubview(s.id);
+        <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+          <div className="search-field relative flex items-center">
+            <Search
+              size={12}
+              className="pointer-events-none absolute left-2.5"
+              style={{ color: "var(--ink-muted)" }}
+            />
+            <input
+              ref={settingsSearchRef}
+              type="text"
+              value={settingsSearch}
+              onChange={(e) => setSettingsSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Escape" && settingsSearch) {
+                  e.preventDefault();
+                  setSettingsSearch("");
+                } else if (e.key === "Enter" && settingsSearchHits.length > 0) {
+                  e.preventDefault();
+                  jumpToSearchHit(settingsSearchHits[0]);
+                  e.currentTarget.blur();
+                }
               }}
-              className="list-row flex w-full items-center justify-between gap-1.5 rounded-[5px] px-2.5 py-1.5 text-left text-[12.5px]"
-              style={{
-                fontWeight: subview === s.id ? 600 : 400,
-                color: subview === s.id ? "var(--ink)" : "var(--ink-secondary)",
-              }}
-            >
-              <span className="truncate">{s.label}</span>
-              {dirtyFlags[s.id] && (
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{
-                    backgroundColor:
-                      (s.id === "recommendation" && !recValid) ||
-                      (s.id === "content_profiles" && !cpValidation.valid)
-                        ? "var(--danger)"
-                        : "var(--accent)",
-                  }}
-                  title={
-                    (s.id === "recommendation" && !recValid) ||
-                    (s.id === "content_profiles" && !cpValidation.valid)
-                      ? "存在待修正参数"
-                      : "等待提交"
-                  }
-                />
+              placeholder="搜索设置项… (⌘F)"
+              aria-label="搜索设置项"
+              className="input-desktop w-full text-[12px]"
+              style={{ height: "26px" }}
+            />
+            {settingsSearch && (
+              <button
+                type="button"
+                onClick={() => setSettingsSearch("")}
+                aria-label="清空设置搜索"
+                className="btn-ghost absolute right-1 rounded p-0.5"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+
+          {settingsSearch.trim() ? (
+            <div className="space-y-0.5">
+              {settingsSearchHits.length === 0 ? (
+                <div className="px-2 py-2 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                  未找到匹配的设置项
+                </div>
+              ) : (
+                settingsSearchHits.map((hit) => (
+                  <button
+                    key={hit.id}
+                    type="button"
+                    onClick={() => jumpToSearchHit(hit)}
+                    className="list-row flex w-full items-center justify-between gap-1.5 rounded-[5px] px-2 py-1.5 text-left text-[12px]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    <span className="truncate">{hit.label}</span>
+                    <ArrowRight size={11} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                  </button>
+                ))
               )}
-            </button>
-          ))}
+            </div>
+          ) : (
+            <div className="space-y-0.5" role="tablist" aria-label="设置分区" aria-orientation="vertical">
+              {SETTINGS_SUBVIEWS.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={subview === s.id}
+                  onClick={() => {
+                    flushSettingsSave();
+                    void flushContentProfilesRulesSave();
+                    setSubview(s.id);
+                  }}
+                  className="list-row flex w-full items-center justify-between gap-1.5 rounded-[5px] px-2.5 py-1.5 text-left text-[12.5px]"
+                  style={{
+                    fontWeight: subview === s.id ? 600 : 400,
+                    color: subview === s.id ? "var(--ink)" : "var(--ink-secondary)",
+                  }}
+                >
+                  <span className="truncate">{s.label}</span>
+                  {dirtyFlags[s.id] && (
+                    <span
+                      className="h-[6px] w-[6px] shrink-0 rounded-full"
+                      style={{
+                        backgroundColor:
+                          (s.id === "recommendation" && !recValid) ||
+                          (s.id === "content_profiles" && !cpValidation.valid)
+                            ? "var(--danger)"
+                            : "var(--accent)",
+                      }}
+                      title={
+                        (s.id === "recommendation" && !recValid) ||
+                        (s.id === "content_profiles" && !cpValidation.valid)
+                          ? "存在待修正参数"
+                          : "等待提交"
+                      }
+                    />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {showReadinessBar && (
+            <div
+              className="mt-3 space-y-1.5 rounded-[5px] border p-2 text-[11px]"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+            >
+              <div className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
+                初始化检查清单
+              </div>
+              {readinessItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={item.jump}
+                  className="flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                  style={{ color: item.done ? "var(--ink-muted)" : "var(--ink)" }}
+                >
+                  {item.done ? (
+                    <CheckCircle2 size={11} style={{ color: "var(--success)", flexShrink: 0 }} />
+                  ) : (
+                    <Circle size={11} style={{ color: "var(--warning)", flexShrink: 0 }} />
+                  )}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div
-          className="rounded-[5px] border px-2.5 py-1.5 text-[11px] leading-snug"
+          className="rounded-[5px] px-2 py-1.5 text-[11px] leading-snug"
           style={{
-            borderColor:
-              !recValid || !cpValidation.valid || autoSaveBanner === "error"
-                ? "var(--danger)"
-                : "var(--border)",
+            border:
+              !recValid || !cpValidation.valid || autoSaveBanner === "error" || autoSaveBanner === "saved"
+                ? `1px solid ${
+                    !recValid || !cpValidation.valid || autoSaveBanner === "error"
+                      ? "var(--danger)"
+                      : "var(--border)"
+                  }`
+                : "1px solid transparent",
             backgroundColor:
               !recValid || !cpValidation.valid || autoSaveBanner === "error"
                 ? "var(--danger-soft)"
-                : "var(--bg-surface)",
+                : autoSaveBanner === "saved"
+                  ? "var(--bg-surface)"
+                  : "transparent",
             color:
               !recValid || !cpValidation.valid || autoSaveBanner === "error"
                 ? "var(--danger)"
@@ -1469,7 +1683,7 @@ export function SettingsView({
               <span>已自动保存</span>
             </span>
           ) : (
-            <span>修改即自动保存 · 敏感项弹窗确认</span>
+            <span>所有更改自动保存 · 敏感操作需确认</span>
           )}
         </div>
       </div>
@@ -1899,7 +2113,7 @@ export function SettingsView({
                           Boolean(status?.interest_gen_running)
                 }
                 onClick={() => void handleConfirmResetAction()}
-                className="btn-base btn-primary"
+                className="btn-base btn-danger"
               >
                 {pendingResetAction === "bookmarks"
                   ? "清空并重新抓取"

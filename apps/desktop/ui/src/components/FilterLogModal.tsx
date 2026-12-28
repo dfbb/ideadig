@@ -1,13 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Ban,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileSearch,
   FolderOpen,
   Loader2,
+  MessageSquarePlus,
+  PenTool,
   RotateCcw,
   X,
 } from "lucide-react";
@@ -30,6 +34,11 @@ export interface ContextMenuState {
   x: number;
   y: number;
   target: FilterLogTarget;
+  canonicalUrl?: string;
+  onAskAi?: () => void;
+  onSendToStudio?: () => void;
+  onBlockSource?: () => void;
+  blockSourceLabel?: string;
 }
 
 interface ItemFilterContextMenuProps {
@@ -60,6 +69,8 @@ export function ItemFilterContextMenu({
       left: Math.min(Math.max(MENU_MARGIN, menu.x), maxLeft),
       top: Math.min(Math.max(MENU_MARGIN, menu.y), maxTop),
     });
+    const firstItem = menuRef.current.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    firstItem?.focus({ preventScroll: true });
   }, [menu]);
 
   useEffect(() => {
@@ -74,6 +85,19 @@ export function ItemFilterContextMenu({
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const items = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          currentIdx < 0 ? 0 : (currentIdx + delta + items.length) % items.length;
+        items[nextIdx]?.focus();
       }
     };
     const handleClose = () => onClose();
@@ -92,13 +116,17 @@ export function ItemFilterContextMenu({
 
   if (!menu) return null;
 
+  const hasUrl = Boolean(
+    menu.canonicalUrl && /^https?:\/\//.test(menu.canonicalUrl)
+  );
+
   return (
     <div
       ref={menuRef}
       role="menu"
       aria-label="条目操作菜单"
       onContextMenu={(e) => e.preventDefault()}
-      className="fixed z-50 min-w-[144px] rounded-[6px] border p-1 shadow-lg"
+      className="fixed z-50 min-w-[168px] rounded-[6px] border p-1 shadow-lg"
       style={{
         left: `${pos.left}px`,
         top: `${pos.top}px`,
@@ -106,6 +134,57 @@ export function ItemFilterContextMenu({
         borderColor: "var(--border-strong)",
       }}
     >
+      {hasUrl && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            const url = menu.canonicalUrl!;
+            onClose();
+            void openExternalPath({ target: url }).catch(() => {});
+          }}
+          className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] focus:outline-none"
+          style={{ color: "var(--ink)" }}
+        >
+          <ExternalLink size={13} style={{ color: "var(--ink-secondary)" }} />
+          <span>浏览器阅读原文</span>
+        </button>
+      )}
+      {menu.onAskAi && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            const fn = menu.onAskAi!;
+            onClose();
+            fn();
+          }}
+          className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] focus:outline-none"
+          style={{ color: "var(--ink)" }}
+        >
+          <MessageSquarePlus size={13} style={{ color: "var(--ink-secondary)" }} />
+          <span>AI 追问拆解</span>
+        </button>
+      )}
+      {menu.onSendToStudio && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            const fn = menu.onSendToStudio!;
+            onClose();
+            fn();
+          }}
+          className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] focus:outline-none"
+          style={{ color: "var(--ink)" }}
+        >
+          <PenTool size={13} style={{ color: "var(--ink-secondary)" }} />
+          <span>转入创作台</span>
+        </button>
+      )}
+      {(hasUrl || menu.onAskAi || menu.onSendToStudio) && (
+        <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+      )}
       <button
         type="button"
         role="menuitem"
@@ -114,12 +193,33 @@ export function ItemFilterContextMenu({
           onClose();
           onViewLog(target);
         }}
-        className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+        className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] focus:outline-none"
         style={{ color: "var(--ink)" }}
       >
         <FileSearch size={13} style={{ color: "var(--ink-secondary)" }} />
-        <span>查看流日志</span>
+        <span>查看推荐流日志</span>
       </button>
+      {menu.onBlockSource && (
+        <>
+          <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const fn = menu.onBlockSource!;
+              onClose();
+              fn();
+            }}
+            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] focus:outline-none"
+            style={{ color: "var(--danger)" }}
+          >
+            <Ban size={13} className="shrink-0" />
+            <span className="truncate">
+              屏蔽来源{menu.blockSourceLabel ? `：${menu.blockSourceLabel}` : ""}
+            </span>
+          </button>
+        </>
+      )}
     </div>
   );
 }

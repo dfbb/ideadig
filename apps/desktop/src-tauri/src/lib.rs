@@ -203,6 +203,10 @@ pub fn run(paths: AppPaths) {
             app.listen("draft-state", move |event| {
                 handle.state::<tray::ExitGuard>().set_dirty(event.payload() == "true");
             });
+            let handle_show = app.handle().clone();
+            app.listen("widget-show-main", move |_| {
+                tray::show_main_window(&handle_show);
+            });
 
             #[cfg(target_os = "macos")]
             setup_macos_menu(app)?;
@@ -247,13 +251,49 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
     let quit = tauri::menu::MenuItemBuilder::with_id("quit-ideadig", "退出 IdeaDig")
         .accelerator("Cmd+Q")
         .build(app)?;
-    app.on_menu_event(|app, event| {
-        if event.id().as_ref() == "open-settings" {
+    let nav_feed = tauri::menu::MenuItemBuilder::with_id("nav-feed", "今日阅读流").build(app)?;
+    let nav_wiki = tauri::menu::MenuItemBuilder::with_id("nav-wiki", "个人知识库").build(app)?;
+    let nav_chat = tauri::menu::MenuItemBuilder::with_id("nav-chat", "知识对话").build(app)?;
+    let nav_studio = tauri::menu::MenuItemBuilder::with_id("nav-studio", "创作台").build(app)?;
+    let nav_profile = tauri::menu::MenuItemBuilder::with_id("nav-profile", "认知与兴趣").build(app)?;
+    let toggle_sidebar = tauri::menu::MenuItemBuilder::with_id("toggle-sidebar", "展开 / 收起侧边栏").build(app)?;
+    let open_shortcuts = tauri::menu::MenuItemBuilder::with_id("open-shortcuts", "键盘快捷键一览").build(app)?;
+
+    app.on_menu_event(|app, event| match event.id().as_ref() {
+        "open-settings" => {
             tray::show_main_window(app);
             let _ = app.emit("open-settings", ());
-        } else if event.id().as_ref() == "quit-ideadig" {
-            app.exit(0);
         }
+        "quit-ideadig" => app.exit(0),
+        "nav-feed" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-navigate-view", "feed");
+        }
+        "nav-wiki" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-navigate-view", "wiki");
+        }
+        "nav-chat" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-navigate-view", "chat");
+        }
+        "nav-studio" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-navigate-view", "studio");
+        }
+        "nav-profile" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-navigate-view", "profile");
+        }
+        "toggle-sidebar" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-toggle-sidebar", ());
+        }
+        "open-shortcuts" => {
+            tray::show_main_window(app);
+            let _ = app.emit("menu-open-shortcuts", ());
+        }
+        _ => {}
     });
 
     let app_menu = SubmenuBuilder::new(app, "IdeaDig")
@@ -280,6 +320,16 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .select_all()
         .build()?;
 
+    let view_menu = SubmenuBuilder::new(app, "视图")
+        .item(&nav_feed)
+        .item(&nav_wiki)
+        .item(&nav_chat)
+        .item(&nav_studio)
+        .item(&nav_profile)
+        .separator()
+        .item(&toggle_sidebar)
+        .build()?;
+
     let window_menu = SubmenuBuilder::new(app, "窗口")
         .minimize()
         .maximize()
@@ -287,8 +337,12 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .close_window()
         .build()?;
 
+    let help_menu = SubmenuBuilder::new(app, "帮助")
+        .item(&open_shortcuts)
+        .build()?;
+
     let menu = MenuBuilder::new(app)
-        .items(&[&app_menu, &edit_menu, &window_menu])
+        .items(&[&app_menu, &edit_menu, &view_menu, &window_menu, &help_menu])
         .build()?;
     app.set_menu(menu)?;
     Ok(())

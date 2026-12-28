@@ -1,5 +1,9 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Download,
   ExternalLink,
   FileText,
@@ -8,8 +12,12 @@ import {
   Plus,
   Presentation,
   RefreshCw,
+  Save,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
+import type { NotifyFn } from "../App";
 import {
   onStudioEvent,
   openExternalPath,
@@ -32,11 +40,20 @@ interface StudioViewProps {
   onDirtyChange: (dirty: boolean) => void;
   seedTopic?: string | null;
   seedWikiIds?: string[];
+  newProjectSeq?: number;
   onConsumeSeed: () => void;
-  onNotify: (msg: string) => void;
+  onNotify: NotifyFn;
 }
 
 type StudioMode = "doc" | "ppt";
+type DraftViewMode = "split" | "edit" | "preview";
+
+const OUTPUT_KIND_LABELS: Record<string, string> = {
+  article: "深度文章",
+  report: "分析报告",
+  speech: "演讲稿",
+  ppt: "PPT 演示",
+};
 
 const draftStorageKey = (projectId: string) => `ideadig-studio-draft:${projectId}`;
 
@@ -69,16 +86,22 @@ export function StudioView({
   onDirtyChange,
   seedTopic,
   seedWikiIds,
+  newProjectSeq = 0,
   onConsumeSeed,
   onNotify,
 }: StudioViewProps) {
   const [projects, setProjects] = useState<StudioProject[]>([]);
+  const [projectFilter, setProjectFilter] = useState("");
   const [loadingProjects, setLoadingProjects] = useState(true);
   const [mode, setMode] = useState<StudioMode>("doc");
   const [docProjectId, setDocProjectId] = useState<string | null>(null);
   const [pptProjectId, setPptProjectId] = useState<string | null>(null);
   const activeProjectId = mode === "doc" ? docProjectId : pptProjectId;
   const [pendingAction, setPendingAction] = useState<{ message: string; run: () => void } | null>(null);
+  const [blueprintCollapsed, setBlueprintCollapsed] = useState(false);
+  const [draftViewMode, setDraftViewMode] = useState<DraftViewMode>("split");
+  const lastNewProjectSeqRef = useRef(newProjectSeq);
+  const lastPptRevisionRef = useRef<string | null>(null);
 
   // Document mode state
   const [docTopic, setDocTopic] = useState("");
@@ -203,19 +226,67 @@ export function StudioView({
 
   useEffect(() => {
     if (!seedTopic) return;
-    initializedRef.current = true;
-    setMode("doc");
-    setDocProjectId(null);
-    setDraftSaved(null);
-    activeProjectIdRef.current = null;
-    setDocTopic(seedTopic);
-    setDocSourceIds(seedWikiIds ?? []);
-    setBlueprint(null);
-    setDraftMd("");
-    setRestoredDraft(false);
-    setExportPath(null);
+    const incomingTopic = seedTopic;
+    const incomingIds = seedWikiIds ?? [];
+    const applySeed = () => {
+      initializedRef.current = true;
+      setMode("doc");
+      setDocProjectId(null);
+      setDraftSaved(null);
+      activeProjectIdRef.current = null;
+      setDocTopic(incomingTopic);
+      setDocSourceIds(incomingIds);
+      setBlueprint(null);
+      setBlueprintCollapsed(false);
+      setDraftMd("");
+      setRestoredDraft(false);
+      setExportPath(null);
+    };
     onConsumeSeed();
-  }, [seedTopic, seedWikiIds, onConsumeSeed]);
+    if (docDirty && !isBusyRef.current) {
+      setPendingAction({
+        message: `新传入选题「${incomingTopic}」，是否替换当前未保存的内容？`,
+        run: applySeed,
+      });
+    } else if (!isBusyRef.current) {
+      applySeed();
+    } else {
+      onNotify("当前正在生成内容，请完成后再切换新选题");
+    }
+  }, [seedTopic, seedWikiIds, docDirty, onConsumeSeed, onNotify]);
+
+  useEffect(() => {
+    if (newProjectSeq === lastNewProjectSeqRef.current) return;
+    lastNewProjectSeqRef.current = newProjectSeq;
+    if (!isBusyRef.current && !loadingProjects) {
+      const startBlank = () => {
+        if (mode === "doc") {
+          setDocProjectId(null);
+          setDocTopic("");
+          setDocSourceIds([]);
+          setBlueprint(null);
+          setBlueprintCollapsed(false);
+          setDraftMd("");
+          setDraftSaved(null);
+          setRestoredDraft(false);
+          setExportPath(null);
+        } else {
+          setPptProjectId(null);
+          setPptTopic("");
+          setPptOutline([]);
+          setPptLogs([]);
+          setPptPath(null);
+          setPptSummaries([]);
+          setPptRevision("");
+        }
+      };
+      if (dirty) {
+        setPendingAction({ message: "新建选题将清空当前未保存的内容，是否继续？", run: startBlank });
+      } else {
+        startBlank();
+      }
+    }
+  }, [newProjectSeq, loadingProjects, mode, dirty]);
 
   useEffect(() => {
     const subscription = onStudioEvent((ev: StudioEvent) => {
@@ -251,11 +322,12 @@ export function StudioView({
         onNotify(`已生成 ${ev.outline.length} 页演示大纲，请核对后触发沙盒构建`);
       } else if (ev.kind === "pptx_done") {
         streamingProjectIdRef.current = null;
+        lastPptRevisionRef.current = null;
         setPptPath(ev.pptx_path ?? null);
         setPptSummaries(ev.slide_summaries ?? []);
         setPptBusy(false);
         void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
-        onNotify("PPTX 已在隔离沙盒中生成完成");
+        onNotify("PPT 演示文稿已生成完成");
       } else if (ev.kind === "error") {
         const prior = previousDraftRef.current;
         const hadStarted = draftStartedRef.current;
@@ -269,10 +341,15 @@ export function StudioView({
             setDraftSaved(false);
           }
         }
+        if (lastPptRevisionRef.current) {
+          const failedPrompt = lastPptRevisionRef.current;
+          lastPptRevisionRef.current = null;
+          setPptRevision((cur) => cur || failedPrompt);
+        }
         streamingProjectIdRef.current = null;
         setDocStreaming(false);
         setPptBusy(false);
-        onNotify(`创作台错误：${ev.error ?? "未知错误"}`);
+        onNotify(`创作台错误：${ev.error ?? "未知错误"}`, true);
       }
     });
     return () => {
@@ -474,9 +551,11 @@ export function StudioView({
 
   const handlePptRevise = async () => {
     if (!activeProjectId || !pptRevision.trim() || isBusy) return;
+    const prompt = pptRevision.trim();
+    lastPptRevisionRef.current = prompt;
     streamingProjectIdRef.current = activeProjectId;
     setPptBusy(true);
-    setPptLogs((prev) => [...prev, `执行局部修改指令：${pptRevision.trim()}`]);
+    setPptLogs((prev) => [...prev, `执行局部修改指令：${prompt}`]);
     try {
       await studioStartPptx({
         project_id: activeProjectId,
@@ -485,20 +564,55 @@ export function StudioView({
         target_slides: pptOutline.length,
         phase: "revise",
         outline: pptOutline,
-        revision_prompt: pptRevision.trim(),
+        revision_prompt: prompt,
         skill_name: "pptx",
       });
       setPptRevision("");
     } catch (err) {
       streamingProjectIdRef.current = null;
+      lastPptRevisionRef.current = null;
       setPptBusy(false);
-      onNotify(`局部微调失败：${String(err)}`);
+      onNotify(`局部微调失败：${String(err)}`, true);
     }
+  };
+
+  const filteredProjects = useMemo(() => {
+    const q = projectFilter.trim().toLowerCase();
+    if (!q) return projects;
+    return projects.filter((p) => p.topic.toLowerCase().includes(q));
+  }, [projects, projectFilter]);
+
+  const draftWordCount = useMemo(() => draftMd.replace(/\s+/g, "").length, [draftMd]);
+
+  const handleSaveDraftNow = () => {
+    if (!activeProjectId || !draftMd) return;
+    const ok = writeSavedDraft(activeProjectId, draftMd);
+    setDraftSaved(ok);
+    if (ok) onNotify("草稿已保存至本机");
+    else onNotify("本地存储空间不足，建议立即导出 .md", true);
+  };
+
+  const moveBlueprintSection = (idx: number, delta: -1 | 1) => {
+    if (!blueprint) return;
+    const target = idx + delta;
+    if (target < 0 || target >= blueprint.sections.length) return;
+    const next = [...blueprint.sections];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    setBlueprint({ ...blueprint, sections: next });
+  };
+
+  const movePptSlide = (idx: number, delta: -1 | 1) => {
+    const target = idx + delta;
+    if (target < 0 || target >= pptOutline.length) return;
+    const next = [...pptOutline];
+    [next[idx], next[target]] = [next[target], next[idx]];
+    setPptOutline(next.map((s, i) => ({ ...s, index: i + 1 })));
   };
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
-      {/* Left project history */}
+      {/* Left project history (auto-hidden when 0 projects to avoid empty-rail clutter) */}
+      {projects.length > 0 && (
       <div
         className="flex w-[clamp(184px,16vw,220px)] shrink-0 flex-col border-r"
         style={{
@@ -506,16 +620,35 @@ export function StudioView({
           backgroundColor: "var(--bg-canvas)",
         }}
       >
-        <div className="border-b p-2.5" style={{ borderColor: "var(--border)" }}>
+        <div className="space-y-2 border-b p-2.5" style={{ borderColor: "var(--border)" }}>
           <button
             type="button"
             disabled={isBusy || loadingProjects}
             onClick={() => changeProject(mode)}
             className="btn-base btn-secondary w-full justify-start"
+            title="新建创作选题 (⌘N)"
           >
             <Plus size={13} />
             <span>新建创作选题</span>
           </button>
+          {projects.length > 3 && (
+            <div className="search-field relative flex items-center">
+              <Search
+                size={12}
+                className="pointer-events-none absolute left-2.5"
+                style={{ color: "var(--ink-muted)" }}
+              />
+              <input
+                type="text"
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                placeholder="筛选历史项目…"
+                aria-label="筛选历史项目"
+                className="input-desktop w-full text-[12px]"
+                style={{ height: "25px" }}
+              />
+            </div>
+          )}
         </div>
 
         <div className="scroll-region flex-1 space-y-0.5 p-2">
@@ -524,11 +657,13 @@ export function StudioView({
               正在加载创作项目…
             </div>
           ) : (
-            projects.length === 0 ? (
+            filteredProjects.length === 0 ? (
               <p className="px-2 py-3 text-[12px] leading-relaxed text-[var(--ink-muted)]">
-                生成蓝图或演示大纲后，项目会保存在这里。
+                {projectFilter
+                  ? "未找到匹配的创作项目。"
+                  : "生成蓝图或大纲后，项目会保存在这里。"}
               </p>
-            ) : projects.map((p) => (
+            ) : filteredProjects.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -541,7 +676,7 @@ export function StudioView({
                   {p.topic}
                 </span>
                 <span className="mt-0.5 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  <span className="uppercase">{p.output_kind}</span>
+                  <span>{OUTPUT_KIND_LABELS[p.output_kind] ?? p.output_kind}</span>
                   <span className="tabular-nums">{p.updated_at.slice(5, 10)}</span>
                 </span>
               </button>
@@ -549,6 +684,7 @@ export function StudioView({
           )}
         </div>
       </div>
+      )}
 
       {/* Main workspace */}
       <div
@@ -589,12 +725,38 @@ export function StudioView({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                data-save
+                disabled={isBusy || !activeProjectId || !draftMd.trim()}
+                onClick={handleSaveDraftNow}
+                title="保存本地草稿 (⌘S)"
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Save size={12} />
+                <span>保存草稿</span>
+              </button>
+              <button
+                type="button"
                 disabled={isBusy || !draftMd.trim()}
                 onClick={() => void handleExportDoc("md")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <Download size={12} />
                 <span>导出 .md</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy || !draftMd.trim()}
+                onClick={() => {
+                  const currentTopic =
+                    docTopic || projects.find((p) => p.id === activeProjectId)?.topic || "演示文稿";
+                  setPptTopic(currentTopic);
+                  setMode("ppt");
+                }}
+                title="基于当前文档选题切换到 PPT 模式生成演示文稿"
+                className="btn-base btn-secondary btn-sm"
+              >
+                <Presentation size={12} />
+                <span>转为 PPT</span>
               </button>
               <button
                 type="button"
@@ -614,11 +776,11 @@ export function StudioView({
           <div className="scroll-region flex-1 px-6 py-5">
             <div className="mx-auto max-w-[880px] space-y-5">
               {!blueprint && !hasDraft && (
-                <div className="pt-[12vh] text-center">
-                  <FileText size={26} className="mx-auto mb-4 text-[var(--accent)]" />
+                <div className="pt-[10vh] text-center">
+                  <FileText size={26} className="mx-auto mb-3.5 text-[var(--accent)]" />
                   <h2 className="mb-2 text-[19px] font-semibold">从一个选题开始写作</h2>
                   <p className="text-[13px] text-[var(--ink-secondary)]">
-                    先整理观点和证据，确认蓝图后生成文稿。支持导出 Markdown 和 Word。
+                    基于你的个人知识库整理观点与证据，先审阅蓝图再生成文稿。支持导出 Markdown、Word 与 PPTX。
                   </p>
                 </div>
               )}
@@ -629,7 +791,16 @@ export function StudioView({
                   disabled={isBusy || loadingProjects}
                   value={docTopic}
                   onChange={(e) => setDocTopic(e.target.value)}
-                  placeholder="输入文章、分析报告或演讲稿选题…"
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Enter" && docTopic.trim() && !isBusy && !loadingProjects) {
+                      e.preventDefault();
+                      if (blueprintChanged || draftSaved === false) {
+                        setPendingAction({ message: "生成新蓝图会替换当前未保存的内容。", run: handleCreateBlueprint });
+                      } else void handleCreateBlueprint();
+                    }
+                  }}
+                  placeholder="输入文章、分析报告或演讲稿选题…（Enter 生成蓝图）"
                   className="input-desktop min-w-[260px] flex-1"
                 />
                 <select
@@ -657,6 +828,60 @@ export function StudioView({
                 </button>
               </div>
 
+              {!blueprint && !hasDraft && !docTopic.trim() && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                    快捷起手：
+                  </span>
+                  {[
+                    "梳理近期 AI 工程趋势与关键拐点",
+                    "结合我的知识库写一篇深度思考长文",
+                    "盘点最近高分阅读中的反共识洞察",
+                  ].map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      onClick={() => setDocTopic(sample)}
+                      className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      style={{
+                        borderColor: "var(--border-strong)",
+                        backgroundColor: "var(--bg-canvas)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {docSourceIds.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <span style={{ color: "var(--ink-muted)" }}>已关联参考知识页：</span>
+                  {docSourceIds.map((wid) => (
+                    <span
+                      key={wid}
+                      className="inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]"
+                      style={{
+                        borderColor: "var(--border-strong)",
+                        backgroundColor: "var(--bg-canvas)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <span>{wid}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除参考 ${wid}`}
+                        onClick={() => setDocSourceIds((prev) => prev.filter((id) => id !== wid))}
+                        className="btn-ghost rounded p-0.5"
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {blueprint && (
                 <section
                   className="rounded-[6px] border p-4"
@@ -665,136 +890,231 @@ export function StudioView({
                     backgroundColor: "var(--bg-canvas)",
                   }}
                 >
-                  <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-[13px] font-semibold">写作蓝图</h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
                       type="button"
-                      disabled={isBusy}
-                      onClick={() => {
-                        if (hasDraft) setPendingAction({ message: "重新生成会替换当前文稿，包括本地编辑。", run: handleGenerateDraft });
-                        else void handleGenerateDraft();
-                      }}
-                      className="btn-base btn-primary btn-sm"
+                      onClick={() => setBlueprintCollapsed((v) => !v)}
+                      aria-expanded={!blueprintCollapsed}
+                      className="flex items-center gap-1.5 text-[13px] font-semibold"
                     >
-                      <Play size={12} />
-                      <span>{docStreaming ? "正在生成文稿…" : "确认蓝图并生成文稿"}</span>
+                      {blueprintCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                      <span>写作蓝图（{blueprint.sections.length} 节）</span>
                     </button>
+                    <div className="flex items-center gap-1.5">
+                      {!blueprintCollapsed && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            setBlueprint({
+                              ...blueprint,
+                              sections: [
+                                ...blueprint.sections,
+                                {
+                                  id: `sec-${Date.now()}`,
+                                  heading: `第 ${blueprint.sections.length + 1} 节`,
+                                  key_points: [""],
+                                  citations: [],
+                                },
+                              ],
+                            })
+                          }
+                          className="btn-base btn-secondary btn-sm"
+                        >
+                          <Plus size={12} />
+                          <span>加一节</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          if (hasDraft) setPendingAction({ message: "重新生成会替换当前文稿，包括本地编辑。", run: handleGenerateDraft });
+                          else void handleGenerateDraft();
+                        }}
+                        className="btn-base btn-primary btn-sm"
+                      >
+                        <Play size={12} />
+                        <span>{docStreaming ? "正在生成文稿…" : "确认蓝图并生成文稿"}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <label className="mb-2 block text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                    核心论点
-                    <input
-                      type="text"
-                      readOnly={isBusy}
-                      value={blueprint.thesis}
-                      onChange={(e) => setBlueprint({ ...blueprint, thesis: e.target.value })}
-                      className="input-desktop mt-1 w-full"
-                    />
-                  </label>
-
-                  <div inert={isBusy} className="mt-3 space-y-2.5">
-                    {blueprint.sections.map((sec, idx) => (
-                      <div
-                        key={sec.id}
-                        className="rounded-[5px] border p-2.5"
-                        style={{
-                          borderColor: "var(--border)",
-                          backgroundColor: "var(--bg-surface)",
-                        }}
-                      >
-                        <div className="mb-1.5 flex items-center gap-2">
-                          <input
-                            type="text"
-                            aria-label={`第 ${idx + 1} 节标题`}
-                            value={sec.heading}
-                            onChange={(e) => {
-                              const next = [...blueprint.sections];
-                              next[idx] = { ...sec, heading: e.target.value };
-                              setBlueprint({ ...blueprint, sections: next });
-                            }}
-                            className="input-desktop flex-1 font-medium"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBlueprint({
-                                ...blueprint,
-                                sections: blueprint.sections.filter((_, i) => i !== idx),
-                              })
-                            }
-                            className="btn-base btn-ghost btn-sm px-1.5"
-                            aria-label="删除小节"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
+                  {!blueprintCollapsed && (
+                    <>
+                      <label className="mb-2 mt-3 block text-[12px]" style={{ color: "var(--ink-secondary)" }}>
+                        核心论点
                         <input
                           type="text"
-                          aria-label={`第 ${idx + 1} 节要点`}
-                          value={sec.key_points.join("；")}
-                          onChange={(e) => {
-                            const next = [...blueprint.sections];
-                            next[idx] = {
-                              ...sec,
-                              key_points: e.target.value.split("；"),
-                            };
-                            setBlueprint({ ...blueprint, sections: next });
-                          }}
-                          className="input-desktop w-full text-[12px]"
-                          placeholder="分节要点（以中文分号分隔）"
+                          readOnly={isBusy}
+                          value={blueprint.thesis}
+                          onChange={(e) => setBlueprint({ ...blueprint, thesis: e.target.value })}
+                          className="input-desktop mt-1 w-full"
                         />
+                      </label>
+
+                      <div inert={isBusy} className="mt-3 space-y-2.5">
+                        {blueprint.sections.map((sec, idx) => (
+                          <div
+                            key={sec.id}
+                            className="rounded-[5px] border p-2.5"
+                            style={{
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--bg-surface)",
+                            }}
+                          >
+                            <div className="mb-1.5 flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                aria-label={`第 ${idx + 1} 节标题`}
+                                value={sec.heading}
+                                onChange={(e) => {
+                                  const next = [...blueprint.sections];
+                                  next[idx] = { ...sec, heading: e.target.value };
+                                  setBlueprint({ ...blueprint, sections: next });
+                                }}
+                                className="input-desktop flex-1 font-medium"
+                              />
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => moveBlueprintSection(idx, -1)}
+                                className="btn-base btn-ghost btn-sm px-1"
+                                title="上移本节"
+                                aria-label="上移本节"
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === blueprint.sections.length - 1}
+                                onClick={() => moveBlueprintSection(idx, 1)}
+                                className="btn-base btn-ghost btn-sm px-1"
+                                title="下移本节"
+                                aria-label="下移本节"
+                              >
+                                <ArrowDown size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBlueprint({
+                                    ...blueprint,
+                                    sections: blueprint.sections.filter((_, i) => i !== idx),
+                                  })
+                                }
+                                className="btn-base btn-ghost btn-sm px-1.5"
+                                title="删除小节"
+                                aria-label="删除小节"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                            <input
+                              type="text"
+                              aria-label={`第 ${idx + 1} 节要点`}
+                              value={sec.key_points.join("；")}
+                              onChange={(e) => {
+                                const next = [...blueprint.sections];
+                                next[idx] = {
+                                  ...sec,
+                                  key_points: e.target.value.split("；"),
+                                };
+                                setBlueprint({ ...blueprint, sections: next });
+                              }}
+                              className="input-desktop w-full text-[12px]"
+                              placeholder="分节要点（以中文分号「；」分隔）"
+                            />
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
+                    </>
+                  )}
                 </section>
               )}
 
               {hasDraft && (
                 <section className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-[13px] font-semibold">成稿编辑与实时预览</h3>
-                      {draftSaved === false && <span role="alert" className="text-[var(--danger)]">草稿尚未保存，请及时导出</span>}
-                      {draftSaved && <span className="text-[11px] text-[var(--ink-muted)]">草稿已保存到本机</span>}
+                      <span className="text-[11.5px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                        {draftWordCount} 字
+                      </span>
+                      {draftSaved === false && <span role="alert" className="text-[11.5px] text-[var(--danger)]">草稿尚未保存，请及时导出</span>}
+                      {draftSaved && <span className="text-[11.5px] text-[var(--ink-muted)]">已保存本机草稿</span>}
                       {restoredDraft && (
-                        <span className="text-[11px]" style={{ color: "var(--accent)" }}>
+                        <span className="text-[11.5px]" style={{ color: "var(--accent)" }}>
                           已从本地草稿恢复
                         </span>
                       )}
                     </div>
-                    {exportPath && (
-                      <button
-                        type="button"
-                        onClick={() => void openExternalPath({ target: exportPath, reveal_in_folder: true })}
-                        className="btn-base btn-ghost btn-sm font-mono text-[11.5px]"
-                      >
-                        <FolderOpen size={12} />
-                        <span>{exportPath}</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                    <textarea
-                      aria-label="文稿 Markdown 编辑区"
-                      readOnly={isBusy}
-                      value={draftMd}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setDraftMd(val);
-                        setRestoredDraft(false);
-                        if (activeProjectId) {
-                          setDraftSaved(writeSavedDraft(activeProjectId, val));
-                        }
-                      }}
-                      rows={18}
-                      className="textarea-desktop font-mono text-[12px]"
-                    />
-                    <div
-                      className="scroll-region max-h-[460px] rounded-[6px] border p-4"
-                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                    >
-                      <MarkdownView markdown={draftPreview} />
+                    <div className="flex items-center gap-2">
+                      <div className="segmented" role="tablist" aria-label="文稿视图模式">
+                        {(
+                          [
+                            ["edit", "仅编辑"],
+                            ["split", "分栏"],
+                            ["preview", "仅预览"],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            role="tab"
+                            aria-selected={draftViewMode === id}
+                            onClick={() => setDraftViewMode(id)}
+                            className="segmented-item"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {exportPath && (
+                        <button
+                          type="button"
+                          onClick={() => void openExternalPath({ target: exportPath, reveal_in_folder: true })}
+                          title={exportPath}
+                          className="btn-base btn-ghost btn-sm text-[11.5px]"
+                        >
+                          <FolderOpen size={12} />
+                          <span>定位导出文件</span>
+                        </button>
+                      )}
                     </div>
+                  </div>
+                  <div
+                    className={
+                      draftViewMode === "split"
+                        ? "grid grid-cols-1 gap-4 lg:grid-cols-2"
+                        : "grid grid-cols-1"
+                    }
+                  >
+                    {draftViewMode !== "preview" && (
+                      <textarea
+                        aria-label="文稿 Markdown 编辑区"
+                        readOnly={isBusy}
+                        value={draftMd}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setDraftMd(val);
+                          setRestoredDraft(false);
+                          if (activeProjectId) {
+                            setDraftSaved(writeSavedDraft(activeProjectId, val));
+                          }
+                        }}
+                        rows={draftViewMode === "edit" ? 24 : 18}
+                        className="textarea-desktop font-mono text-[12px]"
+                      />
+                    )}
+                    {draftViewMode !== "edit" && (
+                      <div
+                        className={`scroll-region rounded-[6px] border p-4 ${draftViewMode === "preview" ? "max-h-[640px]" : "max-h-[460px]"}`}
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                      >
+                        <MarkdownView markdown={draftPreview} />
+                      </div>
+                    )}
                   </div>
                 </section>
               )}
@@ -870,7 +1190,39 @@ export function StudioView({
                     </button>
                   </div>
                 </div>
+                {(!Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30) && (
+                  <p role="alert" className="mt-2 text-[11.5px]" style={{ color: "var(--danger)" }}>
+                    演示页数需为 3 到 30 之间的整数。
+                  </p>
+                )}
               </div>
+
+              {!pptOutline.length && !pptLogs.length && !pptPath && !pptTopic.trim() && (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
+                    快捷起手：
+                  </span>
+                  {[
+                    "AI Agent 架构演进与工程落地复盘",
+                    "季度行业关键趋势与战略判断汇报",
+                    "个人知识库高置信度洞察分享",
+                  ].map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      onClick={() => setPptTopic(sample)}
+                      className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      style={{
+                        borderColor: "var(--border-strong)",
+                        backgroundColor: "var(--bg-canvas)",
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* Editable Slide Outline */}
               {pptOutline.length > 0 && (
@@ -907,7 +1259,7 @@ export function StudioView({
                         className="btn-base btn-primary btn-sm"
                       >
                         <Play size={12} />
-                        <span>{pptBusy ? "沙盒构建中…" : "确认大纲并生成 .pptx"}</span>
+                        <span>{pptBusy ? "正在构建 PPT…" : "确认大纲并生成 .pptx"}</span>
                       </button>
                     </div>
                   </div>
@@ -939,6 +1291,26 @@ export function StudioView({
                           />
                           <button
                             type="button"
+                            disabled={idx === 0}
+                            onClick={() => movePptSlide(idx, -1)}
+                            className="btn-base btn-ghost btn-sm px-1"
+                            title="上移本页"
+                            aria-label="上移本页"
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === pptOutline.length - 1}
+                            onClick={() => movePptSlide(idx, 1)}
+                            className="btn-base btn-ghost btn-sm px-1"
+                            title="下移本页"
+                            aria-label="下移本页"
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() =>
                               setPptOutline(
                                 pptOutline
@@ -947,6 +1319,7 @@ export function StudioView({
                               )
                             }
                             className="btn-base btn-ghost btn-sm px-1.5"
+                            title="删除本页"
                             aria-label="删除本页"
                           >
                             <Trash2 size={12} />
@@ -986,7 +1359,7 @@ export function StudioView({
               {pptLogs.length > 0 && (
                 <section>
                   <h4 className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    Pi Agent & 沙盒执行日志
+                    演示文稿生成日志
                   </h4>
                   <pre
                     className="selectable max-h-[150px] overflow-auto rounded-[5px] border p-2.5 text-[11.5px]"
@@ -1082,7 +1455,7 @@ export function StudioView({
         )}
       </div>
       {pendingAction && (
-        <Modal labelledBy="studio-confirm-title" onDismiss={() => setPendingAction(null)}>
+        <Modal labelledBy="studio-confirm-title" onDismiss={() => setPendingAction(null)} dismissOnBackdrop>
           <div className="w-full max-w-[380px] rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-lg">
             <h2 id="studio-confirm-title" className="mb-2 text-[15px] font-semibold">要替换当前内容吗？</h2>
             <p className="mb-5 text-[var(--ink-secondary)]">{pendingAction.message}</p>
