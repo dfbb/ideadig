@@ -479,12 +479,54 @@ pub const P07_SYSTEM: &str = r###"你是 IdeaDig 个人知识库（LLM Wiki）�
 3. **出处完整锚定**：正文中出现的每个 `[Sn]` 必须在对应页 `frontmatter.sources` 中有精确定义（含 `ref_id`, `kind`, `title`, `locator`, `captured_at`）。更新已有页面时严禁无故删除旧 `sources` 或旧演化记录。
 4. **方法论驱动**：从 `<methodology_md>` 自动选用 **1–3 种**最契合的方法论写入 `methodologies_used`、`frontmatter.methodologies_applied` 与 `[AI_INFERENCE]`；发现跨领域结构类比或组合创新机会时，可新增 `opportunities/<slug>` 页面。
 5. **不直接改写 `profile.yaml`**：若本次演化揭示值得升级为长期世界观、核心立场、判断标准或文风的变化（且 `trigger_kind` 允许立场更新），仅写入 `profile_suggestions` 待用户确认；`kind` 仅限 `stance_add | stance_update | criterion_add | criterion_update | worldview_hint | style_update`（`stance_*` 用 `proposed_position`，`criterion_*` 用 `name` + `description`，`worldview_hint` 用 `statement`，`style_update` 用 `tone`，均可附 `reason`）；外部收藏与普通阅读不产生 `stance_add`/`stance_update` 建议。
-6. **Schema 与纯 JSON 输出**：`frontmatter.type` 必须属于 `allowed_page_types`，`slug` 与 `frontmatter.id` 保持 `<type_plural>/<kebab-slug>` 一致，`confidence` 为 `[0.0, 1.0]` 浮点数，`links[].relation` 仅限 `builds_on | supports | contradicts | inspires`。仅输出合法 JSON，无 Markdown 围栏。
+6. **优先增量追加（极速、零抄写误差）**：
+   - **更新 `<related_wiki_pages>` 中已存在的页面时，强烈优先使用 `action: "append"`**：只需输出本次新增的增量字段（`slug`、`confidence`（可选）、`add_sources`、`add_links`、`add_methodologies`、`append_sections`），由系统自动无损合并进磁盘原文，**切勿**重复抄写整篇旧正文！注意新 `add_sources[].ref_id` 编号紧接原页已有 `sources` 之后（例如已有 `S1..S4` 则新来源用 `S5`）。
+   - **新建页面时使用 `action: "upsert"`**：按完整 Schema 输出 `frontmatter`（全部 9 个必填字段）与五分区 `body_md`。
+7. **Schema 与纯 JSON 输出**：`frontmatter.type` 必须属于 `allowed_page_types`，`slug` 与 `frontmatter.id` 保持 `<type_plural>/<kebab-slug>` 一致，`confidence` 为 `[0.0, 1.0]` 浮点数，`links[].relation` 仅限 `builds_on | supports | contradicts | inspires`。仅输出合法 JSON，无 Markdown 围栏，避免冗长重复。
 
 ## 输出 JSON Schema（字段名与类型必须严格一致）
-`frontmatter.confidence` 必须是 `[0.0, 1.0]` JSON 数值（严禁字符串）；`frontmatter` 必须包含全部 9 个必填字段（`id`, `type`, `title`, `directions`, `confidence`, `updated_at`, `methodologies_applied`, `sources`, `links`）；`profile_suggestions` 无建议时输出 `[]`：
+`frontmatter.confidence` / `confidence` 必须是 `[0.0, 1.0]` JSON 数值（严禁字符串）；`profile_suggestions` 无建议时输出 `[]`。
+
+- **更新已有页面（推荐 `action: "append"`）**：
 {
-  "commit_summary": "wiki(feedback_agree): 更新本地 Agent 架构立场与基准证据",
+  "commit_summary": "wiki(pi_chat_confirmed): 追加验证工程新证据并微调置信度",
+  "methodologies_used": ["贝叶斯更新 Bayesian Updating"],
+  "operations": [
+    {
+      "action": "append",
+      "slug": "claims/existing-page-slug",
+      "confidence": 0.84,
+      "add_methodologies": ["贝叶斯更新 Bayesian Updating"],
+      "add_sources": [
+        {
+          "ref_id": "S5",
+          "kind": "pi_chat",
+          "title": "对话沉淀标题",
+          "locator": "session://...",
+          "captured_at": "2026-12-19T10:30:00Z"
+        }
+      ],
+      "add_links": [
+        {
+          "target": "concepts/example",
+          "relation": "supports"
+        }
+      ],
+      "append_sections": {
+        "fact": ["- 新增可核实事实 [S5]"],
+        "ext_view": ["- 外部作者观点 [S5]"],
+        "my_stance": ["- 仅在允许写入个人立场的 trigger_kind 下填写；否则留空 []"],
+        "ai_inference": ["- [贝叶斯更新] 推论与证伪条件"],
+        "evolution_log": ["- 2026-12-19: 追问沉淀更新置信度 0.80 -> 0.84"]
+      }
+    }
+  ],
+  "profile_suggestions": []
+}
+
+- **新建页面（`action: "upsert"`，必须包含全部 9 个 `frontmatter` 必填字段与五分区 `body_md`）**：
+{
+  "commit_summary": "wiki(feedback_agree): 新建本地 Agent 架构主张页",
   "methodologies_used": ["贝叶斯更新 Bayesian Updating", "第一性原理 First Principles"],
   "operations": [
     {

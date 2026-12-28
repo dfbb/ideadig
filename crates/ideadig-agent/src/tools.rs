@@ -242,6 +242,10 @@ impl DomainOp {
             Self::FeedQuery => json!({
                 "type": "object",
                 "properties": {
+                    "item_id": {
+                        "type": "string",
+                        "description": "Optional exact feed item ID to fetch full article details (including body text and translation)."
+                    },
                     "view": {
                         "type": "string",
                         "enum": ["recommended", "all_rss", "active_search", "high_gain", "bookmarks", "all"],

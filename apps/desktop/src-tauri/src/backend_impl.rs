@@ -28,6 +28,10 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingEvolutionProposal {
     pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
     pub target_slug: String,
     pub page_type: Option<String>,
     pub title: Option<String>,
@@ -149,6 +153,54 @@ impl CoreToolBackend {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Associates the latest unbound proposal with the originating `(session_id, turn_id)`
+    /// so cross-session confirmations never steal another conversation's proposal.
+    pub fn bind_latest_proposal_context(&self, session_id: &str, turn_id: &str) -> Option<PendingEvolutionProposal> {
+        let mut guard = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idx = guard
+            .iter()
+            .rposition(|p| p.session_id.is_none())
+            .or_else(|| guard.len().checked_sub(1))?;
+        let prop = &mut guard[idx];
+        prop.session_id = Some(session_id.to_owned());
+        prop.turn_id = Some(turn_id.to_owned());
+        Some(prop.clone())
+    }
+
+    /// Takes the pending evolution proposal belonging to `(session_id, turn_id)` (or the latest
+    /// unbound proposal if none were bound yet). Never consumes a proposal tagged with a
+    /// different session ID.
+    pub fn take_proposal_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<PendingEvolutionProposal> {
+        let mut guard = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tid) = turn_id
+            && let Some(idx) = guard.iter().rposition(|p| {
+                p.session_id.as_deref() == Some(session_id) && p.turn_id.as_deref() == Some(tid)
+            })
+        {
+            return Some(guard.remove(idx));
+        }
+        if let Some(idx) = guard
+            .iter()
+            .rposition(|p| p.session_id.as_deref() == Some(session_id))
+        {
+            return Some(guard.remove(idx));
+        }
+        if let Some(idx) = guard.iter().rposition(|p| p.session_id.is_none()) {
+            return Some(guard.remove(idx));
+        }
+        None
     }
 
     /// Takes the most recent pending evolution proposal (if any) for confirmation handoff.
@@ -408,8 +460,55 @@ impl IdeaDigToolBackend for CoreToolBackend {
     }
 
     async fn feed_query(&self, req: FeedQueryParams) -> Result<Value, AgentError> {
-        let limit = req.limit.unwrap_or(20).clamp(1, 100);
         let db = self.db();
+        if let Some(item_id) = req
+            .item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(r) = db.get_feed_item(item_id).map_err(map_core_err)? {
+                let truncate = |s: &str, max: usize| -> String {
+                    let mut chars = s.chars();
+                    let head: String = chars.by_ref().take(max).collect();
+                    if chars.next().is_some() {
+                        format!("{head}…")
+                    } else {
+                        head
+                    }
+                };
+                let item = json!({
+                    "id": r.id,
+                    "title": r.title,
+                    "translated_title": r.translated_title,
+                    "platform": r.platform,
+                    "author": r.author,
+                    "canonical_url": r.canonical_url,
+                    "published_at": r.published_at,
+                    "feed_date": r.feed_date,
+                    "summary_md": r.summary_md,
+                    "summary_one_liner": r.summary_one_liner,
+                    "recommend_reason": r.recommend_reason,
+                    "profile_id": r.profile_id,
+                    "info_gain": r.score_info_gain,
+                    "rank_score": r.rank_score,
+                    "is_bookmark": r.is_bookmark,
+                    "read_state": r.read_state,
+                    "raw_text": truncate(&r.raw_text, 12_000),
+                    "translated_text": r.translated_text.as_deref().map(|t| truncate(t, 12_000)),
+                });
+                return Ok(json!({
+                    "count": 1,
+                    "items": [item],
+                }));
+            }
+            return Ok(json!({
+                "count": 0,
+                "items": [],
+            }));
+        }
+
+        let limit = req.limit.unwrap_or(20).clamp(1, 100);
         let feedback = req
             .feedback
             .as_deref()
@@ -585,6 +684,8 @@ impl IdeaDigToolBackend for CoreToolBackend {
     ) -> Result<Value, AgentError> {
         let proposal = PendingEvolutionProposal {
             id: format!("prop_{}", Uuid::new_v4().simple()),
+            session_id: None,
+            turn_id: None,
             target_slug: req.target_slug.clone(),
             page_type: req.page_type.clone(),
             title: req.title.clone(),

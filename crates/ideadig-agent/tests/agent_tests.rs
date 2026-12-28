@@ -827,6 +827,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
             methodology_names: vec!["第一性原理".to_string()],
             attached_wiki_slugs: Vec::new(),
             attached_feed_item_id: None,
+            attached_feed_context: None,
             studio_topic: None,
             studio_target_audience: None,
             studio_expected_slides: None,
@@ -965,6 +966,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
             methodology_names: Vec::new(),
             attached_wiki_slugs: Vec::new(),
             attached_feed_item_id: None,
+            attached_feed_context: None,
             studio_topic: None,
             studio_target_audience: None,
             studio_expected_slides: None,
@@ -1131,6 +1133,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             methodology_names: Vec::new(),
             attached_wiki_slugs: Vec::new(),
             attached_feed_item_id: None,
+            attached_feed_context: None,
             studio_topic: None,
             studio_target_audience: None,
             studio_expected_slides: None,
@@ -1153,6 +1156,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             methodology_names: Vec::new(),
             attached_wiki_slugs: Vec::new(),
             attached_feed_item_id: None,
+            attached_feed_context: None,
             studio_topic: None,
             studio_target_audience: None,
             studio_expected_slides: None,
@@ -1235,6 +1239,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
             methodology_names: Vec::new(),
             attached_wiki_slugs: Vec::new(),
             attached_feed_item_id: None,
+            attached_feed_context: None,
             studio_topic: None,
             studio_target_audience: None,
             studio_expected_slides: None,
@@ -1409,6 +1414,7 @@ fn simple_turn_req(
         methodology_names: Vec::new(),
         attached_wiki_slugs: Vec::new(),
         attached_feed_item_id: None,
+        attached_feed_context: None,
         studio_topic: None,
         studio_target_audience: None,
         studio_expected_slides: None,
@@ -1886,6 +1892,172 @@ async fn concurrent_keyed_and_keyless_sessions_fallback_and_local_hook_gating() 
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
         .collect();
     assert!(tmp_files.is_empty(), "unexpected temp files: {tmp_files:?}");
+
+    drop(host);
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)]
+async fn attached_feed_article_context_persists_across_turns_and_strips_from_history() {
+    let _env_guard = pi_env_test_lock();
+
+    let data_dir = tempdir().expect("tempdir");
+    let pi_agent_dir = data_dir.path().join("pi-agent");
+    let sessions_dir = data_dir.path().join("sessions");
+    configure_pi_process_env(&pi_agent_dir, &sessions_dir);
+
+    let captured_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_route = Arc::clone(&captured_payloads);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(payload): axum::Json<Value>| {
+            let store = Arc::clone(&captured_for_route);
+            async move {
+                let serialized = payload.to_string();
+                store.lock().unwrap().push(payload);
+                let has_article = serialized.contains("ARTICLE_SECRET_TOKEN_42");
+                let reply = if has_article {
+                    "article-context-visible"
+                } else {
+                    "article-context-missing"
+                };
+                let chunk = json!({
+                    "id": "chatcmpl-article",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "content": reply },
+                        "finish_reason": null
+                    }]
+                });
+                let sse = format!(
+                    "data: {chunk}\n\n\
+                     data: {{\"id\":\"chatcmpl-article\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                let mut resp = Response::new(Body::from(sse));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                resp
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let backend = Arc::new(MockBackend::default());
+    let host = PiAgentHost::spawn(
+        data_dir.path().to_path_buf(),
+        Vec::new(),
+        Arc::clone(&backend) as Arc<dyn IdeaDigToolBackend>,
+        tokio::runtime::Handle::current(),
+        auto_deny_approval(),
+    )
+    .expect("spawn PiAgentHost");
+
+    let provider = PiProviderConfig {
+        provider_id: OPENROUTER_PROVIDER_ID.to_string(),
+        base_url: format!("http://{addr}/v1"),
+        model_id: "qwen/qwen4-35b-a3b".to_string(),
+        api_key: "in-memory-test-key".to_string(),
+        auth_header: true,
+    };
+    sync_pi_models_json(&pi_agent_dir, &provider.base_url, &provider.model_id)
+        .expect("sync models.json");
+
+    // Turn 1: brand-new session (session_id: None) with attached article context.
+    let mut rx1 = host
+        .send_turn(ChatTurnRequest {
+            session_id: None,
+            mode: AgentMode::WikiChat,
+            provider: provider.clone(),
+            fallback_provider: None,
+            primary_is_local: false,
+            user_message: "这篇文章的核心论点是什么？".to_string(),
+            profile_summary: None,
+            methodology_names: Vec::new(),
+            attached_wiki_slugs: Vec::new(),
+            attached_feed_item_id: Some("feed-article-99".to_string()),
+            attached_feed_context: Some(
+                "title: Local-First AI\n\n[文章正文]\nARTICLE_SECRET_TOKEN_42".to_string(),
+            ),
+            studio_topic: None,
+            studio_target_audience: None,
+            studio_expected_slides: None,
+            studio_phase_payload: None,
+            max_tool_iterations: Some(4),
+            python_bin: None,
+        })
+        .await
+        .expect("send turn 1");
+
+    let mut new_sid = String::new();
+    let mut turn1_reply = String::new();
+    while let Some(ev) = rx1.recv().await {
+        match ev {
+            PiStreamEvent::SessionReady { session_id, .. } => new_sid = session_id,
+            PiStreamEvent::TurnComplete { full_text, .. } => turn1_reply = full_text,
+            PiStreamEvent::Error { message, .. } => panic!("turn 1 error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(!new_sid.is_empty(), "new session id must be allocated");
+    assert_eq!(turn1_reply, "article-context-visible");
+
+    // Turn 2: follow-up in the same session without re-sending attached_feed_context;
+    // the LLM must still see the article context from turn 1 history.
+    let rx2 = host
+        .send_turn(ChatTurnRequest {
+            session_id: Some(new_sid.clone()),
+            mode: AgentMode::WikiChat,
+            provider,
+            fallback_provider: None,
+            primary_is_local: false,
+            user_message: "那它最脆弱的前提是什么？".to_string(),
+            profile_summary: None,
+            methodology_names: Vec::new(),
+            attached_wiki_slugs: Vec::new(),
+            attached_feed_item_id: None,
+            attached_feed_context: None,
+            studio_topic: None,
+            studio_target_audience: None,
+            studio_expected_slides: None,
+            studio_phase_payload: None,
+            max_tool_iterations: Some(4),
+            python_bin: None,
+        })
+        .await
+        .expect("send turn 2");
+    assert_eq!(collect_turn_text(rx2).await, "article-context-visible");
+
+    // Reload persisted messages for UI: raw <turn_context> / <attached_article> must be stripped!
+    let persisted = host
+        .load_session_messages(&new_sid)
+        .await
+        .expect("load_session_messages");
+    let user_msgs: Vec<&str> = persisted
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        user_msgs,
+        vec!["这篇文章的核心论点是什么？", "那它最脆弱的前提是什么？"]
+    );
+    assert!(
+        persisted.iter().all(|m| !m.content.contains("<turn_context>") && !m.content.contains("<attached_article")),
+        "UI history must not leak raw turn_context XML: {persisted:?}"
+    );
 
     drop(host);
     server_task.abort();

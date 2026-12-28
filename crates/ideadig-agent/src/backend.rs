@@ -85,6 +85,8 @@ pub struct CorpusSearchParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedQueryParams {
     #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
     pub view: Option<String>,
     #[serde(default)]
     pub query: Option<String>,

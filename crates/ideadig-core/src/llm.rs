@@ -301,17 +301,69 @@ pub enum ConcurrencyBackoff {
 struct LimiterState {
     limit: usize,
     in_flight: usize,
+    next_seq: u64,
+    waiters: Vec<PriorityWaiter>,
 }
 
-/// Shared adaptive LLM concurrency limiter (`8 -> 6 -> 4 -> 2 -> 1`).
+fn dispatch_remote_waiters_locked(state: &mut LimiterState) -> Vec<Arc<Notify>> {
+    let eff = state.limit.max(MIN_LLM_CONCURRENCY);
+    let mut wake = Vec::new();
+    while state.in_flight < eff {
+        let next_idx = state
+            .waiters
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.granted)
+            .min_by_key(|(_, w)| (w.priority, w.seq))
+            .map(|(i, _)| i);
+        let Some(idx) = next_idx else {
+            break;
+        };
+        state.waiters[idx].granted = true;
+        state.in_flight += 1;
+        wake.push(Arc::clone(&state.waiters[idx].notify));
+    }
+    wake
+}
+
+struct RemoteWaiterGuard<'a> {
+    limiter: &'a LlmConcurrencyLimiter,
+    seq: u64,
+    active: bool,
+}
+
+impl Drop for RemoteWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let wake = {
+            let mut guard = self.limiter.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = guard.waiters.iter().position(|w| w.seq == self.seq) {
+                let removed = guard.waiters.remove(pos);
+                if removed.granted {
+                    guard.in_flight = guard.in_flight.saturating_sub(1);
+                    dispatch_remote_waiters_locked(&mut guard)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        notify_all(wake);
+    }
+}
+
+/// Shared adaptive LLM concurrency limiter (`8 -> 6 -> 4 -> 2 -> 1`) with priority dispatch.
 ///
 /// By default, all [`LlmClient`] instances share [`LlmConcurrencyLimiter::global`] so
 /// independent queues (interest generation, daily sync, Wiki evolution, studio, etc.)
-/// never compete with separate pools.
+/// never compete with separate pools, while [`LlmPriority::Foreground`] interactive calls
+/// always jump ahead of background traffic.
 #[derive(Debug, Clone)]
 pub struct LlmConcurrencyLimiter {
     state: Arc<Mutex<LimiterState>>,
-    notify: Arc<Notify>,
 }
 
 #[derive(Debug)]
@@ -354,14 +406,12 @@ impl Drop for LlmConcurrencyPermit {
         };
         match inner {
             PermitInner::Remote(limiter) => {
-                let has_capacity = {
+                let wake = {
                     let mut guard = limiter.state.lock().unwrap_or_else(|p| p.into_inner());
                     guard.in_flight = guard.in_flight.saturating_sub(1);
-                    guard.in_flight < guard.limit
+                    dispatch_remote_waiters_locked(&mut guard)
                 };
-                if has_capacity {
-                    limiter.notify.notify_one();
-                }
+                notify_all(wake);
             }
             PermitInner::LocalGpu(limiter) => {
                 limiter.release_slot();
@@ -384,8 +434,9 @@ impl LlmConcurrencyLimiter {
             state: Arc::new(Mutex::new(LimiterState {
                 limit: initial.max(MIN_LLM_CONCURRENCY),
                 in_flight: 0,
+                next_seq: 0,
+                waiters: Vec::new(),
             })),
-            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -416,11 +467,12 @@ impl LlmConcurrencyLimiter {
 
     /// Resets the concurrency ceiling (e.g. after switching LLM endpoint/model).
     pub fn reset(&self, limit: usize) {
-        {
+        let wake = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.limit = limit.max(MIN_LLM_CONCURRENCY);
-        }
-        self.notify.notify_waiters();
+            dispatch_remote_waiters_locked(&mut guard)
+        };
+        notify_all(wake);
     }
 
     /// Atomically reduces the ceiling by 2 (floored at 1) if still `>= observed_limit`,
@@ -452,19 +504,62 @@ impl LlmConcurrencyLimiter {
         }
     }
 
-    /// Acquires a permit from this limiter in FIFO order. Cancel-safe for `tokio::select!`.
+    /// Acquires a permit ordered by `(current_llm_priority(), FIFO seq)`. Cancel-safe for `tokio::select!`.
     pub async fn acquire(&self) -> LlmConcurrencyPermit {
+        let priority = current_llm_priority();
+        let (immediate, queued, wake) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let wake = dispatch_remote_waiters_locked(&mut guard);
+            let eff = guard.limit.max(MIN_LLM_CONCURRENCY);
+            let has_higher_or_equal_waiter = guard
+                .waiters
+                .iter()
+                .any(|w| !w.granted && w.priority <= priority);
+            if guard.in_flight < eff && !has_higher_or_equal_waiter {
+                guard.in_flight += 1;
+                (Some(eff), None, wake)
+            } else {
+                let seq = guard.next_seq;
+                guard.next_seq = guard.next_seq.wrapping_add(1);
+                let notify = Arc::new(Notify::new());
+                guard.waiters.push(PriorityWaiter {
+                    priority,
+                    seq,
+                    granted: false,
+                    notify: Arc::clone(&notify),
+                });
+                (None, Some((seq, notify)), wake)
+            }
+        };
+        notify_all(wake);
+        if let Some(acquired_limit) = immediate {
+            return LlmConcurrencyPermit {
+                inner: Some(PermitInner::Remote(self.clone())),
+                acquired_limit,
+            };
+        }
+
+        let (seq, notify) = queued.expect("queued waiter must exist");
+        let mut waiter_guard = RemoteWaiterGuard {
+            limiter: self,
+            seq,
+            active: true,
+        };
         loop {
-            let notified = self.notify.notified();
+            let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.in_flight < guard.limit {
-                    guard.in_flight += 1;
+                if let Some(pos) = guard.waiters.iter().position(|w| w.seq == seq)
+                    && guard.waiters[pos].granted
+                {
+                    guard.waiters.remove(pos);
+                    let acquired_limit = guard.limit.max(MIN_LLM_CONCURRENCY);
+                    waiter_guard.active = false;
                     return LlmConcurrencyPermit {
                         inner: Some(PermitInner::Remote(self.clone())),
-                        acquired_limit: guard.limit,
+                        acquired_limit,
                     };
                 }
             }
@@ -2986,5 +3081,35 @@ mod tests {
         assert_eq!(local_pool.in_flight(), 1);
         drop(swapped_permit);
         assert_eq!(local_pool.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remote_concurrency_limiter_dispatches_foreground_ahead_of_background() {
+        let limiter = LlmConcurrencyLimiter::new(1);
+        let holder = limiter.acquire().await;
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let l_bg = limiter.clone();
+        let o_bg = Arc::clone(&order);
+        let bg_task = tokio::spawn(with_llm_priority(LlmPriority::WikiUpdater, async move {
+            let _p = l_bg.acquire().await;
+            o_bg.lock().unwrap().push("bg");
+        }));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let l_fg = limiter.clone();
+        let o_fg = Arc::clone(&order);
+        let fg_task = tokio::spawn(with_llm_priority(LlmPriority::Foreground, async move {
+            let _p = l_fg.acquire().await;
+            o_fg.lock().unwrap().push("fg");
+        }));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(holder);
+
+        fg_task.await.expect("fg join");
+        bg_task.await.expect("bg join");
+        assert_eq!(*order.lock().unwrap(), vec!["fg", "bg"]);
     }
 }

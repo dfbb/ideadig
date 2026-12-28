@@ -1,9 +1,10 @@
 //! AI-only LLM Wiki engine wrapping `llm-wiki-engine` + embedded `git2` and a serialized `WikiUpdater`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use git2::{DiffFormat, DiffOptions, Repository, Sort, Tree};
@@ -552,13 +553,41 @@ pub struct WikiPatchPlan {
     pub profile_suggestions: Vec<WikiProfileSuggestion>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WikiAppendSections {
+    #[serde(default)]
+    pub fact: Vec<String>,
+    #[serde(default)]
+    pub ext_view: Vec<String>,
+    #[serde(default)]
+    pub my_stance: Vec<String>,
+    #[serde(default)]
+    pub ai_inference: Vec<String>,
+    #[serde(default)]
+    pub evolution_log: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiPatchOperation {
     #[serde(default = "default_upsert_action")]
     pub action: String,
     pub slug: String,
+    #[serde(default)]
     pub frontmatter: Value,
+    #[serde(default)]
     pub body_md: String,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub add_directions: Vec<String>,
+    #[serde(default)]
+    pub add_methodologies: Vec<String>,
+    #[serde(default)]
+    pub add_sources: Vec<Value>,
+    #[serde(default)]
+    pub add_links: Vec<Value>,
+    #[serde(default)]
+    pub append_sections: Option<WikiAppendSections>,
 }
 
 fn default_upsert_action() -> String {
@@ -595,10 +624,13 @@ enum WriterCommand {
 }
 
 /// Single serialized asynchronous writer for `wiki/`. All Wiki mutations flow through
-/// this bounded `mpsc` channel so `git2` commits and Tantivy refreshes never race.
+/// priority-ordered channels (`interactive_tx` preempting background LLM planning on `bg_tx`)
+/// so user-confirmed Pi evolutions never stall behind background jobs and `git2` commits /
+/// Tantivy refreshes never race.
 #[derive(Clone)]
 pub struct WikiUpdater {
-    tx: mpsc::Sender<WriterCommand>,
+    interactive_tx: mpsc::Sender<WriterCommand>,
+    bg_tx: mpsc::Sender<WriterCommand>,
     abort_tx: tokio::sync::watch::Sender<bool>,
     done_rx: tokio::sync::watch::Receiver<bool>,
 }
@@ -618,6 +650,10 @@ async fn wait_wiki_aborted(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.changed().await;
 }
 
+fn is_interactive_trigger(kind: WikiTriggerKind) -> bool {
+    matches!(kind, WikiTriggerKind::PiChatConfirmed)
+}
+
 impl WikiUpdater {
     /// Spawns the single serialized Wiki writer task on the current Tokio runtime.
     pub fn spawn(
@@ -626,35 +662,103 @@ impl WikiUpdater {
         paths: AppPaths,
         llm: LlmClient,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<WriterCommand>(64);
+        let (interactive_tx, mut interactive_rx) = mpsc::channel::<WriterCommand>(16);
+        let (bg_tx, mut bg_rx) = mpsc::channel::<WriterCommand>(64);
         let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let _done_guard = WikiWorkerDoneGuard(done_tx);
+            let mut deferred_bg: VecDeque<WriterCommand> = VecDeque::new();
+            let mut pending_interactive: VecDeque<WriterCommand> = VecDeque::new();
+
             loop {
-                let cmd = tokio::select! {
-                    biased;
-                    _ = wait_wiki_aborted(&mut abort_rx) => break,
-                    maybe_cmd = rx.recv() => match maybe_cmd {
-                        Some(c) => c,
+                // 1. Always drain interactive commands first (preempted or queued).
+                let next_interactive = pending_interactive
+                    .pop_front()
+                    .or_else(|| interactive_rx.try_recv().ok());
+                let (cmd, is_interactive) = if let Some(c) = next_interactive {
+                    (c, true)
+                } else if let Some(c) = deferred_bg.pop_front() {
+                    (c, false)
+                } else {
+                    let received = tokio::select! {
+                        biased;
+                        _ = wait_wiki_aborted(&mut abort_rx) => break,
+                        maybe_cmd = interactive_rx.recv() => maybe_cmd.map(|c| (c, true)),
+                        maybe_cmd = bg_rx.recv() => maybe_cmd.map(|c| (c, false)),
+                    };
+                    match received {
+                        Some(pair) => pair,
                         None => break,
-                    },
+                    }
                 };
+
                 match cmd {
                     WriterCommand::Evolve { job, mut reply } => {
                         if reply.is_closed() {
                             continue;
                         }
-                        let res = tokio::select! {
-                            biased;
-                            _ = wait_wiki_aborted(&mut abort_rx) => break,
-                            _ = reply.closed() => continue,
-                            res = crate::llm::with_llm_priority(
-                                crate::llm::LlmPriority::WikiUpdater,
-                                process_evolve(&store, &db, &paths, &llm, job),
-                            ) => res,
+                        let llm_priority = if is_interactive || is_interactive_trigger(job.trigger_kind) {
+                            crate::llm::LlmPriority::Foreground
+                        } else {
+                            crate::llm::LlmPriority::WikiUpdater
                         };
-                        let _ = reply.send(res);
+
+                        if is_interactive {
+                            let planned = tokio::select! {
+                                biased;
+                                _ = wait_wiki_aborted(&mut abort_rx) => break,
+                                _ = reply.closed() => continue,
+                                res = crate::llm::with_llm_priority(
+                                    llm_priority,
+                                    plan_evolve(&store, &paths, &llm, &job),
+                                ) => res,
+                            };
+                            let final_res = match planned {
+                                Ok(p) => commit_evolve_plan(&store, &db, &job, p),
+                                Err(err) => Err(err),
+                            };
+                            let _ = reply.send(final_res);
+                        } else {
+                            // Phase A (read + LLM) is cancel-safe: if an interactive command
+                            // arrives while a background job is waiting on the LLM, preempt the
+                            // background LLM call cleanly, re-queue it at the front of
+                            // `deferred_bg`, and service the interactive request immediately.
+                            enum BgPlanOutcome {
+                                Done(Result<PlannedEvolve>),
+                                Preempted(WriterCommand),
+                                Aborted,
+                                CallerDropped,
+                            }
+                            let outcome = tokio::select! {
+                                biased;
+                                _ = wait_wiki_aborted(&mut abort_rx) => BgPlanOutcome::Aborted,
+                                _ = reply.closed() => BgPlanOutcome::CallerDropped,
+                                Some(urgent) = interactive_rx.recv() => BgPlanOutcome::Preempted(urgent),
+                                res = crate::llm::with_llm_priority(
+                                    llm_priority,
+                                    plan_evolve(&store, &paths, &llm, &job),
+                                ) => BgPlanOutcome::Done(res),
+                            };
+                            match outcome {
+                                BgPlanOutcome::Aborted => break,
+                                BgPlanOutcome::CallerDropped => continue,
+                                BgPlanOutcome::Preempted(urgent) => {
+                                    pending_interactive.push_back(urgent);
+                                    if !reply.is_closed() {
+                                        deferred_bg.push_front(WriterCommand::Evolve { job, reply });
+                                    }
+                                    continue;
+                                }
+                                BgPlanOutcome::Done(planned) => {
+                                    let final_res = match planned {
+                                        Ok(p) => commit_evolve_plan(&store, &db, &job, p),
+                                        Err(err) => Err(err),
+                                    };
+                                    let _ = reply.send(final_res);
+                                }
+                            }
+                        }
                     }
                     WriterCommand::Reconcile {
                         before,
@@ -681,11 +785,15 @@ impl WikiUpdater {
                     }
                 }
             }
-            drop(rx);
+            drop(deferred_bg);
+            drop(pending_interactive);
+            drop(interactive_rx);
+            drop(bg_rx);
             drop(store);
         });
         Self {
-            tx,
+            interactive_tx,
+            bg_tx,
             abort_tx,
             done_rx,
         }
@@ -695,7 +803,7 @@ impl WikiUpdater {
     pub async fn shutdown(&self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
-            .tx
+            .bg_tx
             .send(WriterCommand::Shutdown { reply: reply_tx })
             .await
             .is_ok()
@@ -717,18 +825,40 @@ impl WikiUpdater {
     }
 
     /// Enqueues an incremental Wiki evolution job and awaits its atomic commit report.
+    /// Interactive triggers (`PiChatConfirmed`) automatically route through the high-priority
+    /// lane and preempt any in-flight background LLM call.
     pub async fn enqueue(&self, job: WikiEvolveJob) -> Result<WikiCommitReport> {
+        let tx = if is_interactive_trigger(job.trigger_kind) {
+            &self.interactive_tx
+        } else {
+            &self.bg_tx
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriterCommand::Evolve {
-                job,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| CoreError::Wiki("WikiUpdater worker queue closed".to_owned()))?;
+        tx.send(WriterCommand::Evolve {
+            job,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| CoreError::Wiki("WikiUpdater worker queue closed".to_owned()))?;
         reply_rx
             .await
             .map_err(|_| CoreError::Wiki("WikiUpdater worker dropped response".to_owned()))?
+    }
+
+    /// Enqueues a Wiki evolution job with a hard deadline. On timeout, drops the reply channel
+    /// so the worker immediately cancels any in-flight LLM request and returns a clear error.
+    pub async fn enqueue_with_timeout(
+        &self,
+        job: WikiEvolveJob,
+        timeout: Duration,
+    ) -> Result<WikiCommitReport> {
+        match tokio::time::timeout(timeout, self.enqueue(job)).await {
+            Ok(res) => res,
+            Err(_) => Err(CoreError::Wiki(format!(
+                "沉淀到知识库超时（超过 {} 秒），模型响应过慢或被阻塞，请稍后重试",
+                timeout.as_secs()
+            ))),
+        }
     }
 
     /// Reconciles manual `profile.yaml` edits back into impacted `claims/` & `contradictions/`
@@ -739,7 +869,7 @@ impl WikiUpdater {
         after: &ProfileConfig,
     ) -> Result<Option<WikiCommitReport>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
+        self.bg_tx
             .send(WriterCommand::Reconcile {
                 before: Box::new(before.clone()),
                 after: Box::new(after.clone()),
@@ -757,13 +887,31 @@ impl WikiUpdater {
 // Core evolve & reconcile execution
 // ---------------------------------------------------------------------------
 
-async fn process_evolve(
+struct PlannedEvolve {
+    timestamp: String,
+    plan: WikiPatchPlan,
+    repaired_via_p08: bool,
+}
+
+fn truncate_wiki_body_for_prompt(body: &str, max_chars: usize) -> String {
+    let total = body.chars().count();
+    if total <= max_chars {
+        return body.to_owned();
+    }
+    let head_budget = (max_chars * 2) / 3;
+    let tail_budget = max_chars.saturating_sub(head_budget);
+    let head: String = body.chars().take(head_budget).collect();
+    let tail_skip = total.saturating_sub(tail_budget);
+    let tail: String = body.chars().skip(tail_skip).collect();
+    format!("{head}\n\n...（中间内容已省略，更新该页时请使用 action: \"append\" 仅输出新增增量）...\n\n{tail}")
+}
+
+async fn plan_evolve(
     store: &WikiStore,
-    db: &Database,
     paths: &AppPaths,
     llm: &LlmClient,
-    job: WikiEvolveJob,
-) -> Result<WikiCommitReport> {
+    job: &WikiEvolveJob,
+) -> Result<PlannedEvolve> {
     let timestamp = Utc::now().to_rfc3339();
     let methodology_md = load_methodology(paths)?;
     let profile = load_profile(paths)?;
@@ -778,16 +926,17 @@ async fn process_evolve(
     let mut existing_pages: HashMap<String, ParsedPage> = HashMap::new();
     let mut related_json_entries: Vec<Value> = Vec::new();
 
-    for hit in related_hits {
+    for (idx, hit) in related_hits.into_iter().enumerate() {
         if let Ok(raw) = store.read_raw(&hit.slug) {
             let parsed = frontmatter::parse(&raw, None);
             let fm_json = serde_json::to_value(&parsed.frontmatter).unwrap_or_else(|_| json!({}));
             let page_type = parsed.page_type().unwrap_or("digest").to_owned();
+            let body_budget = if idx < 2 { 3_500 } else { 1_500 };
             related_json_entries.push(json!({
                 "slug": hit.slug,
                 "type": page_type,
                 "frontmatter": fm_json,
-                "body_md": parsed.body,
+                "body_md": truncate_wiki_body_for_prompt(&parsed.body, body_budget),
             }));
             existing_pages.insert(hit.slug, parsed);
         }
@@ -810,9 +959,10 @@ async fn process_evolve(
 
     let mut plan: WikiPatchPlan = llm.chat_json(&prompt.system, &prompt.user).await?;
 
-    // Also load any target slugs not already in `existing_pages` so stance-isolation checks
-    // always compare against the real on-disk page.
+    // Also load any target slugs not already in `existing_pages` so append merging and
+    // stance-isolation checks always operate against the real full on-disk page.
     load_target_existing_pages(store, &plan.operations, &mut existing_pages);
+    materialize_append_operations(&mut plan, &existing_pages, &timestamp);
 
     let mut repaired_via_p08 = false;
     let errors = validate_patch_plan(store, &plan, job.trigger_kind, &existing_pages);
@@ -832,6 +982,7 @@ async fn process_evolve(
             .chat_json(&repair_prompt.system, &repair_prompt.user)
             .await?;
         load_target_existing_pages(store, &plan.operations, &mut existing_pages);
+        materialize_append_operations(&mut plan, &existing_pages, &timestamp);
         let retry_errors = validate_patch_plan(store, &plan, job.trigger_kind, &existing_pages);
         if !retry_errors.is_empty() {
             return Err(CoreError::Wiki(format!(
@@ -842,6 +993,24 @@ async fn process_evolve(
         repaired_via_p08 = true;
     }
 
+    Ok(PlannedEvolve {
+        timestamp,
+        plan,
+        repaired_via_p08,
+    })
+}
+
+fn commit_evolve_plan(
+    store: &WikiStore,
+    db: &Database,
+    job: &WikiEvolveJob,
+    planned: PlannedEvolve,
+) -> Result<WikiCommitReport> {
+    let PlannedEvolve {
+        timestamp,
+        plan,
+        repaired_via_p08,
+    } = planned;
     let commit_summary = if plan.commit_summary.trim().is_empty() {
         format!("wiki({}): update {}", job.trigger_kind.as_str(), job.source.title)
     } else {
@@ -1061,6 +1230,229 @@ fn load_target_existing_pages(
         {
             existing.insert(op.slug.clone(), frontmatter::parse(&raw, None));
         }
+    }
+}
+
+fn merge_unique_strings(target: &mut Vec<Value>, additions: &[String]) {
+    let mut existing: HashSet<String> = target
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    for item in additions {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && existing.insert(trimmed.to_owned()) {
+            target.push(Value::String(trimmed.to_owned()));
+        }
+    }
+}
+
+fn merge_json_sources(target: &mut Vec<Value>, additions: &[Value]) {
+    let mut seen_refs: HashSet<String> = target
+        .iter()
+        .filter_map(|v| v.get("ref_id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for src in additions {
+        if let Some(ref_id) = src.get("ref_id").and_then(Value::as_str)
+            && !ref_id.trim().is_empty()
+            && seen_refs.insert(ref_id.to_owned())
+        {
+            target.push(src.clone());
+        }
+    }
+}
+
+fn merge_json_links(target: &mut Vec<Value>, additions: &[Value]) {
+    let mut seen: HashSet<(String, String)> = target
+        .iter()
+        .filter_map(|v| {
+            let t = v.get("target").and_then(Value::as_str)?;
+            let r = v.get("relation").and_then(Value::as_str)?;
+            Some((t.to_owned(), r.to_owned()))
+        })
+        .collect();
+    for link in additions {
+        if let (Some(t), Some(r)) = (
+            link.get("target").and_then(Value::as_str),
+            link.get("relation").and_then(Value::as_str),
+        ) && !t.trim().is_empty()
+            && !r.trim().is_empty()
+            && seen.insert((t.to_owned(), r.to_owned()))
+        {
+            target.push(link.clone());
+        }
+    }
+}
+
+fn format_append_line(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("- {trimmed}"))
+    }
+}
+
+/// Deterministically appends bullet lines to the end of a specific `## ...` section in `body_md`,
+/// preserving every existing line verbatim. When appending to `[MY_STANCE]`, replaces the empty
+/// placeholder line if present.
+fn append_lines_to_section(body_md: &str, section_header: &str, lines: &[String]) -> String {
+    let additions: Vec<String> = lines.iter().filter_map(|l| format_append_line(l)).collect();
+    if additions.is_empty() {
+        return body_md.to_owned();
+    }
+    let Some((target_level, target_title)) = parse_markdown_heading(section_header) else {
+        return body_md.to_owned();
+    };
+    let match_stance = section_header == SECTION_MY_STANCE;
+
+    let mut offset = 0usize;
+    let mut found: Option<(usize, usize)> = None;
+    let mut section_end = body_md.len();
+
+    for raw_line in body_md.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+
+        if let Some((level, title)) = parse_markdown_heading(line) {
+            if let Some((found_level, _)) = found {
+                if level <= found_level {
+                    section_end = line_start;
+                    break;
+                }
+            } else {
+                let is_match = if match_stance {
+                    is_stance_heading_title(title)
+                } else {
+                    level == target_level && title.eq_ignore_ascii_case(target_title)
+                };
+                if is_match {
+                    found = Some((level, offset));
+                }
+            }
+        }
+    }
+
+    let Some((_, body_start)) = found else {
+        let mut out = body_md.trim_end().to_owned();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(section_header);
+        out.push('\n');
+        out.push_str(&additions.join("\n"));
+        out.push('\n');
+        return out;
+    };
+
+    let prefix = &body_md[..body_start];
+    let existing_section = &body_md[body_start..section_end];
+    let suffix = &body_md[section_end..];
+
+    let trimmed_existing = existing_section.trim();
+    let keep_existing = if match_stance && is_empty_or_placeholder_stance(&normalize_section_text(trimmed_existing)) {
+        ""
+    } else {
+        trimmed_existing
+    };
+
+    let mut merged_section = String::new();
+    if !keep_existing.is_empty() {
+        merged_section.push_str(keep_existing);
+        merged_section.push('\n');
+    }
+    merged_section.push_str(&additions.join("\n"));
+    merged_section.push('\n');
+    if !suffix.is_empty() {
+        merged_section.push('\n');
+    }
+
+    format!("{prefix}{merged_section}{suffix}")
+}
+
+/// Materializes incremental `action: "append"` operations onto their real on-disk pages so
+/// subsequent `validate_patch_plan` and `write_and_commit_operations` run with full guarantees.
+fn materialize_append_operations(
+    plan: &mut WikiPatchPlan,
+    existing_pages: &HashMap<String, ParsedPage>,
+    timestamp: &str,
+) {
+    for op in &mut plan.operations {
+        let is_append = op.action.eq_ignore_ascii_case("append")
+            || (op.body_md.trim().is_empty() && op.append_sections.is_some());
+        if !is_append {
+            continue;
+        }
+        let Some(existing) = existing_pages.get(&op.slug) else {
+            continue;
+        };
+
+        let mut fm = serde_json::to_value(&existing.frontmatter).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = fm.as_object_mut() {
+            // Merge any explicit scalar frontmatter overrides if provided
+            if let Some(op_fm) = op.frontmatter.as_object() {
+                if let Some(conf) = op_fm.get("confidence").and_then(Value::as_f64) {
+                    obj.insert("confidence".to_owned(), json!(conf));
+                }
+                if let Some(title) = op_fm.get("title").and_then(Value::as_str)
+                    && !title.trim().is_empty()
+                {
+                    obj.insert("title".to_owned(), json!(title));
+                }
+            }
+            if let Some(conf) = op.confidence {
+                obj.insert("confidence".to_owned(), json!(conf));
+            }
+            obj.insert("updated_at".to_owned(), json!(timestamp));
+
+            let dirs = obj
+                .entry("directions".to_owned())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = dirs.as_array_mut() {
+                merge_unique_strings(arr, &op.add_directions);
+            }
+
+            let methods = obj
+                .entry("methodologies_applied".to_owned())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = methods.as_array_mut() {
+                merge_unique_strings(arr, &op.add_methodologies);
+            }
+
+            let sources = obj
+                .entry("sources".to_owned())
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = sources.as_array_mut() {
+                merge_json_sources(arr, &op.add_sources);
+            }
+
+            let links = obj.entry("links".to_owned()).or_insert_with(|| json!([]));
+            if let Some(arr) = links.as_array_mut() {
+                merge_json_links(arr, &op.add_links);
+            }
+        }
+
+        let mut body = existing.body.clone();
+        if let Some(ref sec) = op.append_sections {
+            body = append_lines_to_section(&body, SECTION_FACT, &sec.fact);
+            body = append_lines_to_section(&body, SECTION_EXT_VIEW, &sec.ext_view);
+            body = append_lines_to_section(&body, SECTION_MY_STANCE, &sec.my_stance);
+            body = append_lines_to_section(&body, SECTION_AI_INFERENCE, &sec.ai_inference);
+            body = append_lines_to_section(&body, SECTION_EVOLUTION, &sec.evolution_log);
+        }
+
+        op.action = "upsert".to_owned();
+        op.frontmatter = fm;
+        op.body_md = body;
+        op.confidence = None;
+        op.add_directions.clear();
+        op.add_methodologies.clear();
+        op.add_sources.clear();
+        op.add_links.clear();
+        op.append_sections = None;
     }
 }
 
@@ -1916,5 +2308,342 @@ mod tests {
         for h in waiters {
             assert!(h.await.expect("join").is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn test_wiki_updater_enqueue_with_timeout_cancels_stalled_job() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _stalled = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(held);
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let llm = LlmClient::new(format!("http://{addr}/v1"), "sk-test", "test-model")
+            .expect("llm");
+
+        let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm);
+        let started = std::time::Instant::now();
+        let err = updater
+            .enqueue_with_timeout(
+                WikiEvolveJob {
+                    trigger_kind: WikiTriggerKind::PiChatConfirmed,
+                    source: WikiSourcePayload {
+                        source_id: "pi_session_timeout".to_owned(),
+                        kind: "pi_chat".to_owned(),
+                        title: "超时测试".to_owned(),
+                        locator: "session://timeout".to_owned(),
+                        author: Some("user".to_owned()),
+                        content: "测试超时取消".to_owned(),
+                        user_note: None,
+                    },
+                    hint_query: Some("超时测试".to_owned()),
+                },
+                Duration::from_millis(250),
+            )
+            .await
+            .expect_err("stalled request must time out");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must fire promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("超时"),
+            "error must clearly explain timeout, got: {err}"
+        );
+        updater.abort_and_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_wiki_updater_interactive_preempts_in_flight_background_job() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let bg_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bg_hits_srv = Arc::clone(&bg_hits);
+        let bg_entered = Arc::new(tokio::sync::Notify::new());
+        let bg_entered_srv = Arc::clone(&bg_entered);
+
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let bg_hits_srv = Arc::clone(&bg_hits_srv);
+                let bg_entered_srv = Arc::clone(&bg_entered_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end
+                            && raw.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&raw[header_end.unwrap_or(raw.len())..]);
+                    let is_interactive = body.contains("Interactive Followup");
+                    if !is_interactive {
+                        let attempt = bg_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            bg_entered_srv.notify_one();
+                            // First background attempt stalls long enough to be preempted.
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                        }
+                    }
+
+                    let slug = if is_interactive {
+                        "claims/interactive-urgent"
+                    } else {
+                        "claims/bg-resumed"
+                    };
+                    let stance = if is_interactive {
+                        "- 已确认交互立场 [S1]"
+                    } else {
+                        EMPTY_STANCE_PLACEHOLDER
+                    };
+                    let plan_json = json!({
+                        "commit_summary": format!("wiki({}): test", if is_interactive { "pi_chat_confirmed" } else { "daily_high_gain_read" }),
+                        "methodologies_used": ["第一性原理 First Principles"],
+                        "operations": [{
+                            "action": "upsert",
+                            "slug": slug,
+                            "frontmatter": {
+                                "id": slug,
+                                "type": "claim",
+                                "title": slug,
+                                "directions": ["dir_test"],
+                                "confidence": 0.8,
+                                "updated_at": "2026-12-28T13:00:00Z",
+                                "methodologies_applied": ["第一性原理 First Principles"],
+                                "sources": [{
+                                    "ref_id": "S1",
+                                    "kind": "pi_chat",
+                                    "title": "Test",
+                                    "locator": "session://test",
+                                    "captured_at": "2026-12-28T13:00:00Z"
+                                }],
+                                "links": []
+                            },
+                            "body_md": format!(
+                                "## 客观事实 [FACT]\n- Fact [S1]\n\n## 外部观点 [EXT_VIEW]\n- Ext [S1]\n\n## 个人立场 [MY_STANCE]\n{stance}\n\n## AI 方法论推论 [AI_INFERENCE]\n- Inf\n\n## 观点演化记录\n- 2026-12-28: created"
+                            )
+                        }],
+                        "profile_suggestions": []
+                    });
+                    let resp_body = json!({
+                        "choices": [{
+                            "message": { "content": plan_json.to_string() },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("dirs");
+        let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let llm = LlmClient::new(format!("http://{addr}/v1"), "sk-test", "test-model")
+            .expect("llm");
+
+        let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm);
+
+        let u_bg = updater.clone();
+        let bg_handle = tokio::spawn(async move {
+            u_bg.enqueue(WikiEvolveJob {
+                trigger_kind: WikiTriggerKind::DailyHighGainRead,
+                source: WikiSourcePayload {
+                    source_id: "bg_1".to_owned(),
+                    kind: "rss".to_owned(),
+                    title: "Slow Background".to_owned(),
+                    locator: "https://example.com/bg".to_owned(),
+                    author: None,
+                    content: "bg content".to_owned(),
+                    user_note: None,
+                },
+                hint_query: None,
+            })
+            .await
+        });
+
+        // Deterministically wait until the background job is in-flight inside the stalled LLM call.
+        tokio::time::timeout(Duration::from_secs(3), bg_entered.notified())
+            .await
+            .expect("background job must enter mock LLM server");
+
+        let started = std::time::Instant::now();
+        let interactive_res = updater
+            .enqueue_with_timeout(
+                WikiEvolveJob {
+                    trigger_kind: WikiTriggerKind::PiChatConfirmed,
+                    source: WikiSourcePayload {
+                        source_id: "pi_1".to_owned(),
+                        kind: "pi_chat".to_owned(),
+                        title: "Interactive Followup".to_owned(),
+                        locator: "session://pi_1".to_owned(),
+                        author: Some("user".to_owned()),
+                        content: "urgent user insight".to_owned(),
+                        user_note: None,
+                    },
+                    hint_query: Some("Interactive Followup".to_owned()),
+                },
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("interactive job must preempt stalled background job and succeed");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "interactive job must not wait 15s for background job, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(interactive_res.touched_slugs, vec!["claims/interactive-urgent"]);
+
+        // Re-queued background job should also complete on its retry after interactive finishes.
+        let bg_res = tokio::time::timeout(Duration::from_secs(5), bg_handle)
+            .await
+            .expect("requeued bg completes promptly")
+            .expect("bg join")
+            .expect("bg ok");
+        assert_eq!(bg_res.touched_slugs, vec!["claims/bg-resumed"]);
+
+        updater.abort_and_shutdown().await;
+    }
+
+    #[test]
+    fn test_wiki_updater_append_mode_merges_existing_page_without_corruption() {
+        let existing_raw = r#"---
+id: claims/verification-engineering
+type: claim
+title: 验证工程决定 Agent 上限
+directions:
+- dir_ai_infra
+confidence: 0.78
+updated_at: 2026-12-25T10:00:00Z
+methodologies_applied:
+- 第一性原理 First Principles
+sources:
+- ref_id: S1
+  kind: rss
+  title: Original Source
+  locator: https://example.com/s1
+  captured_at: 2026-12-25T10:00:00Z
+links:
+- target: concepts/eval-loop
+  relation: supports
+---
+
+## 客观事实 [FACT]
+- 原有事实保持一字不差：Gartner 预测 2027 年 40% 企业将降级或关停自主代理 [S1]
+
+## 外部观点 [EXT_VIEW]
+- 原有外部观点 [S1]
+
+## 个人立场 [MY_STANCE]
+（尚无已确认个人立场）
+
+## AI 方法论推论 [AI_INFERENCE]
+- [第一性原理] 原有推论
+
+## 观点演化记录
+- 2026-12-25: 初始建立
+"#;
+        let parsed = frontmatter::parse(existing_raw, None);
+        let mut existing = HashMap::new();
+        existing.insert("claims/verification-engineering".to_owned(), parsed);
+
+        let mut plan: WikiPatchPlan = serde_json::from_value(json!({
+            "commit_summary": "wiki(pi_chat_confirmed): 追加追问沉淀",
+            "methodologies_used": ["贝叶斯更新 Bayesian Updating"],
+            "operations": [{
+                "action": "append",
+                "slug": "claims/verification-engineering",
+                "confidence": 0.85,
+                "add_methodologies": ["贝叶斯更新 Bayesian Updating"],
+                "add_sources": [{
+                    "ref_id": "S2",
+                    "kind": "pi_chat",
+                    "title": "追问沉淀：Addy Osmani",
+                    "locator": "session://sess_1",
+                    "captured_at": "2026-12-28T13:00:00Z"
+                }],
+                "add_links": [{
+                    "target": "concepts/harness-engineering",
+                    "relation": "supports"
+                }],
+                "append_sections": {
+                    "fact": ["- Addy Osmani 强调让 AI 具备自验能力 [S2]"],
+                    "ext_view": ["Addy Osmani 认为人类仍需握主导权 [S2]"],
+                    "my_stance": ["- 确认验证闭环与人类主导权是核心护城河 [S2]"],
+                    "ai_inference": ["- [贝叶斯更新] 实操经验强化先验（证伪条件：无验证闭环依然零缺陷）"],
+                    "evolution_log": ["- 2026-12-28: 追问沉淀，置信度 0.78 -> 0.85"]
+                }
+            }],
+            "profile_suggestions": []
+        }))
+        .expect("parse append plan");
+
+        materialize_append_operations(&mut plan, &existing, "2026-12-28T13:00:00Z");
+
+        let op = &plan.operations[0];
+        assert_eq!(op.action, "upsert");
+        assert_eq!(op.frontmatter["confidence"].as_f64(), Some(0.85));
+        assert_eq!(op.frontmatter["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(op.frontmatter["links"].as_array().unwrap().len(), 2);
+        assert!(op.body_md.contains("Gartner 预测 2027 年 40% 企业将降级或关停自主代理 [S1]"));
+        assert!(op.body_md.contains("- Addy Osmani 强调让 AI 具备自验能力 [S2]"));
+        assert!(op.body_md.contains("- Addy Osmani 认为人类仍需握主导权 [S2]"));
+        assert!(op.body_md.contains("- 确认验证闭环与人类主导权是核心护城河 [S2]"));
+        assert!(!op.body_md.contains(EMPTY_STANCE_PLACEHOLDER));
+        assert!(op.body_md.contains("- 2026-12-25: 初始建立"));
+        assert!(op.body_md.contains("- 2026-12-28: 追问沉淀，置信度 0.78 -> 0.85"));
     }
 }

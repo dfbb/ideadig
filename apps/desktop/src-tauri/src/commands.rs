@@ -3588,6 +3588,144 @@ pub async fn upload_personal_doc(
     })
 }
 
+const ATTACHED_FEED_PRIMARY_BODY_MAX_CHARS: usize = 9_000;
+const ATTACHED_FEED_ORIGINAL_BODY_MAX_CHARS: usize = 4_000;
+const ATTACHED_FEED_SUMMARY_MAX_CHARS: usize = 2_000;
+
+fn truncate_with_notice(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}\n...(已截断，原文更长)")
+    } else {
+        prefix
+    }
+}
+
+pub fn build_attached_feed_context(row: &ideadig_core::FeedItemRow) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("article_id: {}", row.id));
+    if let Some(zh_title) = row
+        .translated_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("translated_title: {zh_title}"));
+    }
+    if !row.title.trim().is_empty() {
+        lines.push(format!("title: {}", row.title.trim()));
+    }
+    if !row.platform.trim().is_empty() {
+        lines.push(format!("platform: {}", row.platform.trim()));
+    }
+    if let Some(author) = row
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("author: {author}"));
+    }
+    if let Some(published_at) = row
+        .published_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("published_at: {published_at}"));
+    }
+    if !row.canonical_url.trim().is_empty() {
+        lines.push(format!("canonical_url: {}", row.canonical_url.trim()));
+    }
+    if let Some(summary) = row
+        .summary_md
+        .as_deref()
+        .or(row.summary_one_liner.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "\n[文章摘要]\n{}",
+            truncate_with_notice(summary, ATTACHED_FEED_SUMMARY_MAX_CHARS)
+        ));
+    }
+    if let Some(reason) = row
+        .recommend_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("\n[推荐理由]\n{reason}"));
+    }
+
+    let translated = row
+        .translated_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw = row.raw_text.trim();
+
+    match (translated, !raw.is_empty()) {
+        (Some(zh), true) => {
+            lines.push(format!(
+                "\n[文章正文（中文译文）]\n{}",
+                truncate_with_notice(zh, ATTACHED_FEED_PRIMARY_BODY_MAX_CHARS)
+            ));
+            if raw != zh {
+                lines.push(format!(
+                    "\n[原文摘录]\n{}",
+                    truncate_with_notice(raw, ATTACHED_FEED_ORIGINAL_BODY_MAX_CHARS)
+                ));
+            }
+        }
+        (Some(zh), false) => {
+            lines.push(format!(
+                "\n[文章正文]\n{}",
+                truncate_with_notice(zh, ATTACHED_FEED_PRIMARY_BODY_MAX_CHARS)
+            ));
+        }
+        (None, true) => {
+            lines.push(format!(
+                "\n[文章正文]\n{}",
+                truncate_with_notice(raw, ATTACHED_FEED_PRIMARY_BODY_MAX_CHARS + ATTACHED_FEED_ORIGINAL_BODY_MAX_CHARS)
+            ));
+        }
+        (None, false) => {}
+    }
+
+    lines.join("\n")
+}
+
+pub fn derive_pi_session_title(
+    existing_title: Option<&str>,
+    message: &str,
+    references: &[PiReferenceContext],
+) -> String {
+    if let Some(existing) = existing_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return existing.to_owned();
+    }
+    if let Some(feed_ref) = references
+        .iter()
+        .find(|r| r.kind == PiReferenceKind::Feed && !r.title.trim().is_empty())
+    {
+        return format!("追问：{}", feed_ref.title.trim())
+            .chars()
+            .take(36)
+            .collect();
+    }
+    let msg_title: String = message.trim().chars().take(36).collect();
+    if msg_title.is_empty() {
+        "新对话".to_owned()
+    } else {
+        msg_title
+    }
+}
+
 // 15. pi_send_message
 #[tauri::command(rename_all = "snake_case")]
 pub async fn pi_send_message(
@@ -3638,6 +3776,15 @@ pub async fn pi_send_message(
         .iter()
         .find(|r| r.kind == PiReferenceKind::Feed)
         .map(|r| r.id.clone());
+    let attached_feed_context = attached_feed_item_id.as_deref().and_then(|feed_id| {
+        state
+            .db()
+            .get_feed_item(feed_id)
+            .ok()
+            .flatten()
+            .map(|row| build_attached_feed_context(&row))
+            .filter(|ctx| !ctx.trim().is_empty())
+    });
 
     let turn_id = format!("turn_{}", Uuid::new_v4().simple());
     let primary_is_local = provider.provider_id == LOCAL_PROVIDER_ID;
@@ -3652,6 +3799,7 @@ pub async fn pi_send_message(
         methodology_names,
         attached_wiki_slugs,
         attached_feed_item_id,
+        attached_feed_context,
         studio_topic: None,
         studio_target_audience: None,
         studio_expected_slides: None,
@@ -3690,28 +3838,28 @@ pub async fn pi_send_message(
         .and_then(|rest| rest.split_whitespace().next())
         .map(str::to_owned);
 
-    let prev_count = state
+    let prev_record = state
         .pi_sessions
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&resolved_session_id)
-        .map(|r| r.message_count)
-        .unwrap_or(0);
-    let title: String = req.message.chars().take(36).collect();
+        .cloned();
+    let prev_count = prev_record.as_ref().map(|r| r.message_count).unwrap_or(0);
+    let title = derive_pi_session_title(
+        prev_record.as_ref().map(|r| r.title.as_str()),
+        &req.message,
+        &req.references,
+    );
     state.record_pi_session(PiSessionRecord {
         session_id: resolved_session_id.clone(),
-        title: if title.is_empty() {
-            "新对话".to_owned()
-        } else {
-            title
-        },
+        title,
         mode: match req.mode {
             AgentModeKind::WikiChat => "wiki_chat".to_owned(),
             AgentModeKind::StudioPptx => "studio_pptx".to_owned(),
         },
         updated_at: Utc::now().to_rfc3339(),
         message_count: prev_count + 1,
-        active_skill,
+        active_skill: active_skill.or_else(|| prev_record.and_then(|r| r.active_skill)),
     });
 
     let stream_sid = resolved_session_id.clone();
@@ -3834,32 +3982,85 @@ pub async fn list_pi_sessions(
     Ok(items)
 }
 
-// 19. pi_confirm_evolution
-#[tauri::command(rename_all = "snake_case")]
-pub async fn pi_confirm_evolution(
-    req: PiConfirmEvolutionRequest,
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<PiConfirmEvolutionResult, String> {
-    let proposal = state.tool_backend.take_latest_proposal();
+/// Maximum wall-clock duration allowed for an interactive `pi_confirm_evolution` call
+/// before cancelling the in-flight LLM evolution and returning an actionable timeout error.
+pub const PI_CONFIRM_EVOLUTION_TIMEOUT_SECS: u64 = 90;
+
+/// Builds the `WikiEvolveJob` for `pi_confirm_evolution`, preserving full follow-up context
+/// and deriving a meaningful topic `hint_query` instead of querying the opaque session ID.
+pub fn build_pi_confirm_evolution_job(
+    req: &PiConfirmEvolutionRequest,
+    proposal: Option<crate::backend_impl::PendingEvolutionProposal>,
+    session_title: Option<&str>,
+    attached_feed_title: Option<&str>,
+) -> WikiEvolveJob {
+    let note_clean: String = req.summary_note.trim().chars().take(6_000).collect();
+    let topic_label = attached_feed_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session_title
+                .map(str::trim)
+                .map(|s| {
+                    s.strip_prefix("追问：")
+                        .or_else(|| s.strip_prefix("追问:"))
+                        .unwrap_or(s)
+                        .trim()
+                })
+                .filter(|s| !s.is_empty() && !s.starts_with("Pi 对话"))
+        });
+
     let (title, content, hint_query) = if let Some(prop) = proposal {
         (
             prop.title.unwrap_or_else(|| prop.target_slug.clone()),
             format!(
                 "目标页: {}\n层级: {}\n摘要: {}\n\n{}\n\n用户确认说明: {}",
-                prop.target_slug, prop.layer, prop.summary, prop.content_markdown, req.summary_note
+                prop.target_slug, prop.layer, prop.summary, prop.content_markdown, note_clean
             ),
             Some(prop.target_slug),
         )
     } else {
-        (
-            format!("Pi 对话沉淀 ({})", req.session_id),
-            req.summary_note.clone(),
-            None,
-        )
+        let title = match topic_label {
+            Some(t) => format!("追问沉淀：{t}"),
+            None => format!("Pi 对话沉淀 ({})", req.session_id),
+        };
+        let note_first_line = note_clean
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let query_str: String = match (topic_label, note_first_line.is_empty()) {
+            (Some(t), false) => format!("{t} {note_first_line}"),
+            (Some(t), true) => t.to_owned(),
+            (None, false) => note_first_line.to_owned(),
+            (None, true) => String::new(),
+        }
+        .chars()
+        .take(160)
+        .collect();
+        let hint_query = if query_str.trim().is_empty() {
+            None
+        } else {
+            Some(query_str)
+        };
+        let content = match topic_label {
+            Some(t) => format!("讨论主题/当前文章：{t}\n\n{note_clean}"),
+            None => note_clean.clone(),
+        };
+        (title, content, hint_query)
     };
 
-    let job = WikiEvolveJob {
+    let note_brief: String = note_clean.chars().take(240).collect();
+    let user_note = if req.source_refs.is_empty() {
+        Some(note_brief)
+    } else {
+        Some(format!(
+            "{note_brief} (refs: {})",
+            req.source_refs.join(", ")
+        ))
+    };
+
+    WikiEvolveJob {
         trigger_kind: WikiTriggerKind::PiChatConfirmed,
         source: WikiSourcePayload {
             source_id: format!("pi_session_{}", req.session_id),
@@ -3868,18 +4069,55 @@ pub async fn pi_confirm_evolution(
             locator: format!("session://{}", req.session_id),
             author: Some("user".to_owned()),
             content,
-            user_note: Some(format!(
-                "{} (refs: {})",
-                req.summary_note,
-                req.source_refs.join(", ")
-            )),
+            user_note,
         },
         hint_query,
-    };
+    }
+}
+
+// 19. pi_confirm_evolution
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pi_confirm_evolution(
+    req: PiConfirmEvolutionRequest,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PiConfirmEvolutionResult, String> {
+    let proposal = state
+        .tool_backend
+        .take_proposal_for_turn(&req.session_id, req.turn_id.as_deref());
+    let session_title = state
+        .pi_sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&req.session_id)
+        .map(|r| r.title.clone());
+    let attached_feed_title = req
+        .source_refs
+        .iter()
+        .find(|r| r.starts_with("item_"))
+        .and_then(|feed_id| state.db().get_feed_item(feed_id).ok().flatten())
+        .map(|row| {
+            row.translated_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&row.title)
+                .to_owned()
+        });
+
+    let job = build_pi_confirm_evolution_job(
+        &req,
+        proposal,
+        session_title.as_deref(),
+        attached_feed_title.as_deref(),
+    );
 
     let report = state
         .wiki_updater()
-        .enqueue(job)
+        .enqueue_with_timeout(
+            job,
+            std::time::Duration::from_secs(PI_CONFIRM_EVOLUTION_TIMEOUT_SECS),
+        )
         .await
         .map_err(|e| e.to_string())?;
 
@@ -4284,6 +4522,7 @@ pub async fn studio_start_pptx(
         methodology_names: Vec::new(),
         attached_wiki_slugs: Vec::new(),
         attached_feed_item_id: None,
+        attached_feed_context: None,
         studio_topic: Some(req.topic.clone()),
         studio_target_audience: Some(req.audience.clone()),
         studio_expected_slides: Some(req.target_slides),
@@ -8150,7 +8389,9 @@ fn emit_pi_chat_event(
             );
             if tool_name == "wiki_propose_evolution"
                 && !is_error
-                && let Some(prop) = state.tool_backend.latest_proposal()
+                && let Some(prop) = state
+                    .tool_backend
+                    .bind_latest_proposal_context(session_id, turn_id)
             {
                 let _ = app.emit(
                     "pi_chat_event",

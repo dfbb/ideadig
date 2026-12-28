@@ -140,6 +140,7 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
     let feed_val = state
         .tool_backend
         .feed_query(FeedQueryParams {
+            item_id: None,
             query: Some("Local-First".to_owned()),
             status: None,
             feedback: None,
@@ -5798,6 +5799,177 @@ async fn clear_profile_and_same_dir_storage_preserve_paused_translation() {
         ContentTranslationPhase::Paused,
         "failed storage migration must preserve user Paused state"
     );
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn feed_article_followup_context_and_session_title_rules() {
+    use ideadig_desktop_lib::commands::{
+        PiReferenceContext, PiReferenceKind, build_attached_feed_context, derive_pi_session_title,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let state = AppState::bootstrap(
+        paths,
+        SecretStore::in_memory(),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("bootstrap AppState");
+
+    let raw_body = "Original English body explaining local-first indexing guarantees.";
+    let outcome = state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "ext-article-ctx".to_owned(),
+            canonical_url: "https://example.com/local-first-rag".to_owned(),
+            title: "Why Local-First RAG Matters".to_owned(),
+            author: Some("Alice".to_owned()),
+            platform: "rss".to_owned(),
+            published_at: Some("2026-12-28T00:00:00Z".to_owned()),
+            raw_text: raw_body.to_owned(),
+            full_text_fetched: true,
+            summary_md: Some("核心摘要：本地优先索引可保证隐私与可复现性。".to_owned()),
+            recommend_reason: Some("高信息增量架构实测".to_owned()),
+            score_info_gain: Some(0.88),
+            rank_score: 0.91,
+            is_bookmark: false,
+            is_recommended: Some(true),
+            feed_date: Some("2026-12-28".to_owned()),
+            ..Default::default()
+        })
+        .expect("upsert_feed_item");
+    let item_id = outcome.item_id().to_owned();
+    state
+        .db()
+        .update_feed_item_translation(
+            &item_id,
+            raw_body,
+            Some("为什么本地优先 RAG 至关重要"),
+            "中文译文正文：本地优先索引保障数据主权与低延迟。",
+        )
+        .expect("update translation");
+
+    let row = state
+        .db()
+        .get_feed_item(&item_id)
+        .expect("get_feed_item")
+        .expect("row exists");
+    let ctx = build_attached_feed_context(&row);
+    assert!(ctx.contains("为什么本地优先 RAG 至关重要"));
+    assert!(ctx.contains("Why Local-First RAG Matters"));
+    assert!(ctx.contains("中文译文正文：本地优先索引保障数据主权与低延迟。"));
+    assert!(ctx.contains("Original English body explaining local-first indexing guarantees."));
+    assert!(ctx.contains("https://example.com/local-first-rag"));
+
+    // feed_query by exact item_id returns full body & translation
+    let by_id = state
+        .tool_backend
+        .feed_query(FeedQueryParams {
+            item_id: Some(item_id.clone()),
+            view: None,
+            query: None,
+            status: None,
+            feedback: None,
+            limit: None,
+        })
+        .await
+        .expect("feed_query by item_id");
+    assert_eq!(by_id["count"].as_u64(), Some(1));
+    assert_eq!(
+        by_id["items"][0]["translated_text"].as_str(),
+        Some("中文译文正文：本地优先索引保障数据主权与低延迟。")
+    );
+    assert_eq!(
+        by_id["items"][0]["raw_text"].as_str(),
+        Some("Original English body explaining local-first indexing guarantees.")
+    );
+
+    // Session title derivation: new feed session uses article title; follow-up turn preserves it
+    let feed_refs = vec![PiReferenceContext {
+        kind: PiReferenceKind::Feed,
+        id: item_id,
+        title: "为什么本地优先 RAG 至关重要".to_owned(),
+    }];
+    let first_title = derive_pi_session_title(None, "核心论点是什么？", &feed_refs);
+    assert_eq!(first_title, "追问：为什么本地优先 RAG 至关重要");
+    let second_title = derive_pi_session_title(Some(&first_title), "能再举个例子吗", &[]);
+    assert_eq!(second_title, first_title);
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn pi_confirm_evolution_proposal_isolation_and_followup_context() {
+    use ideadig_agent::{IdeaDigToolBackend, WikiProposeEvolutionParams};
+    use ideadig_desktop_lib::commands::{PiConfirmEvolutionRequest, build_pi_confirm_evolution_job};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().to_path_buf());
+    let state = AppState::bootstrap(paths, SecretStore::in_memory(), tokio::runtime::Handle::current())
+        .expect("bootstrap");
+
+    // Session A produces a wiki_propose_evolution proposal bound to (sess_a, turn_a)
+    state
+        .tool_backend
+        .wiki_propose_evolution(WikiProposeEvolutionParams {
+            target_slug: "claims/session-a-topic".to_owned(),
+            page_type: Some("claim".to_owned()),
+            title: Some("Session A Claim".to_owned()),
+            layer: "MY_STANCE".to_owned(),
+            summary: "Session A proposal summary".to_owned(),
+            content_markdown: "- Session A bullet".to_owned(),
+            sources: vec!["S1".to_owned()],
+            confidence: Some(0.8),
+        })
+        .await
+        .expect("propose evolution");
+    state
+        .tool_backend
+        .bind_latest_proposal_context("sess_a", "turn_a");
+
+    // Session B (article follow-up) must NOT hijack Session A's proposal
+    assert!(
+        state
+            .tool_backend
+            .take_proposal_for_turn("sess_b", Some("turn_b"))
+            .is_none(),
+        "confirming evolution in session B must not steal session A's proposal"
+    );
+
+    // Session B builds a meaningful follow-up WikiEvolveJob with topic title & hint_query
+    let req_b = PiConfirmEvolutionRequest {
+        session_id: "sess_b".to_owned(),
+        turn_id: Some("turn_b".to_owned()),
+        summary_note: "这是 Addy Osmani 的 12 条实战方法核心总结：先赋予 AI 自我验证闭环，再按任务颗粒度放权。".to_owned(),
+        source_refs: vec!["item_123".to_owned()],
+    };
+    let job_b = build_pi_confirm_evolution_job(
+        &req_b,
+        None,
+        Some("追问：Addy Osmani Claude Code 指南"),
+        Some("Addy Osmani Claude Code 12 条指南"),
+    );
+    assert_eq!(job_b.trigger_kind, ideadig_core::WikiTriggerKind::PiChatConfirmed);
+    assert_eq!(job_b.source.title, "追问沉淀：Addy Osmani Claude Code 12 条指南");
+    assert!(
+        job_b
+            .hint_query
+            .as_deref()
+            .is_some_and(|q| q.contains("Addy Osmani Claude Code 12 条指南") && !q.contains("sess_b")),
+        "hint_query must search the article/topic, not opaque session id: {:?}",
+        job_b.hint_query
+    );
+    assert!(job_b.source.content.contains("12 条实战方法核心总结"));
+
+    // Session A can still consume its own proposal cleanly
+    let prop_a = state
+        .tool_backend
+        .take_proposal_for_turn("sess_a", Some("turn_a"))
+        .expect("session A proposal still available");
+    assert_eq!(prop_a.target_slug, "claims/session-a-topic");
 
     state.shutdown_background_tasks();
 }
