@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
+import type { NotifyFn } from "../App";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
 import {
@@ -8,10 +9,10 @@ import {
   type ContextMenuState,
   type FilterLogTarget,
 } from "./FilterLogModal";
-import { listRssDirectoryTree } from "../lib/ipc";
+import { listRssDirectoryTree, openExternalPath } from "../lib/ipc";
 import type { FeedFocusRequest, RssDirectoryEntry, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
-import { formatFeedbackLabel } from "./feedRerankLogic";
+import { formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
   switch (tone) {
@@ -28,12 +29,14 @@ function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string
 
 interface RssDirectoryPanelProps {
   feedDate: string;
+  dataDir?: string;
   query: string;
   refreshToken: number;
   focusRequest?: FeedFocusRequest | null;
   onConsumeFocusRequest?: (seq: number) => void;
   onAskPiWithFeed: (item: FeedItem) => void;
-  onNotify: (msg: string) => void;
+  onTransferToStudio?: (item: FeedItem) => void;
+  onNotify: NotifyFn;
   onRefreshStatus?: () => void;
 }
 
@@ -46,11 +49,13 @@ interface RssSourceGroup {
 
 export function RssDirectoryPanel({
   feedDate,
+  dataDir,
   query,
   refreshToken,
   focusRequest = null,
   onConsumeFocusRequest,
   onAskPiWithFeed,
+  onTransferToStudio,
   onNotify,
   onRefreshStatus,
 }: RssDirectoryPanelProps) {
@@ -62,16 +67,21 @@ export function RssDirectoryPanel({
   const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
   const treeReqSeqRef = useRef(0);
   const retriedFocusSeqRef = useRef(0);
+  const loadedScopeKeyRef = useRef<string | null>(null);
 
   const loadTree = useCallback(async () => {
     const seq = ++treeReqSeqRef.current;
-    setLoadingTree(true);
+    const scopeKey = `${feedDate}\0${query.trim()}`;
+    if (shouldShowBlockingListLoading(loadedScopeKeyRef.current, scopeKey)) {
+      setLoadingTree(true);
+    }
     try {
       const list = await listRssDirectoryTree({
         date: feedDate,
         query: query.trim() || null,
       });
       if (seq !== treeReqSeqRef.current) return;
+      loadedScopeKeyRef.current = scopeKey;
       setEntries(list);
     } catch (err) {
       if (seq === treeReqSeqRef.current) {
@@ -189,10 +199,28 @@ export function RssDirectoryPanel({
           className="mb-1.5 flex items-center justify-between border-b px-2 pb-1.5 text-[11.5px]"
           style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
         >
-          <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
-            <FolderOpen size={12} style={{ color: "var(--accent)" }} />
-            <span className="truncate">rss/{feedDate}</span>
-          </span>
+          {dataDir ? (
+            <button
+              type="button"
+              onClick={() => {
+                const target = `${dataDir.replace(/\/+$/, "")}/rss/${feedDate}`;
+                void openExternalPath({ target, reveal_in_folder: true }).catch((err) =>
+                  onNotify(`无法打开目录：${String(err)}`, true)
+                );
+              }}
+              title="在访达中打开当日 RSS 本地目录"
+              className="flex min-w-0 items-center gap-1.5 truncate font-mono underline-offset-2 hover:underline"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <FolderOpen size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <span className="truncate">rss/{feedDate}</span>
+            </button>
+          ) : (
+            <span className="flex min-w-0 items-center gap-1.5 truncate font-mono">
+              <FolderOpen size={12} style={{ color: "var(--accent)" }} />
+              <span className="truncate">rss/{feedDate}</span>
+            </span>
+          )}
           <span className="flex shrink-0 items-center gap-2 tabular-nums">
             <span>{entries.length} 篇</span>
             {groups.length > 1 && !isSearching && (
@@ -352,6 +380,19 @@ export function RssDirectoryPanel({
         onRefreshStatus={onRefreshStatus}
         emptyText="在左侧 RSS 日期目录中选择条目展开阅读（快捷键 J / K）"
         onAskPiWithFeed={onAskPiWithFeed}
+        onTransferToStudio={onTransferToStudio}
+        onOpenFilterLog={(targetItem) =>
+          setLogTarget({
+            title: targetItem.translated_title || targetItem.title,
+            request: {
+              item_id: targetItem.id,
+              canonical_url: targetItem.canonical_url,
+              platform: "rss",
+              is_bookmark: false,
+              feed_date: feedDate,
+            },
+          })
+        }
       />
 
       <ItemFilterContextMenu

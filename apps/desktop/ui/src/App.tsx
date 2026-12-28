@@ -2,15 +2,18 @@ import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState } fr
 import { emit, listen } from "@tauri-apps/api/event";
 import { AlertTriangle, X } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { CommandPalette } from "./components/CommandPalette";
 import { Modal } from "./components/Modal";
+import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
 import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
 import { invalidateContentProfileNames } from "./lib/contentProfiles";
-import { selectLatestTranslationStatus } from "./views/settings/settingsState";
+import { selectLatestTranslationStatus, type SettingsSection } from "./views/settings/settingsState";
 import {
   applyTheme,
   applyUiTypography,
   initDesktopShell,
+  isEditableTarget,
   isPlatformMod,
   isTauriRuntime,
   toggleThemePreference,
@@ -67,16 +70,91 @@ const ProfileView = lazy(() => import("./views/ProfileView").then((m) => ({ defa
 
 const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
 
+export interface NotifyOptions {
+  isError?: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+}
+
+export type NotifyFn = (message: string, isErrorOrOpts?: boolean | NotifyOptions) => void;
+
 interface ToastItem {
   id: number;
   message: string;
   isError?: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 const VIEW_BY_INDEX: ViewId[] = ["feed", "wiki", "chat", "studio", "profile", "settings"];
 
 export function App() {
   const [activeView, setActiveView] = useState<ViewId>("feed");
+  const [mountedViews, setMountedViews] = useState<Set<ViewId>>(() => new Set(["feed"]));
+  const [viewHistory, setViewHistory] = useState<ViewId[]>(["feed"]);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("ideadig.sidebarCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [chatNewSeq, setChatNewSeq] = useState(0);
+  const [studioNewSeq, setStudioNewSeq] = useState(0);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("ideadig.sidebarCollapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const navigateToView = useCallback((nextView: ViewId) => {
+    setMountedViews((prev) => {
+      if (prev.has(nextView)) return prev;
+      const next = new Set(prev);
+      next.add(nextView);
+      return next;
+    });
+    setActiveView((current) => {
+      if (current === nextView) return current;
+      setViewHistory((hist) => {
+        const sliced = hist.slice(0, historyIdx + 1);
+        const updated = [...sliced, nextView].slice(-25);
+        setHistoryIdx(updated.length - 1);
+        return updated;
+      });
+      return nextView;
+    });
+  }, [historyIdx]);
+
+  const canGoBack = historyIdx > 0;
+  const canGoForward = historyIdx < viewHistory.length - 1;
+
+  const goBack = useCallback(() => {
+    if (historyIdx <= 0) return;
+    const nextIdx = historyIdx - 1;
+    const target = viewHistory[nextIdx];
+    setHistoryIdx(nextIdx);
+    setActiveView(target);
+  }, [historyIdx, viewHistory]);
+
+  const goForward = useCallback(() => {
+    if (historyIdx >= viewHistory.length - 1) return;
+    const nextIdx = historyIdx + 1;
+    const target = viewHistory[nextIdx];
+    setHistoryIdx(nextIdx);
+    setActiveView(target);
+  }, [historyIdx, viewHistory]);
   const [wikiDirty, setWikiDirty] = useState(false);
   const [chatDirty, setChatDirty] = useState(false);
   const [studioDirty, setStudioDirty] = useState(false);
@@ -103,9 +181,7 @@ export function App() {
   );
   const [liveTranslation, setLiveTranslation] = useState<ContentTranslationStatus | null>(null);
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
-  const [settingsSectionSeed, setSettingsSectionSeed] = useState<
-    "sources" | "progress" | "corpus" | "models" | "appearance" | "schedule" | null
-  >(null);
+  const [settingsSectionSeed, setSettingsSectionSeed] = useState<SettingsSection | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
 
   // Cross-view handoff seeds
@@ -114,6 +190,7 @@ export function App() {
   const [wikiJumpId, setWikiJumpId] = useState<string | null>(null);
   const [chatSeedRef, setChatSeedRef] = useState<PiReferenceContext | null>(null);
   const [chatSeedPrompt, setChatSeedPrompt] = useState<string | null>(null);
+  const [chatSeedSeq, setChatSeedSeq] = useState(0);
   const [studioSeedTopic, setStudioSeedTopic] = useState<string | null>(null);
   const [studioSeedWikiIds, setStudioSeedWikiIds] = useState<string[]>([]);
 
@@ -122,12 +199,24 @@ export function App() {
   const [showChromeDisconnectModal, setShowChromeDisconnectModal] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const notify = useCallback((message: string, isError = false) => {
+  const notify: NotifyFn = useCallback((message: string, isErrorOrOpts?: boolean | NotifyOptions) => {
+    const opts: NotifyOptions =
+      typeof isErrorOrOpts === "boolean" ? { isError: isErrorOrOpts } : (isErrorOrOpts ?? {});
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev.slice(-2), { id, message, isError }]);
+    setToasts((prev) => [
+      ...prev.slice(-2),
+      {
+        id,
+        message,
+        isError: opts.isError,
+        actionLabel: opts.actionLabel,
+        onAction: opts.onAction,
+      },
+    ]);
+    const duration = opts.durationMs ?? (opts.actionLabel || opts.isError ? 7000 : 4500);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, duration);
   }, []);
 
   const statusRequest = useRef(0);
@@ -241,15 +330,31 @@ export function App() {
       applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
     }).then(register);
     const menu = isTauriRuntime() ? listen("open-settings", () => {
-      if (!document.querySelector('[aria-modal="true"]')) setActiveView("settings");
+      if (!document.querySelector('[aria-modal="true"]')) navigateToView("settings");
+    }) : null;
+    const menuNav = isTauriRuntime() ? listen<string>("menu-navigate-view", (ev) => {
+      const target = ev.payload as ViewId;
+      if (VIEW_BY_INDEX.includes(target) && !document.querySelector('[aria-modal="true"]')) {
+        navigateToView(target);
+      }
+    }) : null;
+    const menuSidebar = isTauriRuntime() ? listen("menu-toggle-sidebar", () => {
+      toggleSidebar();
+    }) : null;
+    const menuShortcuts = isTauriRuntime() ? listen("menu-open-shortcuts", () => {
+      setCommandPaletteOpen(false);
+      setShortcutHelpOpen((prev) => !prev);
     }) : null;
     return () => {
       disposed = true;
       for (const fn of unlisteners) fn();
       void menu?.then((stop) => stop());
+      void menuNav?.then((stop) => stop());
+      void menuSidebar?.then((stop) => stop());
+      void menuShortcuts?.then((stop) => stop());
       cleanupShell();
     };
-  }, [refreshStatus, notify]);
+  }, [refreshStatus, notify, navigateToView, toggleSidebar]);
 
   // Keep sidebar Chrome bridge & vault status in sync after extension connects or window regains focus.
   useEffect(() => {
@@ -316,30 +421,86 @@ export function App() {
     void handleThemeChange(next);
   }, [theme, handleThemeChange]);
 
-  // Global keyboard shortcuts: Mod+1..6 view switching, Mod+, Settings (DK-01, DK-04)
+  // Global keyboard shortcuts: Mod+K command palette, ? help, Mod+[/] history, Mod+1..6, Mod+,, Mod+S
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isPlatformMod(e) || e.altKey || e.shiftKey || e.isComposing || e.keyCode === 229 || e.defaultPrevented ||
-          document.querySelector('[aria-modal="true"]')) return;
-      if (e.key.toLowerCase() === "s") {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      const modalOpen = Boolean(document.querySelector('[aria-modal="true"]'));
+
+      // Mod+K toggles Command Palette even when no other modal is open
+      if (isPlatformMod(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        if (!modalOpen || commandPaletteOpen) {
+          e.preventDefault();
+          setShortcutHelpOpen(false);
+          setCommandPaletteOpen((prev) => !prev);
+        }
+        return;
+      }
+
+      // '?' toggles Keyboard Shortcut Cheat Sheet outside editable fields
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "?" &&
+        !isEditableTarget(e.target)
+      ) {
+        if (!modalOpen || shortcutHelpOpen) {
+          e.preventDefault();
+          setCommandPaletteOpen(false);
+          setShortcutHelpOpen((prev) => !prev);
+        }
+        return;
+      }
+
+      if (!isPlatformMod(e) || e.altKey || e.shiftKey || modalOpen) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "s") {
         e.preventDefault();
-        document.querySelector<HTMLButtonElement>("main > div:not([hidden]) [data-save]")?.click();
+        document.querySelector<HTMLButtonElement>("main [data-save]:not([disabled])")?.click();
+        return;
+      }
+      if (e.key === "\\") {
+        e.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (e.key === "[") {
+        e.preventDefault();
+        goBack();
+        return;
+      }
+      if (e.key === "]") {
+        e.preventDefault();
+        goForward();
         return;
       }
       if (e.key === ",") {
         e.preventDefault();
-        setActiveView("settings");
+        navigateToView("settings");
         return;
+      }
+      if (lower === "n") {
+        if (activeView === "chat") {
+          e.preventDefault();
+          setChatNewSeq((n) => n + 1);
+          return;
+        }
+        if (activeView === "studio") {
+          e.preventDefault();
+          setStudioNewSeq((n) => n + 1);
+          return;
+        }
       }
       const num = Number(e.key);
       if (num >= 1 && num <= 6) {
         e.preventDefault();
-        setActiveView(VIEW_BY_INDEX[num - 1]);
+        navigateToView(VIEW_BY_INDEX[num - 1]);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [activeView, commandPaletteOpen, shortcutHelpOpen, goBack, goForward, navigateToView, toggleSidebar]);
 
   // Global Tauri events
   useEffect(() => {
@@ -446,7 +607,7 @@ export function App() {
         setFeedDate(ev.feed_date);
       }
       setFeedFocusRequest({ ...ev, seq });
-      setActiveView("feed");
+      navigateToView("feed");
     }).then(register);
 
     onBookmarkSyncProgress((ev) => {
@@ -609,9 +770,13 @@ export function App() {
     };
   }, [notify, refreshStatus]);
 
-  const checkInterestsReadyForSync = (): boolean => {
-    if (status && !status.interests_ready) {
-      if (status.interest_gen_running) {
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
+  const checkInterestsReadyForSync = useCallback((): boolean => {
+    const currentStatus = statusRef.current;
+    if (currentStatus && !currentStatus.interests_ready) {
+      if (currentStatus.interest_gen_running) {
         notify("正在生成关注点，请等待关注点生成就绪后再开始抓取", true);
       } else {
         notify(
@@ -622,9 +787,9 @@ export function App() {
       return false;
     }
     return true;
-  };
+  }, [notify]);
 
-  const handleTriggerSync = async () => {
+  const handleTriggerSync = useCallback(async () => {
     if (!checkInterestsReadyForSync()) return;
     try {
       await triggerDailySync({ force: true });
@@ -633,7 +798,15 @@ export function App() {
     } catch (err) {
       notify(`启动同步失败：${String(err)}`, true);
     }
-  };
+  }, [checkInterestsReadyForSync, notify, refreshStatus]);
+
+  const handleTriggerSyncAction = useCallback(() => {
+    void handleTriggerSync();
+  }, [handleTriggerSync]);
+
+  const handleConsumeFeedFocusRequest = useCallback((seq: number) => {
+    setFeedFocusRequest((prev) => (prev?.seq === seq ? null : prev));
+  }, []);
 
   const handleTriggerRssSync = async () => {
     if (syncing) return;
@@ -676,33 +849,83 @@ export function App() {
     }
   };
 
-  const handleAskPiWithFeed = useCallback((item: FeedItem) => {
-    setChatSeedRef({ kind: "feed", id: item.id, title: item.title });
-    setChatSeedPrompt(`结合我的个人知识库，对《${item.title}》做方法论深度拆解并检查与我既有立场的异同：`);
-    setActiveView("chat");
-  }, []);
+  const jumpSettings = useCallback(
+    (section: SettingsSection) => {
+      setSettingsSectionSeed(section);
+      navigateToView("settings");
+    },
+    [navigateToView]
+  );
 
-  const handleAskPiWithWiki = useCallback((page: WikiPageDetail) => {
-    setChatSeedRef({ kind: "wiki", id: page.id, title: page.title });
-    setChatSeedPrompt(`围绕当前知识库页面《${page.title}》，请提出证伪检验与下一步值得深挖的问题：`);
-    setActiveView("chat");
-  }, []);
+  const handleAskPiWithFeed = useCallback(
+    (item: FeedItem) => {
+      const title = item.translated_title || item.title;
+      setChatSeedRef({ kind: "feed", id: item.id, title });
+      setChatSeedPrompt("");
+      setChatSeedSeq((n) => n + 1);
+      navigateToView("chat");
+    },
+    [navigateToView]
+  );
 
-  const handleJumpToWiki = useCallback((wikiId: string) => {
-    setWikiJumpId(wikiId);
-    setActiveView("wiki");
-  }, []);
+  const handleAskPiWithWiki = useCallback(
+    (page: WikiPageDetail) => {
+      setChatSeedRef({ kind: "wiki", id: page.id, title: page.title });
+      setChatSeedPrompt(
+        `围绕当前知识库页面《${page.title}》，请提出证伪检验与下一步值得深挖的问题：`
+      );
+      setChatSeedSeq((n) => n + 1);
+      navigateToView("chat");
+    },
+    [navigateToView]
+  );
 
-  const handleTransferToStudio = useCallback((topic: string, wikiIds: string[]) => {
-    if (studioDirty) {
-      notify("创作台还有未完成的内容，请先处理当前选题。");
-      setActiveView("studio");
-      return;
-    }
-    setStudioSeedTopic(topic);
-    setStudioSeedWikiIds(wikiIds);
-    setActiveView("studio");
-  }, [studioDirty, notify]);
+  const handleJumpToWiki = useCallback(
+    (wikiId: string) => {
+      setWikiJumpId(wikiId);
+      navigateToView("wiki");
+    },
+    [navigateToView]
+  );
+
+  const handleTransferToStudio = useCallback(
+    (topic: string, wikiIds: string[]) => {
+      setStudioSeedTopic(topic);
+      setStudioSeedWikiIds(wikiIds);
+      navigateToView("studio");
+    },
+    [navigateToView]
+  );
+
+  const handleTransferFeedToStudio = useCallback(
+    (item: FeedItem) => {
+      const title = item.translated_title || item.title;
+      handleTransferToStudio(`基于《${title}》的深度评析与我的视角`, []);
+    },
+    [handleTransferToStudio]
+  );
+
+  const handleTransferWikiToStudio = useCallback(
+    (page: WikiPageDetail) => {
+      handleTransferToStudio(page.title, [page.id]);
+    },
+    [handleTransferToStudio]
+  );
+
+  const handleJumpToFeedItem = useCallback(
+    (item: FeedItem) => {
+      const seq = ++feedFocusSeqRef.current;
+      setFeedFocusRequest({
+        item_id: item.id,
+        platform: item.platform,
+        target_tab: item.is_bookmark ? "bookmarks" : "recommended",
+        feed_date: feedDate,
+        seq,
+      });
+      navigateToView("feed");
+    },
+    [feedDate, navigateToView]
+  );
 
   const handleRespondApproval = async (requestId: string, approved: boolean) => {
     setApprovalReq(null);
@@ -722,51 +945,58 @@ export function App() {
         // non-fatal
       }
       if (openSettings) {
-        setSettingsSectionSeed("sources");
-        setActiveView("settings");
+        jumpSettings("sources");
       }
       refreshStatus();
     },
-    [refreshStatus]
+    [refreshStatus, jumpSettings]
   );
 
   return (
     <div className="flex h-full w-full overflow-hidden">
-      <Sidebar
-        activeView={activeView}
-        drafts={{ wiki: wikiDirty, chat: chatDirty, studio: studioDirty, profile: profileDirty, settings: settingsDirty }}
-        onSelectView={setActiveView}
-        status={status}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        onOpenChromeDiagnostics={() => {
-          setSettingsSectionSeed("sources");
-          setActiveView("settings");
-        }}
-      />
+      {!sidebarCollapsed && (
+        <Sidebar
+          activeView={activeView}
+          drafts={{ wiki: wikiDirty, chat: chatDirty, studio: studioDirty, profile: profileDirty, settings: settingsDirty }}
+          onSelectView={navigateToView}
+          status={status}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onOpenChromeDiagnostics={() => jumpSettings("sources")}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onOpenShortcuts={() => setShortcutHelpOpen(true)}
+          onOpenCorpus={() => jumpSettings("corpus")}
+          onToggleCollapse={toggleSidebar}
+        />
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <SyncStatusPill
           activeView={activeView}
           feedDate={feedDate}
           onChangeFeedDate={setFeedDate}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onGoBack={goBack}
+          onGoForward={goForward}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={toggleSidebar}
           status={status}
           liveProgress={liveProgress}
           liveActiveSearchProgress={liveActiveSearchProgress}
           liveBookmarkProgress={liveBookmarkProgress}
           liveInterestProgress={liveInterestProgress}
+          liveTranslation={liveTranslation}
+          syncLogs={syncLogs}
           syncing={syncing}
           activeSearchRunning={activeSearchRunning}
           bookmarkSyncRunning={bookmarkSyncRunning}
           onTriggerSync={() => void handleTriggerSync()}
-          onOpenSyncProgress={() => {
-            setSettingsSectionSeed("progress");
-            setActiveView("settings");
-          }}
-          onOpenInterestSetup={() => {
-            setSettingsSectionSeed("corpus");
-            setActiveView("settings");
-          }}
+          onTriggerRssSync={() => void handleTriggerRssSync()}
+          onTriggerActiveSearch={() => void handleTriggerActiveSearch()}
+          onTriggerBookmarkSync={() => void handleTriggerBookmarkSync(false)}
+          onOpenSyncProgress={() => jumpSettings("progress")}
+          onOpenInterestSetup={() => jumpSettings("corpus")}
         />
 
         <main className="relative min-h-0 flex-1 overflow-hidden">
@@ -774,69 +1004,79 @@ export function App() {
             <FeedView
               isActive={activeView === "feed"}
               feedDate={feedDate}
+              onChangeFeedDate={setFeedDate}
+              status={status}
               focusRequest={feedFocusRequest}
-              onConsumeFocusRequest={(seq) =>
-                setFeedFocusRequest((prev) => (prev?.seq === seq ? null : prev))
-              }
+              onConsumeFocusRequest={handleConsumeFeedFocusRequest}
               onAskPiWithFeed={handleAskPiWithFeed}
+              onTransferFeedToStudio={handleTransferFeedToStudio}
+              onTriggerSync={handleTriggerSyncAction}
+              onJumpSettings={jumpSettings}
               onNotify={notify}
               onRefreshStatus={refreshStatus}
               refreshToken={refreshToken}
             />
           </Activity>
           <Suspense fallback={<div role="status" className="p-5">正在打开…</div>}>
-            {(activeView === "wiki" || wikiDirty) && (
+            {(mountedViews.has("wiki") || wikiDirty) && (
               <Activity mode={activeView === "wiki" ? "visible" : "hidden"}>
                 <WikiView
                   onDirtyChange={setWikiDirty}
                   initialPageId={wikiJumpId}
                   onAskPiWithWiki={handleAskPiWithWiki}
+                  onTransferWikiToStudio={handleTransferWikiToStudio}
+                  onJumpSettings={jumpSettings}
                   onNotify={notify}
                   refreshToken={refreshToken}
                 />
               </Activity>
             )}
-            {(activeView === "chat" || chatDirty) && (
-              <div hidden={activeView !== "chat"} className="h-full">
+            {(mountedViews.has("chat") || chatDirty) && (
+              <Activity mode={activeView === "chat" ? "visible" : "hidden"}>
                 <ChatView
                   onDirtyChange={setChatDirty}
                   seedReference={chatSeedRef}
                   seedPrompt={chatSeedPrompt}
+                  seedSeq={chatSeedSeq}
+                  newSessionSeq={chatNewSeq}
                   onConsumeSeed={() => {
                     setChatSeedRef(null);
                     setChatSeedPrompt(null);
                   }}
                   onJumpToWiki={handleJumpToWiki}
                   onTransferToStudio={handleTransferToStudio}
+                  onJumpSettings={jumpSettings}
                   onNotify={notify}
                 />
-              </div>
+              </Activity>
             )}
-            {(activeView === "studio" || studioDirty) && (
-              <div hidden={activeView !== "studio"} className="h-full">
+            {(mountedViews.has("studio") || studioDirty) && (
+              <Activity mode={activeView === "studio" ? "visible" : "hidden"}>
                 <StudioView
                   onDirtyChange={setStudioDirty}
                   seedTopic={studioSeedTopic}
                   seedWikiIds={studioSeedWikiIds}
+                  newProjectSeq={studioNewSeq}
                   onConsumeSeed={() => {
                     setStudioSeedTopic(null);
                     setStudioSeedWikiIds([]);
                   }}
                   onNotify={notify}
                 />
-              </div>
+              </Activity>
             )}
-            {(activeView === "profile" || profileDirty) && (
-              <div hidden={activeView !== "profile"} className="h-full">
+            {(mountedViews.has("profile") || profileDirty) && (
+              <Activity mode={activeView === "profile" ? "visible" : "hidden"}>
                 <ProfileView
                   onDirtyChange={setProfileDirty}
+                  onJumpSettings={jumpSettings}
                   onNotify={notify}
                   refreshToken={refreshToken}
                 />
-              </div>
+              </Activity>
             )}
-            {(activeView === "settings" || settingsDirty) && (
-              <div hidden={activeView !== "settings"} className="h-full">
+            {(mountedViews.has("settings") || settingsDirty) && (
+              <Activity mode={activeView === "settings" ? "visible" : "hidden"}>
                 <SettingsView
                   isActive={activeView === "settings"}
                   onDirtyChange={setSettingsDirty}
@@ -873,39 +1113,86 @@ export function App() {
                   initialSection={settingsSectionSeed}
                   onConsumeInitialSection={() => setSettingsSectionSeed(null)}
                 />
-              </div>
+              </Activity>
             )}
           </Suspense>
 
-          {/* Selectable toast status / error notifications (DN-04) */}
+          {/* Selectable toast status / error notifications with optional Undo / CTA action */}
           {toasts.length > 0 && (
-            <div className="pointer-events-none fixed bottom-14 right-4 z-40 flex max-w-[400px] flex-col gap-1.5">
+            <div className="pointer-events-none fixed bottom-14 right-4 z-40 flex max-w-[440px] flex-col gap-1.5">
               {toasts.map((t) => (
                 <div
                   key={t.id}
                   role={t.isError ? "alert" : "status"}
-                  className="pointer-events-auto selectable flex items-start justify-between gap-2 rounded-[6px] border px-3 py-2 text-[12.5px] shadow-md"
+                  className="pointer-events-auto selectable flex items-center justify-between gap-2.5 rounded-[6px] border px-3 py-2 text-[12.5px] shadow-md"
                   style={{
                     backgroundColor: "var(--bg-surface)",
                     borderColor: t.isError ? "var(--danger)" : "var(--border-strong)",
                     color: t.isError ? "var(--danger)" : "var(--ink)",
                   }}
                 >
-                  <span>{t.message}</span>
-                  <button
-                    type="button"
-                    onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-                    className="btn-ghost shrink-0 rounded p-0.5"
-                    aria-label="关闭提示"
-                  >
-                    <X size={12} />
-                  </button>
+                  <span className="flex min-w-0 items-start gap-2 leading-snug">
+                    {t.isError && <AlertTriangle size={14} className="mt-0.5 shrink-0" />}
+                    <span className="min-w-0">{t.message}</span>
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {t.actionLabel && t.onAction && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                          t.onAction?.();
+                        }}
+                        className="btn-base btn-secondary btn-sm font-medium"
+                      >
+                        {t.actionLabel}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                      className="btn-ghost shrink-0 rounded p-0.5"
+                      aria-label="关闭提示"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </main>
       </div>
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        feedDate={feedDate}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectView={navigateToView}
+        onJumpSettings={jumpSettings}
+        onJumpWikiPage={handleJumpToWiki}
+        onJumpFeedItem={handleJumpToFeedItem}
+        onTriggerSync={() => void handleTriggerSync()}
+        onTriggerRssSync={() => void handleTriggerRssSync()}
+        onTriggerActiveSearch={() => void handleTriggerActiveSearch()}
+        onTriggerBookmarkSync={() => void handleTriggerBookmarkSync(false)}
+        onToggleTheme={handleToggleTheme}
+        onToggleSidebar={toggleSidebar}
+        onOpenShortcuts={() => setShortcutHelpOpen(true)}
+        onNewChat={() => {
+          navigateToView("chat");
+          setChatNewSeq((n) => n + 1);
+        }}
+        onNewStudio={() => {
+          navigateToView("studio");
+          setStudioNewSeq((n) => n + 1);
+        }}
+      />
+
+      <ShortcutHelpModal
+        open={shortcutHelpOpen}
+        onClose={() => setShortcutHelpOpen(false)}
+      />
 
       <ApprovalModal request={approvalReq} onRespond={(id, ok) => void handleRespondApproval(id, ok)} />
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import type { NotifyFn } from "../App";
 import type { FeedItemDto_Serialize, VoteStateDto } from "../lib/bindings";
 import {
   addBlockRule,
@@ -7,6 +8,7 @@ import {
   loadComments,
   openExternalPath,
   recordReadingProgress,
+  removeBlockRule,
   submitFeedback,
   translateItem,
 } from "../lib/ipc";
@@ -18,6 +20,7 @@ import {
   estimateReadingSecs,
   isReadingActive,
   resolveVoteAction,
+  shouldShowReaderLoading,
 } from "./feedRerankLogic";
 
 interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated_title">> {
@@ -27,13 +30,18 @@ interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated
   loading: boolean;
   refreshToken: number;
   emptyText: string;
-  onNotify: (message: string) => void;
+  onNotify: NotifyFn;
   onRefreshStatus?: () => void;
   onAskPiWithFeed: (item: FeedItem) => void;
+  onTransferToStudio?: (item: FeedItem) => void;
+  onOpenFilterLog?: (item: FeedItem) => void;
+  onNextUnread?: () => void;
   onPoolOrder?: (poolOrder: FeedItemDto_Serialize[], anchorItemId: string) => void;
   onBlocked?: () => void;
   markRead?: boolean;
   onMarkRead?: (id: string) => void;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
 }
 
 const VOTE_NOTIFY: Record<string, string> = {
@@ -54,10 +62,15 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   onNotify,
   onRefreshStatus,
   onAskPiWithFeed,
+  onTransferToStudio,
+  onOpenFilterLog,
+  onNextUnread,
   onPoolOrder,
   onBlocked,
   markRead,
   onMarkRead,
+  zenMode,
+  onToggleZenMode,
 }: ReaderProps<T>) {
   const id = selection?.id;
   const [detail, setDetail] = useState<FeedItem | null>(null);
@@ -65,6 +78,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   const [retry, setRetry] = useState(0);
   const [hydratingId, setHydratingId] = useState<string | null>(null);
   const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const [langToggleSeq, setLangToggleSeq] = useState(0);
   const [comments, setComments] = useState<Record<string, FeedComment[]>>({});
   const [commentsId, setCommentsId] = useState<string | null>(null);
   const [pending, setPending] = useState<Set<string>>(new Set());
@@ -110,10 +124,15 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     selection && detail && detail.id === id
       ? { ...detail, read_state: selection.read_state, platform: bookmarkPlatform ?? detail.platform }
       : null;
+  const readerBlocking = shouldShowReaderLoading({
+    listLoading: loading,
+    selectedId: id,
+    hasLoadedItem: Boolean(item),
+  });
 
   // 显式选中并成功加载详情后上报一次点击（弱正反馈），有效阅读由专注计时与滚动进度独立判定。
   useEffect(() => {
-    if (!markRead || !id || id !== detail?.id || loading || lastClicked.current === id) return;
+    if (!markRead || !id || id !== detail?.id || readerBlocking || lastClicked.current === id) return;
     lastClicked.current = id;
     onMarkRead?.(id);
     void submitFeedback({ item_id: id, action: "click" })
@@ -141,11 +160,11 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       .catch(() => {
         // Click telemetry failures are non-fatal; keep reading uninterrupted.
       });
-  }, [id, detail?.id, loading, markRead, onMarkRead]);
+  }, [id, detail?.id, readerBlocking, markRead, onMarkRead]);
 
   // 精确采集有效阅读：仅在页面可见且窗口聚焦期间累计时长，同时跟踪最大滚动进度 [0, 1]。
   useEffect(() => {
-    if (!id || id !== detail?.id || loading) return;
+    if (!id || id !== detail?.id || readerBlocking) return;
     const rawText = detail.translated_text || detail.raw_text || "";
     const tracker = new ReadingTracker(
       estimateReadingSecs(rawText),
@@ -223,7 +242,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       scroller?.removeEventListener("scroll", onScroll);
       sendProgress(tracker.flush(Date.now()));
     };
-  }, [id, detail?.id, loading]);
+  }, [id, detail?.id, readerBlocking]);
 
   const applyFeedbackResult = (
     targetId: string,
@@ -251,7 +270,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   };
 
   const vote = async (target: FeedItem, clickedVote: VoteStateDto, note?: string) => {
-    if (submitting || loading) return;
+    if (submitting || readerBlocking) return;
     const action = note ? clickedVote : resolveVoteAction(target.vote_state, clickedVote);
     setSubmitting(target.id, true);
     try {
@@ -270,7 +289,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   };
 
   const toggleBookmark = async (target: FeedItem) => {
-    if (submitting || loading) return;
+    if (submitting || readerBlocking) return;
     const action = target.bookmarked_in_app ? "unbookmark" : "bookmark";
     setSubmitting(target.id, true);
     try {
@@ -286,16 +305,27 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
   const blockSource = async (target: FeedItem) => {
     const sourceId = target.source_id.trim();
-    if (!sourceId || submitting || loading) return;
+    if (!sourceId || submitting || readerBlocking) return;
     const label = target.source_title || target.author || sourceId;
     setSubmitting(target.id, true);
     try {
-      await addBlockRule({ kind: "source", value: sourceId, label });
-      onNotify(`已屏蔽来源：${label}`);
+      const rule = await addBlockRule({ kind: "source", value: sourceId, label });
+      onNotify(`已屏蔽来源：${label}`, {
+        actionLabel: "撤销",
+        onAction: () => {
+          void removeBlockRule(rule.id)
+            .then(() => {
+              onBlocked?.();
+              onRefreshStatus?.();
+              onNotify(`已恢复来源：${label}`);
+            })
+            .catch((e) => onNotify(`撤销屏蔽失败：${String(e)}`, true));
+        },
+      });
       onBlocked?.();
       onRefreshStatus?.();
     } catch (err) {
-      onNotify(`屏蔽来源失败：${String(err)}`);
+      onNotify(`屏蔽来源失败：${String(err)}`, true);
     } finally {
       setSubmitting(target.id, false);
     }
@@ -303,15 +333,26 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
   const blockTopic = async (target: FeedItem, topic: string) => {
     const normalized = topic.trim();
-    if (!normalized || submitting || loading) return;
+    if (!normalized || submitting || readerBlocking) return;
     setSubmitting(target.id, true);
     try {
-      await addBlockRule({ kind: "topic", value: normalized, label: normalized });
-      onNotify(`已屏蔽话题：${normalized}`);
+      const rule = await addBlockRule({ kind: "topic", value: normalized, label: normalized });
+      onNotify(`已屏蔽话题：${normalized}`, {
+        actionLabel: "撤销",
+        onAction: () => {
+          void removeBlockRule(rule.id)
+            .then(() => {
+              onBlocked?.();
+              onRefreshStatus?.();
+              onNotify(`已恢复话题：${normalized}`);
+            })
+            .catch((e) => onNotify(`撤销屏蔽失败：${String(e)}`, true));
+        },
+      });
       onBlocked?.();
       onRefreshStatus?.();
     } catch (err) {
-      onNotify(`屏蔽话题失败：${String(err)}`);
+      onNotify(`屏蔽话题失败：${String(err)}`, true);
     } finally {
       setSubmitting(target.id, false);
     }
@@ -402,12 +443,36 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
   const open = (target: string) => {
     if (!/^https?:\/\//.test(target)) return;
-    void openExternalPath({ target }).catch((err) => onNotify(`无法打开原文：${String(err)}`));
+    void openExternalPath({ target }).catch((err) => onNotify(`无法打开原文：${String(err)}`, true));
+  };
+
+  const copyLink = (target: string) => {
+    if (!target) return;
+    void navigator.clipboard
+      ?.writeText(target)
+      .then(() => onNotify("已复制原文链接"))
+      .catch(() => onNotify("复制链接失败", true));
   };
 
   useEffect(() => {
-    if (!item || loading || loadError) return;
+    if (!item || readerBlocking || loadError) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const t = e.target as HTMLElement | null;
+        const isEditable =
+          t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(t.tagName));
+        if (!isEditable && !document.querySelector('[aria-modal="true"]')) {
+          const scroller = scrollContainerRef.current;
+          if (scroller) {
+            e.preventDefault();
+            scroller.scrollBy({
+              top: (e.shiftKey ? -1 : 1) * Math.round(scroller.clientHeight * 0.78),
+              behavior: "smooth",
+            });
+          }
+          return;
+        }
+      }
       if (ignoreReaderKey(e) || e.repeat) return;
       switch (e.key.toLowerCase()) {
         case "1":
@@ -428,8 +493,37 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
         case "o":
           open(item.canonical_url);
           break;
+        case "c":
+          if (!item.canonical_url) return;
+          copyLink(item.canonical_url);
+          break;
+        case "z":
+          if (!onToggleZenMode) return;
+          onToggleZenMode();
+          break;
         case "a":
           onAskPiWithFeed(item);
+          break;
+        case "w":
+          if (!onTransferToStudio) return;
+          onTransferToStudio(item);
+          break;
+        case "t":
+          if (item.translated_text) {
+            setLangToggleSeq((n) => n + 1);
+          } else if (item.can_translate) {
+            void translate();
+          } else {
+            return;
+          }
+          break;
+        case "n":
+          if (!onNextUnread) return;
+          onNextUnread();
+          break;
+        case "i":
+          if (!onOpenFilterLog) return;
+          onOpenFilterLog(item);
           break;
         default:
           return;
@@ -455,9 +549,9 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   return (
     <FeedDetailPane
       item={item}
-      loading={loading || (!!id && !item)}
+      loading={readerBlocking}
       emptyText={emptyText}
-      actionsDisabled={loading}
+      actionsDisabled={readerBlocking}
       hydrating={hydratingId === id}
       translating={translatingId === id}
       loadingComments={commentsId === id}
@@ -472,7 +566,13 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       onBlockSource={(target) => void blockSource(target)}
       onBlockTopic={(target, topic) => void blockTopic(target, topic)}
       onAskPiWithFeed={onAskPiWithFeed}
+      onTransferToStudio={onTransferToStudio}
+      onOpenFilterLog={onOpenFilterLog}
       onOpenExternal={open}
+      onCopyLink={copyLink}
+      zenMode={zenMode}
+      onToggleZenMode={onToggleZenMode}
+      langToggleSeq={langToggleSeq}
     />
   );
 }

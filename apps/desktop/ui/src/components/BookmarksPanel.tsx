@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import type { NotifyFn } from "../App";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
 import {
@@ -11,7 +12,7 @@ import {
 import { listBookmarkTree } from "../lib/ipc";
 import type { BookmarkTreeEntry, FeedFocusRequest, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
-import { formatFeedbackLabel } from "./feedRerankLogic";
+import { formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
   switch (tone) {
@@ -32,7 +33,8 @@ export interface BookmarksPanelProps {
   focusRequest?: FeedFocusRequest | null;
   onConsumeFocusRequest?: (seq: number) => void;
   onAskPiWithFeed: (item: FeedItem) => void;
-  onNotify: (msg: string) => void;
+  onTransferToStudio?: (item: FeedItem) => void;
+  onNotify: NotifyFn;
 }
 
 const PLATFORM_ORDER = ["twitter", "zhihu", "weibo", "reddit"] as const;
@@ -55,6 +57,7 @@ export function BookmarksPanel({
   focusRequest = null,
   onConsumeFocusRequest,
   onAskPiWithFeed,
+  onTransferToStudio,
   onNotify,
 }: BookmarksPanelProps) {
   const [entries, setEntries] = useState<BookmarkTreeEntry[]>([]);
@@ -65,14 +68,19 @@ export function BookmarksPanel({
   const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
 
   const treeReqSeqRef = useRef(0);
+  const loadedScopeKeyRef = useRef<string | null>(null);
 
   // Fetch lightweight bookmark directory.
   useEffect(() => {
     const seq = ++treeReqSeqRef.current;
-    setLoadingTree(true);
+    const scopeKey = query.trim();
+    if (shouldShowBlockingListLoading(loadedScopeKeyRef.current, scopeKey)) {
+      setLoadingTree(true);
+    }
     listBookmarkTree({ query: query || null })
       .then((rows) => {
         if (seq !== treeReqSeqRef.current) return;
+        loadedScopeKeyRef.current = scopeKey;
         setEntries(rows);
       })
       .catch((err) => {
@@ -197,10 +205,27 @@ export function BookmarksPanel({
         }}
       >
         <div
-          className="mb-2 border-b px-1.5 pb-1.5 text-[11px]"
+          className="mb-2 flex items-center justify-between gap-2 border-b px-1.5 pb-1.5 text-[11px]"
           style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
         >
-          外部收藏 · 仅作强正反馈样本，不进入推荐排序
+          <span className="truncate" title="外部收藏自动强化相关兴趣权重，不占用每日推荐配额">
+            外部收藏 · {entries.length} 篇
+          </span>
+          {groups.length > 1 && !isSearching && (
+            <button
+              type="button"
+              onClick={() => {
+                const allClosed = groups.every((g) => collapsedPlatforms[g.key] ?? true);
+                const map: Record<string, boolean> = {};
+                for (const g of groups) map[g.key] = !allClosed;
+                setCollapsedPlatforms(map);
+              }}
+              className="shrink-0 underline-offset-2 hover:underline"
+              style={{ color: "var(--accent)" }}
+            >
+              {groups.every((g) => collapsedPlatforms[g.key] ?? true) ? "全部展开" : "全部收起"}
+            </button>
+          )}
         </div>
         {loadingTree && entries.length === 0 ? (
           <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
@@ -215,10 +240,13 @@ export function BookmarksPanel({
         ) : (
           groups.map((group) => {
             const collapsed = isSearching ? false : (collapsedPlatforms[group.key] ?? true);
+            const unreadCount = group.items.filter((i) => i.read_state === "unread").length;
             return (
-              <div key={group.key} className="mb-2" role="treeitem" aria-expanded={!collapsed}>
+              <div key={group.key} className="mb-2">
                 <button
                   type="button"
+                  role="treeitem"
+                  aria-expanded={!collapsed}
                   onClick={() => {
                     if (isSearching) return;
                     setCollapsedPlatforms((prev) => ({
@@ -233,7 +261,12 @@ export function BookmarksPanel({
                     {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                     <span>{group.label}</span>
                   </span>
-                  <span className="tabular-nums">{group.items.length}</span>
+                  <span className="flex items-center gap-1.5 tabular-nums">
+                    {unreadCount > 0 && (
+                      <span style={{ color: "var(--accent)" }}>{unreadCount} 未读</span>
+                    )}
+                    <span>{group.items.length}</span>
+                  </span>
                 </button>
 
                 {!collapsed && (
@@ -315,6 +348,18 @@ export function BookmarksPanel({
         bookmarkPlatform={selection?.platform}
         emptyText="在左侧平台目录中选择收藏条目以展开精读（快捷键 J / K）"
         onAskPiWithFeed={onAskPiWithFeed}
+        onTransferToStudio={onTransferToStudio}
+        onOpenFilterLog={(targetItem) =>
+          setLogTarget({
+            title: targetItem.translated_title || targetItem.title,
+            request: {
+              item_id: targetItem.id,
+              canonical_url: targetItem.canonical_url,
+              platform: targetItem.platform,
+              is_bookmark: true,
+            },
+          })
+        }
       />
 
       <ItemFilterContextMenu

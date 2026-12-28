@@ -1555,10 +1555,15 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
     async piSendMessage(req) {
       const sessionId = req.session_id || `sess-${Date.now()}`;
       const turnId = `turn-${Date.now()}`;
-      if (!previewSessions.find((s) => s.session_id === sessionId)) {
+      const feedRef = req.references?.find((r) => r.kind === "feed");
+      const existing = previewSessions.find((s) => s.session_id === sessionId);
+      if (!existing) {
+        const title = feedRef
+          ? `追问：${feedRef.title}`.slice(0, 36)
+          : req.message.slice(0, 26);
         previewSessions.unshift({
           session_id: sessionId,
-          title: req.message.slice(0, 26),
+          title,
           mode: req.mode,
           updated_at: new Date().toISOString(),
           message_count: 1,
@@ -1566,13 +1571,18 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
             ? req.message.split(/\s+/)[0].replace("/skill:", "")
             : null,
         });
+      } else {
+        existing.message_count += 1;
+        existing.updated_at = new Date().toISOString();
       }
       setTimeout(() => {
         emitLocalEvent("pi_chat_event", {
           session_id: sessionId,
           turn_id: turnId,
           kind: "delta",
-          text: `结合你的知识库 [W:claims/epistemic-separation]，关于「${req.message}」的推演已就绪。`,
+          text: feedRef
+            ? `已结合文章《${feedRef.title}》与你的知识库 [W:claims/epistemic-separation]，围绕「${req.message}」的拆解已就绪。`
+            : `结合你的知识库 [W:claims/epistemic-separation]，关于「${req.message}」的推演已就绪。`,
         });
         emitLocalEvent("pi_chat_event", { session_id: sessionId, turn_id: turnId, kind: "done" });
       }, 150);

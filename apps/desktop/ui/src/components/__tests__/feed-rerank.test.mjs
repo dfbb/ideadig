@@ -300,3 +300,71 @@ test("Slice 4: filter log stage overview maps 7 pipeline stages and 2 bookmark s
   );
   assert.equal(bookmarkOverview[1].label, "正样本注入");
 });
+
+test("Slice 5: background feed refreshes never flicker already-loaded article or re-trigger list fetch on parent re-render", () => {
+  // Blocking list loading is ONLY true when entering a new (date/tab/query) scope.
+  assert.equal(logic.shouldShowBlockingListLoading(null, "2026-12-28\0recommended\0"), true);
+  assert.equal(
+    logic.shouldShowBlockingListLoading("2026-12-28\0recommended\0", "2026-12-28\0recommended\0"),
+    false,
+  );
+  assert.equal(
+    logic.shouldShowBlockingListLoading("2026-12-28\0recommended\0", "2026-12-27\0recommended\0"),
+    true,
+  );
+
+  // Reader never dims (opacity 0.65) or tears down ReadingTracker while an article is already loaded.
+  assert.equal(
+    logic.shouldShowReaderLoading({ listLoading: true, selectedId: "a1", hasLoadedItem: true }),
+    false,
+  );
+  // Switching to a newly selected article before its detail arrives DOES show reader loading.
+  assert.equal(
+    logic.shouldShowReaderLoading({ listLoading: false, selectedId: "a2", hasLoadedItem: false }),
+    true,
+  );
+  // Initial empty list load shows reader loading.
+  assert.equal(
+    logic.shouldShowReaderLoading({ listLoading: true, selectedId: undefined, hasLoadedItem: false }),
+    true,
+  );
+  // Idle empty state does not show loading.
+  assert.equal(
+    logic.shouldShowReaderLoading({ listLoading: false, selectedId: undefined, hasLoadedItem: false }),
+    false,
+  );
+
+  // Regression guard: FeedView/DailyList must not put unstable callback props in listFeed effect deps,
+  // and App must not defeat memo(FeedView) with inline arrow props.
+  const uiSrcDir = path.resolve(componentsDir, "..");
+  const feedViewSrc = fs.readFileSync(path.join(uiSrcDir, "views", "FeedView.tsx"), "utf8");
+  const appSrc = fs.readFileSync(path.join(uiSrcDir, "App.tsx"), "utf8");
+
+  assert.equal(
+    /onAutoFallback=\{\(\s*fromDate\s*,\s*toDate\s*\)\s*=>/.test(feedViewSrc),
+    false,
+    "FeedView must pass a stable useCallback for onAutoFallback instead of an inline arrow",
+  );
+  const listFeedBlock = feedViewSrc.slice(
+    feedViewSrc.indexOf("listFeed("),
+    feedViewSrc.indexOf("const handlePoolOrder"),
+  );
+  const depsMatch = listFeedBlock.match(/},\s*\[([^\]]+)\]\);/);
+  assert.ok(depsMatch, "DailyList listFeed useEffect must have an explicit dependency array");
+  assert.equal(
+    /\bonAutoFallback\b|\bonChangeFeedDate\b/.test(depsMatch[1]),
+    false,
+    "DailyList listFeed effect deps must not include callback props (onAutoFallback / onChangeFeedDate)",
+  );
+  const feedViewJsx = appSrc.slice(appSrc.indexOf("<FeedView"), appSrc.indexOf("</Activity>", appSrc.indexOf("<FeedView")));
+  assert.equal(
+    /onConsumeFocusRequest=\{\(/.test(feedViewJsx),
+    false,
+    "App must not pass an inline arrow for onConsumeFocusRequest (defeats memo(FeedView))",
+  );
+  assert.equal(
+    /onTriggerSync=\{\(\)\s*=>/.test(feedViewJsx),
+    false,
+    "App must not pass an inline arrow for onTriggerSync (defeats memo(FeedView))",
+  );
+});

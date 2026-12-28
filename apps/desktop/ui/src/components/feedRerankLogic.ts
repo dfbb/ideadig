@@ -199,6 +199,34 @@ export function isReadingActive(visibilityState: string, hasFocus: boolean): boo
   return visibilityState === "visible" && hasFocus;
 }
 
+/**
+ * Only show a blocking list-loading state when entering a new (date/tab/query) scope.
+ * Same-scope background refreshes (refreshToken / retry / reopenSeq / load-more) keep
+ * existing rows and the currently-open reader visually steady instead of flashing.
+ */
+export function shouldShowBlockingListLoading(
+  loadedScopeKey: string | null,
+  nextScopeKey: string,
+): boolean {
+  return loadedScopeKey !== nextScopeKey;
+}
+
+/**
+ * Determines whether FeedDetailPane should dim/disable while loading.
+ * Once the currently selected article detail is loaded (`hasLoadedItem`), background list
+ * refreshes must never dim the reader (`opacity: 0.65`) or tear down ReadingTracker.
+ */
+export function shouldShowReaderLoading(params: {
+  listLoading: boolean;
+  selectedId?: string | null;
+  hasLoadedItem: boolean;
+}): boolean {
+  if (params.hasLoadedItem) {
+    return false;
+  }
+  return params.listLoading || Boolean(params.selectedId);
+}
+
 export function estimateReadingSecs(rawText: string): number {
   let cjk = 0;
   for (const ch of rawText) {
