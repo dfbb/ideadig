@@ -733,6 +733,10 @@ impl SocialConnector {
         self.webcli.set_diting_auto_update(enabled);
     }
 
+    pub async fn restart_diting(&self, reason: &str) -> Result<(), ConnectorError> {
+        Ok(self.webcli.restart_diting(reason).await?)
+    }
+
     pub async fn check_diting_update(
         &self,
         apply: bool,

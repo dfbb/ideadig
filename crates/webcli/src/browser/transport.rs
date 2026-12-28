@@ -142,6 +142,23 @@ impl AdaptiveTransport {
         self.inner.diting.ensure_running(capped).await
     }
 
+    pub async fn ensure_l1_ready_for_site(
+        &self,
+        site: Option<&str>,
+        budget: Duration,
+    ) -> Result<(), WebCliError> {
+        let capped = budget.min(Duration::from_secs(10));
+        self.inner
+            .diting
+            .ensure_running_for_site(site, capped)
+            .await
+    }
+
+    pub async fn restart_l1(&self, reason: &str, budget: Duration) -> Result<(), WebCliError> {
+        let capped = budget.min(Duration::from_secs(10));
+        self.inner.diting.restart(reason, capped).await
+    }
+
     pub async fn ensure_l2_ready(
         &self,
         profile: Option<&ProfileSelection>,

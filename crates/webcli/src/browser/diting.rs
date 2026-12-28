@@ -18,13 +18,15 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 const SIDECAR_READY_MAX_TIMEOUT: Duration = Duration::from_secs(10);
 const SIDECAR_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SIDECAR_HEALTH_PROBE_INTERVAL_MS: u64 = 5_000;
+const SIDECAR_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROXY_ENV_KEYS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -37,6 +39,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
 ];
 
 pub struct RunningSidecar {
+    pub generation: u64,
     pub port: u16,
     pub version: String,
     pub source: DitingBinarySource,
@@ -44,12 +47,14 @@ pub struct RunningSidecar {
     pub ws_url: String,
     pub cdp: Arc<DirectCdpTransport>,
     pub pid: u32,
+    last_site: Mutex<Option<String>>,
+    last_health_check_ms: AtomicU64,
     child: Mutex<Option<tokio::process::Child>>,
 }
 
 impl RunningSidecar {
     pub fn is_alive(&self) -> bool {
-        if !self.cdp.is_alive() {
+        if !self.cdp.is_alive() || self.cdp.is_unhealthy() {
             return false;
         }
         if let Ok(mut guard) = self.child.try_lock() {
@@ -60,6 +65,16 @@ impl RunningSidecar {
             }
         }
         true
+    }
+
+    fn set_last_site(&self, site: Option<String>) {
+        if let Some(s) = site {
+            *self.last_site.lock().unwrap() = Some(s);
+        }
+    }
+
+    fn current_site(&self) -> Option<String> {
+        self.last_site.lock().unwrap().clone()
     }
 
     async fn shutdown_graceful(&mut self) {
@@ -97,6 +112,12 @@ impl BrowserCommandBridge for L1CdpBridge {
     ) -> Pin<Box<dyn Future<Output = Result<BridgeCommandResponse, WebCliError>> + Send>> {
         let cdp = Arc::clone(&self.cdp);
         Box::pin(async move {
+            if cdp.is_unhealthy() {
+                return Err(WebCliError::UnknownOutcome {
+                    code: "detached_mid_command".to_string(),
+                    message: "L1 diting sidecar marked unhealthy; awaiting restart".to_string(),
+                });
+            }
             let mut map = match req.payload {
                 Value::Object(m) => m,
                 Value::Null => Map::new(),
@@ -169,6 +190,8 @@ struct DitingManagerInner {
     http: reqwest::Client,
     sidecar: tokio::sync::RwLock<Option<RunningSidecar>>,
     update_lock: tokio::sync::Mutex<()>,
+    next_generation: AtomicU64,
+    active_generation: Mutex<Option<u64>>,
     active_pid: Mutex<Option<u32>>,
     active_cdp: Mutex<Option<Arc<DirectCdpTransport>>>,
     cached_status: Mutex<CachedStatus>,
@@ -203,6 +226,8 @@ impl DitingManager {
                 http,
                 sidecar: tokio::sync::RwLock::new(None),
                 update_lock: tokio::sync::Mutex::new(()),
+                next_generation: AtomicU64::new(1),
+                active_generation: Mutex::new(None),
                 active_pid: Mutex::new(None),
                 active_cdp: Mutex::new(None),
                 cached_status: Mutex::new(CachedStatus::default()),
@@ -307,8 +332,39 @@ impl DitingManager {
         self.inner.sidecar.read().await
     }
 
+    async fn probe_health(&self, port: u16, timeout: Duration) -> bool {
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        match self
+            .inner
+            .http
+            .get(&health_url)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("status").and_then(Value::as_str).map(|s| s == "ok"))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// Ensure L1 `diting` sidecar is running, healthy, CDP-connected, and seeded with `cookies.json`.
     pub async fn ensure_running(&self, budget: Duration) -> Result<(), WebCliError> {
+        self.ensure_running_for_site(None, budget).await
+    }
+
+    /// Ensure L1 `diting` sidecar is running and healthy for `site`.
+    /// When `site` differs from the site that last used the running `diting` instance,
+    /// gracefully restarts `diting` so each website starts with a fresh V8 heap / isolate.
+    pub async fn ensure_running_for_site(
+        &self,
+        site: Option<&str>,
+        budget: Duration,
+    ) -> Result<(), WebCliError> {
         if self.is_closed() {
             return Err(WebCliError::BrowserConnect {
                 kind: BrowserConnectKind::DaemonUnavailable,
@@ -317,13 +373,65 @@ impl DitingManager {
             });
         }
 
+        let norm_site = normalize_site_key(site);
+        let mut probed_unhealthy_gen: Option<u64> = None;
+
         // Fast path: check under read lock first, then drop immediately.
-        {
+        let fast_probe = {
             let guard = self.inner.sidecar.read().await;
             if let Some(ref sc) = *guard {
                 if sc.is_alive() {
-                    return Ok(());
+                    let prev_site = sc.current_site();
+                    let site_switched = match (&prev_site, &norm_site) {
+                        (Some(prev), Some(next)) => prev != next,
+                        _ => false,
+                    };
+                    if !site_switched {
+                        if prev_site.is_none() && norm_site.is_some() {
+                            sc.set_last_site(norm_site.clone());
+                        }
+                        let now_ms = now_epoch_ms();
+                        let last_ms = sc.last_health_check_ms.load(Ordering::Acquire);
+                        if now_ms.saturating_sub(last_ms) < SIDECAR_HEALTH_PROBE_INTERVAL_MS {
+                            return Ok(());
+                        }
+                        Some((sc.generation, sc.port))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            } else {
+                None
+            }
+        };
+
+        if let Some((gen, port)) = fast_probe {
+            if self.probe_health(port, SIDECAR_HEALTH_PROBE_TIMEOUT).await {
+                let guard = self.inner.sidecar.read().await;
+                if let Some(ref sc) = *guard {
+                    if sc.generation == gen && sc.is_alive() {
+                        sc.last_health_check_ms
+                            .store(now_epoch_ms(), Ordering::Release);
+                        let prev_site = sc.current_site();
+                        let site_switched = match (&prev_site, &norm_site) {
+                            (Some(prev), Some(next)) => prev != next,
+                            _ => false,
+                        };
+                        if !site_switched {
+                            if prev_site.is_none() && norm_site.is_some() {
+                                sc.set_last_site(norm_site.clone());
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    "[diting] /health probe failed for gen={gen} port={port}; recycling sidecar"
+                );
+                probed_unhealthy_gen = Some(gen);
             }
         }
 
@@ -336,17 +444,168 @@ impl DitingManager {
             });
         }
         if let Some(ref sc) = *guard {
-            if sc.is_alive() {
+            let failed_probe = probed_unhealthy_gen == Some(sc.generation);
+            let prev_site = sc.current_site();
+            let site_switched = match (&prev_site, &norm_site) {
+                (Some(prev), Some(next)) => prev != next,
+                _ => false,
+            };
+            if sc.is_alive() && !failed_probe && !site_switched {
+                if prev_site.is_none() && norm_site.is_some() {
+                    sc.set_last_site(norm_site.clone());
+                }
                 return Ok(());
+            }
+            if site_switched {
+                info!(
+                    "[diting] recycling sidecar on site switch: {} -> {}",
+                    prev_site.as_deref().unwrap_or("none"),
+                    norm_site.as_deref().unwrap_or("none")
+                );
             }
         }
 
-        // Shutdown dead sidecar if present
+        // Shutdown dead, unhealthy, or previous-site sidecar if present
         if let Some(mut old) = guard.take() {
             old.shutdown_graceful().await;
             self.clear_active_tracking();
         }
 
+        cleanup_orphan_pid(&self.inner.pid_path);
+
+        let (bin_path, source) = self.resolved_binary().ok_or_else(|| {
+            WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "No diting binary found (checked WEBCLI_DITING_BIN, current.json, bundled sidecar, PATH).".to_string(),
+                hint: Some("Run scripts/fetch-diting.sh or set WEBCLI_DITING_BIN.".to_string()),
+            }
+        })?;
+
+        let (mut started, _) = self
+            .start_with_rollback(&bin_path, source, budget.min(SIDECAR_READY_MAX_TIMEOUT))
+            .await?;
+        if self.is_closed() {
+            started.shutdown_graceful().await;
+            self.clear_active_tracking();
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+        started.set_last_site(norm_site);
+        self.record_active_tracking(&started);
+        *guard = Some(started);
+        Ok(())
+    }
+
+    /// Recover from an unresponsive or wedged `diting` sidecar identified by `stale_generation`.
+    /// Immediately closes the wedged CDP WebSocket (if still active on `stale_generation`) so
+    /// blocked concurrent readers drop their read guards instead of delaying restart, then
+    /// restarts `diting` at most once for that generation. Returns `Ok(true)` if this call
+    /// performed the restart, or `Ok(false)` if another caller already restarted it.
+    pub async fn recover_unresponsive(
+        &self,
+        stale_generation: u64,
+        site: Option<&str>,
+        budget: Duration,
+        reason: &str,
+    ) -> Result<bool, WebCliError> {
+        if self.is_closed() {
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+
+        // Unblock any other concurrent reader wedged on this exact generation before waiting
+        // on the write lock.
+        {
+            let active_gen = *self.inner.active_generation.lock().unwrap();
+            if active_gen == Some(stale_generation) {
+                if let Some(cdp) = self.inner.active_cdp.lock().unwrap().as_ref().cloned() {
+                    cdp.mark_unhealthy();
+                    cdp.close_nonblocking();
+                }
+            }
+        }
+
+        let norm_site = normalize_site_key(site);
+        let mut guard = self.inner.sidecar.write().await;
+        if self.is_closed() {
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+        if let Some(ref sc) = *guard {
+            if sc.generation != stale_generation && sc.is_alive() {
+                if sc.current_site().is_none() && norm_site.is_some() {
+                    sc.set_last_site(norm_site);
+                }
+                return Ok(false);
+            }
+        }
+
+        warn!("[diting] recovering unresponsive sidecar (gen={stale_generation}): {reason}");
+        if let Some(mut old) = guard.take() {
+            old.shutdown_graceful().await;
+            self.clear_active_tracking();
+        }
+        cleanup_orphan_pid(&self.inner.pid_path);
+
+        let (bin_path, source) = self.resolved_binary().ok_or_else(|| {
+            WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "No diting binary found (checked WEBCLI_DITING_BIN, current.json, bundled sidecar, PATH).".to_string(),
+                hint: Some("Run scripts/fetch-diting.sh or set WEBCLI_DITING_BIN.".to_string()),
+            }
+        })?;
+
+        let (mut started, _) = self
+            .start_with_rollback(&bin_path, source, budget.min(SIDECAR_READY_MAX_TIMEOUT))
+            .await?;
+        if self.is_closed() {
+            started.shutdown_graceful().await;
+            self.clear_active_tracking();
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+        started.set_last_site(norm_site);
+        self.record_active_tracking(&started);
+        *guard = Some(started);
+        Ok(true)
+    }
+
+    /// Gracefully restart the running `diting` sidecar on demand, replaying `cookies.json`.
+    pub async fn restart(&self, reason: &str, budget: Duration) -> Result<(), WebCliError> {
+        if self.is_closed() {
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+
+        let mut guard = self.inner.sidecar.write().await;
+        if self.is_closed() {
+            return Err(WebCliError::BrowserConnect {
+                kind: BrowserConnectKind::DaemonUnavailable,
+                message: "Diting sidecar manager is shut down.".to_string(),
+                hint: None,
+            });
+        }
+
+        info!("[diting] restarting sidecar: {reason}");
+        if let Some(mut old) = guard.take() {
+            old.shutdown_graceful().await;
+            self.clear_active_tracking();
+        }
         cleanup_orphan_pid(&self.inner.pid_path);
 
         let (bin_path, source) = self.resolved_binary().ok_or_else(|| {
@@ -700,8 +959,10 @@ impl DitingManager {
         }
 
         pid_guard.disarm();
-        info!("[diting] sidecar ready pid={pid} port={port} version={version} source={source:?}");
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        info!("[diting] sidecar ready gen={generation} pid={pid} port={port} version={version} source={source:?}");
         Ok(RunningSidecar {
+            generation,
             port,
             version,
             source,
@@ -709,11 +970,14 @@ impl DitingManager {
             ws_url,
             cdp,
             pid,
+            last_site: Mutex::new(None),
+            last_health_check_ms: AtomicU64::new(now_epoch_ms()),
             child: Mutex::new(Some(child)),
         })
     }
 
     fn record_active_tracking(&self, sc: &RunningSidecar) {
+        *self.inner.active_generation.lock().unwrap() = Some(sc.generation);
         *self.inner.active_pid.lock().unwrap() = (sc.pid > 0).then_some(sc.pid);
         *self.inner.active_cdp.lock().unwrap() = Some(Arc::clone(&sc.cdp));
         *self.inner.cached_status.lock().unwrap() = CachedStatus {
@@ -724,6 +988,7 @@ impl DitingManager {
     }
 
     fn clear_active_tracking(&self) {
+        *self.inner.active_generation.lock().unwrap() = None;
         *self.inner.active_pid.lock().unwrap() = None;
         *self.inner.active_cdp.lock().unwrap() = None;
         *self.inner.cached_status.lock().unwrap() = CachedStatus::default();
@@ -743,6 +1008,7 @@ impl DitingManager {
     /// Non-blocking terminal shutdown safe inside `Drop` or sync cleanup paths.
     pub fn shutdown_nonblocking(&self) {
         self.inner.closed.store(true, Ordering::Release);
+        *self.inner.active_generation.lock().unwrap() = None;
         if let Some(cdp) = self.inner.active_cdp.lock().unwrap().take() {
             cdp.close_nonblocking();
         }
@@ -827,6 +1093,24 @@ fn resolve_diting_binary_with_env(
     }
 
     None
+}
+
+fn normalize_site_key(site: Option<&str>) -> Option<String> {
+    let raw = site?.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(match raw.as_str() {
+        "x" => "twitter".to_string(),
+        _ => raw,
+    })
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn diting_exe_name() -> &'static str {
@@ -1091,5 +1375,17 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn normalize_site_key_folds_case_and_x_alias() {
+        assert_eq!(normalize_site_key(Some("  X ")).as_deref(), Some("twitter"));
+        assert_eq!(
+            normalize_site_key(Some("Twitter")).as_deref(),
+            Some("twitter")
+        );
+        assert_eq!(normalize_site_key(Some("zhihu")).as_deref(), Some("zhihu"));
+        assert_eq!(normalize_site_key(Some("   ")), None);
+        assert_eq!(normalize_site_key(None), None);
     }
 }

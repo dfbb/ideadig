@@ -14,6 +14,20 @@ use tracing::warn;
 const CDP_RESPONSE_BODY_CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MUTE_SDK_MODULE_SOURCE: &str = include_str!("../../assets/sdk/browser/mute.js");
 
+/// Returns `true` when a CDP JSON-RPC error message indicates the browser
+/// runtime / V8 isolate is wedged or timed out rather than a normal script error.
+pub fn is_cdp_unresponsive_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "promise evaluation timed out",
+        "frozen realm",
+        "isolate cordoned",
+        "execution terminated",
+        "cdp connection closed",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Extracts the self-executing page-mute script directly from `assets/sdk/browser/mute.js`
 /// so Direct CDP pre-navigation injection and Extension `exec` share one source of truth.
 pub(crate) fn page_mute_init_js() -> &'static str {
@@ -136,6 +150,7 @@ pub struct DirectCdpTransport {
     endpoint: String,
     is_browser_level: bool,
     alive: Arc<AtomicBool>,
+    unhealthy: AtomicBool,
     next_id: AtomicU64,
     mute_script_installed: AtomicBool,
     out_tx: mpsc::UnboundedSender<Message>,
@@ -244,6 +259,7 @@ impl DirectCdpTransport {
             endpoint: endpoint.to_string(),
             is_browser_level,
             alive,
+            unhealthy: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             mute_script_installed: AtomicBool::new(false),
             out_tx,
@@ -298,6 +314,14 @@ impl DirectCdpTransport {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::Acquire)
+    }
+
+    pub fn mark_unhealthy(&self) {
+        self.unhealthy.store(true, Ordering::Release);
     }
 
     pub fn close_nonblocking(&self) {
@@ -357,6 +381,14 @@ impl DirectCdpTransport {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, WebCliError> {
+        if self.is_unhealthy() {
+            return Err(WebCliError::UnknownOutcome {
+                code: "detached_mid_command".to_string(),
+                message: format!(
+                    "CDP transport marked unhealthy before {method}; awaiting sidecar restart"
+                ),
+            });
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -377,6 +409,7 @@ impl DirectCdpTransport {
             .is_err()
         {
             self.state.lock().unwrap().pending.remove(&id);
+            self.mark_unhealthy();
             return Err(WebCliError::BrowserConnect {
                 kind: BrowserConnectKind::ProfileDisconnected,
                 message: "CDP WebSocket is closed.".to_string(),
@@ -386,17 +419,26 @@ impl DirectCdpTransport {
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(msg))) => Err(WebCliError::CommandExecution {
-                code: "cdp_error".to_string(),
-                message: msg,
-                hint: None,
-            }),
-            Ok(Err(_)) => Err(WebCliError::UnknownOutcome {
-                code: "detached_mid_command".to_string(),
-                message: format!("CDP connection dropped during {method}"),
-            }),
+            Ok(Ok(Err(msg))) => {
+                if is_cdp_unresponsive_message(&msg) {
+                    self.mark_unhealthy();
+                }
+                Err(WebCliError::CommandExecution {
+                    code: "cdp_error".to_string(),
+                    message: msg,
+                    hint: None,
+                })
+            }
+            Ok(Err(_)) => {
+                self.mark_unhealthy();
+                Err(WebCliError::UnknownOutcome {
+                    code: "detached_mid_command".to_string(),
+                    message: format!("CDP connection dropped during {method}"),
+                })
+            }
             Err(_) => {
                 self.state.lock().unwrap().pending.remove(&id);
+                self.mark_unhealthy();
                 Err(WebCliError::UnknownOutcome {
                     code: "cdp_timeout".to_string(),
                     message: format!("CDP method {method} timed out after {}s", timeout.as_secs()),

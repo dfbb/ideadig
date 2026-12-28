@@ -446,7 +446,7 @@ impl WebCli {
                 hint: None,
             };
         } else {
-            match transport.ensure_l1_ready(l1_budget).await {
+            match transport.ensure_l1_ready_for_site(Some(&req.site), l1_budget).await {
                 Ok(()) => {
                     l1_healthy = true;
 
@@ -503,6 +503,8 @@ impl WebCli {
                                     .set_browser_cookies(&seeded_cdp_vals, Duration::from_secs(3))
                                     .await;
                             }
+                            let sidecar_gen = sc.generation;
+                            let sidecar_cdp = Arc::clone(&sc.cdp);
                             let l1_bridge = transport.l1_bridge_for_cdp(Arc::clone(&sc.cdp));
                             let res = self
                                 .inner
@@ -513,7 +515,7 @@ impl WebCli {
                                     Some(Arc::clone(&l1_bridge)),
                                 )
                                 .await;
-                            Some((res, l1_bridge))
+                            Some((res, l1_bridge, sidecar_gen, sidecar_cdp))
                         } else {
                             None
                         }
@@ -521,7 +523,7 @@ impl WebCli {
                     };
 
                     match l1_outcome {
-                        Some((Ok(res), l1_bridge)) => {
+                        Some((Ok(res), l1_bridge, _, _)) => {
                             if is_auth_false_result(&req, &res) {
                                 auth_false_res = Some(res);
                                 l1_err = WebCliError::AuthRequired {
@@ -537,17 +539,126 @@ impl WebCli {
                                 return Ok(res);
                             }
                         }
-                        Some((Err(err), l1_bridge)) => {
-                            // NEVER fallback on Write + UnknownOutcome
+                        Some((Err(err), l1_bridge, sidecar_gen, sidecar_cdp)) => {
+                            let unresponsive = sidecar_cdp.is_unhealthy()
+                                || !sidecar_cdp.is_alive()
+                                || is_l1_unresponsive_error(&err);
+
+                            // NEVER retry or fallback on Write + UnknownOutcome, but still
+                            // recover a wedged diting sidecar so subsequent commands stay healthy.
                             if access == CommandAccess::Write && err.is_outcome_unknown() {
+                                if unresponsive {
+                                    let _ = transport
+                                        .diting_manager()
+                                        .recover_unresponsive(
+                                            sidecar_gen,
+                                            Some(&req.site),
+                                            l1_budget,
+                                            &err.to_string(),
+                                        )
+                                        .await;
+                                }
                                 slot_guard.retain_until_ttl();
                                 return Err(err);
                             }
-                            if !is_tier_fallback_eligible(&err) {
-                                slot_guard.release_known(&l1_bridge).await;
-                                return Err(err);
+
+                            if unresponsive && access == CommandAccess::Read {
+                                match transport
+                                    .diting_manager()
+                                    .recover_unresponsive(
+                                        sidecar_gen,
+                                        Some(&req.site),
+                                        l1_budget,
+                                        &err.to_string(),
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let retry_outcome = {
+                                            let guard = transport
+                                                .diting_manager()
+                                                .acquire_read_guard()
+                                                .await;
+                                            if let Some(ref sc) = *guard {
+                                                let retry_cdp = Arc::clone(&sc.cdp);
+                                                let retry_bridge = transport
+                                                    .l1_bridge_for_cdp(Arc::clone(&sc.cdp));
+                                                let res = self
+                                                    .inner
+                                                    .pool
+                                                    .execute_command_with_override(
+                                                        req.clone(),
+                                                        None,
+                                                        Some(Arc::clone(&retry_bridge)),
+                                                    )
+                                                    .await;
+                                                Some((res, retry_bridge, retry_cdp))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        match retry_outcome {
+                                            Some((Ok(res), retry_bridge, _)) => {
+                                                if is_auth_false_result(&req, &res) {
+                                                    auth_false_res = Some(res);
+                                                    l1_err = WebCliError::AuthRequired {
+                                                        domain: domains
+                                                            .first()
+                                                            .cloned()
+                                                            .unwrap_or_else(|| req.site.clone()),
+                                                        message:
+                                                            "L1 auth check reported logged_in=false"
+                                                                .to_string(),
+                                                        recovery: None,
+                                                    };
+                                                } else {
+                                                    slot_guard.release_known(&retry_bridge).await;
+                                                    return Ok(res);
+                                                }
+                                            }
+                                            Some((Err(err2), retry_bridge, retry_cdp)) => {
+                                                let retry_unresponsive = retry_cdp.is_unhealthy()
+                                                    || !retry_cdp.is_alive()
+                                                    || is_l1_unresponsive_error(&err2);
+                                                if retry_unresponsive {
+                                                    retry_cdp.mark_unhealthy();
+                                                    l1_err = err2;
+                                                } else if !is_tier_fallback_eligible(&err2) {
+                                                    slot_guard.release_known(&retry_bridge).await;
+                                                    return Err(err2);
+                                                } else {
+                                                    l1_err = err2;
+                                                }
+                                            }
+                                            None => {
+                                                l1_healthy = false;
+                                                l1_err = err;
+                                            }
+                                        }
+                                    }
+                                    Err(restart_err) => {
+                                        l1_healthy = false;
+                                        l1_err = restart_err;
+                                    }
+                                }
+                            } else {
+                                if unresponsive {
+                                    let _ = transport
+                                        .diting_manager()
+                                        .recover_unresponsive(
+                                            sidecar_gen,
+                                            Some(&req.site),
+                                            l1_budget,
+                                            &err.to_string(),
+                                        )
+                                        .await;
+                                }
+                                if !is_tier_fallback_eligible(&err) {
+                                    slot_guard.release_known(&l1_bridge).await;
+                                    return Err(err);
+                                }
+                                l1_err = err;
                             }
-                            l1_err = err;
                         }
                         None => {
                             l1_healthy = false;
@@ -746,8 +857,15 @@ impl WebCli {
 
     pub async fn auth_status(
         &self,
-        opts: AuthStatusOptions,
+        mut opts: AuthStatusOptions,
     ) -> Result<Vec<AuthStatusRow>, WebCliError> {
+        // Under L1 diting, serialize default multi-site auth checks so heavy SPAs do not
+        // compete inside one V8 process or race on site-switch sidecar restarts.
+        if opts.concurrency.is_none()
+            && self.inner.config.bridge_mode == BridgeMode::DitingWithExtensionFallback
+        {
+            opts.concurrency = Some(1);
+        }
         let snapshot = self.current_snapshot();
         auth::check_auth_status(self, &snapshot, opts).await
     }
@@ -796,7 +914,11 @@ impl WebCli {
                                     .config
                                     .connect_timeout
                                     .min(Duration::from_secs(10));
-                                if transport.ensure_l1_ready(l1_budget).await.is_ok() {
+                                if transport
+                                    .ensure_l1_ready_for_site(Some(&site_lc), l1_budget)
+                                    .await
+                                    .is_ok()
+                                {
                                     let cdp_vals = CookieStore::to_cdp_values(&cookies);
                                     let verify_timeout = opts
                                         .timeout
@@ -916,6 +1038,21 @@ impl WebCli {
                 transport
                     .diting_manager()
                     .ensure_running(self.inner.config.connect_timeout)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gracefully restarts the managed L1 `diting` sidecar under `DitingWithExtensionFallback`.
+    pub async fn restart_diting(&self, reason: &str) -> Result<(), WebCliError> {
+        if let Some(ref transport) = self.inner.adaptive_transport {
+            if matches!(
+                self.inner.config.bridge_mode,
+                BridgeMode::DitingWithExtensionFallback
+            ) {
+                transport
+                    .restart_l1(reason, self.inner.config.connect_timeout)
                     .await?;
             }
         }
@@ -1224,6 +1361,23 @@ pub fn is_waf_or_captcha_error(err: &WebCliError) -> bool {
         "risk_control",
     ];
     MARKERS.iter().any(|m| text.contains(m))
+}
+
+fn is_l1_unresponsive_error(err: &WebCliError) -> bool {
+    match err {
+        WebCliError::Timeout { .. } => true,
+        WebCliError::UnknownOutcome { code, .. } => {
+            matches!(code.as_str(), "cdp_timeout" | "detached_mid_command")
+        }
+        WebCliError::CommandExecution { code, message, .. } => {
+            code == "cdp_error" && crate::browser::cdp::is_cdp_unresponsive_message(message)
+        }
+        WebCliError::BrowserConnect {
+            kind: BrowserConnectKind::ProfileDisconnected | BrowserConnectKind::DaemonUnavailable,
+            ..
+        } => true,
+        _ => false,
+    }
 }
 
 fn is_tier_fallback_eligible(err: &WebCliError) -> bool {

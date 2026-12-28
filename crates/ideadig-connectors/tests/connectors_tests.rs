@@ -1914,6 +1914,94 @@ fn arxiv_url_normalization_and_latexml_html_to_markdown() {
     assert!(!md.contains("Cited by:"), "bib back-citations must be stripped:\n{md}");
 }
 
+#[test]
+fn arxiv_html_filters_latexml_preamble_leaks_and_ltx_error_nodes() {
+    use ideadig_connectors::arxiv_html_to_markdown;
+
+    let html = r##"<!DOCTYPE html>
+<html>
+<body>
+  <article class="ltx_document ltx_authors_1line" lang="en">
+    <div id="p1" class="ltx_para"><span id="p1.1" class="ltx_ERROR undefined">\setlist</span>
+      <p id="p1.2" class="ltx_p">[itemize]leftmargin=18pt,noitemsep,topsep=2pt
+        <span id="p1.2.1" class="ltx_ERROR undefined">\captionsetup</span>[figure]position=bottom,skip=9pt
+        <span id="p1.2.2" class="ltx_ERROR undefined">\reportsetup</span> accent=3570BC,secondary=374A5D
+        <span id="p1.2.3" class="ltx_ERROR undefined">\tcbset</span>nrAbstract/.append style=top=3mm
+        <span id="p1.2.4" class="ltx_ERROR undefined">\pdfstringdefDisableCommands</span>
+        <span id="p1.2.6" class="ltx_ERROR undefined">\reportaffiliation</span>[1]NUS
+        <span id="p1.2.11" class="ltx_ERROR undefined">\reportresource</span>[code]GitHub: https://github.com/Enderfga/PixRenderer
+        <span id="p1.2.18" class="ltx_ERROR undefined">\hypersetup</span>citecolor=reportDeepAccent,pdftitle=PixRenderer</p>
+    </div>
+    <h1 class="ltx_title ltx_title_document"><span class="ltx_ERROR undefined">\texorpdfstring</span>PixRenderer: VAE-Free Streaming Generative Reference Rendering</h1>
+    <div id="abstract1" class="ltx_abstract">
+      <h6 class="ltx_title ltx_title_abstract">Abstract</h6>
+      <p class="ltx_p">We present <span class="ltx_ERROR undefined">\texorpdfstring</span><span class="ltx_ERROR undefined">\pdfxform</span>PixRenderer with adherence <math class="ltx_Math" alttext="\alpha = 1" display="inline"><semantics><mrow><mi>α</mi></mrow><annotation encoding="application/x-tex">\alpha = 1</annotation></semantics></math>.</p>
+    </div>
+    <div id="5" class="ltx_logical-block">
+      <div id="p2" class="ltx_para">
+        <img src="2612.41443v1/teaser.png" width="476" height="192" alt="[Uncaptioned image]">
+        <span id="p2.1" class="ltx_ERROR undefined">\captionof</span>
+        <p id="p2.2" class="ltx_p">Teaser caption preserved after abstract.</p>
+      </div>
+    </div>
+    <div id="p3" class="ltx_para"><span id="p3.1" class="ltx_ERROR undefined">\reportabstract</span></div>
+    <section id="S1" class="ltx_section">
+      <h2 class="ltx_title ltx_title_section"><span class="ltx_tag ltx_tag_section">1 </span>Introduction</h2>
+      <p class="ltx_p">As illustrated in <span class="ltx_ERROR undefined">\cref</span>fig:pipeline, we drop the 3D VAE.</p>
+      <div class="ltx_flex_figure">
+        <span class="ltx_ERROR undefined">{tabularx}</span>
+        <p class="ltx_p"><span class="ltx_ERROR undefined">\toprule</span>Method Score 92.8<span class="ltx_ERROR undefined">\bottomrule</span></p>
+      </div>
+    </section>
+  </article>
+</body>
+</html>"##;
+
+    let md = arxiv_html_to_markdown(html, "https://arxiv.org/html/2612.41443v1")
+        .expect("convert LaTeXML HTML with TeX errors");
+
+    // Preamble leak block and all its leaked option arguments must be completely removed
+    for leaked in [
+        "\\setlist",
+        "leftmargin=18pt",
+        "\\captionsetup",
+        "position=bottom,skip=9pt",
+        "\\reportsetup",
+        "accent=3570BC",
+        "\\tcbset",
+        "nrAbstract/.append",
+        "\\pdfstringdefDisableCommands",
+        "\\reportaffiliation",
+        "\\reportresource",
+        "\\hypersetup",
+        "citecolor=reportDeepAccent",
+    ] {
+        assert!(!md.contains(leaked), "preamble leak `{leaked}` must be stripped:\n{md}");
+    }
+
+    // Inline ltx_ERROR nodes must be stripped across abstract, teaser, sections, and tables
+    for err_cmd in [
+        "\\texorpdfstring",
+        "\\pdfxform",
+        "\\captionof",
+        "\\reportabstract",
+        "\\cref",
+        "{tabularx}",
+        "\\toprule",
+        "\\bottomrule",
+    ] {
+        assert!(!md.contains(err_cmd), "ltx_ERROR `{err_cmd}` must be stripped:\n{md}");
+    }
+
+    // Legitimate paper content and math TeX commands must remain intact
+    assert!(md.starts_with("## Abstract"), "cleaned output should start cleanly at Abstract:\n{md}");
+    assert!(md.contains("We present PixRenderer with adherence $\\alpha = 1$."), "abstract text or math broken:\n{md}");
+    assert!(md.contains("![Uncaptioned image](https://arxiv.org/html/2612.41443v1/teaser.png)"), "post-abstract teaser image must not be dropped:\n{md}");
+    assert!(md.contains("Teaser caption preserved after abstract."), "post-abstract teaser caption must not be dropped:\n{md}");
+    assert!(md.contains("## 1 Introduction"), "section heading missing:\n{md}");
+    assert!(md.contains("Method Score 92.8"), "table body text must remain after stripping ltx_ERROR:\n{md}");
+}
+
 #[tokio::test]
 async fn arxiv_search_directly_fetches_html_full_text_with_404_abstract_fallback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

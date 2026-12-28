@@ -1032,3 +1032,331 @@ http.server.HTTPServer(('127.0.0.1', int('$PORT')), H).serve_forever()
     cdp_srv.abort();
     l2_srv.abort();
 }
+
+#[cfg(unix)]
+fn install_counting_mock_diting_sidecar(
+    state_dir: &Path,
+    ws_url: &str,
+    version: &str,
+    spawn_log: &Path,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ver_dir = state_dir.join("diting").join("versions").join(version);
+    fs::create_dir_all(&ver_dir).unwrap();
+    let bin = ver_dir.join("diting");
+    let log_str = spawn_log.to_string_lossy();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "diting {version}"
+  exit 0
+fi
+echo "$$" >> "{log_str}"
+PORT="${{DITING_BIND##*:}}"
+exec python3 -c "
+import http.server, json
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            b = json.dumps({{'status':'ok','version':'{version}'}}).encode()
+        elif self.path == '/json/version':
+            b = json.dumps({{'webSocketDebuggerUrl':'{ws_url}'}}).encode()
+        else:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *args): pass
+http.server.HTTPServer(('127.0.0.1', int('$PORT')), H).serve_forever()
+"
+"#
+    );
+    fs::write(&bin, script.as_bytes()).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let updater = DitingUpdater::new(state_dir);
+    updater
+        .write_current_pointer_atomic(&CurrentPointer {
+            version: version.to_string(),
+            binary_path: bin,
+            sha256: "mock".to_string(),
+            previous_version: None,
+            previous_binary_path: None,
+        })
+        .unwrap();
+}
+
+fn read_spawn_count(spawn_log: &Path) -> usize {
+    fs::read_to_string(spawn_log)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unresponsive_diting_promise_timeout_auto_restarts_and_retries_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext_dir = tmp.path().join("ext");
+    write_test_adapter(
+        &ext_dir,
+        "twitter",
+        "bookmarks",
+        "return await page.evaluate('window.__items');",
+    );
+    write_test_adapter(
+        &ext_dir,
+        "reddit",
+        "saved",
+        r#"try {
+            return await page.evaluate('window.__items');
+        } catch (err) {
+            throw new Error('Reddit listing unavailable.');
+        }"#,
+    );
+
+    let ws_conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_counter = Arc::clone(&ws_conn_count);
+    let app = Router::new().route(
+        "/devtools/browser/mock",
+        get(move |ws: WebSocketUpgrade| {
+            let conn_id = conn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let mut target_seq = 1u64;
+                    while let Some(Ok(AxumWsMsg::Text(txt))) = socket.next().await {
+                        let msg: Value = match serde_json::from_str(&txt) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        let id = msg["id"].as_u64().unwrap_or(0);
+                        let method = msg["method"].as_str().unwrap_or("");
+                        let params = &msg["params"];
+                        let session_id = msg.get("sessionId").cloned();
+
+                        if method == "Runtime.evaluate"
+                            && params["expression"]
+                                .as_str()
+                                .unwrap_or("")
+                                .contains("window.__items")
+                            && (conn_id == 1 || conn_id == 3)
+                        {
+                            let mut err_resp = json!({
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Promise evaluation timed out"
+                                }
+                            });
+                            if let Some(sid) = session_id {
+                                err_resp["sessionId"] = sid;
+                            }
+                            let _ = socket
+                                .send(AxumWsMsg::Text(err_resp.to_string().into()))
+                                .await;
+                            continue;
+                        }
+
+                        let result = match method {
+                            "Target.createTarget" => {
+                                let tid = format!("t_{target_seq}");
+                                target_seq += 1;
+                                json!({ "targetId": tid })
+                            }
+                            "Target.attachToTarget" => {
+                                let tid = params["targetId"].as_str().unwrap_or("t_1");
+                                json!({ "sessionId": format!("sid_{tid}") })
+                            }
+                            "Target.closeTarget" => json!({ "success": true }),
+                            "Page.enable" | "Page.addScriptToEvaluateOnNewDocument" => json!({}),
+                            "Page.navigate" => json!({ "frameId": "f1" }),
+                            "Storage.setCookies" => json!({}),
+                            "Storage.getCookies" => json!({ "cookies": [] }),
+                            "Runtime.evaluate" => {
+                                let expr = params["expression"].as_str().unwrap_or("");
+                                if expr == "location.href" {
+                                    json!({ "result": { "type": "string", "value": "https://example.com/" } })
+                                } else {
+                                    json!({
+                                        "result": {
+                                            "type": "object",
+                                            "value": [{ "id": format!("conn-{conn_id}"), "title": "recovered" }]
+                                        }
+                                    })
+                                }
+                            }
+                            _ => json!({}),
+                        };
+                        let mut resp = json!({ "id": id, "result": result });
+                        if let Some(sid) = session_id {
+                            resp["sessionId"] = sid;
+                        }
+                        if socket
+                            .send(AxumWsMsg::Text(resp.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cdp_srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let ws_url = format!("ws://{addr}/devtools/browser/mock");
+
+    let spawn_log = tmp.path().join("spawns.log");
+    install_counting_mock_diting_sidecar(tmp.path(), &ws_url, "0.18.2", &spawn_log);
+    CookieStore::new(tmp.path())
+        .merge_and_save_0600(&[webcli::browser::CanonicalCookie {
+            name: "sid".to_string(),
+            value: "ok".to_string(),
+            domain: ".example.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: None,
+            expires: None,
+            host_only: None,
+        }])
+        .unwrap();
+
+    let (l2_port, _l2_hits, l2_srv) =
+        start_mock_l2_daemon("2.1.0", false, json!({}), json!([])).await;
+
+    let webcli = WebCliBuilder::new()
+        .bridge_mode(BridgeMode::DitingWithExtensionFallback)
+        .bridge_port(l2_port)
+        .disable_builtins(true)
+        .state_dir(tmp.path())
+        .external_adapters_dir(&ext_dir)
+        .connect_timeout(Duration::from_secs(5))
+        .open_extension_store_on_missing(false)
+        .build()
+        .unwrap();
+
+    let tw = webcli
+        .call("twitter", "bookmarks", json!({}))
+        .await
+        .expect("twitter/bookmarks must recover after automatic diting restart");
+    assert_eq!(tw.data, json!([{ "id": "conn-2", "title": "recovered" }]));
+    assert_eq!(read_spawn_count(&spawn_log), 2);
+
+    let rd = webcli
+        .call("reddit", "saved", json!({}))
+        .await
+        .expect("reddit/saved must recover even when JS adapter re-wraps Promise timeout error");
+    assert_eq!(rd.data, json!([{ "id": "conn-4", "title": "recovered" }]));
+    assert_eq!(read_spawn_count(&spawn_log), 4);
+
+    webcli.shutdown_nonblocking();
+    cdp_srv.abort();
+    l2_srv.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn site_switch_recycles_diting_instance_while_same_site_reuses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext_dir = tmp.path().join("ext");
+    write_test_adapter(
+        &ext_dir,
+        "twitter",
+        "bookmarks",
+        "return await page.evaluate('window.__items');",
+    );
+    write_test_adapter(
+        &ext_dir,
+        "twitter",
+        "likes",
+        "return await page.evaluate('window.__items');",
+    );
+    write_test_adapter(
+        &ext_dir,
+        "zhihu",
+        "collections",
+        "return await page.evaluate('window.__items');",
+    );
+    write_test_adapter(
+        &ext_dir,
+        "zhihu",
+        "collection",
+        "return await page.evaluate('window.__items');",
+    );
+    write_test_adapter(
+        &ext_dir,
+        "weibo",
+        "favorites",
+        "return await page.evaluate('window.__items');",
+    );
+
+    let (ws_url, _cdp_state, cdp_srv) = start_mock_cdp_server("ok").await;
+    let spawn_log = tmp.path().join("spawns.log");
+    install_counting_mock_diting_sidecar(tmp.path(), &ws_url, "0.18.2", &spawn_log);
+    CookieStore::new(tmp.path())
+        .merge_and_save_0600(&[webcli::browser::CanonicalCookie {
+            name: "sid".to_string(),
+            value: "ok".to_string(),
+            domain: ".example.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: None,
+            expires: None,
+            host_only: None,
+        }])
+        .unwrap();
+    let (l2_port, _l2_hits, l2_srv) =
+        start_mock_l2_daemon("2.1.0", false, json!({}), json!([])).await;
+
+    let webcli = WebCliBuilder::new()
+        .bridge_mode(BridgeMode::DitingWithExtensionFallback)
+        .bridge_port(l2_port)
+        .disable_builtins(true)
+        .state_dir(tmp.path())
+        .external_adapters_dir(&ext_dir)
+        .connect_timeout(Duration::from_secs(5))
+        .open_extension_store_on_missing(false)
+        .build()
+        .unwrap();
+
+    webcli.call("twitter", "bookmarks", json!({})).await.unwrap();
+    assert_eq!(read_spawn_count(&spawn_log), 1);
+    webcli.call("twitter", "likes", json!({})).await.unwrap();
+    assert_eq!(
+        read_spawn_count(&spawn_log),
+        1,
+        "same-site calls must reuse the running diting sidecar"
+    );
+
+    webcli.call("zhihu", "collections", json!({})).await.unwrap();
+    assert_eq!(
+        read_spawn_count(&spawn_log),
+        2,
+        "switching twitter -> zhihu must restart diting"
+    );
+    webcli.call("zhihu", "collection", json!({})).await.unwrap();
+    assert_eq!(read_spawn_count(&spawn_log), 2);
+
+    webcli.call("weibo", "favorites", json!({})).await.unwrap();
+    assert_eq!(
+        read_spawn_count(&spawn_log),
+        3,
+        "switching zhihu -> weibo must restart diting"
+    );
+
+    // Explicit restart_diting also recycles cleanly
+    webcli.restart_diting("manual test").await.unwrap();
+    assert_eq!(read_spawn_count(&spawn_log), 4);
+
+    webcli.shutdown_nonblocking();
+    cdp_srv.abort();
+    l2_srv.abort();
+}

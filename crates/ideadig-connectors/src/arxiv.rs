@@ -274,6 +274,9 @@ pub fn arxiv_html_to_markdown(raw_html: &str, page_url: &str) -> Option<String> 
         .add_handler(
             vec!["h1", "h2", "h3", "h4", "h5", "h6"],
             |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
+                if is_ltx_error(element.node) {
+                    return Some(String::new().into());
+                }
                 if element.tag == "h1" && has_class(element.node, "ltx_title_document") {
                     return Some(String::new().into());
                 }
@@ -376,6 +379,9 @@ pub fn arxiv_html_to_markdown(raw_html: &str, page_url: &str) -> Option<String> 
         .add_handler(
             vec!["a"],
             move |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
+                if is_ltx_error(element.node) {
+                    return Some(String::new().into());
+                }
                 let label = normalize_inline_ws(
                     &handlers.walk_children_content(element.node, Context::INLINE),
                 );
@@ -407,7 +413,8 @@ pub fn arxiv_html_to_markdown(raw_html: &str, page_url: &str) -> Option<String> 
         .add_handler(
             vec!["span"],
             |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
-                if has_class(element.node, "ltx_bib_cited")
+                if is_ltx_error(element.node)
+                    || has_class(element.node, "ltx_bib_cited")
                     || has_class(element.node, "ltx_page_footer")
                 {
                     return Some(String::new().into());
@@ -462,6 +469,9 @@ pub fn arxiv_html_to_markdown(raw_html: &str, page_url: &str) -> Option<String> 
         .add_handler(
             vec!["figcaption"],
             |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
+                if is_ltx_error(element.node) {
+                    return Some(String::new().into());
+                }
                 let text = normalize_inline_ws(
                     &handlers.walk_children_content(element.node, Context::INLINE),
                 );
@@ -473,10 +483,23 @@ pub fn arxiv_html_to_markdown(raw_html: &str, page_url: &str) -> Option<String> 
             },
         )
         .add_handler(
+            vec!["p", "li", "td", "th", "code", "pre", "em", "strong", "sub", "sup"],
+            |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
+                if is_ltx_error(element.node)
+                    || (element.tag == "p" && is_preamble_error_leak(element.node))
+                {
+                    return Some(String::new().into());
+                }
+                handlers.fallback(element)
+            },
+        )
+        .add_handler(
             vec!["div", "section", "article", "figure"],
             |handlers: &dyn Handlers, element: &htmd::Element<'_>| {
-                if has_class(element.node, "ltx_page_footer")
+                if is_ltx_error(element.node)
+                    || has_class(element.node, "ltx_page_footer")
                     || has_class(element.node, "ltx_dates")
+                    || is_preamble_error_leak(element.node)
                 {
                     return Some(String::new().into());
                 }
@@ -510,6 +533,56 @@ fn has_class_prefix(node: &Node<'_>, prefix: &str) -> bool {
         cls.split_ascii_whitespace()
             .any(|token| token.to_ascii_lowercase().starts_with(prefix))
     })
+}
+
+fn is_ltx_error(node: &Node<'_>) -> bool {
+    has_class(node, "ltx_ERROR")
+}
+
+fn contains_ltx_error(node: &Node<'_>) -> bool {
+    is_ltx_error(node) || node.find(is_ltx_error).is_some()
+}
+
+fn is_document_body_anchor(node: &Node<'_>) -> bool {
+    has_class(node, "ltx_title_document")
+        || has_class(node, "ltx_authors")
+        || has_class(node, "ltx_abstract")
+        || has_class(node, "ltx_section")
+        || has_class(node, "ltx_chapter")
+        || has_class(node, "ltx_part")
+}
+
+/// Returns true for LaTeX preamble macro-error blocks (e.g. `\setlist`, `\captionsetup`,
+/// `\reportsetup`, `\hypersetup` and their leaked option arguments) emitted by LaTeXML
+/// as top-level children of `ltx_document` / `ltx_page_content` before the paper's
+/// first structural body anchor (`ltx_title_document`, `ltx_authors`, `ltx_abstract`, etc.).
+fn is_preamble_error_leak(node: &Node<'_>) -> bool {
+    if is_document_body_anchor(node) || !contains_ltx_error(node) {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if !(has_class(&parent, "ltx_document") || has_class(&parent, "ltx_page_content")) {
+        return false;
+    }
+
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.node_type() == NodeType::Element && is_document_body_anchor(&sib) {
+            return false;
+        }
+        prev = sib.prev_sibling();
+    }
+
+    let mut next = node.next_sibling();
+    while let Some(sib) = next {
+        if sib.node_type() == NodeType::Element && is_document_body_anchor(&sib) {
+            return true;
+        }
+        next = sib.next_sibling();
+    }
+    false
 }
 
 fn is_equation_table(node: &Node<'_>) -> bool {
@@ -548,6 +621,9 @@ fn collect_plain_text(node: &Node<'_>, skip_annotations: bool, out: &mut String)
             }
         }
         NodeType::Element => {
+            if is_ltx_error(node) {
+                return;
+            }
             if skip_annotations
                 && matches!(
                     node.tag_name(),
