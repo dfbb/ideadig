@@ -590,6 +590,8 @@ pub struct RssDirectoryEntryDto {
     pub url: String,
     #[serde(default)]
     pub widget_clicked: bool,
+    #[serde(default)]
+    pub rank_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -7827,6 +7829,7 @@ pub async fn query_rss_directory_tree(
                 is_recommended: row.is_recommended,
                 url: row.url,
                 widget_clicked: row.widget_clicked,
+                rank_score: row.rank_score,
             })
             .collect())
     })

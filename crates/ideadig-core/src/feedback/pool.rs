@@ -692,7 +692,7 @@ impl FeedPoolAndFeedback {
         } else {
             query.limit
         })
-        .min(500);
+        .min(5000);
         let offset = query.offset;
         let feed_date = query
             .feed_date
@@ -727,6 +727,7 @@ impl FeedPoolAndFeedback {
         {
             db.list_pool_articles(date)?
         } else {
+            let candidate_cap = offset.saturating_add(limit).saturating_mul(2).max(1000);
             let db_filter = FeedFilter {
                 read_state: match feedback_filter {
                     Some("bookmark") | Some("effective_read") => None,
@@ -758,7 +759,7 @@ impl FeedPoolAndFeedback {
                     _ => None,
                 },
                 search_query: query.search_query.clone(),
-                limit: Some(1000),
+                limit: Some(candidate_cap),
                 offset: Some(0),
                 ..Default::default()
             };

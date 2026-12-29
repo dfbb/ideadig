@@ -779,7 +779,11 @@ impl Database {
         Ok(self.lock_conn()?.query_row(
             "SELECT (SELECT count(*) FROM corpus_docs WHERE status = 'active'),
                     (SELECT count(*) FROM feed_items
-                     WHERE read_state = 'unread' AND in_pool = 1 AND is_bookmark = 0)",
+                     WHERE read_state = 'unread' AND in_pool = 1 AND is_bookmark = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM block_rules b
+                           WHERE b.kind = 'source' AND b.value = TRIM(COALESCE(feed_items.source_id, ''))
+                       ))",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
@@ -2545,7 +2549,8 @@ impl Database {
                     f.in_pool,
                     f.translated_title,
                     f.canonical_url,
-                    f.widget_clicked
+                    f.widget_clicked,
+                    COALESCE(f.rank_score, 0.0)
              FROM feed_items f
              LEFT JOIN sources s ON f.source_id = s.id
              WHERE f.is_bookmark = 0 AND f.platform = 'rss' AND f.feed_date = ?1";
@@ -2604,6 +2609,7 @@ impl Database {
                 translated_title: row.get(10)?,
                 url: row.get(11)?,
                 widget_clicked: row.get::<_, i64>(12)? != 0,
+                rank_score: row.get::<_, f64>(13).unwrap_or(0.0),
             })
         };
 
@@ -3490,7 +3496,7 @@ pub struct HistoryCandidate {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RssDirectoryEntryRow {
     pub id: String,
     pub source_id: Option<String>,
@@ -3506,6 +3512,7 @@ pub struct RssDirectoryEntryRow {
     pub translated_title: Option<String>,
     pub url: String,
     pub widget_clicked: bool,
+    pub rank_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4264,6 +4271,77 @@ mod tests {
 
         let missing = db.mark_feed_item_read_if_unread("missing-id");
         assert!(matches!(missing, Err(CoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn test_sidebar_counts_excludes_blocked_source_rules() {
+        let db = Database::open_in_memory().expect("db");
+        for (ext, src) in [("rss-allowed", "src_allowed"), ("rss-blocked", "src_blocked")] {
+            db.upsert_feed_item(&NewFeedItem {
+                source_id: Some(src.to_owned()),
+                external_id: ext.to_owned(),
+                canonical_url: format!("https://example.com/{ext}"),
+                title: format!("Item {ext}"),
+                platform: "rss".to_owned(),
+                raw_text: "body".to_owned(),
+                feed_date: Some("2026-12-21".to_owned()),
+                is_recommended: Some(true),
+                read_state: Some("unread".to_owned()),
+                ..Default::default()
+            })
+            .expect("insert item");
+        }
+        assert_eq!(db.sidebar_counts().expect("counts before block").1, 2);
+
+        db.add_block_rule("source", "src_blocked", None)
+            .expect("add source block rule");
+        assert_eq!(db.sidebar_counts().expect("counts after block").1, 1);
+    }
+
+    #[test]
+    fn test_list_rss_directory_returns_rank_score() {
+        let db = Database::open_in_memory().expect("db");
+        let high_id = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "rss-rank-high".to_owned(),
+                canonical_url: "https://example.com/rank-high".to_owned(),
+                title: "High Score".to_owned(),
+                platform: "rss".to_owned(),
+                raw_text: "body".to_owned(),
+                feed_date: Some("2026-12-21".to_owned()),
+                ..Default::default()
+            })
+            .expect("insert high")
+            .item_id()
+            .to_owned();
+        db.update_feed_item_rank(&high_id, 0.87)
+            .expect("set high rank_score");
+
+        let default_id = db
+            .upsert_feed_item(&NewFeedItem {
+                external_id: "rss-rank-default".to_owned(),
+                canonical_url: "https://example.com/rank-default".to_owned(),
+                title: "Default Score".to_owned(),
+                platform: "rss".to_owned(),
+                raw_text: "body".to_owned(),
+                feed_date: Some("2026-12-21".to_owned()),
+                ..Default::default()
+            })
+            .expect("insert default")
+            .item_id()
+            .to_owned();
+
+        let rows = db
+            .list_rss_directory("2026-12-21", None)
+            .expect("list_rss_directory");
+        assert_eq!(rows.len(), 2);
+        let high = rows.iter().find(|r| r.id == high_id).expect("high row");
+        let default = rows
+            .iter()
+            .find(|r| r.id == default_id)
+            .expect("default row");
+        assert!((high.rank_score - 0.87).abs() < 1e-9);
+        assert!((default.rank_score - 0.0).abs() < 1e-9);
     }
 
     #[test]

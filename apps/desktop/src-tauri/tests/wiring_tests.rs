@@ -2727,6 +2727,10 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         .expect("insert rss item")
         .item_id()
         .to_owned();
+    state
+        .db()
+        .update_feed_item_rank(&item_id, 0.87)
+        .expect("set rss item rank_score");
 
     let entries = query_rss_directory_tree(
         &state,
@@ -2739,6 +2743,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
     .expect("query_rss_directory_tree");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].url, "https://example.com/widget-article");
+    assert!((entries[0].rank_score - 0.87).abs() < 1e-9);
 
     assert!(mark_item_read_quiet(&state, item_id.clone()).expect("first quiet read"));
     assert!(!mark_item_read_quiet(&state, item_id.clone()).expect("second quiet read"));

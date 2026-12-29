@@ -1212,7 +1212,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
       if (filter.tab === "recommended") {
         items = getPoolOrdered(filter.date ?? null);
       } else if (filter.tab === "unread") {
-        items = items.filter((i) => i.read_state === "unread");
+        items = getPoolOrdered(filter.date ?? null).filter((i) => i.read_state === "unread");
       } else if (filter.tab === "high_gain") {
         items = items.filter((i) => (i.score_info_gain ?? 0) >= 0.75);
       } else if (filter.tab === "active_search") {
@@ -2490,6 +2490,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
           is_recommended: i.in_pool,
           url: i.canonical_url,
           widget_clicked: i.widget_clicked,
+          rank_score: i.rank_score,
         }));
     },
 

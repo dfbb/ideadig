@@ -545,3 +545,44 @@ test("Slice 7: content translation IPC subscriptions, AppStatus default, and pre
   assert.equal(emitted[1].payload.status.phase, "paused");
   assert.equal(emitted[1].payload.status.seq, 2);
 });
+
+test("Slice 8: previewAdapter unread tab uses pool order invariants and listRssDirectoryTree exposes rank_score", async () => {
+  const adapter = createPreviewAdapter(() => {});
+
+  const unreadPool = await adapter.listFeed({ tab: "unread", date: null });
+  assert.ok(unreadPool.length > 0);
+  assert.ok(
+    unreadPool.every(
+      (item) => item.in_pool === true && !item.is_bookmark && item.read_state === "unread"
+    )
+  );
+  for (let i = 1; i < unreadPool.length; i += 1) {
+    assert.ok((unreadPool[i - 1].rank_score ?? 0) >= (unreadPool[i].rank_score ?? 0));
+  }
+
+  await adapter.submitFeedback({ item_id: "feed-1", action: "like" });
+  const afterLikeUnread = await adapter.listFeed({ tab: "unread", date: null });
+  assert.equal(
+    afterLikeUnread.some((item) => item.id === "feed-1"),
+    false
+  );
+  assert.equal(
+    (await adapter.listFeed({ tab: "recommended", date: null })).some((item) => item.id === "feed-1"),
+    true
+  );
+
+  const rule = await adapter.addBlockRule({ kind: "source", value: "src-hn", label: "HN" });
+  assert.equal(
+    (await adapter.listFeed({ tab: "unread", date: null })).some((item) => item.id === "feed-2"),
+    false
+  );
+  await adapter.removeBlockRule(rule.id);
+
+  const rssEntries = await adapter.listRssDirectoryTree({ date: "2026-12-25" });
+  assert.ok(rssEntries.length > 0);
+  assert.ok(rssEntries.every((entry) => typeof entry.rank_score === "number"));
+  assert.equal(
+    rssEntries.find((entry) => entry.id === "feed-3")?.rank_score,
+    0.74
+  );
+});

@@ -1559,6 +1559,7 @@ export type RssDirectoryEntryDto_Deserialize = {
 	is_recommended: boolean,
 	url: string,
 	widget_clicked?: boolean,
+	rank_score?: number | null,
 };
 
 export type RssDirectoryEntryDto_Serialize = {
@@ -1576,6 +1577,7 @@ export type RssDirectoryEntryDto_Serialize = {
 	is_recommended: boolean,
 	url: string,
 	widget_clicked: boolean,
+	rank_score: number | null,
 };
 
 export type RssDirectoryRequest = RssDirectoryRequest_Serialize | RssDirectoryRequest_Deserialize;

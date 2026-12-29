@@ -1075,3 +1075,150 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
     assert_eq!(s30.days, 30);
     assert_eq!(s30.exposures, 4);
 }
+
+#[test]
+fn query_view_all_dates_unread_returns_more_than_1000_pool_items_sorted_by_rank() {
+    let (db, _model, _svc) = new_service();
+    let dates = ["2026-12-23", "2026-12-24", "2026-12-25"];
+    for idx in 0..1050usize {
+        let id = format!("bulk_{idx:04}");
+        let date = dates[idx % dates.len()];
+        let score = 1.0 - (idx as f64) * 0.0005;
+        seed_pool_article(
+            &db,
+            &id,
+            "src_bulk",
+            "rss",
+            &format!("bulk title {idx}"),
+            "bulk body",
+            date,
+            &["rust"],
+            0.6,
+            8.0,
+            0.7,
+            score,
+            None,
+            0.0,
+        );
+    }
+
+    // Excluded records: read pool item, non-pool unread item, bookmark, and blocked-source pool item.
+    seed_pool_article(
+        &db,
+        "excl_read",
+        "src_bulk",
+        "rss",
+        "read item",
+        "body",
+        dates[0],
+        &["rust"],
+        0.6,
+        8.0,
+        0.7,
+        2.0,
+        None,
+        0.0,
+    );
+    db.update_feed_item_read_state("excl_read", "read")
+        .expect("mark read");
+
+    db.upsert_article(&NewArticle {
+        id: Some("excl_non_pool".to_owned()),
+        source_id: Some("src_bulk".to_owned()),
+        external_id: "ext_excl_non_pool".to_owned(),
+        canonical_url: "https://example.com/excl_non_pool".to_owned(),
+        cluster_id: None,
+        cluster_primary_id: None,
+        simhash: None,
+        title: "non pool".to_owned(),
+        author: Some("alice".to_owned()),
+        platform: "rss".to_owned(),
+        published_at: Some("2026-12-25T08:00:00Z".to_owned()),
+        fetched_at: Some("2026-12-25T08:00:00Z".to_owned()),
+        raw_text: "body".to_owned(),
+        full_text_fetched: true,
+        translated_title: None,
+        translated_text: None,
+        feed_date: Some(dates[2].to_owned()),
+        is_bookmark: false,
+        in_pool: false,
+        read_state: Some("unread".to_owned()),
+    })
+    .expect("upsert non-pool");
+
+    db.upsert_article(&NewArticle {
+        id: Some("excl_bookmark".to_owned()),
+        source_id: Some("src_bulk".to_owned()),
+        external_id: "ext_excl_bookmark".to_owned(),
+        canonical_url: "https://example.com/excl_bookmark".to_owned(),
+        cluster_id: None,
+        cluster_primary_id: None,
+        simhash: None,
+        title: "bookmark".to_owned(),
+        author: Some("alice".to_owned()),
+        platform: "twitter".to_owned(),
+        published_at: Some("2026-12-25T08:00:00Z".to_owned()),
+        fetched_at: Some("2026-12-25T08:00:00Z".to_owned()),
+        raw_text: "body".to_owned(),
+        full_text_fetched: true,
+        translated_title: None,
+        translated_text: None,
+        feed_date: Some(dates[2].to_owned()),
+        is_bookmark: true,
+        in_pool: false,
+        read_state: Some("unread".to_owned()),
+    })
+    .expect("upsert bookmark");
+
+    seed_pool_article(
+        &db,
+        "excl_blocked",
+        "src_blocked",
+        "rss",
+        "blocked item",
+        "body",
+        dates[1],
+        &["rust"],
+        0.6,
+        8.0,
+        0.7,
+        2.5,
+        None,
+        0.0,
+    );
+    FeedPoolAndFeedback::add_block_rule(&db, BlockRuleKind::Source, "src_blocked", None)
+        .expect("block source");
+
+    let results = FeedPoolAndFeedback::query_view(
+        &db,
+        &FeedViewQuery {
+            view: FeedView::Recommended,
+            feed_date: None,
+            unread_only: true,
+            limit: 1200,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .expect("query_view all-dates unread");
+
+    assert_eq!(results.len(), 1050);
+    assert!(results.iter().all(|r| r.in_pool && !r.is_bookmark && r.read_state == "unread"));
+    assert!(
+        results
+            .iter()
+            .all(|r| !["excl_read", "excl_non_pool", "excl_bookmark", "excl_blocked"].contains(&r.id.as_str()))
+    );
+    assert!((results[0].rank_score - 1.0).abs() < 1e-9);
+    assert!((results[1049].rank_score - (1.0 - 1049.0 * 0.0005)).abs() < 1e-9);
+    for pair in results.windows(2) {
+        assert!(
+            pair[0].rank_score >= pair[1].rank_score,
+            "expected descending rank_score: {} ({}) before {} ({})",
+            pair[0].id,
+            pair[0].rank_score,
+            pair[1].id,
+            pair[1].rank_score
+        );
+    }
+}
