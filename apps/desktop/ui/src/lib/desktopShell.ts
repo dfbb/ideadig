@@ -1,4 +1,5 @@
 // Desktop shell helpers enforcing desktop-native, desktop-keyboard, and window-chrome rules.
+import { defaultZhTranslator, type TranslateFn } from "../i18n/core";
 
 export type HostPlatform = "macos" | "windows" | "linux";
 export type ThemePreference =
@@ -41,96 +42,139 @@ export interface WidgetThemePalette {
 export const THEME_OPTIONS: ReadonlyArray<ThemeOptionMeta> = [
   {
     value: "light",
-    label: "暖纸浅色（默认）",
+    label: defaultZhTranslator("desktop.theme.light"),
     group: "default",
     mode: "light",
     swatches: ["#F7F6F2", "#FFFFFF", "#17191C", "#B45309"],
   },
   {
     value: "dark",
-    label: "深炭暗色",
+    label: defaultZhTranslator("desktop.theme.dark"),
     group: "default",
     mode: "dark",
     swatches: ["#141517", "#1B1D20", "#EDEBE6", "#F59E42"],
   },
   {
     value: "system",
-    label: "跟随系统",
+    label: defaultZhTranslator("desktop.theme.system"),
     group: "default",
     mode: "system",
     swatches: ["#F7F6F2", "#141517", "#525864", "#D97706"],
   },
   {
     value: "catppuccin_mocha",
-    label: "Catppuccin Mocha（深色）",
+    label: defaultZhTranslator("desktop.theme.catppuccin_mocha"),
     group: "ropad",
     mode: "dark",
     swatches: ["#1E1E2E", "#252638", "#CDD6F4", "#89B4FA"],
   },
   {
     value: "catppuccin_latte",
-    label: "Catppuccin Latte（浅色）",
+    label: defaultZhTranslator("desktop.theme.catppuccin_latte"),
     group: "ropad",
     mode: "light",
     swatches: ["#EFF1F5", "#FAFBFD", "#4C4F69", "#1E66F5"],
   },
   {
     value: "tokyo_night",
-    label: "TokyoNight（深色）",
+    label: defaultZhTranslator("desktop.theme.tokyo_night"),
     group: "ropad",
     mode: "dark",
     swatches: ["#1A1B26", "#222434", "#C0CAF5", "#7AA2F7"],
   },
   {
     value: "tokyo_night_day",
-    label: "TokyoNight Day（浅色）",
+    label: defaultZhTranslator("desktop.theme.tokyo_night_day"),
     group: "ropad",
     mode: "light",
     swatches: ["#E1E2E7", "#F0F1F5", "#29468E", "#1E66D0"],
   },
   {
     value: "dracula",
-    label: "Dracula（深色）",
+    label: defaultZhTranslator("desktop.theme.dracula"),
     group: "ropad",
     mode: "dark",
     swatches: ["#282A36", "#303341", "#F8F8F2", "#BD93F9"],
   },
   {
     value: "gruvbox_dark",
-    label: "Gruvbox Dark（深色）",
+    label: defaultZhTranslator("desktop.theme.gruvbox_dark"),
     group: "ropad",
     mode: "dark",
     swatches: ["#282828", "#32302F", "#EBDBB2", "#83A598"],
   },
   {
     value: "nord",
-    label: "Nord（深色）",
+    label: defaultZhTranslator("desktop.theme.nord"),
     group: "ropad",
     mode: "dark",
     swatches: ["#2E3440", "#383F4E", "#ECEFF4", "#88C0D0"],
   },
   {
     value: "rose_pine",
-    label: "Rose Pine（深色）",
+    label: defaultZhTranslator("desktop.theme.rose_pine"),
     group: "ropad",
     mode: "dark",
     swatches: ["#191724", "#211E30", "#E0DEF4", "#9CCFD8"],
   },
   {
     value: "solarized_dark",
-    label: "Solarized Dark（深色）",
+    label: defaultZhTranslator("desktop.theme.solarized_dark"),
     group: "ropad",
     mode: "dark",
     swatches: ["#002B36", "#073642", "#D6E0E0", "#4DA3E8"],
   },
   {
     value: "solarized_light",
-    label: "Solarized Light（浅色）",
+    label: defaultZhTranslator("desktop.theme.solarized_light"),
     group: "ropad",
     mode: "light",
     swatches: ["#FDF6E3", "#FFFBF0", "#44585F", "#1E72B5"],
   },
 ];
+
+export function getThemeLabel(
+  preference: ThemePreference,
+  t: TranslateFn = defaultZhTranslator
+): string {
+  switch (preference) {
+    case "light":
+      return t("desktop.theme.light");
+    case "dark":
+      return t("desktop.theme.dark");
+    case "system":
+      return t("desktop.theme.system");
+    case "catppuccin_mocha":
+      return t("desktop.theme.catppuccin_mocha");
+    case "catppuccin_latte":
+      return t("desktop.theme.catppuccin_latte");
+    case "tokyo_night":
+      return t("desktop.theme.tokyo_night");
+    case "tokyo_night_day":
+      return t("desktop.theme.tokyo_night_day");
+    case "dracula":
+      return t("desktop.theme.dracula");
+    case "gruvbox_dark":
+      return t("desktop.theme.gruvbox_dark");
+    case "nord":
+      return t("desktop.theme.nord");
+    case "rose_pine":
+      return t("desktop.theme.rose_pine");
+    case "solarized_dark":
+      return t("desktop.theme.solarized_dark");
+    case "solarized_light":
+      return t("desktop.theme.solarized_light");
+  }
+}
+
+export function getLocalizedThemeOptions(
+  t: TranslateFn = defaultZhTranslator
+): ReadonlyArray<ThemeOptionMeta> {
+  return THEME_OPTIONS.map((opt) => ({
+    ...opt,
+    label: getThemeLabel(opt.value, t),
+  }));
+}
 
 const THEME_BY_VALUE = new Map<string, ThemeOptionMeta>(
   THEME_OPTIONS.map((opt) => [opt.value, opt])
@@ -305,25 +349,36 @@ export function resolveWidgetThemePalette(
   };
 }
 
-const DEFAULT_SANS_STACK =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif';
-
 export const FONT_FAMILY_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
-  { label: "系统默认", value: "" },
-  { label: "苹方 (PingFang SC)", value: "PingFang SC" },
-  { label: "思源黑体 (Noto Sans SC)", value: "Noto Sans SC" },
-  { label: "宋体 (Songti SC)", value: "Songti SC" },
-  { label: "楷体 (Kaiti SC)", value: "Kaiti SC" },
-  { label: "霞鹜文楷 (LXGW WenKai)", value: "LXGW WenKai" },
-  { label: "微软雅黑 (Microsoft YaHei)", value: "Microsoft YaHei" },
+  { label: defaultZhTranslator("desktop.font.system"), value: "" },
+  { label: defaultZhTranslator("desktop.font.pingfang_sc"), value: "PingFang SC" },
+  { label: defaultZhTranslator("desktop.font.noto_sans_sc"), value: "Noto Sans SC" },
+  { label: defaultZhTranslator("desktop.font.songti_sc"), value: "Songti SC" },
+  { label: defaultZhTranslator("desktop.font.kaiti_sc"), value: "Kaiti SC" },
+  { label: defaultZhTranslator("desktop.font.lxgw_wenkai"), value: "LXGW WenKai" },
+  { label: defaultZhTranslator("desktop.font.microsoft_yahei"), value: "Microsoft YaHei" },
 ];
+
+export function getLocalizedFontFamilyPresets(
+  t: TranslateFn = defaultZhTranslator
+): ReadonlyArray<{ label: string; value: string }> {
+  return [
+    { label: t("desktop.font.system"), value: "" },
+    { label: t("desktop.font.pingfang_sc"), value: "PingFang SC" },
+    { label: t("desktop.font.noto_sans_sc"), value: "Noto Sans SC" },
+    { label: t("desktop.font.songti_sc"), value: "Songti SC" },
+    { label: t("desktop.font.kaiti_sc"), value: "Kaiti SC" },
+    { label: t("desktop.font.lxgw_wenkai"), value: "LXGW WenKai" },
+    { label: t("desktop.font.microsoft_yahei"), value: "Microsoft YaHei" },
+  ];
+}
 
 export function resolveCssFontStack(fontFamily: string): string {
   const sanitized = fontFamily
     .replace(/[\u0000-\u001F\u007F"'\\;]/g, "")
     .trim();
-  if (!sanitized) return DEFAULT_SANS_STACK;
-  return `"${sanitized}", ${DEFAULT_SANS_STACK}`;
+  if (!sanitized) return "var(--font-sans)";
+  return `"${sanitized}", var(--font-sans)`;
 }
 
 export function applyUiTypography(fontFamily: string, fontSize: number): void {
@@ -425,12 +480,13 @@ export function isWidgetActiveSearchOnDate(
 export function formatWidgetItemSourceTitle(
   platform: string,
   rssSourceTitle: string | null | undefined,
-  author: string | null | undefined
+  author: string | null | undefined,
+  t: TranslateFn = defaultZhTranslator
 ): string {
   const normalized = platform.trim().toLowerCase();
   const cleanAuthor = author?.replace(/<\/?[^>]+>/g, "").trim() || "";
   if (normalized === "rss") {
-    return rssSourceTitle?.trim() || cleanAuthor || "RSS 订阅";
+    return rssSourceTitle?.trim() || cleanAuthor || t("desktop.source.rss");
   }
   let platformLabel: string;
   switch (normalized) {
@@ -451,14 +507,14 @@ export function formatWidgetItemSourceTitle(
       platformLabel = "arXiv";
       break;
     case "zhihu":
-      platformLabel = "知乎";
+      platformLabel = t("desktop.source.zhihu");
       break;
     default:
       platformLabel = platform.trim();
       break;
   }
   if (!platformLabel) {
-    return cleanAuthor || "主动搜索";
+    return cleanAuthor || t("desktop.source.activeSearch");
   }
   return cleanAuthor ? `${platformLabel} · ${cleanAuthor}` : platformLabel;
 }

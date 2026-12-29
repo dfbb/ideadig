@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
+import { localizeBackendMessage, type TranslateFn, useI18n } from "../../i18n";
 import { Modal } from "../../components/Modal";
 import {
   discoverFreeLlmEndpoints,
@@ -46,7 +47,7 @@ interface DeeplxEditDraft {
   tokenInput: string;
 }
 
-const ENDPOINT_META: Record<
+function getEndpointMeta(t: TranslateFn): Record<
   EndpointSlot,
   {
     title: string;
@@ -59,52 +60,54 @@ const ENDPOINT_META: Record<
     unconfiguredKeyHint: string;
     savedMessage: string;
   }
-> = {
-  external_llm: {
-    title: "外部主推理模型（LLM）",
-    urlLabel: "Base URL",
-    modelLabel: "模型 ID",
-    keyLabel: "LLM API Key",
-    urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
-    modelPlaceholder: DEFAULT_OPENROUTER_LLM_MODEL,
-    keyPlaceholder: "输入 LLM 独立密钥以更新本地加密配置…",
-    unconfiguredKeyHint: "未配置",
-    savedMessage: "已保存外部主推理模型配置",
-  },
-  external_asr: {
-    title: "外部语音转写（ASR）",
-    urlLabel: "ASR Base URL",
-    modelLabel: "ASR 模型 ID",
-    keyLabel: "OpenRouter ASR API Key",
-    urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
-    modelPlaceholder: DEFAULT_OPENROUTER_ASR_MODEL,
-    keyPlaceholder: "输入 OpenRouter ASR 密钥以更新本地加密配置…",
-    unconfiguredKeyHint: "未配置，主模型使用 OpenRouter 时自动复用",
-    savedMessage: "已保存外部语音转写配置",
-  },
-  local_llm: {
-    title: "本地主推理模型（LLM）",
-    urlLabel: "Base URL",
-    modelLabel: "模型 ID",
-    keyLabel: "本地 LLM API Key",
-    urlPlaceholder: "http://127.0.0.1:11434/v1（留空使用外部模型）",
-    modelPlaceholder: "例如 qwen3:14b（留空使用外部模型）",
-    keyPlaceholder: "输入本地 LLM 密钥以更新本地加密配置…",
-    unconfiguredKeyHint: "未配置，本地服务无需鉴权时可留空",
-    savedMessage: "已保存本地主推理模型配置",
-  },
-  local_asr: {
-    title: "本地语音转写（ASR）",
-    urlLabel: "ASR Base URL",
-    modelLabel: "ASR 模型 ID",
-    keyLabel: "本地 ASR API Key",
-    urlPlaceholder: "http://127.0.0.1:8080/v1（留空使用外部模型）",
-    modelPlaceholder: "例如 whisper-large-v3-turbo（留空使用外部模型）",
-    keyPlaceholder: "输入本地 ASR 密钥以更新本地加密配置…",
-    unconfiguredKeyHint: "未配置，本地服务无需鉴权时可留空",
-    savedMessage: "已保存本地语音转写配置",
-  },
-};
+> {
+  return {
+    external_llm: {
+      title: t("settingsSub.models.endpoint.externalLlm.title"),
+      urlLabel: "Base URL",
+      modelLabel: t("settingsSub.models.endpoint.modelLabel"),
+      keyLabel: "LLM API Key",
+      urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
+      modelPlaceholder: DEFAULT_OPENROUTER_LLM_MODEL,
+      keyPlaceholder: t("settingsSub.models.endpoint.externalLlm.keyPlaceholder"),
+      unconfiguredKeyHint: t("settingsSub.models.card.unconfigured"),
+      savedMessage: t("settingsSub.models.endpoint.externalLlm.savedMessage"),
+    },
+    external_asr: {
+      title: t("settingsSub.models.endpoint.externalAsr.title"),
+      urlLabel: "ASR Base URL",
+      modelLabel: t("settingsSub.models.endpoint.asrModelLabel"),
+      keyLabel: "OpenRouter ASR API Key",
+      urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
+      modelPlaceholder: DEFAULT_OPENROUTER_ASR_MODEL,
+      keyPlaceholder: t("settingsSub.models.endpoint.externalAsr.keyPlaceholder"),
+      unconfiguredKeyHint: t("settingsSub.models.endpoint.externalAsr.unconfiguredKeyHint"),
+      savedMessage: t("settingsSub.models.endpoint.externalAsr.savedMessage"),
+    },
+    local_llm: {
+      title: t("settingsSub.models.endpoint.localLlm.title"),
+      urlLabel: "Base URL",
+      modelLabel: t("settingsSub.models.endpoint.modelLabel"),
+      keyLabel: t("settingsSub.models.endpoint.localLlmKeyLabel"),
+      urlPlaceholder: t("settingsSub.models.endpoint.localLlm.urlPlaceholder"),
+      modelPlaceholder: t("settingsSub.models.endpoint.localLlm.modelPlaceholder"),
+      keyPlaceholder: t("settingsSub.models.endpoint.localLlm.keyPlaceholder"),
+      unconfiguredKeyHint: t("settingsSub.models.endpoint.localLlm.unconfiguredKeyHint"),
+      savedMessage: t("settingsSub.models.endpoint.localLlm.savedMessage"),
+    },
+    local_asr: {
+      title: t("settingsSub.models.endpoint.localAsr.title"),
+      urlLabel: "ASR Base URL",
+      modelLabel: t("settingsSub.models.endpoint.asrModelLabel"),
+      keyLabel: t("settingsSub.models.endpoint.localAsrKeyLabel"),
+      urlPlaceholder: t("settingsSub.models.endpoint.localAsr.urlPlaceholder"),
+      modelPlaceholder: t("settingsSub.models.endpoint.localAsr.modelPlaceholder"),
+      keyPlaceholder: t("settingsSub.models.endpoint.localAsr.keyPlaceholder"),
+      unconfiguredKeyHint: t("settingsSub.models.endpoint.localAsr.unconfiguredKeyHint"),
+      savedMessage: t("settingsSub.models.endpoint.localAsr.savedMessage"),
+    },
+  };
+}
 
 interface ModelsConnectionSubviewProps {
   settings: SettingsConfig | null;
@@ -120,6 +123,7 @@ interface ModelsConnectionSubviewProps {
 function renderLocalModelStatusBadge(
   configured: boolean,
   available: boolean,
+  t: TranslateFn,
   lastError?: string | null
 ) {
   if (!configured) {
@@ -132,7 +136,7 @@ function renderLocalModelStatusBadge(
           color: "var(--ink-muted)",
         }}
       >
-        未配置（使用外部模型）
+        {t("settingsSub.models.localStatus.unconfigured")}
       </span>
     );
   }
@@ -147,14 +151,15 @@ function renderLocalModelStatusBadge(
         }}
       >
         <CheckCircle2 size={11} />
-        <span>优先服务中</span>
+        <span>{t("settingsSub.models.localStatus.available")}</span>
       </span>
     );
   }
+  const localizedError = lastError ? localizeBackendMessage(lastError, t) : undefined;
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium"
-      title={lastError ?? undefined}
+      title={localizedError}
       style={{
         borderColor: "var(--warning)",
         backgroundColor: "var(--warning-soft)",
@@ -162,7 +167,7 @@ function renderLocalModelStatusBadge(
       }}
     >
       <AlertTriangle size={11} />
-      <span>不可用（已回退外部模型 · 每 5 分钟自动重连）</span>
+      <span>{t("settingsSub.models.localStatus.unavailable")}</span>
     </span>
   );
 }
@@ -170,6 +175,7 @@ function renderLocalModelStatusBadge(
 function renderLocalModelError(
   configured: boolean,
   available: boolean,
+  t: TranslateFn,
   lastError?: string | null
 ) {
   if (!configured || available || !lastError?.trim()) return null;
@@ -182,7 +188,9 @@ function renderLocalModelError(
         color: "var(--warning)",
       }}
     >
-      最近失败原因：{lastError}
+      {t("settingsSub.models.localStatus.lastError", {
+        error: localizeBackendMessage(lastError, t),
+      })}
     </div>
   );
 }
@@ -194,6 +202,8 @@ export function ModelsConnectionSubview({
   onPatchSettings,
   onNotify,
 }: ModelsConnectionSubviewProps) {
+  const { t, formatNumber } = useI18n();
+  const endpointMeta = getEndpointMeta(t);
   const [modelTierTab, setModelTierTab] = useState<"external" | "local">("external");
   const [testingApi, setTestingApi] = useState(false);
   const [connectivityByTier, setConnectivityByTier] = useState<{
@@ -212,7 +222,7 @@ export function ModelsConnectionSubview({
   if (!settings) {
     return (
       <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-        {loadingSettings ? "正在读取模型接口配置…" : "暂未读取到配置"}
+        {loadingSettings ? t("settingsSub.models.loading") : t("settingsSub.models.empty")}
       </div>
     );
   }
@@ -291,7 +301,7 @@ export function ModelsConnectionSubview({
   const submitEndpointModal = async () => {
     if (!editingEndpoint || savingModal) return;
     const { slot, baseUrl, model, apiKeyInput } = editingEndpoint;
-    const meta = ENDPOINT_META[slot];
+    const meta = endpointMeta[slot];
     let next: SettingsConfig = settings;
     if (slot === "external_llm") {
       next = {
@@ -326,7 +336,7 @@ export function ModelsConnectionSubview({
     try {
       const ok = await onCommitSettings(next, {
         successMessage: meta.savedMessage,
-        errorMessage: `保存${meta.title}失败`,
+        errorMessage: t("settingsSub.models.modal.saveError", { title: meta.title }),
       });
       if (ok) setEditingEndpoint(null);
     } finally {
@@ -345,8 +355,8 @@ export function ModelsConnectionSubview({
     setSavingModal(true);
     try {
       const ok = await onCommitSettings(next, {
-        successMessage: "已保存自建 DeepLX 配置",
-        errorMessage: "保存自建 DeepLX 配置失败",
+        successMessage: t("settingsSub.models.free.deeplx.savedNotify"),
+        errorMessage: t("settingsSub.models.free.deeplx.saveError"),
       });
       if (ok) setEditingDeeplx(null);
     } finally {
@@ -383,7 +393,11 @@ export function ModelsConnectionSubview({
         }
       }
     } catch (err) {
-      onNotify(`连通性测试失败：${String(err)}`);
+      onNotify(
+        t("settingsSub.models.connectivity.testFailed", {
+          error: localizeBackendMessage(String(err), t),
+        })
+      );
     } finally {
       setTestingApi(false);
     }
@@ -399,7 +413,11 @@ export function ModelsConnectionSubview({
       const res = await testFreeServices(draft);
       setFreeTestResult(res);
     } catch (err) {
-      onNotify(`免费服务探测失败：${String(err)}`);
+      onNotify(
+        t("settingsSub.models.free.testFailed", {
+          error: localizeBackendMessage(String(err), t),
+        })
+      );
     } finally {
       setTestingFree(false);
     }
@@ -411,12 +429,22 @@ export function ModelsConnectionSubview({
       const res = await discoverFreeLlmEndpoints();
       onPatchSettings((prev) => ({ ...prev, free_service_health: res.health }));
       const msg = res.not_modified
-        ? `端点清单未变更（活跃 ${res.active_count} 个）`
-        : `发现 ${res.candidates_found} 个候选，探针 ${res.probed_count} 个，活跃 ${res.active_count} 个`;
+        ? t("settingsSub.models.free.discoverNotModified", {
+            active: formatNumber(res.active_count),
+          })
+        : t("settingsSub.models.free.discoverResult", {
+            candidates: formatNumber(res.candidates_found),
+            probed: formatNumber(res.probed_count),
+            active: formatNumber(res.active_count),
+          });
       setFreeActionMessage(msg);
       onNotify(msg);
     } catch (err) {
-      onNotify(`发现免费端点失败：${String(err)}`);
+      onNotify(
+        t("settingsSub.models.free.discoverFailed", {
+          error: localizeBackendMessage(String(err), t),
+        })
+      );
     } finally {
       setDiscoveringFree(false);
     }
@@ -427,11 +455,15 @@ export function ModelsConnectionSubview({
     try {
       const health = await resetFreeServiceCooldowns();
       onPatchSettings((prev) => ({ ...prev, free_service_health: health }));
-      const msg = "已重置免费服务冷却状态";
+      const msg = t("settingsSub.models.free.resetSuccess");
       setFreeActionMessage(msg);
       onNotify(msg);
     } catch (err) {
-      onNotify(`重置冷却失败：${String(err)}`);
+      onNotify(
+        t("settingsSub.models.free.resetFailed", {
+          error: localizeBackendMessage(String(err), t),
+        })
+      );
     } finally {
       setResettingFree(false);
     }
@@ -441,9 +473,9 @@ export function ModelsConnectionSubview({
     <div className="space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[14px] font-semibold">模型与连接</h2>
+          <h2 className="text-[14px] font-semibold">{t("settingsSub.models.title")}</h2>
           <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-            优先调用已配置的本地模型；未配置或不可用时自动无缝回退至外部模型，后台每 5 分钟独立探测（API Key 以 AES-256-GCM 加密保存在本地 config/secrets.enc）。
+            {t("settingsSub.models.subtitle")}
           </p>
         </div>
         <button
@@ -454,13 +486,17 @@ export function ModelsConnectionSubview({
         >
           <Activity size={12} />
           <span>
-            {testingApi ? "探测中…" : modelTierTab === "local" ? "测试本地模型" : "测试连通性"}
+            {testingApi
+              ? t("settingsSub.models.action.testing")
+              : modelTierTab === "local"
+                ? t("settingsSub.models.action.testLocal")
+                : t("settingsSub.models.action.testConnectivity")}
           </span>
         </button>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="segmented" role="tablist" aria-label="模型配置层级">
+        <div className="segmented" role="tablist" aria-label={t("settingsSub.models.tier.ariaLabel")}>
           <button
             type="button"
             role="tab"
@@ -468,7 +504,7 @@ export function ModelsConnectionSubview({
             onClick={() => setModelTierTab("external")}
             className="segmented-item"
           >
-            外部模型
+            {t("settingsSub.models.tier.external")}
           </button>
           <button
             type="button"
@@ -477,13 +513,13 @@ export function ModelsConnectionSubview({
             onClick={() => setModelTierTab("local")}
             className="segmented-item"
           >
-            本地模型
+            {t("settingsSub.models.tier.local")}
           </button>
         </div>
         <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
           {modelTierTab === "external"
-            ? "Fallback 兜底：本地模型未配置或不可用时自动启用"
-            : "优先调用：留空的类别将自动使用「外部模型」对应配置"}
+            ? t("settingsSub.models.tier.externalHint")
+            : t("settingsSub.models.tier.localHint")}
         </span>
       </div>
 
@@ -497,13 +533,20 @@ export function ModelsConnectionSubview({
               className="font-semibold"
               style={{ color: connectivity.llm_ok ? "var(--success)" : "var(--danger)" }}
             >
-              {modelTierTab === "local" ? "本地主推理模型" : "主推理模型"}{" "}
-              {connectivity.llm_ok ? "正常" : "失败"}
+              {modelTierTab === "local"
+                ? connectivity.llm_ok
+                  ? t("settingsSub.models.connectivity.localLlmOk")
+                  : t("settingsSub.models.connectivity.localLlmFail")
+                : connectivity.llm_ok
+                  ? t("settingsSub.models.connectivity.llmOk")
+                  : t("settingsSub.models.connectivity.llmFail")}
             </span>
             {connectivity.llm_latency_ms !== null && (
               <span className="ml-1.5 tabular-nums">({connectivity.llm_latency_ms}ms)</span>
             )}
-            <div style={{ color: "var(--ink-secondary)" }}>{connectivity.llm_message}</div>
+            <div style={{ color: "var(--ink-secondary)" }}>
+              {localizeBackendMessage(connectivity.llm_message, t)}
+            </div>
           </div>
 
           <div>
@@ -511,13 +554,20 @@ export function ModelsConnectionSubview({
               className="font-semibold"
               style={{ color: connectivity.asr_ok ? "var(--success)" : "var(--warning)" }}
             >
-              {modelTierTab === "local" ? "本地 ASR" : "语音转写 ASR"}{" "}
-              {connectivity.asr_ok ? "正常" : "未就绪"}
+              {modelTierTab === "local"
+                ? connectivity.asr_ok
+                  ? t("settingsSub.models.connectivity.localAsrOk")
+                  : t("settingsSub.models.connectivity.localAsrNotReady")
+                : connectivity.asr_ok
+                  ? t("settingsSub.models.connectivity.asrOk")
+                  : t("settingsSub.models.connectivity.asrNotReady")}
             </span>
             {connectivity.asr_latency_ms !== null && (
               <span className="ml-1.5 tabular-nums">({connectivity.asr_latency_ms}ms)</span>
             )}
-            <div style={{ color: "var(--ink-secondary)" }}>{connectivity.asr_message}</div>
+            <div style={{ color: "var(--ink-secondary)" }}>
+              {localizeBackendMessage(connectivity.asr_message, t)}
+            </div>
           </div>
 
           <div>
@@ -525,12 +575,16 @@ export function ModelsConnectionSubview({
               className="font-semibold"
               style={{ color: connectivity.embedder_ok ? "var(--success)" : "var(--danger)" }}
             >
-              本地 blink 向量编码器 {connectivity.embedder_ok ? "正常" : "异常"}
+              {connectivity.embedder_ok
+                ? t("settingsSub.models.connectivity.embedderOk")
+                : t("settingsSub.models.connectivity.embedderError")}
             </span>
             {connectivity.embedder_latency_ms !== null && (
               <span className="ml-1.5 tabular-nums">({connectivity.embedder_latency_ms}ms)</span>
             )}
-            <div style={{ color: "var(--ink-secondary)" }}>{connectivity.embedder_message}</div>
+            <div style={{ color: "var(--ink-secondary)" }}>
+              {localizeBackendMessage(connectivity.embedder_message, t)}
+            </div>
           </div>
         </div>
       )}
@@ -542,25 +596,27 @@ export function ModelsConnectionSubview({
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
+              <h3 className="text-[13px] font-semibold">{t("settingsSub.models.card.llmTitle")}</h3>
               <button
                 type="button"
                 onClick={() => openEndpointModal("external_llm")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <Pencil size={11} />
-                <span>修改配置</span>
+                <span>{t("settingsSub.models.card.edit")}</span>
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
               <div className="min-w-0">
                 <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Base URL</div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.llm_base_url}>
-                  {settings.llm_base_url || "未配置"}
+                  {settings.llm_base_url || t("settingsSub.models.card.unconfigured")}
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>模型 ID</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.modelLabel")}
+                </div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.llm_model}>
                   {settings.llm_model || DEFAULT_OPENROUTER_LLM_MODEL}
                 </div>
@@ -572,7 +628,11 @@ export function ModelsConnectionSubview({
                   style={{ color: settings.llm_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
                 >
                   <KeyRound size={11} />
-                  <span>{settings.llm_api_key_configured ? "已加密保存" : "未配置"}</span>
+                  <span>
+                    {settings.llm_api_key_configured
+                      ? t("settingsSub.models.card.encryptedSaved")
+                      : t("settingsSub.models.card.unconfigured")}
+                  </span>
                 </div>
               </div>
             </div>
@@ -583,14 +643,14 @@ export function ModelsConnectionSubview({
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
+              <h3 className="text-[13px] font-semibold">{t("settingsSub.models.card.asrTitle")}</h3>
               <button
                 type="button"
                 onClick={() => openEndpointModal("external_asr")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <Pencil size={11} />
-                <span>修改配置</span>
+                <span>{t("settingsSub.models.card.edit")}</span>
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
@@ -601,7 +661,9 @@ export function ModelsConnectionSubview({
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR 模型 ID</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.asrModelLabel")}
+                </div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.asr_model}>
                   {settings.asr_model || DEFAULT_OPENROUTER_ASR_MODEL}
                 </div>
@@ -614,7 +676,9 @@ export function ModelsConnectionSubview({
                 >
                   <KeyRound size={11} />
                   <span>
-                    {settings.asr_api_key_configured ? "已加密保存" : "未配置（主模型同源自动复用）"}
+                    {settings.asr_api_key_configured
+                      ? t("settingsSub.models.card.encryptedSaved")
+                      : t("settingsSub.models.card.asrKeyAutoReuse")}
                   </span>
                 </div>
               </div>
@@ -629,10 +693,11 @@ export function ModelsConnectionSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-[13px] font-semibold">主推理模型（LLM）</h3>
+                <h3 className="text-[13px] font-semibold">{t("settingsSub.models.card.llmTitle")}</h3>
                 {renderLocalModelStatusBadge(
                   localLlmConfigured,
                   settings.local_llm_available,
+                  t,
                   settings.local_llm_last_error
                 )}
               </div>
@@ -642,36 +707,45 @@ export function ModelsConnectionSubview({
                 className="btn-base btn-secondary btn-sm"
               >
                 <Pencil size={11} />
-                <span>修改配置</span>
+                <span>{t("settingsSub.models.card.edit")}</span>
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
               <div className="min-w-0">
                 <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Base URL</div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.local_llm_base_url}>
-                  {settings.local_llm_base_url || "未配置（使用外部模型）"}
+                  {settings.local_llm_base_url || t("settingsSub.models.localStatus.unconfigured")}
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>模型 ID</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.modelLabel")}
+                </div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.local_llm_model}>
-                  {settings.local_llm_model || "未配置"}
+                  {settings.local_llm_model || t("settingsSub.models.card.unconfigured")}
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>本地 LLM API Key</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.localLlmKeyLabel")}
+                </div>
                 <div
                   className="mt-0.5 inline-flex items-center gap-1"
                   style={{ color: settings.local_llm_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
                 >
                   <KeyRound size={11} />
-                  <span>{settings.local_llm_api_key_configured ? "已加密保存" : "未配置（无需鉴权可留空）"}</span>
+                  <span>
+                    {settings.local_llm_api_key_configured
+                      ? t("settingsSub.models.card.encryptedSaved")
+                      : t("settingsSub.models.card.localKeyOptional")}
+                  </span>
                 </div>
               </div>
             </div>
             {renderLocalModelError(
               localLlmConfigured,
               settings.local_llm_available,
+              t,
               settings.local_llm_last_error
             )}
           </section>
@@ -682,10 +756,11 @@ export function ModelsConnectionSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-[13px] font-semibold">语音转写（ASR · YouTube 无字幕兜底）</h3>
+                <h3 className="text-[13px] font-semibold">{t("settingsSub.models.card.asrTitle")}</h3>
                 {renderLocalModelStatusBadge(
                   localAsrConfigured,
                   settings.local_asr_available,
+                  t,
                   settings.local_asr_last_error
                 )}
               </div>
@@ -695,36 +770,45 @@ export function ModelsConnectionSubview({
                 className="btn-base btn-secondary btn-sm"
               >
                 <Pencil size={11} />
-                <span>修改配置</span>
+                <span>{t("settingsSub.models.card.edit")}</span>
               </button>
             </div>
             <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
               <div className="min-w-0">
                 <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR Base URL</div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.local_asr_base_url}>
-                  {settings.local_asr_base_url || "未配置（使用外部模型）"}
+                  {settings.local_asr_base_url || t("settingsSub.models.localStatus.unconfigured")}
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>ASR 模型 ID</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.asrModelLabel")}
+                </div>
                 <div className="selectable mt-0.5 truncate font-mono" title={settings.local_asr_model}>
-                  {settings.local_asr_model || "未配置"}
+                  {settings.local_asr_model || t("settingsSub.models.card.unconfigured")}
                 </div>
               </div>
               <div className="min-w-0">
-                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>本地 ASR API Key</div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("settingsSub.models.endpoint.localAsrKeyLabel")}
+                </div>
                 <div
                   className="mt-0.5 inline-flex items-center gap-1"
                   style={{ color: settings.local_asr_api_key_configured ? "var(--success)" : "var(--ink-muted)" }}
                 >
                   <KeyRound size={11} />
-                  <span>{settings.local_asr_api_key_configured ? "已加密保存" : "未配置（无需鉴权可留空）"}</span>
+                  <span>
+                    {settings.local_asr_api_key_configured
+                      ? t("settingsSub.models.card.encryptedSaved")
+                      : t("settingsSub.models.card.localKeyOptional")}
+                  </span>
                 </div>
               </div>
             </div>
             {renderLocalModelError(
               localAsrConfigured,
               settings.local_asr_available,
+              t,
               settings.local_asr_last_error
             )}
           </section>
@@ -740,7 +824,7 @@ export function ModelsConnectionSubview({
           <div className="flex items-center gap-1.5">
             <Cpu size={14} style={{ color: "var(--accent)" }} />
             <h3 className="text-[13px] font-semibold">
-              本地 blink 向量编码器（内置 · 零外部配置）
+              {t("settingsSub.models.embedder.title")}
             </h3>
           </div>
           {connectivity && (
@@ -756,7 +840,9 @@ export function ModelsConnectionSubview({
             >
               {connectivity.embedder_ok ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
               <span>
-                {connectivity.embedder_ok ? "就绪" : "异常"}
+                {connectivity.embedder_ok
+                  ? t("settingsSub.models.embedder.ready")
+                  : t("settingsSub.models.embedder.error")}
                 {connectivity.embedder_latency_ms !== null
                   ? ` · ${connectivity.embedder_latency_ms}ms`
                   : ""}
@@ -765,9 +851,11 @@ export function ModelsConnectionSubview({
           )}
         </div>
         <p className="text-[12px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-          推荐系统统一使用内置{" "}
-          <code className="font-mono text-[11.5px]">blink-multilingual-64M-int8</code>（256 维单位向量）常驻内存执行三层去重、
-          <strong>向量初筛</strong>与本地兴趣模型训练，不再依赖任何外部 Embedding 或相关性评估端点。点击右上角「测试连通性」可探测加载状态与延迟。
+          {t("settingsSub.models.embedder.descPrefix")}
+          <code className="font-mono text-[11.5px]">blink-multilingual-64M-int8</code>
+          {t("settingsSub.models.embedder.descMid")}
+          <strong>{t("shell.pipeline.stage.vector_prefilter")}</strong>
+          {t("settingsSub.models.embedder.descSuffix")}
         </p>
         {connectivity && (
           <div
@@ -778,7 +866,7 @@ export function ModelsConnectionSubview({
               color: "var(--ink-secondary)",
             }}
           >
-            {connectivity.embedder_message}
+            {localizeBackendMessage(connectivity.embedder_message, t)}
           </div>
         )}
       </section>
@@ -791,7 +879,7 @@ export function ModelsConnectionSubview({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Languages size={14} style={{ color: "var(--accent)" }} />
-            <h3 className="text-[13px] font-semibold">免费翻译与免费 LLM 兜底</h3>
+            <h3 className="text-[13px] font-semibold">{t("settingsSub.models.free.title")}</h3>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium tabular-nums">
             <span
@@ -802,10 +890,14 @@ export function ModelsConnectionSubview({
                 color: "var(--ink-secondary)",
               }}
             >
-              翻译 {freeHealth.free_translate_available_count} 可用
               {freeHealth.free_translate_cooling_count > 0
-                ? ` · ${freeHealth.free_translate_cooling_count} 冷却`
-                : ""}
+                ? t("settingsSub.models.free.badge.translateWithCooling", {
+                    available: formatNumber(freeHealth.free_translate_available_count),
+                    cooling: formatNumber(freeHealth.free_translate_cooling_count),
+                  })
+                : t("settingsSub.models.free.badge.translate", {
+                    available: formatNumber(freeHealth.free_translate_available_count),
+                  })}
             </span>
             <span
               className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
@@ -815,10 +907,14 @@ export function ModelsConnectionSubview({
                 color: "var(--ink-secondary)",
               }}
             >
-              LLM {freeHealth.free_llm_available_count} 可用
               {freeHealth.free_llm_cooling_count > 0
-                ? ` · ${freeHealth.free_llm_cooling_count} 冷却`
-                : ""}
+                ? t("settingsSub.models.free.badge.llmWithCooling", {
+                    available: formatNumber(freeHealth.free_llm_available_count),
+                    cooling: formatNumber(freeHealth.free_llm_cooling_count),
+                  })
+                : t("settingsSub.models.free.badge.llm", {
+                    available: formatNumber(freeHealth.free_llm_available_count),
+                  })}
             </span>
             <span
               className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
@@ -828,7 +924,9 @@ export function ModelsConnectionSubview({
                 color: "var(--ink-secondary)",
               }}
             >
-              已发现 {freeHealth.free_llm_discovered_count}
+              {t("settingsSub.models.free.badge.discovered", {
+                count: formatNumber(freeHealth.free_llm_discovered_count),
+              })}
             </span>
             {freeHealth.deeplx_active && (
               <span
@@ -839,15 +937,14 @@ export function ModelsConnectionSubview({
                   color: "var(--success)",
                 }}
               >
-                DeepLX 已激活
+                {t("settingsSub.models.free.badge.deeplxActive")}
               </span>
             )}
           </div>
         </div>
 
         <p className="text-[12px] leading-snug" style={{ color: "var(--ink-secondary)" }}>
-          外文内容翻译默认优先走免注册免费翻译通道（仅在单块失败时回退主模型补译）。开启免费 LLM
-          兜底后，未配置主模型或主模型故障时会将请求发送至第三方免注册供应商；自动发现端点仅用于公开外文翻译，不接收私有语料。
+          {t("settingsSub.models.free.desc")}
         </p>
 
         <div className="space-y-1.5 text-[12px]">
@@ -862,7 +959,7 @@ export function ModelsConnectionSubview({
                 })
               }
             />
-            <span>启用免费 LLM 兜底（未配置主模型或主模型故障时自动接管）</span>
+            <span>{t("settingsSub.models.free.toggle.fallback")}</span>
           </label>
           <label className="flex items-center gap-2">
             <input
@@ -875,7 +972,7 @@ export function ModelsConnectionSubview({
                 })
               }
             />
-            <span>启用端点自动发现（周期性探针验活公开免注册端点，仅用于公开外文翻译）</span>
+            <span>{t("settingsSub.models.free.toggle.autoDiscover")}</span>
           </label>
         </div>
 
@@ -884,7 +981,7 @@ export function ModelsConnectionSubview({
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium">自建 DeepLX（可选首层）</span>
+            <span className="font-medium">{t("settingsSub.models.free.deeplx.title")}</span>
             <button
               type="button"
               onClick={() =>
@@ -896,16 +993,18 @@ export function ModelsConnectionSubview({
               className="btn-base btn-secondary btn-sm"
             >
               <Pencil size={11} />
-              <span>配置 DeepLX</span>
+              <span>{t("settingsSub.models.free.deeplx.configure")}</span>
             </button>
           </div>
           <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="min-w-0">
-              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>地址列表</div>
+              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                {t("settingsSub.models.free.deeplx.urlsLabel")}
+              </div>
               <div className="selectable mt-0.5 truncate font-mono" title={settings.deeplx_urls.join(", ")}>
                 {settings.deeplx_urls.length > 0
                   ? settings.deeplx_urls.join(" , ")
-                  : "未配置（跳过首层）"}
+                  : t("settingsSub.models.free.deeplx.unconfigured")}
               </div>
             </div>
             <div className="min-w-0">
@@ -915,7 +1014,11 @@ export function ModelsConnectionSubview({
                 style={{ color: settings.deeplx_token_configured ? "var(--success)" : "var(--ink-muted)" }}
               >
                 <KeyRound size={11} />
-                <span>{settings.deeplx_token_configured ? "已加密保存" : "未配置"}</span>
+                <span>
+                  {settings.deeplx_token_configured
+                    ? t("settingsSub.models.card.encryptedSaved")
+                    : t("settingsSub.models.card.unconfigured")}
+                </span>
               </div>
             </div>
           </div>
@@ -929,7 +1032,11 @@ export function ModelsConnectionSubview({
             className="btn-base btn-secondary btn-sm"
           >
             <Activity size={12} />
-            <span>{testingFree ? "探测中…" : "测试免费服务"}</span>
+            <span>
+              {testingFree
+                ? t("settingsSub.models.action.testing")
+                : t("settingsSub.models.free.action.test")}
+            </span>
           </button>
           <button
             type="button"
@@ -938,7 +1045,11 @@ export function ModelsConnectionSubview({
             className="btn-base btn-secondary btn-sm"
           >
             <RefreshCw size={12} className={discoveringFree ? "animate-spin" : ""} />
-            <span>{discoveringFree ? "发现中…" : "立即发现端点"}</span>
+            <span>
+              {discoveringFree
+                ? t("settingsSub.models.free.action.discovering")
+                : t("settingsSub.models.free.action.discover")}
+            </span>
           </button>
           <button
             type="button"
@@ -947,7 +1058,11 @@ export function ModelsConnectionSubview({
             className="btn-base btn-secondary btn-sm"
           >
             <RotateCcw size={12} />
-            <span>{resettingFree ? "重置中…" : "重置冷却"}</span>
+            <span>
+              {resettingFree
+                ? t("settingsSub.models.free.action.resetting")
+                : t("settingsSub.models.free.action.resetCooldowns")}
+            </span>
           </button>
           {freeActionMessage && (
             <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
@@ -966,7 +1081,9 @@ export function ModelsConnectionSubview({
                 className="font-semibold"
                 style={{ color: freeTestResult.translate_ok ? "var(--success)" : "var(--danger)" }}
               >
-                免费翻译 {freeTestResult.translate_ok ? "正常" : "失败"}
+                {freeTestResult.translate_ok
+                  ? t("settingsSub.models.free.result.translateOk")
+                  : t("settingsSub.models.free.result.translateFail")}
               </span>
               {(freeTestResult.translate_tier || freeTestResult.translate_provider) && (
                 <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
@@ -980,14 +1097,18 @@ export function ModelsConnectionSubview({
                   ({freeTestResult.translate_latency_ms}ms)
                 </span>
               )}
-              <div style={{ color: "var(--ink-secondary)" }}>{freeTestResult.translate_message}</div>
+              <div style={{ color: "var(--ink-secondary)" }}>
+                {localizeBackendMessage(freeTestResult.translate_message, t)}
+              </div>
             </div>
             <div>
               <span
                 className="font-semibold"
                 style={{ color: freeTestResult.llm_ok ? "var(--success)" : "var(--warning)" }}
               >
-                免费 LLM {freeTestResult.llm_ok ? "正常" : "未就绪"}
+                {freeTestResult.llm_ok
+                  ? t("settingsSub.models.free.result.llmOk")
+                  : t("settingsSub.models.free.result.llmNotReady")}
               </span>
               {(freeTestResult.llm_tier || freeTestResult.llm_provider) && (
                 <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
@@ -999,7 +1120,9 @@ export function ModelsConnectionSubview({
               {freeTestResult.llm_latency_ms !== null && (
                 <span className="ml-1.5 tabular-nums">({freeTestResult.llm_latency_ms}ms)</span>
               )}
-              <div style={{ color: "var(--ink-secondary)" }}>{freeTestResult.llm_message}</div>
+              <div style={{ color: "var(--ink-secondary)" }}>
+                {localizeBackendMessage(freeTestResult.llm_message, t)}
+              </div>
             </div>
           </div>
         )}
@@ -1007,7 +1130,7 @@ export function ModelsConnectionSubview({
 
       {/* Model Endpoint Edit Confirmation Modal */}
       {editingEndpoint && (() => {
-        const meta = ENDPOINT_META[editingEndpoint.slot];
+        const meta = endpointMeta[editingEndpoint.slot];
         const savedSlot = getSlotSavedState(editingEndpoint.slot);
         const willDropKey =
           savedSlot.keyConfigured &&
@@ -1030,7 +1153,7 @@ export function ModelsConnectionSubview({
               style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
             >
               <h2 id="endpoint-config-modal-title" className="mb-3 text-[14px] font-semibold">
-                修改 {meta.title}
+                {t("settingsSub.models.modal.editTitle", { title: meta.title })}
               </h2>
               <div className="space-y-3 text-[12px]">
                 <label className="block">
@@ -1070,11 +1193,12 @@ export function ModelsConnectionSubview({
                   <span className="flex items-center gap-1.5">
                     <KeyRound size={12} />
                     <span>
-                      {meta.keyLabel}（
-                      {savedSlot.keyConfigured
-                        ? "已加密保存，留空保持不变"
-                        : meta.unconfiguredKeyHint}
-                      ）
+                      {t("settingsSub.models.modal.keyLabelWithHint", {
+                        label: meta.keyLabel,
+                        hint: savedSlot.keyConfigured
+                          ? t("settingsSub.models.modal.keySavedHint")
+                          : meta.unconfiguredKeyHint,
+                      })}
                     </span>
                   </span>
                   <input
@@ -1101,7 +1225,7 @@ export function ModelsConnectionSubview({
                     }}
                   >
                     <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                    <span>检测到 Base URL 跨源变更且未填写新密钥，确认保存后将自动清除旧密钥。</span>
+                    <span>{t("settingsSub.models.modal.originChangedWarning")}</span>
                   </div>
                 )}
               </div>
@@ -1112,14 +1236,16 @@ export function ModelsConnectionSubview({
                   onClick={() => setEditingEndpoint(null)}
                   className="btn-base btn-secondary btn-sm"
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="submit"
                   disabled={savingModal}
                   className="btn-base btn-primary btn-sm"
                 >
-                  {savingModal ? "保存中…" : "确认并保存"}
+                  {savingModal
+                    ? t("settingsSub.models.modal.saving")
+                    : t("settingsSub.models.modal.confirmSave")}
                 </button>
               </div>
             </form>
@@ -1145,11 +1271,11 @@ export function ModelsConnectionSubview({
             style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
           >
             <h2 id="deeplx-config-modal-title" className="mb-3 text-[14px] font-semibold">
-              配置自建 DeepLX
+              {t("settingsSub.models.deeplxModal.title")}
             </h2>
             <div className="space-y-3 text-[12px]">
               <label className="block">
-                自建 DeepLX 地址（逗号或换行分隔，留空跳过首层）
+                {t("settingsSub.models.deeplxModal.urlsLabel")}
                 <textarea
                   rows={3}
                   autoFocus
@@ -1169,11 +1295,12 @@ export function ModelsConnectionSubview({
                 <span className="flex items-center gap-1.5">
                   <KeyRound size={12} />
                   <span>
-                    DeepLX Token（
-                    {settings.deeplx_token_configured
-                      ? "已加密保存，留空保持不变"
-                      : "可选，跨源变更地址时自动清除旧 Token"}
-                    ）
+                    {t("settingsSub.models.modal.keyLabelWithHint", {
+                      label: "DeepLX Token",
+                      hint: settings.deeplx_token_configured
+                        ? t("settingsSub.models.modal.keySavedHint")
+                        : t("settingsSub.models.deeplxModal.tokenHintUnconfigured"),
+                    })}
                   </span>
                 </span>
                 <input
@@ -1186,7 +1313,7 @@ export function ModelsConnectionSubview({
                     )
                   }
                   autoComplete="off"
-                  placeholder="输入自建 DeepLX 访问令牌…"
+                  placeholder={t("settingsSub.models.deeplxModal.tokenPlaceholder")}
                   className="input-desktop mt-1 w-full font-mono text-[12px]"
                 />
               </label>
@@ -1198,14 +1325,16 @@ export function ModelsConnectionSubview({
                 onClick={() => setEditingDeeplx(null)}
                 className="btn-base btn-secondary btn-sm"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="submit"
                 disabled={savingModal}
                 className="btn-base btn-primary btn-sm"
               >
-                {savingModal ? "保存中…" : "确认并保存"}
+                {savingModal
+                  ? t("settingsSub.models.modal.saving")
+                  : t("settingsSub.models.modal.confirmSave")}
               </button>
             </div>
           </form>

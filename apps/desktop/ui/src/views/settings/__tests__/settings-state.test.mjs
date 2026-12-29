@@ -1,28 +1,14 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as tsJsonHook from "../../../lib/__tests__/ts-json-hook.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const settingsDir = path.resolve(__dirname, "..");
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, specifier);
-      if (!path.extname(candidate) && fs.existsSync(`${candidate}.ts`)) {
-        return { url: pathToFileURL(`${candidate}.ts`).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
+registerHooks(tsJsonHook);
 
 const state = await import(pathToFileURL(path.join(settingsDir, "settingsState.ts")).href);
 
@@ -573,4 +559,150 @@ test("Slice 7: URL origin change detection and Content Profile rules validation 
     }).valid,
     false
   );
+});
+
+test("Slice 8 (i18n): settingsState pure helpers accept optional translator and stay backwards-compatible", () => {
+  const calls = [];
+  const stubT = (key, params) => {
+    calls.push([key, params]);
+    return params ? `${key}(${JSON.stringify(params)})` : `[${key}]`;
+  };
+
+  const subviews = state.getLocalizedSettingsSubviews(stubT);
+  assert.deepEqual(
+    subviews.map((s) => s.id),
+    ["collection", "models", "content_profiles", "recommendation", "storage_appearance"]
+  );
+  assert.equal(subviews[0].label, "[settingsCore.subview.collection]");
+  assert.equal(subviews[4].label, "[settingsCore.subview.storage_appearance]");
+
+  const recErrs = state.validateRecommendationConfig(
+    {
+      prefilter_budget_k: 0,
+      rerank_budget_m: 0,
+      rank_weights: {
+        quality: -1,
+        local_interest: 0,
+        llm_semantic: 0,
+        info_gain: 0,
+        exploration: 0,
+      },
+      feedback_weights: {
+        like: 1,
+        favorite: 1,
+        external_bookmark: 1,
+        effective_read: 0.6,
+        click: 0.2,
+        disagree: 0.2,
+        dislike: -0.5,
+        not_interested: 1.5,
+        ignored_impression: 0.05,
+      },
+    },
+    stubT
+  );
+  assert.equal(recErrs.valid, false);
+  assert.ok(recErrs.errors.includes("[settingsCore.validation.rec.prefilterK]"));
+  assert.ok(recErrs.errors.includes("[settingsCore.validation.rec.rerankM]"));
+  assert.ok(
+    recErrs.errors.includes('settingsCore.validation.rec.rankWeightNonNegative({"key":"quality"})')
+  );
+  assert.ok(recErrs.errors.includes("[settingsCore.validation.rec.rankWeightSumPositive]"));
+  assert.ok(
+    recErrs.errors.includes('settingsCore.validation.rec.feedbackWeightNonNegative({"key":"dislike"})')
+  );
+
+  const cpErr = state.validateContentProfilesRules(
+    {
+      default_profile: "news",
+      daily_max_items: 10,
+      max_topic_ratio: 0.25,
+      load_errors: [],
+      profiles: [
+        {
+          id: "news",
+          name: "News",
+          display_name: "News",
+          origin: "builtin",
+          definition_json: "{}",
+          match_md: "",
+          analysis_md: "",
+          enrichment_md: "",
+          rules: {
+            enabled: true,
+            min_score: 11,
+            decay_half_life_days: 7,
+            tools_web_search: true,
+            tools_history_search: false,
+            tools_max_requests: 1,
+            quota_max_daily_items: null,
+            quota_max_topic_ratio: null,
+            quota_max_per_source: null,
+          },
+        },
+      ],
+    },
+    stubT
+  );
+  assert.equal(cpErr.valid, false);
+  assert.equal(cpErr.error, 'settingsCore.validation.cp.minScore({"label":"News"})');
+
+  const cards = state.buildEffectivenessCards(
+    {
+      days: 7,
+      start_date: "2026-12-19",
+      end_date: "2026-12-25",
+      pool_size: 40,
+      exposures: 30,
+      clicks: 12,
+      effective_reads: 9,
+      likes: 6,
+      dislikes: 3,
+      not_interested: 1,
+      disagrees: 2,
+      bookmarks: 4,
+      like_rate: 0.2,
+      dislike_rate: 0.1,
+      effective_read_rate: 0.3,
+      avg_topic_dedup_ratio: 0.82,
+      avg_pairwise_cosine_distance: 0.614,
+      daily: [],
+    },
+    stubT
+  );
+  assert.equal(cards[0].label, "[settingsCore.metrics.likeRate]");
+  assert.equal(
+    cards[0].detail,
+    'settingsCore.metrics.exposureRatio({"count":6,"exposures":30})'
+  );
+  assert.equal(cards[3].detail, 'settingsCore.metrics.poolSize({"count":40})');
+
+  const rssStages = state.getLocalizedRssPipelineStages(stubT);
+  assert.equal(rssStages.find((s) => s.id === "prefilter")?.label, "[shell.pipeline.stage.vector_prefilter]");
+  assert.equal(rssStages.find((s) => s.id === "enrich")?.label, "[shell.pipeline.stage.deep_analysis]");
+
+  const searchStages = state.getLocalizedActiveSearchPipelineStages(stubT);
+  assert.equal(searchStages.find((s) => s.id === "active_search")?.label, "[shell.translationTier.active_search]");
+
+  const interestStages = state.getLocalizedInterestPipelineStages(stubT);
+  assert.equal(interestStages.find((s) => s.id === "corpus_scan")?.label, "[settingsCore.stage.corpus_scan]");
+
+  const logLabels = state.getLocalizedLogStageLabels(stubT);
+  assert.equal(logLabels["同步完成"], "[settingsCore.stage.sync_done]");
+  assert.equal(logLabels.tq_item, "[settingsCore.stage.tq_item]");
+  assert.equal(logLabels.rerank, "[shell.pipeline.stage.llm_rerank]");
+
+  const tiers = state.getLocalizedTranslationTierLabels(stubT);
+  assert.deepEqual(tiers, {
+    active_search: "[shell.translationTier.active_search]",
+    rss_pool: "[shell.translationTier.rss_pool]",
+    bookmarks: "[shell.translationTier.bookmarks]",
+    rss_rest: "[shell.translationTier.rss_rest]",
+  });
+
+  // Backwards-compatible defaults match zh-CN
+  assert.equal(state.SETTINGS_SUBVIEWS[0].label, "采集源、进度与调度");
+  assert.equal(state.LOG_STAGE_LABELS.translate, "内容翻译");
+  assert.equal(state.TRANSLATION_TIER_LABELS.rss_pool, "RSS 推荐");
+  assert.ok(calls.length > 0);
 });

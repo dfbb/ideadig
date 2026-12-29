@@ -7,6 +7,7 @@ import { Modal } from "./components/Modal";
 import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
 import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
+import { localizeBackendMessage, useI18n } from "./i18n";
 import { invalidateContentProfileNames } from "./lib/contentProfiles";
 import { selectLatestTranslationStatus, type SettingsSection } from "./views/settings/settingsState";
 import {
@@ -90,6 +91,12 @@ interface ToastItem {
 const VIEW_BY_INDEX: ViewId[] = ["feed", "wiki", "chat", "studio", "profile", "settings"];
 
 export function App() {
+  const { t, formatDateTime } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const formatDateTimeRef = useRef(formatDateTime);
+  formatDateTimeRef.current = formatDateTime;
+
   const [activeView, setActiveView] = useState<ViewId>("feed");
   const [mountedViews, setMountedViews] = useState<Set<ViewId>>(() => new Set(["feed"]));
   const [viewHistory, setViewHistory] = useState<ViewId[]>(["feed"]);
@@ -322,7 +329,9 @@ export function App() {
         applyTheme(prefs.theme);
         applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
       })
-      .catch((err) => { if (!disposed) notify(`读取外观失败：${String(err)}`, true); });
+      .catch((err) => {
+        if (!disposed) notify(tRef.current("app.loadAppearanceFailed", { error: String(err) }), true);
+      });
     onUiPrefsUpdated((prefs) => {
       if (disposed) return;
       setTheme(prefs.theme);
@@ -385,7 +394,7 @@ export function App() {
     } catch (err) {
       applyTheme(theme);
       setTheme(theme);
-      notify(`保存外观失败：${String(err)}`, true);
+      notify(tRef.current("app.saveAppearanceFailed", { error: String(err) }), true);
     } finally {
       themeSaving.current = false;
     }
@@ -408,7 +417,7 @@ export function App() {
       applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size ?? 13);
       invalidateContentProfileNames();
       setRefreshToken((n) => n + 1);
-      notify(message || `存储目录已切换，当前数据主目录：${nextStatus.data_dir}`);
+      notify(message || tRef.current("app.storageSwitched", { path: nextStatus.data_dir }));
     },
     [notify]
   );
@@ -528,7 +537,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: ev.job_id,
           category: "daily_sync",
           stage: ev.stage,
@@ -567,7 +576,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `srch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: ev.job_id,
           category: "active_search",
           stage: ev.stage,
@@ -595,9 +604,11 @@ export function App() {
     onAnomalyNotification((ev) => {
       const title =
         ev.dedup_key === "model_degraded_to_free"
-          ? ev.title || "主模型已临时降级至免费服务"
+          ? ev.title || tRef.current("app.degradedFallbackTitle")
           : ev.title;
-      const message = ev.body ? `${title}：${ev.body}` : title;
+      const message = ev.body
+        ? tRef.current("shell.toast.titleBody", { title, body: ev.body })
+        : title;
       notify(message, true);
     }).then(register);
 
@@ -622,7 +633,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: ev.job_id,
           category: "bookmark_sync",
           stage: ev.stage,
@@ -647,7 +658,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `tq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: ev.status.run_id ?? "content_translation",
           category: "content_translation",
           stage: ev.stage,
@@ -662,7 +673,12 @@ export function App() {
     onWikiEvolved((ev) => {
       setRefreshToken((n) => n + 1);
       refreshStatus();
-      notify(`知识库已更新：${ev.summary} (${ev.commit_oid.slice(0, 7)})`);
+      notify(
+        tRef.current("app.wikiEvolved", {
+          summary: ev.summary,
+          oid: ev.commit_oid.slice(0, 7),
+        })
+      );
     }).then(register);
 
     onPiApprovalRequest((req) => {
@@ -674,7 +690,13 @@ export function App() {
     }).then(register);
 
     onJobError((err) => {
-      notify(`后台任务失败 [${err.job_kind}]：${err.message}`, true);
+      notify(
+        tRef.current("app.jobFailed", {
+          jobKind: err.job_kind,
+          message: localizeBackendMessage(err.message, tRef.current),
+        }),
+        true
+      );
       const category: SyncLogEntry["category"] =
         err.job_kind === "cold_start"
           ? "interest_gen"
@@ -687,7 +709,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: err.job_id,
           category,
           stage: err.job_kind,
@@ -738,7 +760,7 @@ export function App() {
         ...prev.slice(-399),
         {
           id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
           job_id: "interest_gen",
           category: "interest_gen",
           stage: ev.stage || "interest_gen",
@@ -754,11 +776,14 @@ export function App() {
         notify(ev.detail, !ev.interests_ready);
       } else if (ev.kind === "failed") {
         refreshStatus();
-        notify(`关注点生成失败：${ev.error ?? ev.detail}`, true);
+        notify(
+          tRef.current("app.interestGenFailed", { error: ev.error ?? ev.detail }),
+          true
+        );
       } else if (ev.kind === "cancelled") {
         setRefreshToken((n) => n + 1);
         refreshStatus();
-        notify(ev.detail || "已手动中断冷启动/关注点生成");
+        notify(ev.detail || tRef.current("app.interestGenCancelled"));
       } else if (ev.kind === "started" || ev.kind === "queued") {
         notify(ev.detail);
       }
@@ -777,12 +802,9 @@ export function App() {
     const currentStatus = statusRef.current;
     if (currentStatus && !currentStatus.interests_ready) {
       if (currentStatus.interest_gen_running) {
-        notify("正在生成关注点，请等待关注点生成就绪后再开始抓取", true);
+        notify(tRef.current("errors.noInterestsRunning"), true);
       } else {
-        notify(
-          "尚未生成关注点：请先选择本地个人文档目录、上传写作内容或抓取社媒收藏，待关注点生成后再开始抓取",
-          true
-        );
+        notify(tRef.current("errors.noInterests"), true);
       }
       return false;
     }
@@ -794,9 +816,14 @@ export function App() {
     try {
       await triggerDailySync({ force: true });
       refreshStatus();
-      notify("已在后台独立线程并行启动采集任务（RSS / 主动搜索 / 社媒收藏）");
+      notify(tRef.current("app.syncStartedAll"));
     } catch (err) {
-      notify(`启动同步失败：${String(err)}`, true);
+      notify(
+        tRef.current("app.syncStartFailed", {
+          error: localizeBackendMessage(String(err), tRef.current),
+        }),
+        true
+      );
     }
   }, [checkInterestsReadyForSync, notify, refreshStatus]);
 
@@ -815,10 +842,15 @@ export function App() {
     try {
       await triggerDailySync({ force: true, rss_only: true });
       refreshStatus();
-      notify("已在独立线程启动 RSS 采集与推荐");
+      notify(tRef.current("app.rssSyncStarted"));
     } catch (err) {
       setSyncing(false);
-      notify(`启动 RSS 采集失败：${String(err)}`, true);
+      notify(
+        tRef.current("app.rssSyncStartFailed", {
+          error: localizeBackendMessage(String(err), tRef.current),
+        }),
+        true
+      );
     }
   };
 
@@ -832,7 +864,12 @@ export function App() {
       notify(res.message);
     } catch (err) {
       setActiveSearchRunning(false);
-      notify(`启动主动搜索失败：${String(err)}`, true);
+      notify(
+        tRef.current("app.activeSearchStartFailed", {
+          error: localizeBackendMessage(String(err), tRef.current),
+        }),
+        true
+      );
     }
   };
 
@@ -845,7 +882,12 @@ export function App() {
       notify(res.message);
     } catch (err) {
       setBookmarkSyncRunning(false);
-      notify(`抓取社媒收藏失败：${String(err)}`, true);
+      notify(
+        tRef.current("app.bookmarkSyncStartFailed", {
+          error: localizeBackendMessage(String(err), tRef.current),
+        }),
+        true
+      );
     }
   };
 
@@ -871,9 +913,7 @@ export function App() {
   const handleAskPiWithWiki = useCallback(
     (page: WikiPageDetail) => {
       setChatSeedRef({ kind: "wiki", id: page.id, title: page.title });
-      setChatSeedPrompt(
-        `围绕当前知识库页面《${page.title}》，请提出证伪检验与下一步值得深挖的问题：`
-      );
+      setChatSeedPrompt(tRef.current("app.askPiWikiPrompt", { title: page.title }));
       setChatSeedSeq((n) => n + 1);
       navigateToView("chat");
     },
@@ -900,7 +940,7 @@ export function App() {
   const handleTransferFeedToStudio = useCallback(
     (item: FeedItem) => {
       const title = item.translated_title || item.title;
-      handleTransferToStudio(`基于《${title}》的深度评析与我的视角`, []);
+      handleTransferToStudio(tRef.current("app.studioFromFeedTopic", { title }), []);
     },
     [handleTransferToStudio]
   );
@@ -932,7 +972,7 @@ export function App() {
     try {
       await piRespondApproval({ request_id: requestId, approved });
     } catch (err) {
-      notify(`回复工具审批失败：${String(err)}`, true);
+      notify(tRef.current("app.approvalRespondFailed", { error: String(err) }), true);
     }
   };
 
@@ -1017,7 +1057,7 @@ export function App() {
               refreshToken={refreshToken}
             />
           </Activity>
-          <Suspense fallback={<div role="status" className="p-5">正在打开…</div>}>
+          <Suspense fallback={<div role="status" className="p-5">{t("common.opening")}</div>}>
             {(mountedViews.has("wiki") || wikiDirty) && (
               <Activity mode={activeView === "wiki" ? "visible" : "hidden"}>
                 <WikiView
@@ -1152,7 +1192,7 @@ export function App() {
                       type="button"
                       onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
                       className="btn-ghost shrink-0 rounded p-0.5"
-                      aria-label="关闭提示"
+                      aria-label={tRef.current("common.dismiss")}
                     >
                       <X size={12} />
                     </button>
@@ -1211,12 +1251,12 @@ export function App() {
             <div className="mb-2 flex items-center gap-2">
               <AlertTriangle size={16} style={{ color: "var(--danger)" }} />
               <h2 id="chrome-disconnect-modal-title" className="text-[14px] font-semibold">
-                Chrome 扩展桥（19825）未连接
+                {t("app.chromeDisconnect.title")}
               </h2>
             </div>
 
             <p className="mb-4 text-[13px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-              自动任务已优先执行无需浏览器的信息源（HN / arXiv），社媒主动搜索与外部收藏抓取已跳过并顺延至下一周期。请确认 Chrome 已打开并启用 OpenCLI Browser Bridge 扩展。
+              {t("app.chromeDisconnect.body")}
             </p>
 
             <div className="flex items-center justify-end gap-2">
@@ -1225,14 +1265,14 @@ export function App() {
                 onClick={() => void handleDismissChromeDisconnectModal(false)}
                 className="btn-base btn-secondary"
               >
-                今日不再提醒
+                {t("app.chromeDisconnect.snoozeToday")}
               </button>
               <button
                 type="button"
                 onClick={() => void handleDismissChromeDisconnectModal(true)}
                 className="btn-base btn-primary"
               >
-                前往采集配置解决
+                {t("app.chromeDisconnect.openSettings")}
               </button>
             </div>
           </div>

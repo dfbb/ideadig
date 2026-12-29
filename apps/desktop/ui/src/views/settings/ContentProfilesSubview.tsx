@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { ContentProfilesPanel } from "../../components/ContentProfilesPanel";
+import { useI18n } from "../../i18n";
 import {
   diffPersonaVersions,
   diffProfileRuleVersions,
@@ -79,6 +80,7 @@ export function ContentProfilesSubview({
   onPersonaUpdated,
   onNotify,
 }: ContentProfilesSubviewProps) {
+  const { t } = useI18n();
   const [innerTab, setInnerTab] = useState<"profiles" | "persona">("profiles");
 
   // Interest persona versions
@@ -98,11 +100,11 @@ export function ContentProfilesSubview({
       setPersonaVersions(list.map(toPersonaRecord));
       setPersonaLoaded(true);
     } catch (err) {
-      onNotify(`加载兴趣画像历史失败：${String(err)}`);
+      onNotify(t("settingsCore.profiles.loadPersonaFailed", { error: String(err) }));
     } finally {
       setLoadingPersona(false);
     }
-  }, [onNotify]);
+  }, [onNotify, t]);
 
   const loadProfileRuleHistory = useCallback(
     async (profileId: string) => {
@@ -114,12 +116,12 @@ export function ContentProfilesSubview({
           [profileId]: list.map(toProfileRuleRecord),
         }));
       } catch (err) {
-        onNotify(`加载个性化评分规则历史失败：${String(err)}`);
+        onNotify(t("settingsCore.profiles.loadRuleHistoryFailed", { error: String(err) }));
       } finally {
         setLoadingRuleId((cur) => (cur === profileId ? null : cur));
       }
     },
-    [onNotify]
+    [onNotify, t]
   );
 
   useEffect(() => {
@@ -155,10 +157,13 @@ export function ContentProfilesSubview({
       });
       onPersonaUpdated?.();
       onNotify(
-        `已完成画像演化：生成兴趣画像 v${res.persona.version} 与 ${res.profile_rules.length} 份个性化评分规则`
+        t("settingsCore.profiles.evolved", {
+          version: res.persona.version,
+          count: res.profile_rules.length,
+        })
       );
     } catch (err) {
-      onNotify(`立即演化画像失败：${String(err)}`);
+      onNotify(t("settingsCore.profiles.evolveFailed", { error: String(err) }));
     } finally {
       setEvolving(false);
     }
@@ -173,7 +178,7 @@ export function ContentProfilesSubview({
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-5 py-2"
         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
       >
-        <div className="segmented" role="tablist" aria-label="内容配置子页签">
+        <div className="segmented" role="tablist" aria-label={t("settingsCore.profiles.tabsAria")}>
           <button
             type="button"
             role="tab"
@@ -181,7 +186,7 @@ export function ContentProfilesSubview({
             onClick={() => setInnerTab("profiles")}
             className="segmented-item"
           >
-            Content Profile 与规则
+            {t("settingsCore.profiles.tabProfiles")}
           </button>
           <button
             type="button"
@@ -190,15 +195,22 @@ export function ContentProfilesSubview({
             onClick={() => setInnerTab("persona")}
             className="segmented-item"
           >
-            兴趣画像版本（最近 30 版）
+            {t("settingsCore.profiles.tabPersona")}
           </button>
         </div>
 
         <div className="flex items-center gap-2 text-[11.5px]">
           {status && (
             <span className="tabular-nums" style={{ color: "var(--ink-muted)" }}>
-              当前画像 {status.active_persona_version ? `v${status.active_persona_version}` : "尚未生成"}
-              {" · "}距上次新增有效交互 {status.effective_interactions_since_persona} 篇
+              {t("settingsCore.profiles.currentPersonaVersion", {
+                version: status.active_persona_version
+                  ? `v${status.active_persona_version}`
+                  : t("settingsCore.profiles.notGeneratedYet"),
+              })}
+              {" · "}
+              {t("settingsCore.profiles.interactionsSincePersona", {
+                count: status.effective_interactions_since_persona,
+              })}
             </span>
           )}
           <button
@@ -208,7 +220,11 @@ export function ContentProfilesSubview({
             className="btn-base btn-secondary btn-sm"
           >
             <Sparkles size={12} className={evolveBusy ? "animate-pulse" : ""} />
-            <span>{evolveBusy ? "演化中…" : "立即演化画像"}</span>
+            <span>
+              {evolveBusy
+                ? t("settingsCore.profiles.evolving")
+                : t("settingsCore.profiles.evolveNow")}
+            </span>
           </button>
         </div>
       </div>
@@ -216,7 +232,9 @@ export function ContentProfilesSubview({
       {innerTab === "profiles" ? (
         !contentProfiles ? (
           <div className="p-6 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-            {loadingContentProfiles ? "正在加载内容配置…" : "暂未读取到内容配置"}
+            {loadingContentProfiles
+              ? t("settingsCore.profiles.loading")
+              : t("settingsCore.profiles.notLoaded")}
           </div>
         ) : (
           <ContentProfilesPanel
@@ -233,9 +251,9 @@ export function ContentProfilesSubview({
             rulesValidationError={rulesValidationError}
             renderScoringRulesSection={(profileId) => (
               <VersionHistoryPanel
-                title="个性化评分规则版本"
-                subtitle="随兴趣画像同步演化的当前 Profile 专属评分补充规则，独立于基础 Profile 定义，回滚仅影响后续新文章。"
-                emptyText="当前 Profile 尚无个性化评分规则版本。点击右上角「立即演化画像」或等待有效交互满 10 篇后自动生成。"
+                title={t("settingsCore.profiles.ruleHistoryTitle")}
+                subtitle={t("settingsCore.profiles.ruleHistorySubtitle")}
+                emptyText={t("settingsCore.profiles.ruleHistoryEmpty")}
                 versions={ruleVersionsById[profileId] ?? []}
                 loading={loadingRuleId === profileId}
                 busy={evolveBusy}
@@ -259,9 +277,9 @@ export function ContentProfilesSubview({
         >
           <div className="mx-auto max-w-[960px] space-y-4">
             <VersionHistoryPanel
-              title="自然语言兴趣画像版本"
-              subtitle="外部 LLM 根据用户行为周期性演化（每新增 ≥ 10 篇有效交互触发），保留最近 30 个版本，支持行级差异对比与一键回滚。"
-              emptyText="尚未生成兴趣画像版本。完成冷启动或点击「立即演化画像」即可生成 v1。"
+              title={t("settingsCore.profiles.personaHistoryTitle")}
+              subtitle={t("settingsCore.profiles.personaHistorySubtitle")}
+              emptyText={t("settingsCore.profiles.personaHistoryEmpty")}
               versions={personaVersions}
               loading={loadingPersona}
               busy={evolveBusy}

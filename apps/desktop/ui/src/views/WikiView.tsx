@@ -1,5 +1,5 @@
 import { Modal } from "../components/Modal";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -15,6 +15,8 @@ import {
   Upload,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
+import { localizeBackendMessage, useI18n, type TranslationKey } from "../i18n";
+import { formatShortcut } from "../lib/desktopShell";
 import { useListNavigation } from "../lib/useListNavigation";
 import { SearchField } from "../components/SearchField";
 import {
@@ -50,32 +52,41 @@ interface WikiViewProps {
   refreshToken: number;
 }
 
-const SOURCE_KIND_LABELS: Record<string, string> = {
-  personal: "个人写作",
-  corpus: "个人语料",
-  upload: "上传文档",
-  feed: "阅读流文章",
-  bookmark: "外部收藏",
-  chat: "知识对话",
-  web: "外部网页",
+const SOURCE_KIND_KEYS: Record<string, TranslationKey> = {
+  personal: "wiki.sourceKind.personal",
+  corpus: "wiki.sourceKind.corpus",
+  upload: "wiki.sourceKind.upload",
+  feed: "wiki.sourceKind.feed",
+  bookmark: "wiki.sourceKind.bookmark",
+  chat: "shell.menu.navChat",
+  web: "wiki.sourceKind.web",
 };
 
-const PAGE_TYPE_META: Array<{ type: WikiPageType; label: string }> = [
-  { type: "direction", label: "关注方向" },
-  { type: "claim", label: "核心主张" },
-  { type: "concept", label: "关键概念" },
-  { type: "contradiction", label: "矛盾与证伪" },
-  { type: "opportunity", label: "机会与洞察" },
-  { type: "digest", label: "资料摘要" },
+const PAGE_TYPE_META: Array<{ type: WikiPageType; labelKey: TranslationKey }> = [
+  { type: "direction", labelKey: "wiki.pageType.direction" },
+  { type: "claim", labelKey: "wiki.pageType.claim" },
+  { type: "concept", labelKey: "wiki.pageType.concept" },
+  { type: "contradiction", labelKey: "wiki.pageType.contradiction" },
+  { type: "opportunity", labelKey: "wiki.pageType.opportunity" },
+  { type: "digest", labelKey: "wiki.pageType.digest" },
 ];
 
-const PAGE_TYPE_LABEL_BY_TYPE: Record<WikiPageType, string> = {
-  direction: "关注方向",
-  claim: "核心主张",
-  concept: "关键概念",
-  contradiction: "矛盾与证伪",
-  opportunity: "机会与洞察",
-  digest: "资料摘要",
+const PAGE_TYPE_LABEL_KEYS: Record<WikiPageType, TranslationKey> = {
+  direction: "wiki.pageType.direction",
+  claim: "wiki.pageType.claim",
+  concept: "wiki.pageType.concept",
+  contradiction: "wiki.pageType.contradiction",
+  opportunity: "wiki.pageType.opportunity",
+  digest: "wiki.pageType.digest",
+};
+
+const WIKI_DATETIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
 };
 
 type WikiSortMode = "default" | "confidence" | "updated";
@@ -90,6 +101,9 @@ export function WikiView({
   onNotify,
   refreshToken,
 }: WikiViewProps) {
+  const { t, formatDateTime, formatNumber } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [treeWidth, adjustTreeWidth, resetTreeWidth] = useResizableWidth(
     "ideadig.wikiTreeWidth",
     224,
@@ -136,7 +150,13 @@ export function WikiView({
         setSelectedId((prev) => prev ?? list[0]?.id ?? null);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载知识库目录失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(
+            tRef.current("wiki.notify.loadListFailed", {
+              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            })
+          );
+        }
       })
       .finally(() => { if (!cancelled) setLoadingList(false); });
     return () => { cancelled = true; };
@@ -161,7 +181,11 @@ export function WikiView({
       .catch((err) => {
         if (cancelled) return;
         setSearchHits([]);
-        onNotify(`检索失败：${String(err)}`);
+        onNotify(
+          tRef.current("wiki.notify.searchFailed", {
+            error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+          })
+        );
       });
     return () => { cancelled = true; };
   }, [searchQuery, onNotify, refreshToken]);
@@ -188,7 +212,13 @@ export function WikiView({
         if (!cancelled) setPageDetail(detail);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`读取 Wiki 页面失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(
+            tRef.current("wiki.notify.readFailed", {
+              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            })
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingPage(false);
@@ -209,7 +239,13 @@ export function WikiView({
         if (!cancelled) setGraph(g);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载概念图谱失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(
+            tRef.current("wiki.notify.graphFailed", {
+              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            })
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingGraph(false);
@@ -232,7 +268,13 @@ export function WikiView({
         }
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`读取 Git 提交历史失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(
+            tRef.current("wiki.notify.historyFailed", {
+              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            })
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingHistory(false);
@@ -340,17 +382,17 @@ export function WikiView({
     });
   }, [pages, pagesById, searchHits, sortMode]);
 
-  const groups = useMemo(() => PAGE_TYPE_META.map(({ type, label }) => ({
-    type, label, group: visiblePages.filter((p) => p.page_type === type),
+  const groups = useMemo(() => PAGE_TYPE_META.map(({ type, labelKey }) => ({
+    type, label: t(labelKey), group: visiblePages.filter((p) => p.page_type === type),
     collapsed: !searchQuery && Boolean(collapsedTypes[type]),
-  })), [visiblePages, collapsedTypes, searchQuery]);
+  })), [visiblePages, collapsedTypes, searchQuery, t]);
   const expanded = useMemo(() => groups.flatMap((g) => g.collapsed ? [] : g.group), [groups]);
   const tabStop = expanded.some((p) => p.id === selectedId) ? selectedId : expanded[0]?.id;
   const listRef = useListNavigation(expanded, selectedId, setSelectedId);
 
   const handleUploadSubmit = async () => {
     if (!uploadFileName.trim() || !uploadContent.trim()) {
-      onNotify("请填写文档名称与正文内容");
+      onNotify(t("wiki.notify.uploadMissingFields"));
       return;
     }
     setUploading(true);
@@ -361,12 +403,17 @@ export function WikiView({
           : `${uploadFileName.trim()}.md`,
         content_text: uploadContent,
       });
-      onNotify(`已上传「${res.title}」并入队增量演化（${res.word_count} 字）`);
+      onNotify(t("wiki.notify.uploadSuccess", { title: res.title, count: res.word_count }));
       setUploadModalOpen(false);
       setUploadFileName("");
       setUploadContent("");
     } catch (err) {
-      onNotify(`上传失败：${String(err)}`, true);
+      onNotify(
+        t("wiki.notify.uploadFailed", {
+          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+        }),
+        true
+      );
     } finally {
       setUploading(false);
     }
@@ -398,11 +445,11 @@ export function WikiView({
         }}
       >
         <div className="space-y-1.5 border-b p-2.5" style={{ borderColor: "var(--border)" }}>
-          <SearchField label="搜索知识库" onSearch={setSearchQuery} />
+          <SearchField label={t("wiki.search.label")} onSearch={setSearchQuery} />
           <div className="flex items-center justify-between gap-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-            <span className="tabular-nums">共 {visiblePages.length} 页</span>
+            <span className="tabular-nums">{t("wiki.list.totalPages", { count: visiblePages.length })}</span>
             <select
-              aria-label="知识库排序方式"
+              aria-label={t("wiki.sort.ariaLabel")}
               value={sortMode}
               onChange={(e) => setSortMode(e.target.value as WikiSortMode)}
               className="rounded border px-1.5 py-0.5 text-[11px]"
@@ -412,9 +459,9 @@ export function WikiView({
                 color: "var(--ink-secondary)",
               }}
             >
-              <option value="default">默认排序</option>
-              <option value="updated">最近更新</option>
-              <option value="confidence">按把握度</option>
+              <option value="default">{t("wiki.sort.default")}</option>
+              <option value="updated">{t("wiki.sort.updated")}</option>
+              <option value="confidence">{t("wiki.sort.confidence")}</option>
             </select>
           </div>
         </div>
@@ -468,16 +515,16 @@ export function WikiView({
           {hasMore && !searchQuery && (
             <button type="button" disabled={loadingList} className="btn-base btn-ghost w-full"
               onClick={() => setListLimit((n) => n + 500)}>
-              {loadingList ? "正在加载…" : "加载更多页面"}
+              {loadingList ? t("common.loading") : t("wiki.list.loadMore")}
             </button>
           )}
           {loadingList && pages.length === 0 ? (
             <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              正在加载知识库目录…
+              {t("wiki.list.loading")}
             </div>
           ) : visiblePages.length === 0 ? (
             <div className="space-y-2 p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              <div>{searchQuery ? "未找到匹配的页面。" : "知识库还没有页面。"}</div>
+              <div>{searchQuery ? t("wiki.list.emptySearch") : t("wiki.list.empty")}</div>
               {!searchQuery && (
                 <div className="flex flex-wrap gap-1.5">
                   <button
@@ -486,7 +533,7 @@ export function WikiView({
                     className="btn-base btn-secondary btn-sm"
                   >
                     <Upload size={11} />
-                    <span>上传写作</span>
+                    <span>{t("wiki.list.uploadWriting")}</span>
                   </button>
                   {onJumpSettings && (
                     <button
@@ -495,7 +542,7 @@ export function WikiView({
                       className="btn-base btn-ghost btn-sm"
                     >
                       <Settings size={11} />
-                      <span>导入目录</span>
+                      <span>{t("wiki.list.importDirectory")}</span>
                     </button>
                   )}
                 </div>
@@ -507,7 +554,7 @@ export function WikiView({
       <SplitHandle
         onDragDelta={adjustTreeWidth}
         onReset={resetTreeWidth}
-        ariaLabel="拖动调整知识目录宽度，双击恢复默认"
+        ariaLabel={t("wiki.splitHandleAria")}
       />
 
       {/* Center read-only 4-layer Markdown workbench */}
@@ -526,19 +573,21 @@ export function WikiView({
                   className="shrink-0 rounded-[3px] px-1.5 py-[1px] text-[11px] font-medium"
                   style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
                 >
-                  {PAGE_TYPE_LABEL_BY_TYPE[pageDetail.page_type] ?? pageDetail.page_type}
+                  {PAGE_TYPE_LABEL_KEYS[pageDetail.page_type]
+                    ? t(PAGE_TYPE_LABEL_KEYS[pageDetail.page_type])
+                    : pageDetail.page_type}
                 </span>
                 <span aria-hidden="true">›</span>
                 <span
                   className="truncate font-medium"
                   style={{ color: "var(--ink)" }}
-                  title={`文件路径：${pageDetail.path}`}
+                  title={t("wiki.header.filePathTitle", { path: pageDetail.path })}
                 >
                   {pageDetail.title}
                 </span>
               </>
             ) : (
-              <span>AI 维护只读知识库</span>
+              <span>{t("wiki.header.readonlyLabel")}</span>
             )}
           </div>
 
@@ -549,36 +598,36 @@ export function WikiView({
               className="btn-base btn-secondary btn-sm"
             >
               <Upload size={12} />
-              <span>{hasDraft ? "继续编辑写作" : "上传新写作"}</span>
+              <span>{hasDraft ? t("wiki.header.continueDraft") : t("wiki.header.uploadNew")}</span>
             </button>
             {pageDetail && onTransferWikiToStudio && (
               <button
                 type="button"
                 onClick={() => onTransferWikiToStudio(pageDetail)}
-                title="以此知识页作为核心证据直接转入创作台"
+                title={t("wiki.header.sendToStudioTitle")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <PenTool size={12} />
-                <span>转创作台</span>
+                <span>{t("wiki.header.sendToStudio")}</span>
               </button>
             )}
             {pageDetail && (
               <button
                 type="button"
                 onClick={() => onAskPiWithWiki(pageDetail)}
-                title="围绕本知识页展开深度追问与证伪检验"
+                title={t("wiki.header.askAiTitle")}
                 className="btn-base btn-primary btn-sm"
               >
                 <MessageSquarePlus size={12} />
-                <span>AI 追问</span>
+                <span>{t("wiki.header.askAi")}</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => setDrawerOpen((v) => !v)}
               className="btn-base btn-ghost btn-sm px-1.5"
-              title={drawerOpen ? "收起右侧抽屉" : "展开图谱与修订历史"}
-              aria-label={drawerOpen ? "收起图谱与修订历史" : "展开图谱与修订历史"}
+              title={drawerOpen ? t("wiki.header.collapseDrawer") : t("wiki.header.expandDrawer")}
+              aria-label={drawerOpen ? t("wiki.header.collapseDrawerAria") : t("wiki.header.expandDrawer")}
               aria-expanded={drawerOpen}
             >
               {drawerOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
@@ -589,14 +638,14 @@ export function WikiView({
         <div key={selectedId} className="scroll-region flex-1 px-5 py-5 xl:px-7">
           {loadingPage && !pageDetail ? (
             <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
-              正在读取知识页…
+              {t("wiki.page.loading")}
             </div>
           ) : !pageDetail ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 text-center">
               <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
                 {pages.length > 0
-                  ? "从左侧目录选择一篇 AI 维护的个人知识页（支持 ↑ / ↓ 快速切换）。"
-                  : "个人知识库由 AI 自动从你的写作、收藏与阅读反馈中提炼维护。"}
+                  ? t("wiki.page.selectPrompt")
+                  : t("wiki.page.emptyPrompt")}
               </div>
               {pages.length === 0 && (
                 <div className="flex flex-wrap justify-center gap-2">
@@ -606,7 +655,7 @@ export function WikiView({
                     className="btn-base btn-primary btn-sm"
                   >
                     <Upload size={12} />
-                    <span>上传第一篇个人写作</span>
+                    <span>{t("wiki.page.uploadFirst")}</span>
                   </button>
                   {onJumpSettings && (
                     <button
@@ -615,7 +664,7 @@ export function WikiView({
                       className="btn-base btn-secondary btn-sm"
                     >
                       <FolderOpen size={12} />
-                      <span>关联本地写作目录</span>
+                      <span>{t("wiki.page.connectLocalDir")}</span>
                     </button>
                   )}
                 </div>
@@ -625,20 +674,36 @@ export function WikiView({
             <div className="mx-auto max-w-[720px]">
               <h1 className="selectable mb-2 text-[19px] font-semibold [overflow-wrap:anywhere]">{pageDetail.title}</h1>
               <div className="selectable mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] tabular-nums [overflow-wrap:anywhere]" style={{ color: "var(--ink-muted)" }}>
-                <span title="基于已有个人语料、阅读反馈与正反证据综合评估的把握度">
-                  把握度 {Math.round((pageDetail.confidence ?? 0) * 100)}%
+                <span title={t("wiki.meta.confidenceTitle")}>
+                  {t("wiki.meta.confidence", {
+                    pct: formatNumber(Math.round((pageDetail.confidence ?? 0) * 100)),
+                  })}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  方向：
-                  {pageDetail.directions
-                    .map((d) => directionLabels.get(d) ?? d.replace(/^dir_/, "").replace(/[_-]+/g, " "))
-                    .join(" / ") || "未分组"}
+                  {t("wiki.meta.direction", {
+                    directions:
+                      pageDetail.directions
+                        .map((d) => directionLabels.get(d) ?? d.replace(/^dir_/, "").replace(/[_-]+/g, " "))
+                        .join(" / ") || t("wiki.meta.ungrouped"),
+                  })}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>方法论：{pageDetail.methodologies_applied.join("、") || "基础归档"}</span>
+                <span>
+                  {t("wiki.meta.methodologies", {
+                    methods:
+                      pageDetail.methodologies_applied.join(t("wiki.meta.listSeparator")) ||
+                      t("wiki.meta.baseArchive"),
+                  })}
+                </span>
                 <span aria-hidden="true">·</span>
-                <span>更新：{pageDetail.updated_at.slice(0, 16).replace("T", " ")}</span>
+                <span>
+                  {t("wiki.meta.updated", {
+                    time: pageDetail.updated_at
+                      ? formatDateTime(pageDetail.updated_at, WIKI_DATETIME_OPTIONS)
+                      : "",
+                  })}
+                </span>
               </div>
 
               <MarkdownView
@@ -663,7 +728,7 @@ export function WikiView({
           }}
         >
           <div className="chrome border-b p-2" style={{ borderColor: "var(--border)" }}>
-            <div className="segmented w-full" role="tablist" aria-label="知识页详情">
+            <div className="segmented w-full" role="tablist" aria-label={t("wiki.drawer.tablistAria")}>
               <button
                 type="button"
                 role="tab"
@@ -672,7 +737,7 @@ export function WikiView({
                 className="segmented-item flex-1 justify-center"
               >
                 <Network size={12} />
-                <span>概念图谱</span>
+                <span>{t("wiki.drawer.graph")}</span>
               </button>
               <button
                 type="button"
@@ -682,7 +747,8 @@ export function WikiView({
                 className="segmented-item flex-1 justify-center"
               >
                 <span>
-                  出处{pageDetail && pageDetail.sources.length > 0 ? ` (${pageDetail.sources.length})` : ""}
+                  {t("wiki.drawer.sources")}
+                  {pageDetail && pageDetail.sources.length > 0 ? ` (${formatNumber(pageDetail.sources.length)})` : ""}
                 </span>
               </button>
               <button
@@ -693,7 +759,10 @@ export function WikiView({
                 className="segmented-item flex-1 justify-center"
               >
                 <GitCommitHorizontal size={12} />
-                <span>修订历史{commits.length > 0 ? ` (${commits.length})` : ""}</span>
+                <span>
+                  {t("wiki.drawer.history")}
+                  {commits.length > 0 ? ` (${formatNumber(commits.length)})` : ""}
+                </span>
               </button>
             </div>
           </div>
@@ -702,7 +771,7 @@ export function WikiView({
             {drawerTab === "graph" &&
               (loadingGraph && !graph ? (
                 <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                  正在加载概念图谱…
+                  {t("wiki.drawer.loadingGraph")}
                 </div>
               ) : (
                 <WikiGraphPanel
@@ -717,11 +786,12 @@ export function WikiView({
               <div className="space-y-2 p-3">
                 {!pageDetail || pageDetail.sources.length === 0 ? (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                    该页面暂无原始出处记录。
+                    {t("wiki.drawer.noSources")}
                   </div>
                 ) : (
                   pageDetail.sources.map((src) => {
                     const isHighlighted = highlightedSourceId === src.id;
+                    const sourceKindKey = SOURCE_KIND_KEYS[src.kind.toLowerCase()];
                     return (
                     <div
                       key={src.id}
@@ -737,7 +807,7 @@ export function WikiView({
                           [{src.id}]
                         </span>
                         <span style={{ color: "var(--ink-muted)" }}>
-                          {SOURCE_KIND_LABELS[src.kind.toLowerCase()] ?? src.kind}
+                          {sourceKindKey ? t(sourceKindKey) : src.kind}
                         </span>
                       </div>
                       <div className="selectable mb-1 font-medium" style={{ color: "var(--ink)" }}>
@@ -752,7 +822,7 @@ export function WikiView({
                             type="button"
                             onClick={() => void openExternalPath({ target: src.locator })}
                             className="btn-base btn-ghost btn-sm px-1"
-                            title="在系统浏览器打开"
+                            title={t("wiki.drawer.openInBrowserTitle")}
                           >
                             <ExternalLink size={12} />
                           </button>
@@ -761,7 +831,7 @@ export function WikiView({
                             type="button"
                             onClick={() => void openExternalPath({ target: src.locator, reveal_in_folder: true })}
                             className="btn-base btn-ghost btn-sm px-1"
-                            title="在访达中定位源文件"
+                            title={t("wiki.drawer.revealInFinderTitle")}
                           >
                             <FolderOpen size={12} />
                           </button>
@@ -778,11 +848,11 @@ export function WikiView({
               <div className="space-y-2 p-3">
                 {loadingHistory && commits.length === 0 ? (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                    正在读取修订历史…
+                    {t("wiki.drawer.loadingHistory")}
                   </div>
                 ) : commits.length === 0 ? (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                    暂无修订记录。
+                    {t("wiki.drawer.noHistory")}
                   </div>
                 ) : (
                   commits.map((c) => {
@@ -803,7 +873,7 @@ export function WikiView({
                               {c.short_oid}
                             </span>
                             <span style={{ color: "var(--ink-muted)" }}>
-                              {c.timestamp.slice(0, 16).replace("T", " ")}
+                              {c.timestamp ? formatDateTime(c.timestamp, WIKI_DATETIME_OPTIONS) : ""}
                             </span>
                           </div>
                           <div className="text-[12px] font-medium" style={{ color: "var(--ink)" }}>
@@ -869,31 +939,36 @@ export function WikiView({
                 setUploadFileName(file.name);
                 setUploadContent(text);
               } catch (err) {
-                onNotify(`读取拖入文件失败：${String(err)}`, true);
+                onNotify(
+                  t("wiki.notify.readDropFileFailed", {
+                    error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+                  }),
+                  true
+                );
               }
             }}
           >
             <h2 id="upload-doc-title" className="mb-1 text-[14px] font-semibold">
-              上传个人新写作
+              {t("wiki.upload.title")}
             </h2>
             <p className="mb-3 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-              支持拖入 .md / .txt 文件或直接粘贴正文；保存后将自动提炼更新到个人知识库，不会覆盖你的手动设置。
+              {t("wiki.upload.desc")}
             </p>
 
             <div className="mb-2.5 flex items-center gap-2">
               <input
                 type="text"
-                aria-label="文档文件名"
+                aria-label={t("wiki.upload.fileNameAria")}
                 disabled={uploading}
                 value={uploadFileName}
                 onChange={(e) => setUploadFileName(e.target.value)}
-                placeholder="文件名，例如：2026-认知系统复盘.md"
+                placeholder={t("wiki.upload.fileNamePlaceholder")}
                 spellCheck={false}
                 autoComplete="off"
                 className="input-desktop flex-1"
               />
               <label className="btn-base btn-secondary focus-within:outline-2 focus-within:outline-[var(--accent)]">
-                <span>选择文件</span>
+                <span>{t("wiki.upload.chooseFile")}</span>
                 <input
                   type="file"
                   disabled={uploading}
@@ -908,7 +983,12 @@ export function WikiView({
                       setUploadFileName(file.name);
                       setUploadContent(text);
                     } catch (err) {
-                      onNotify(`读取文件失败：${String(err)}`, true);
+                      onNotify(
+                        t("wiki.notify.readFileFailed", {
+                          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+                        }),
+                        true
+                      );
                     } finally {
                       setUploading(false);
                     }
@@ -918,7 +998,7 @@ export function WikiView({
             </div>
 
             <textarea
-              aria-label="文档正文"
+              aria-label={t("wiki.upload.contentAria")}
               disabled={uploading}
               value={uploadContent}
               onChange={(e) => setUploadContent(e.target.value)}
@@ -929,7 +1009,7 @@ export function WikiView({
                 }
               }}
               rows={8}
-              placeholder="粘贴或拖入 Markdown / 纯文本内容…（⌘Enter 快捷提交）"
+              placeholder={t("wiki.upload.contentPlaceholder", { shortcut: formatShortcut("Mod+Enter") })}
               className="textarea-desktop mb-3 w-full resize-y"
             />
 
@@ -946,7 +1026,7 @@ export function WikiView({
                     className="btn-base btn-ghost btn-sm"
                     style={{ color: "var(--danger)" }}
                   >
-                    清空草稿
+                    {t("wiki.upload.clearDraft")}
                   </button>
                 )}
               </div>
@@ -957,7 +1037,7 @@ export function WikiView({
                   onClick={() => setUploadModalOpen(false)}
                   className="btn-base btn-secondary"
                 >
-                  {hasDraft ? "稍后继续" : "取消"}
+                  {hasDraft ? t("wiki.upload.continueLater") : t("common.cancel")}
                 </button>
                 <button
                   type="button"
@@ -965,7 +1045,7 @@ export function WikiView({
                   onClick={() => void handleUploadSubmit()}
                   className="btn-base btn-primary"
                 >
-                  {uploading ? "提炼入库中…" : "上传并更新知识库"}
+                  {uploading ? t("wiki.upload.submitting") : t("wiki.upload.submit")}
                 </button>
               </div>
             </div>

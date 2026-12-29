@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { NotifyFn } from "../App";
+import { useI18n, type TranslateFn } from "../i18n";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
 import {
@@ -38,12 +39,21 @@ export interface BookmarksPanelProps {
 }
 
 const PLATFORM_ORDER = ["twitter", "zhihu", "weibo", "reddit"] as const;
-const PLATFORM_LABELS: Record<string, string> = {
-  twitter: "Twitter / X",
-  zhihu: "知乎",
-  weibo: "微博",
-  reddit: "Reddit",
-};
+
+function getPlatformLabel(platformKey: string, rawPlatform: string, t: TranslateFn): string {
+  switch (platformKey) {
+    case "twitter":
+      return "Twitter / X";
+    case "zhihu":
+      return t("desktop.source.zhihu");
+    case "weibo":
+      return t("reader.bookmarks.platform.weibo");
+    case "reddit":
+      return "Reddit";
+    default:
+      return rawPlatform.trim() || t("reader.bookmarks.platform.other");
+  }
+}
 
 interface PlatformGroup {
   key: string;
@@ -60,6 +70,9 @@ export function BookmarksPanel({
   onTransferToStudio,
   onNotify,
 }: BookmarksPanelProps) {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [entries, setEntries] = useState<BookmarkTreeEntry[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
   const [collapsedPlatforms, setCollapsedPlatforms] = useState<Record<string, boolean>>({});
@@ -86,7 +99,7 @@ export function BookmarksPanel({
       .catch((err) => {
         if (seq === treeReqSeqRef.current) {
           setEntries([]);
-          onNotify(`加载外部收藏目录失败：${String(err)}`);
+          onNotify(tRef.current("reader.bookmarks.loadFailed", { error: String(err) }));
         }
       })
       .finally(() => {
@@ -107,7 +120,7 @@ export function BookmarksPanel({
       } else {
         map.set(key, {
           key,
-          label: PLATFORM_LABELS[key] ?? (entry.platform.trim() || "其他"),
+          label: getPlatformLabel(key, entry.platform, t),
           items: [entry],
         });
       }
@@ -123,7 +136,7 @@ export function BookmarksPanel({
     }
     const rest = Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
     return [...ordered, ...rest];
-  }, [entries]);
+  }, [entries, t]);
 
   const isSearching = query.trim().length > 0;
   const groupKeysSig = useMemo(() => groups.map((g) => g.key).join("\0"), [groups]);
@@ -197,7 +210,7 @@ export function BookmarksPanel({
         ref={listRef}
         role="tree"
         aria-busy={loadingTree}
-        aria-label="外部收藏平台目录"
+        aria-label={t("reader.bookmarks.treeAria")}
         className="scroll-region w-[320px] shrink-0 border-r px-2 py-2"
         style={{
           borderColor: "var(--border)",
@@ -208,8 +221,8 @@ export function BookmarksPanel({
           className="mb-2 flex items-center justify-between gap-2 border-b px-1.5 pb-1.5 text-[11px]"
           style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
         >
-          <span className="truncate" title="外部收藏自动强化相关兴趣权重，不占用每日推荐配额">
-            外部收藏 · {entries.length} 篇
+          <span className="truncate" title={t("reader.bookmarks.headerTitle")}>
+            {t("reader.bookmarks.headerCount", { count: entries.length })}
           </span>
           {groups.length > 1 && !isSearching && (
             <button
@@ -223,19 +236,21 @@ export function BookmarksPanel({
               className="shrink-0 underline-offset-2 hover:underline"
               style={{ color: "var(--accent)" }}
             >
-              {groups.every((g) => collapsedPlatforms[g.key] ?? true) ? "全部展开" : "全部收起"}
+              {groups.every((g) => collapsedPlatforms[g.key] ?? true)
+                ? t("reader.tree.expandAll")
+                : t("reader.tree.collapseAll")}
             </button>
           )}
         </div>
         {loadingTree && entries.length === 0 ? (
           <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-            正在加载外部收藏目录…
+            {t("reader.bookmarks.loading")}
           </div>
         ) : groups.length === 0 ? (
           <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
             {isSearching
-              ? "未找到匹配的外部收藏。"
-              : "暂无外部收藏。可在「采集与设置」中连接 Chrome 扩展并抓取社媒收藏。"}
+              ? t("reader.bookmarks.emptySearch")
+              : t("reader.bookmarks.empty")}
           </div>
         ) : (
           groups.map((group) => {
@@ -263,7 +278,9 @@ export function BookmarksPanel({
                   </span>
                   <span className="flex items-center gap-1.5 tabular-nums">
                     {unreadCount > 0 && (
-                      <span style={{ color: "var(--accent)" }}>{unreadCount} 未读</span>
+                      <span style={{ color: "var(--accent)" }}>
+                        {t("reader.tree.unreadCount", { count: unreadCount })}
+                      </span>
                     )}
                     <span>{group.items.length}</span>
                   </span>
@@ -273,7 +290,9 @@ export function BookmarksPanel({
                   <div className="mt-0.5 space-y-0.5 pl-3" role="group">
                     {group.items.map((entry) => {
                       const selected = entry.id === selectedId;
-                      const feedbackMeta = formatFeedbackLabel(entry.read_state);
+                      const feedbackMeta = formatFeedbackLabel(entry.read_state, t);
+                      const ageLabel = formatAge(entry.published_at ?? entry.fetched_at, t);
+                      const metaPrimary = entry.author ? entry.author : ageLabel;
                       return (
                         <button
                           key={entry.id}
@@ -313,8 +332,8 @@ export function BookmarksPanel({
                             className="mt-0.5 flex items-center justify-between gap-2 text-[11px] tabular-nums"
                             style={{ color: "var(--ink-muted)" }}
                           >
-                            <span className="truncate">
-                              {entry.author ? entry.author : formatAge(entry.published_at ?? entry.fetched_at)}
+                            <span className="truncate" title={metaPrimary}>
+                              {metaPrimary}
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
                               {feedbackMeta && (
@@ -322,9 +341,7 @@ export function BookmarksPanel({
                                   {feedbackMeta.text}
                                 </span>
                               )}
-                              {entry.author && (
-                                <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
-                              )}
+                              {entry.author && <span>{ageLabel}</span>}
                             </span>
                           </div>
                         </button>
@@ -346,7 +363,7 @@ export function BookmarksPanel({
         refreshToken={refreshToken}
         onNotify={onNotify}
         bookmarkPlatform={selection?.platform}
-        emptyText="在左侧平台目录中选择收藏条目以展开精读（快捷键 J / K）"
+        emptyText={t("reader.bookmarks.readerEmpty")}
         onAskPiWithFeed={onAskPiWithFeed}
         onTransferToStudio={onTransferToStudio}
         onOpenFilterLog={(targetItem) =>

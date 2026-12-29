@@ -21,6 +21,7 @@ import type {
   SubmitFeedbackResult_Serialize,
   TextDiffLineDto,
   UiPrefsDto_Serialize,
+  LocaleMode,
   VersionDiffDto,
   VoteStateDto,
   WidgetOpenItemEvent,
@@ -945,6 +946,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
     widget_feed_mode: "all",
     widget_page_interval_secs: 8,
   };
+  let previewLocale: LocaleMode = "auto";
 
   let previewWidgetBounds: { x: number | null; y: number | null; width: number; height: number } = {
     x: null,
@@ -1031,6 +1033,14 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
         id: "tech-news",
         name: "Technology News",
         display_name: "科技新闻",
+        display_names: {
+          zh: "科技新闻",
+          "zh-CN": "科技新闻",
+          "zh-TW": "科技新聞",
+          ja: "テクノロジーニュース",
+          ko: "기술 뉴스",
+          en: "Technology News",
+        },
         origin: "builtin",
         definition_json: JSON.stringify(
           {
@@ -1071,6 +1081,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
   function currentUiPrefs(): UiPrefsDto_Serialize {
     return {
       theme: previewSettings.theme,
+      locale: previewLocale,
       tray_enabled: previewSettings.tray_enabled,
       desktop_widget_enabled: previewSettings.desktop_widget_enabled,
       widget_x: previewWidgetBounds.x,
@@ -1883,6 +1894,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
 
     async updateUiAppearance(req) {
       if (req.theme != null) previewSettings.theme = req.theme;
+      if (req.locale != null) previewLocale = req.locale;
       if (req.tray_enabled != null) previewSettings.tray_enabled = req.tray_enabled;
       if (req.desktop_widget_enabled != null) {
         previewSettings.desktop_widget_enabled = req.desktop_widget_enabled;
@@ -2614,6 +2626,7 @@ export function createPreviewAdapter(emitLocalEvent: PreviewEventEmitter): Trans
             id: newId,
             name: newName,
             display_name: newName,
+            display_names: {},
             origin: "custom",
             definition_json: nextDef,
             rules: { ...source.rules, enabled: true },

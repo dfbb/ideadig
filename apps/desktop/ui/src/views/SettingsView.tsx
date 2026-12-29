@@ -1,6 +1,7 @@
 import { type MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, Check, CheckCircle2, Circle, FolderSync, Search, X } from "lucide-react";
 import { Modal } from "../components/Modal";
+import { useI18n, type TranslationKey } from "../i18n";
 import { invalidateContentProfileNames } from "../lib/contentProfiles";
 import {
   applyTheme,
@@ -64,11 +65,11 @@ import { ModelsConnectionSubview } from "./settings/ModelsConnectionSubview";
 import { RecommendationEffectivenessSubview } from "./settings/RecommendationEffectivenessSubview";
 import {
   type CollectionTab,
+  getLocalizedSettingsSubviews,
   mergeDirtyFlags,
   normalizeDir,
   resolveInitialSubview,
   selectLatestTranslationStatus,
-  SETTINGS_SUBVIEWS,
   type SettingsDraftFlags,
   type SettingsSection,
   type SettingsSubviewId,
@@ -128,26 +129,26 @@ function isPresetFontFamily(value: string): boolean {
 
 const AUTO_SAVE_DEBOUNCE_MS = 500;
 
-const SETTINGS_SEARCH_INDEX: Array<{
+const SETTINGS_SEARCH_SPECS: Array<{
   id: string;
-  label: string;
+  labelKey: TranslationKey;
   subview: SettingsSubviewId;
   collectionTab?: CollectionTab;
   storageTab?: StorageAppearanceTab;
-  keywords: string;
+  keywordsKey: TranslationKey;
 }> = [
-  { id: "q-rss", label: "RSS 订阅源与 OPML 导入", subview: "collection", collectionTab: "sources", keywords: "rss opml feed 订阅 导入 路由" },
-  { id: "q-search", label: "6 平台主动搜索配额", subview: "collection", collectionTab: "sources", keywords: "active search 主动搜索 twitter reddit zhihu weibo hn arxiv 配额 间隔" },
-  { id: "q-browser", label: "浏览器引擎与平台登录诊断", subview: "collection", collectionTab: "sources", keywords: "chrome diting browser opencli 19825 浏览器 登录 诊断 扩展" },
-  { id: "q-progress", label: "采集进度、翻译队列与实时日志", subview: "collection", collectionTab: "progress", keywords: "progress log translate coldstart 进度 日志 翻译 冷启动 关注点" },
-  { id: "q-schedule", label: "定时调度与推荐调试日志", subview: "collection", collectionTab: "schedule", keywords: "schedule cron debug filter 定时 调度 调试 推荐日志" },
-  { id: "q-models", label: "外部/本地 AI 模型与免费兜底", subview: "models", keywords: "llm api key openai openrouter ollama lmstudio asr whisper deeplx free 模型 翻译 免费 兜底" },
-  { id: "q-profiles", label: "内容分类 Profile 与提示词", subview: "content_profiles", keywords: "profile horizon prompt match analysis enrichment 内容配置 分类 提示词" },
-  { id: "q-persona", label: "兴趣画像演化与版本回滚", subview: "content_profiles", keywords: "persona version rollback 画像 版本 回滚 演化" },
-  { id: "q-eff", label: "推荐效果指标与趋势", subview: "recommendation", keywords: "effectiveness metrics trend diversity 推荐效果 点赞率 趋势 多样性" },
-  { id: "q-weights", label: "全局推荐权重与屏蔽规则", subview: "recommendation", keywords: "rank weight feedback block k m 权重 屏蔽 来源 话题" },
-  { id: "q-storage", label: "数据目录与个人写作目录", subview: "storage_appearance", storageTab: "corpus", keywords: "data dir storage corpus skills 目录 存储 文档 语料 技能" },
-  { id: "q-appearance", label: "主题外观、字体与桌面悬浮组件", subview: "storage_appearance", storageTab: "appearance", keywords: "theme dark light font widget tray 主题 浅色 深色 字体 桌面组件 托盘" },
+  { id: "q-rss", labelKey: "settingsCore.search.rss.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.rss.keywords" },
+  { id: "q-search", labelKey: "settingsCore.search.search.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.search.keywords" },
+  { id: "q-browser", labelKey: "settingsCore.search.browser.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.browser.keywords" },
+  { id: "q-progress", labelKey: "settingsCore.search.progress.label", subview: "collection", collectionTab: "progress", keywordsKey: "settingsCore.search.progress.keywords" },
+  { id: "q-schedule", labelKey: "settingsCore.search.schedule.label", subview: "collection", collectionTab: "schedule", keywordsKey: "settingsCore.search.schedule.keywords" },
+  { id: "q-models", labelKey: "settingsCore.search.models.label", subview: "models", keywordsKey: "settingsCore.search.models.keywords" },
+  { id: "q-profiles", labelKey: "settingsCore.search.profiles.label", subview: "content_profiles", keywordsKey: "settingsCore.search.profiles.keywords" },
+  { id: "q-persona", labelKey: "settingsCore.search.persona.label", subview: "content_profiles", keywordsKey: "settingsCore.search.persona.keywords" },
+  { id: "q-eff", labelKey: "settingsCore.search.eff.label", subview: "recommendation", keywordsKey: "settingsCore.search.eff.keywords" },
+  { id: "q-weights", labelKey: "settingsCore.search.weights.label", subview: "recommendation", keywordsKey: "settingsCore.search.weights.keywords" },
+  { id: "q-storage", labelKey: "settingsCore.search.storage.label", subview: "storage_appearance", storageTab: "corpus", keywordsKey: "settingsCore.search.storage.keywords" },
+  { id: "q-appearance", labelKey: "settingsCore.search.appearance.label", subview: "storage_appearance", storageTab: "appearance", keywordsKey: "settingsCore.search.appearance.keywords" },
 ];
 
 export function SettingsView({
@@ -179,6 +180,10 @@ export function SettingsView({
   initialSection = null,
   onConsumeInitialSection,
 }: SettingsViewProps) {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const localizedSubviews = useMemo(() => getLocalizedSettingsSubviews(t), [t]);
   const initialRoute = resolveInitialSubview(initialSection);
   const [subview, setSubview] = useState<SettingsSubviewId>(initialRoute.subview);
   const [collectionTab, setCollectionTab] = useState<CollectionTab>(
@@ -206,8 +211,8 @@ export function SettingsView({
   const autoSaveBannerTimerRef = useRef<number | null>(null);
 
   const recValid = useMemo(
-    () => (settings ? validateRecommendationConfig(settings.recommendation).valid : true),
-    [settings]
+    () => (settings ? validateRecommendationConfig(settings.recommendation, t).valid : true),
+    [settings, t]
   );
   const settingsDirty = pendingSettingsDebounce || pendingSettingsSaves > 0 || !recValid;
   const settingsDirtyRef = useRef(false);
@@ -258,8 +263,11 @@ export function SettingsView({
   const [pendingCpDebounce, setPendingCpDebounce] = useState(false);
   const [pendingCpSaves, setPendingCpSaves] = useState(0);
   const cpValidation = useMemo(
-    () => (contentProfiles ? validateContentProfilesRules(contentProfiles) : { valid: true, error: null }),
-    [contentProfiles]
+    () =>
+      contentProfiles
+        ? validateContentProfilesRules(contentProfiles, t)
+        : { valid: true, error: null },
+    [contentProfiles, t]
   );
   const contentProfilesModified = pendingCpDebounce || pendingCpSaves > 0 || !cpValidation.valid;
   const contentProfilesModifiedRef = useRef(false);
@@ -384,7 +392,7 @@ export function SettingsView({
     [pruneStaleProfileRoutes]
   );
 
-  // Load content profiles for 内容配置 & source routing dropdowns
+  // Load content profiles for profile settings & source routing dropdowns
   useEffect(() => {
     if (!isActive) return;
     let cancelled = false;
@@ -399,7 +407,7 @@ export function SettingsView({
       })
       .catch((err) => {
         if (!cancelled && subviewRef.current === "content_profiles") {
-          onNotify(`加载内容配置失败：${String(err)}`);
+          onNotify(tRef.current("settingsCore.notify.loadProfilesFailed", { error: String(err) }));
         }
       })
       .finally(() => {
@@ -456,7 +464,9 @@ export function SettingsView({
         if (!cancelled) setSettings(cfg);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载设置失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(tRef.current("settingsCore.notify.loadSettingsFailed", { error: String(err) }));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSettings(false);
@@ -581,7 +591,7 @@ export function SettingsView({
       }
     } catch (err) {
       if (seq === appearanceSeq.current) {
-        onNotify(`更新界面设置失败：${String(err)}`);
+        onNotify(tRef.current("settingsCore.notify.updateAppearanceFailed", { error: String(err) }));
         getUiAppearance()
           .then((fresh) => {
             if (seq === appearanceSeq.current) {
@@ -608,7 +618,7 @@ export function SettingsView({
       onBridgeStatusChange?.(diag.connected);
     } catch (err) {
       if (seq === chromeCheckSeq.current) {
-        onNotify(`检测 Chrome 扩展桥失败：${String(err)}`);
+        onNotify(tRef.current("settingsCore.notify.checkChromeFailed", { error: String(err) }));
       }
     } finally {
       if (seq === chromeCheckSeq.current) setCheckingChrome(false);
@@ -676,7 +686,9 @@ export function SettingsView({
         }
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载任务日志失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(tRef.current("settingsCore.notify.loadJobsFailed", { error: String(err) }));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingJobs(false);
@@ -699,7 +711,11 @@ export function SettingsView({
         }
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`读取顶级存储目录失败：${String(err)}`);
+        if (!cancelled) {
+          onNotify(
+            tRef.current("settingsCore.notify.loadStorageDirsFailed", { error: String(err) })
+          );
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingStorageDirs(false);
@@ -726,7 +742,7 @@ export function SettingsView({
       contentProfilesRef.current = next;
       setContentProfiles(next);
 
-      const validation = validateContentProfilesRules(next);
+      const validation = validateContentProfilesRules(next, tRef.current);
       if (!validation.valid) {
         return false;
       }
@@ -747,7 +763,9 @@ export function SettingsView({
           return true;
         } catch (err) {
           setAutoSaveBanner("error");
-          onNotify(`自动保存内容配置失败：${String(err)}`);
+          onNotify(
+            tRef.current("settingsCore.notify.autoSaveProfilesFailed", { error: String(err) })
+          );
           if (version === cpEditVersion.current && savedContentProfilesRef.current) {
             setContentProfiles(savedContentProfilesRef.current);
           }
@@ -775,7 +793,7 @@ export function SettingsView({
         window.clearTimeout(cpDebounceTimerRef.current);
         cpDebounceTimerRef.current = null;
       }
-      if (!validateContentProfilesRules(next).valid) {
+      if (!validateContentProfilesRules(next, tRef.current).valid) {
         pendingCpDebounceRef.current = false;
         setPendingCpDebounce(false);
         return;
@@ -810,7 +828,7 @@ export function SettingsView({
       const current = contentProfilesRef.current;
       const target = current?.profiles.find((p) => p.id === id);
       if (!target) {
-        throw new Error("未找到目标 Content Profile");
+        throw new Error(tRef.current("settingsCore.notify.profileNotFound"));
       }
       await flushContentProfilesRulesSave();
       setPendingCpSaves((n) => n + 1);
@@ -823,10 +841,14 @@ export function SettingsView({
         });
         applyContentProfilesServerState(updated, id, true);
         markAutoSaved();
-        onNotify(`已保存 ${target.display_name || target.name} 的 Prompt 文档`);
+        onNotify(
+          tRef.current("settingsCore.notify.promptSaved", {
+            name: target.display_name || target.name,
+          })
+        );
       } catch (err) {
         setAutoSaveBanner("error");
-        onNotify(`保存 Prompt 文档失败：${String(err)}`);
+        onNotify(tRef.current("settingsCore.notify.promptSaveFailed", { error: String(err) }));
         throw err;
       } finally {
         setPendingCpSaves((n) => Math.max(0, n - 1));
@@ -838,12 +860,12 @@ export function SettingsView({
   const handleCloneContentProfile = async (sourceId: string, newId: string, newName: string) => {
     const flushed = await flushContentProfilesRulesSave();
     const current = contentProfilesRef.current;
-    if (!flushed || !current || !validateContentProfilesRules(current).valid) {
-      throw new Error("请先修正当前内容配置错误后再克隆");
+    if (!flushed || !current || !validateContentProfilesRules(current, tRef.current).valid) {
+      throw new Error(tRef.current("settingsCore.notify.fixProfileBeforeClone"));
     }
     const updated = await cloneContentProfile(sourceId, newId, newName);
     applyContentProfilesServerState(updated, newId);
-    onNotify(`已克隆 Profile：${newName}`);
+    onNotify(t("settingsCore.notify.profileCloned", { name: newName }));
   };
 
   const handleDeleteContentProfile = async (id: string) => {
@@ -854,11 +876,13 @@ export function SettingsView({
       applyContentProfilesServerState(updated);
       onNotify(
         target?.origin === "override"
-          ? `已恢复内置 Profile：${target.display_name || target.name}`
-          : `已删除 Profile：${target?.display_name || id}`
+          ? t("settingsCore.notify.profileRestored", {
+              name: target.display_name || target.name,
+            })
+          : t("settingsCore.notify.profileDeleted", { name: target?.display_name || id })
       );
     } catch (err) {
-      onNotify(`删除或恢复 Profile 失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.profileDeleteFailed", { error: String(err) }));
       throw err;
     }
   };
@@ -867,9 +891,9 @@ export function SettingsView({
     await flushContentProfilesRulesSave();
     let dir: string | null = null;
     try {
-      dir = await pickDirectory({ title: "选择 Horizon Content Profile 目录" });
+      dir = await pickDirectory({ title: t("settingsCore.notify.pickProfileDirTitle") });
     } catch (err) {
-      onNotify(`选择目录失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.pickDirFailed", { error: String(err) }));
       return;
     }
     if (!dir) return;
@@ -879,10 +903,14 @@ export function SettingsView({
       const added = updated.profiles.find((p) => !prevIds.has(p.id));
       applyContentProfilesServerState(updated, added?.id);
       onNotify(
-        added ? `已导入 Profile：${added.display_name || added.name}` : "已导入并覆盖内置 Profile"
+        added
+          ? t("settingsCore.notify.profileImported", {
+              name: added.display_name || added.name,
+            })
+          : t("settingsCore.notify.profileImportedOverride")
       );
     } catch (err) {
-      onNotify(`导入内容配置失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.profileImportFailed", { error: String(err) }));
     }
   };
 
@@ -903,7 +931,7 @@ export function SettingsView({
       settingsRef.current = next;
       setSettings(next);
 
-      const recValidation = validateRecommendationConfig(next.recommendation);
+      const recValidation = validateRecommendationConfig(next.recommendation, tRef.current);
       if (!recValidation.valid) {
         return false;
       }
@@ -929,7 +957,12 @@ export function SettingsView({
           return true;
         } catch (err) {
           setAutoSaveBanner("error");
-          onNotify(`${opts?.errorMessage ?? "自动保存设置失败"}：${String(err)}`);
+          onNotify(
+            tRef.current("settingsCore.notify.errorWithDetail", {
+              message: opts?.errorMessage ?? tRef.current("settingsCore.notify.autoSaveSettingsFailed"),
+              error: String(err),
+            })
+          );
           if (version === editVersion.current) {
             getSettings()
               .then((fresh) => {
@@ -965,7 +998,7 @@ export function SettingsView({
         window.clearTimeout(settingsDebounceTimerRef.current);
         settingsDebounceTimerRef.current = null;
       }
-      if (!validateRecommendationConfig(next.recommendation).valid) {
+      if (!validateRecommendationConfig(next.recommendation, tRef.current).valid) {
         pendingSettingsDebounceRef.current = false;
         setPendingSettingsDebounce(false);
         return;
@@ -1011,7 +1044,7 @@ export function SettingsView({
       }
       if (pendingSettingsDebounceRef.current && settingsRef.current) {
         const snap = settingsRef.current;
-        if (validateRecommendationConfig(snap.recommendation).valid) {
+        if (validateRecommendationConfig(snap.recommendation, tRef.current).valid) {
           void saveSettings({
             ...snap,
             max_bookmarks_per_platform: Math.max(1, Math.min(500, snap.max_bookmarks_per_platform)),
@@ -1024,7 +1057,7 @@ export function SettingsView({
       }
       if (pendingCpDebounceRef.current && contentProfilesRef.current) {
         const snap = contentProfilesRef.current;
-        if (validateContentProfilesRules(snap).valid) {
+        if (validateContentProfilesRules(snap, tRef.current).valid) {
           void saveContentProfilesConfig(snap).catch(() => {});
         }
       }
@@ -1038,9 +1071,14 @@ export function SettingsView({
       const res = await importOpml({ opml_xml: xml });
       const fresh = await getSettings();
       setSettings((prev) => (prev ? { ...prev, rss_feeds: fresh.rss_feeds } : fresh));
-      onNotify(`OPML 导入完成：新增 ${res.imported_count} 个源，共 ${res.total_feeds} 个订阅源`);
+      onNotify(
+        t("settingsCore.notify.opmlImported", {
+          imported: res.imported_count,
+          total: res.total_feeds,
+        })
+      );
     } catch (err) {
-      onNotify(`导入 OPML 失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.opmlImportFailed", { error: String(err) }));
     }
   };
 
@@ -1052,7 +1090,7 @@ export function SettingsView({
       onNotify(res.message);
       await runChromeCheck();
     } catch (err) {
-      onNotify(`检查 Diting 更新失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.ditingUpdateFailed", { error: String(err) }));
     } finally {
       setCheckingDitingUpdate(false);
     }
@@ -1064,7 +1102,7 @@ export function SettingsView({
       setJobRuns(await listJobRuns(25));
       setJobsLoaded(true);
     } catch (err) {
-      onNotify(`刷新任务日志失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.refreshJobsFailed", { error: String(err) }));
     } finally {
       setLoadingJobs(false);
     }
@@ -1078,7 +1116,7 @@ export function SettingsView({
       setChromeDiag(diag);
       onBridgeStatusChange?.(diag.connected);
     } catch (err) {
-      onNotify(`唤起登录失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.platformLoginFailed", { error: String(err) }));
     }
   };
 
@@ -1090,7 +1128,7 @@ export function SettingsView({
       onNotify(res.message);
       onSettingsSaved?.();
     } catch (err) {
-      onNotify(`中断执行失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.cancelTaskFailed", { error: String(err) }));
     } finally {
       setCancellingTask((prev) => (prev === task ? null : prev));
     }
@@ -1110,7 +1148,16 @@ export function SettingsView({
         reset_existing: resetExisting,
       });
       onNotify(
-        `${resetExisting ? "已清空并完成重新冷启动" : "冷启动完成"}：摄取 ${res.ingested_docs} 篇本地文档、${res.bookmark_items} 条收藏，生成 ${res.wiki_pages_created} 篇初始 Wiki`
+        t(
+          resetExisting
+            ? "settingsCore.notify.coldStartResetDone"
+            : "settingsCore.notify.coldStartDone",
+          {
+            docs: res.ingested_docs,
+            bookmarks: res.bookmark_items,
+            wikiPages: res.wiki_pages_created,
+          }
+        )
       );
       const [runs, freshSettings] = await Promise.all([
         listJobRuns(25),
@@ -1129,7 +1176,7 @@ export function SettingsView({
         );
       }
     } catch (err) {
-      onNotify(`冷启动失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.coldStartFailed", { error: String(err) }));
     } finally {
       setColdStarting(false);
     }
@@ -1146,7 +1193,7 @@ export function SettingsView({
         onNotify(res.message);
       }
     } catch (err) {
-      onNotify(`抓取社媒收藏失败：${String(err)}`);
+      onNotify(t("app.bookmarkSyncStartFailed", { error: String(err) }));
     } finally {
       setStartingBookmarkSync(false);
     }
@@ -1174,7 +1221,7 @@ export function SettingsView({
         setTranslationIdleHint(false);
       }
     } catch (err) {
-      onNotify(`启动内容翻译失败：${String(err)}`);
+      onNotify(tRef.current("settingsCore.notify.translationStartFailed", { error: String(err) }));
     } finally {
       setTranslationActionPending(false);
     }
@@ -1187,7 +1234,7 @@ export function SettingsView({
       const res = await pauseContentTranslation();
       onNotify(res.message);
     } catch (err) {
-      onNotify(`中断内容翻译失败：${String(err)}`);
+      onNotify(tRef.current("settingsCore.notify.translationPauseFailed", { error: String(err) }));
     } finally {
       setTranslationActionPending(false);
     }
@@ -1222,9 +1269,14 @@ export function SettingsView({
             : prev
         );
         onFetchedFeedCleared?.();
-        onNotify(`已清除 ${res.deleted_items} 条已抓取 RSS 内容，并重置 ${res.reset_rss_sources} 个 RSS 源缓存`);
+        onNotify(
+          t("settingsCore.notify.rssCleared", {
+            items: res.deleted_items,
+            sources: res.reset_rss_sources,
+          })
+        );
       } catch (err) {
-        onNotify(`清除 RSS 抓取失败：${String(err)}`);
+        onNotify(t("settingsCore.notify.rssClearFailed", { error: String(err) }));
       } finally {
         setClearingFetched(false);
       }
@@ -1234,9 +1286,9 @@ export function SettingsView({
       try {
         const res = await clearFetchedActiveSearch();
         onFetchedFeedCleared?.();
-        onNotify(`已清除 ${res.deleted_items} 条已抓取的主动搜索内容`);
+        onNotify(t("settingsCore.notify.activeSearchCleared", { items: res.deleted_items }));
       } catch (err) {
-        onNotify(`清除主动搜索失败：${String(err)}`);
+        onNotify(t("settingsCore.notify.activeSearchClearFailed", { error: String(err) }));
       } finally {
         setClearingActiveSearch(false);
       }
@@ -1248,10 +1300,13 @@ export function SettingsView({
         if (onProfileWikiCleared) onProfileWikiCleared();
         else onFetchedFeedCleared?.();
         onNotify(
-          `已清除生成的兴趣方向、用户立场与个人知识库（清理 ${res.cleared_watched_docs} 篇监控目录缓存，保留 ${res.preserved_custom_keywords} 个自定义关键词）`
+          t("settingsCore.notify.profileWikiCleared", {
+            docs: res.cleared_watched_docs,
+            keywords: res.preserved_custom_keywords,
+          })
         );
       } catch (err) {
-        onNotify(`清除失败：${String(err)}`);
+        onNotify(t("settingsCore.notify.clearFailed", { error: String(err) }));
       } finally {
         setClearingProfileWiki(false);
       }
@@ -1267,7 +1322,7 @@ export function SettingsView({
       setStorageDirs(await getStorageDirectories());
       setStorageDirsLoaded(true);
     } catch (err) {
-      onNotify(`刷新存储目录列表失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.refreshStorageDirsFailed", { error: String(err) }));
     } finally {
       setLoadingStorageDirs(false);
     }
@@ -1279,7 +1334,7 @@ export function SettingsView({
       const normalizedTarget = normalizeDir(rawTargetPath);
       if (!normalizedTarget) return;
       if (normalizedTarget === normalizeDir(storageDirs.current_path)) {
-        onNotify("所选路径与当前数据主目录相同，无需切换");
+        onNotify(t("settingsCore.notify.storagePathSame"));
         return;
       }
       setEditingStoragePathOpen(false);
@@ -1293,7 +1348,7 @@ export function SettingsView({
       return;
     }
     if (normalizeDir(storageDirs.current_path) === normalizeDir(storageDirs.default_path)) {
-      onNotify("数据主目录当前已是默认目录");
+      onNotify(t("settingsCore.notify.storagePathAlreadyDefault"));
       return;
     }
     setEditingStoragePathOpen(false);
@@ -1311,12 +1366,12 @@ export function SettingsView({
     setPickingStorageDir(true);
     try {
       const picked = await pickDirectory({
-        title: "选择数据主目录",
+        title: t("settingsCore.notify.pickStorageDirTitle"),
         default_path: storageDirs.current_path,
       });
       if (picked) openStorageSwitchModal(picked);
     } catch (err) {
-      onNotify(`打开本地目录选择器失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.openDirPickerFailed", { error: String(err) }));
     } finally {
       setPickingStorageDir(false);
     }
@@ -1326,7 +1381,7 @@ export function SettingsView({
     if (!pendingDirSwitch || switchingDir) return;
     if (hasDraft || hasOtherDrafts || saving) {
       setPendingDirSwitch(null);
-      onNotify("有未保存的输入或进行中的创作，请先处理后再切换目录。");
+      onNotify(t("settingsCore.notify.unsavedBeforeSwitch"));
       return;
     }
     const { targetPath, requiresRestart, restartIfNeeded } = pendingDirSwitch;
@@ -1354,7 +1409,7 @@ export function SettingsView({
         onNotify(res.message);
       }
     } catch (err) {
-      onNotify(`切换数据主目录失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.switchStorageDirFailed", { error: String(err) }));
     } finally {
       setSwitchingDir(false);
     }
@@ -1363,7 +1418,7 @@ export function SettingsView({
   const handleRestartApp = async () => {
     if (restartingApp) return;
     if (hasDraft || hasOtherDrafts || saving) {
-      onNotify("有未保存的输入或进行中的创作，请先处理后再重启。");
+      onNotify(t("settingsCore.notify.unsavedBeforeRestart"));
       return;
     }
     setRestartingApp(true);
@@ -1371,7 +1426,7 @@ export function SettingsView({
       await restartApp();
     } catch (err) {
       setRestartingApp(false);
-      onNotify(`重启应用失败：${String(err)}`);
+      onNotify(t("settingsCore.notify.restartAppFailed", { error: String(err) }));
     }
   };
 
@@ -1388,13 +1443,13 @@ export function SettingsView({
     const candidate = normalizeDir(rawPath);
     if (!candidate) return;
     if (settings.corpus_dirs.some((d) => normalizeDir(d) === candidate)) {
-      onNotify(`该文档目录已在列表中：${candidate}`);
+      onNotify(t("settingsCore.notify.corpusDirExists", { path: candidate }));
       return;
     }
     await persistDirectoryUpdate(
       { ...settings, corpus_dirs: [...settings.corpus_dirs, candidate] },
-      `已添加本地文档目录并自动触发关注点生成：${candidate}`,
-      "添加本地文档目录失败"
+      t("settingsCore.notify.corpusDirAdded", { path: candidate }),
+      t("settingsCore.notify.corpusDirAddFailed")
     );
   };
 
@@ -1403,13 +1458,13 @@ export function SettingsView({
     const candidate = normalizeDir(rawPath);
     if (!candidate) return;
     if (settings.skill_dirs.some((d) => normalizeDir(d) === candidate)) {
-      onNotify(`该 Skills 目录已挂载：${candidate}`);
+      onNotify(t("settingsCore.notify.skillDirExists", { path: candidate }));
       return;
     }
     await persistDirectoryUpdate(
       { ...settings, skill_dirs: [...settings.skill_dirs, candidate] },
-      `已挂载 Skills 目录：${candidate}`,
-      "挂载 Skills 目录失败"
+      t("settingsCore.notify.skillDirAdded", { path: candidate }),
+      t("settingsCore.notify.skillDirAddFailed")
     );
   };
 
@@ -1430,21 +1485,31 @@ export function SettingsView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isActive]);
 
+  const settingsSearchIndex = useMemo(
+    () =>
+      SETTINGS_SEARCH_SPECS.map((spec) => ({
+        ...spec,
+        label: t(spec.labelKey),
+        keywords: t(spec.keywordsKey),
+      })),
+    [t]
+  );
+
   const settingsSearchHits = useMemo(() => {
     const q = settingsSearch.trim().toLowerCase();
     if (!q) return [];
-    const rank = (item: (typeof SETTINGS_SEARCH_INDEX)[number]) => {
+    const rank = (item: (typeof settingsSearchIndex)[number]) => {
       const lbl = item.label.toLowerCase();
       if (lbl.startsWith(q)) return 0;
       if (lbl.includes(q)) return 1;
       return 2;
     };
-    return SETTINGS_SEARCH_INDEX.filter((item) =>
+    return settingsSearchIndex.filter((item) =>
       `${item.label} ${item.keywords}`.toLowerCase().includes(q)
     ).sort((a, b) => rank(a) - rank(b));
-  }, [settingsSearch]);
+  }, [settingsSearch, settingsSearchIndex]);
 
-  const jumpToSearchHit = (hit: (typeof SETTINGS_SEARCH_INDEX)[number]) => {
+  const jumpToSearchHit = (hit: (typeof settingsSearchIndex)[number]) => {
     flushSettingsSave();
     void flushContentProfilesRulesSave();
     setSubview(hit.subview);
@@ -1465,7 +1530,9 @@ export function SettingsView({
       {
         id: "model",
         done: modelConfigured,
-        label: modelConfigured ? "AI 模型 / 兜底已就绪" : "待配置 AI 模型",
+        label: modelConfigured
+          ? t("settingsCore.readiness.modelReady")
+          : t("settingsCore.readiness.modelPending"),
         jump: () => {
           setSubview("models");
         },
@@ -1473,7 +1540,9 @@ export function SettingsView({
       {
         id: "interests",
         done: Boolean(status.interests_ready || status.corpus_count > 0),
-        label: status.interests_ready ? "兴趣基线已就绪" : "待建立个人语料/兴趣",
+        label: status.interests_ready
+          ? t("settingsCore.readiness.interestsReady")
+          : t("settingsCore.readiness.interestsPending"),
         jump: () => {
           setSubview("storage_appearance");
           setStorageTab("corpus");
@@ -1484,8 +1553,10 @@ export function SettingsView({
         done: Boolean(settings && settings.rss_feeds.some((f) => f.enabled)),
         label:
           settings && settings.rss_feeds.length > 0
-            ? `已配置 ${settings.rss_feeds.filter((f) => f.enabled).length} 个 RSS`
-            : "待导入 RSS 订阅",
+            ? t("settingsCore.readiness.rssConfigured", {
+                count: settings.rss_feeds.filter((f) => f.enabled).length,
+              })
+            : t("settingsCore.readiness.rssPending"),
         jump: () => {
           setSubview("collection");
           setCollectionTab("sources");
@@ -1496,15 +1567,15 @@ export function SettingsView({
         done: Boolean(status.diting_running || status.chrome_bridge_connected),
         label:
           status.diting_running || status.chrome_bridge_connected
-            ? "采集引擎在线"
-            : "采集引擎未就绪",
+            ? t("settingsCore.readiness.engineOnline")
+            : t("settingsCore.readiness.engineOffline"),
         jump: () => {
           setSubview("collection");
           setCollectionTab("sources");
         },
       },
     ];
-  }, [status, settings]);
+  }, [status, settings, t]);
   const showReadinessBar = readinessItems.some((item) => !item.done);
 
   return (
@@ -1537,8 +1608,8 @@ export function SettingsView({
                   e.currentTarget.blur();
                 }
               }}
-              placeholder="搜索设置项… (⌘F)"
-              aria-label="搜索设置项"
+              placeholder={t("settingsCore.search.placeholder")}
+              aria-label={t("settingsCore.search.aria")}
               className="input-desktop w-full text-[12px]"
               style={{ height: "26px" }}
             />
@@ -1546,7 +1617,7 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={() => setSettingsSearch("")}
-                aria-label="清空设置搜索"
+                aria-label={t("settingsCore.search.clearAria")}
                 className="btn-ghost absolute right-1 rounded p-0.5"
               >
                 <X size={11} />
@@ -1558,7 +1629,7 @@ export function SettingsView({
             <div className="space-y-0.5">
               {settingsSearchHits.length === 0 ? (
                 <div className="px-2 py-2 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                  未找到匹配的设置项
+                  {t("settingsCore.search.noMatches")}
                 </div>
               ) : (
                 settingsSearchHits.map((hit) => (
@@ -1569,15 +1640,22 @@ export function SettingsView({
                     className="list-row flex w-full items-center justify-between gap-1.5 rounded-[5px] px-2 py-1.5 text-left text-[12px]"
                     style={{ color: "var(--ink)" }}
                   >
-                    <span className="truncate">{hit.label}</span>
+                    <span className="truncate" title={hit.label}>
+                      {hit.label}
+                    </span>
                     <ArrowRight size={11} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
                   </button>
                 ))
               )}
             </div>
           ) : (
-            <div className="space-y-0.5" role="tablist" aria-label="设置分区" aria-orientation="vertical">
-              {SETTINGS_SUBVIEWS.map((s) => (
+            <div
+              className="space-y-0.5"
+              role="tablist"
+              aria-label={t("settingsCore.nav.tabsAria")}
+              aria-orientation="vertical"
+            >
+              {localizedSubviews.map((s) => (
                 <button
                   key={s.id}
                   type="button"
@@ -1594,7 +1672,9 @@ export function SettingsView({
                     color: subview === s.id ? "var(--ink)" : "var(--ink-secondary)",
                   }}
                 >
-                  <span className="truncate">{s.label}</span>
+                  <span className="truncate" title={s.label}>
+                    {s.label}
+                  </span>
                   {dirtyFlags[s.id] && (
                     <span
                       className="h-[6px] w-[6px] shrink-0 rounded-full"
@@ -1608,8 +1688,8 @@ export function SettingsView({
                       title={
                         (s.id === "recommendation" && !recValid) ||
                         (s.id === "content_profiles" && !cpValidation.valid)
-                          ? "存在待修正参数"
-                          : "等待提交"
+                          ? t("settingsCore.nav.invalidParams")
+                          : t("settingsCore.nav.pendingCommit")
                       }
                     />
                   )}
@@ -1624,7 +1704,7 @@ export function SettingsView({
               style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
             >
               <div className="font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                初始化检查清单
+                {t("settingsCore.readiness.title")}
               </div>
               {readinessItems.map((item) => (
                 <button
@@ -1639,7 +1719,9 @@ export function SettingsView({
                   ) : (
                     <Circle size={11} style={{ color: "var(--warning)", flexShrink: 0 }} />
                   )}
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate" title={item.label}>
+                    {item.label}
+                  </span>
                 </button>
               ))}
             </div>
@@ -1672,18 +1754,18 @@ export function SettingsView({
           }}
         >
           {saving || pendingSettingsDebounce || pendingCpDebounce ? (
-            <span>正在自动保存…</span>
+            <span>{t("settingsCore.autoSave.saving")}</span>
           ) : !recValid || !cpValidation.valid ? (
-            <span>存在待修正参数，合法后将自动保存</span>
+            <span>{t("settingsCore.autoSave.invalid")}</span>
           ) : autoSaveBanner === "error" ? (
-            <span>自动保存失败，请检查配置</span>
+            <span>{t("settingsCore.autoSave.failed")}</span>
           ) : autoSaveBanner === "saved" ? (
             <span className="inline-flex items-center gap-1">
               <Check size={11} />
-              <span>已自动保存</span>
+              <span>{t("settingsCore.autoSave.saved")}</span>
             </span>
           ) : (
-            <span>所有更改自动保存 · 敏感操作需确认</span>
+            <span>{t("settingsCore.autoSave.idle")}</span>
           )}
         </div>
       </div>
@@ -1849,11 +1931,15 @@ export function SettingsView({
                   if (!settings || pickingCorpusDir) return;
                   setPickingCorpusDir(true);
                   void pickDirectory({
-                    title: "选择本地个人文档目录",
+                    title: t("settingsCore.notify.pickCorpusDirTitle"),
                     default_path: settings.corpus_dirs[settings.corpus_dirs.length - 1],
                   })
                     .then((picked) => (picked ? addCorpusDirPath(picked) : undefined))
-                    .catch((err) => onNotify(`打开本地目录选择器失败：${String(err)}`))
+                    .catch((err) =>
+                      onNotify(
+                        t("settingsCore.notify.openDirPickerFailed", { error: String(err) })
+                      )
+                    )
                     .finally(() => setPickingCorpusDir(false));
                 }}
                 onAddCorpusDir={(raw) => void addCorpusDirPath(raw)}
@@ -1862,8 +1948,8 @@ export function SettingsView({
                   const removed = settings.corpus_dirs[idx];
                   void persistDirectoryUpdate(
                     { ...settings, corpus_dirs: settings.corpus_dirs.filter((_, i) => i !== idx) },
-                    `已移除本地文档目录：${removed}`,
-                    "移除本地文档目录失败"
+                    t("settingsCore.notify.corpusDirRemoved", { path: removed }),
+                    t("settingsCore.notify.corpusDirRemoveFailed")
                   );
                 }}
                 onChangeNewSkillDir={setNewSkillDir}
@@ -1871,11 +1957,15 @@ export function SettingsView({
                   if (!settings || pickingSkillDir) return;
                   setPickingSkillDir(true);
                   void pickDirectory({
-                    title: "选择 Pi Agent Skills 目录",
+                    title: t("settingsCore.notify.pickSkillDirTitle"),
                     default_path: settings.skill_dirs[settings.skill_dirs.length - 1],
                   })
                     .then((picked) => (picked ? addSkillDirPath(picked) : undefined))
-                    .catch((err) => onNotify(`打开本地目录选择器失败：${String(err)}`))
+                    .catch((err) =>
+                      onNotify(
+                        t("settingsCore.notify.openDirPickerFailed", { error: String(err) })
+                      )
+                    )
                     .finally(() => setPickingSkillDir(false));
                 }}
                 onAddSkillDir={(raw) => void addSkillDirPath(raw)}
@@ -1884,11 +1974,12 @@ export function SettingsView({
                   const removed = settings.skill_dirs[idx];
                   void persistDirectoryUpdate(
                     { ...settings, skill_dirs: settings.skill_dirs.filter((_, i) => i !== idx) },
-                    `已移除 Skills 目录：${removed}`,
-                    "移除 Skills 目录失败"
+                    t("settingsCore.notify.skillDirRemoved", { path: removed }),
+                    t("settingsCore.notify.skillDirRemoveFailed")
                   );
                 }}
                 onApplyAppearancePatch={applyAppearancePatch}
+                onNotify={onNotify}
                 onChangeUiFontCustom={(open, draft) => {
                   setUiFontCustomOpen(open);
                   setUiFontCustomDraft(draft);
@@ -1950,13 +2041,13 @@ export function SettingsView({
             <div className="mb-2 flex items-center gap-2">
               <FolderSync size={16} style={{ color: "var(--accent)" }} />
               <h2 id="storage-switch-modal-title" className="text-[14px] font-semibold">
-                切换数据主目录
+                {t("settingsCore.modal.storageSwitch.title")}
               </h2>
             </div>
             <p className="mb-3 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
               {pendingDirSwitch.targetPath === null
-                ? "即将将数据主目录恢复为默认路径，所有子目录将自动跟随。请选择是否将原目录已有内容一并迁移到新目录。"
-                : "即将切换数据主目录，所有子目录（配置、数据库、Wiki、缓存、社媒图片、上传、导出、会话）将自动跟随。请选择是否将原目录已有内容一并迁移到新目录。"}
+                ? t("settingsCore.modal.storageSwitch.bodyDefault")
+                : t("settingsCore.modal.storageSwitch.bodyCustom")}
             </p>
             <div
               className="mb-3 space-y-2 rounded-[6px] border p-3 text-[12px]"
@@ -1964,7 +2055,7 @@ export function SettingsView({
             >
               <div>
                 <div className="mb-0.5 text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
-                  原路径
+                  {t("settingsCore.modal.storageSwitch.fromPath")}
                 </div>
                 <div className="selectable break-all font-mono" style={{ color: "var(--ink-secondary)" }}>
                   {pendingDirSwitch.currentPath}
@@ -1972,7 +2063,11 @@ export function SettingsView({
               </div>
               <div className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
                 <ArrowRight size={12} />
-                <span>目标路径{pendingDirSwitch.targetPath === null ? "（默认）" : ""}</span>
+                <span>
+                  {pendingDirSwitch.targetPath === null
+                    ? t("settingsCore.modal.storageSwitch.toPathDefault")
+                    : t("settingsCore.modal.storageSwitch.toPath")}
+                </span>
               </div>
               <div className="selectable break-all font-mono font-medium" style={{ color: "var(--ink)" }}>
                 {pendingDirSwitch.targetPath ?? pendingDirSwitch.defaultPath}
@@ -1989,7 +2084,7 @@ export function SettingsView({
               >
                 <div className="flex items-start gap-2">
                   <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-                  <span>切换数据主目录涉及应用进程级运行环境，建议切换后立即重启应用以确保所有后台服务与子进程指向新路径。</span>
+                  <span>{t("settingsCore.modal.storageSwitch.restartWarning")}</span>
                 </div>
                 <label className="flex items-center gap-2 font-medium" style={{ color: "var(--ink)" }}>
                   <input
@@ -2002,7 +2097,7 @@ export function SettingsView({
                       )
                     }
                   />
-                  <span>切换后立即重启应用以刷新进程级运行环境</span>
+                  <span>{t("settingsCore.modal.storageSwitch.restartCheckbox")}</span>
                 </label>
               </div>
             )}
@@ -2013,7 +2108,7 @@ export function SettingsView({
                 onClick={() => setPendingDirSwitch(null)}
                 className="btn-base btn-ghost"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -2021,7 +2116,9 @@ export function SettingsView({
                 onClick={() => void handleConfirmStorageSwitch(false)}
                 className="btn-base btn-secondary"
               >
-                {switchingDir ? "切换中…" : "仅切换目录（不移动内容）"}
+                {switchingDir
+                  ? t("settingsCore.modal.storageSwitch.switching")
+                  : t("settingsCore.modal.storageSwitch.switchOnly")}
               </button>
               <button
                 type="button"
@@ -2029,7 +2126,9 @@ export function SettingsView({
                 onClick={() => void handleConfirmStorageSwitch(true)}
                 className="btn-base btn-primary"
               >
-                {switchingDir ? "迁移并切换中…" : "移动原目录内容并切换"}
+                {switchingDir
+                  ? t("settingsCore.modal.storageSwitch.movingAndSwitching")
+                  : t("settingsCore.modal.storageSwitch.moveAndSwitch")}
               </button>
             </div>
           </div>
@@ -2061,26 +2160,26 @@ export function SettingsView({
               <AlertTriangle size={16} style={{ color: "var(--warning)" }} />
               <h2 id="reset-confirm-modal-title" className="text-[14px] font-semibold">
                 {pendingResetAction === "bookmarks"
-                  ? "清空已抓取社媒收藏并重新抓取"
+                  ? t("settingsCore.modal.reset.bookmarksTitle")
                   : pendingResetAction === "fetched_feed"
-                    ? "清空已抓取的 RSS 内容"
+                    ? t("settingsCore.modal.reset.feedTitle")
                     : pendingResetAction === "fetched_active_search"
-                      ? "清空已抓取的主动搜索内容"
+                      ? t("settingsCore.modal.reset.activeSearchTitle")
                       : pendingResetAction === "clear_profile_wiki"
-                        ? "清除生成的兴趣方向、用户立场与个人知识库"
-                        : "清空已抓取内容并重新冷启动"}
+                        ? t("settingsCore.modal.reset.profileWikiTitle")
+                        : t("settingsCore.modal.reset.coldStartTitle")}
               </h2>
             </div>
             <p className="mb-4 text-[12.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
               {pendingResetAction === "bookmarks"
-                ? "确认清空本地已抓取的所有社媒收藏内容与去重记录，并立即重新全量抓取？此操作不会影响本地个人文档和已配置参数。"
+                ? t("settingsCore.modal.reset.bookmarksBody")
                 : pendingResetAction === "fetched_feed"
-                  ? "将清空本地所有已抓取的 RSS 文章与按日期归档目录，同时删除这些 RSS 条目的阅读反馈，并重置 RSS 抓取缓存与 24 小时断连冷却；6 平台主动搜索内容、外部收藏、个人文档与个人知识库均不受影响。确认继续？"
+                  ? t("settingsCore.modal.reset.feedBody")
                   : pendingResetAction === "fetched_active_search"
-                    ? "将清空本地所有已抓取的 6 平台主动搜索条目及其阅读反馈记录；已抓取的 RSS 内容、外部收藏、个人文档与个人知识库均不受影响。确认继续？"
+                    ? t("settingsCore.modal.reset.activeSearchBody")
                     : pendingResetAction === "clear_profile_wiki"
-                      ? "确认清除自动生成的兴趣方向与候选兴趣、用户立场、监控目录冷启动提取缓存，以及个人知识库（LLM Wiki）中的全部生成内容与提交历史？「自定义关键词」、本地磁盘原文件、手动上传的个人文档以及已抓取的社媒收藏和 RSS 均会完整保留。"
-                      : "确认清空已抓取的所有社媒收藏、本地文档摄取缓存与历史冷启动断点，并从头重新执行分阶段认知冷启动？此操作不会删除磁盘上的原始个人文档。"}
+                      ? t("settingsCore.modal.reset.profileWikiBody")
+                      : t("settingsCore.modal.reset.coldStartBody")}
             </p>
             <div className="flex items-center justify-end gap-2">
               <button
@@ -2095,7 +2194,7 @@ export function SettingsView({
                 onClick={() => setPendingResetAction(null)}
                 className="btn-base btn-ghost"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -2116,20 +2215,20 @@ export function SettingsView({
                 className="btn-base btn-danger"
               >
                 {pendingResetAction === "bookmarks"
-                  ? "清空并重新抓取"
+                  ? t("settingsCore.modal.reset.bookmarksConfirm")
                   : pendingResetAction === "fetched_feed"
                     ? clearingFetched
-                      ? "清除中…"
-                      : "确认清除"
+                      ? t("settingsCore.modal.reset.clearing")
+                      : t("settingsCore.modal.reset.confirmClear")
                     : pendingResetAction === "fetched_active_search"
                       ? clearingActiveSearch
-                        ? "清除中…"
-                        : "确认清除"
+                        ? t("settingsCore.modal.reset.clearing")
+                        : t("settingsCore.modal.reset.confirmClear")
                       : pendingResetAction === "clear_profile_wiki"
                         ? clearingProfileWiki
-                          ? "清除中…"
-                          : "确认清除"
-                        : "清空并重新冷启动"}
+                          ? t("settingsCore.modal.reset.clearing")
+                          : t("settingsCore.modal.reset.confirmClear")
+                        : t("settingsCore.modal.reset.coldStartConfirm")}
               </button>
             </div>
           </div>

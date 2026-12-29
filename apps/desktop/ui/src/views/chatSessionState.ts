@@ -1,3 +1,4 @@
+import { defaultZhTranslator, type TranslateFn } from "../i18n/core";
 import type { PiReferenceContext, PiSessionSummary } from "../lib/types";
 
 export interface ChatDraftState {
@@ -92,12 +93,13 @@ export function buildConfirmEvolutionPayload(
  */
 export async function withEvolutionTimeout<T>(
   promise: Promise<T>,
-  timeoutMs: number = PI_CONFIRM_EVOLUTION_TIMEOUT_MS
+  timeoutMs: number = PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
+  t: TranslateFn = defaultZhTranslator
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`沉淀到知识库超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请稍后重试`));
+      reject(new Error(t("chat.evolution.timeout", { seconds: Math.round(timeoutMs / 1000) })));
     }, timeoutMs);
   });
   try {
@@ -110,28 +112,31 @@ export async function withEvolutionTimeout<T>(
 /**
  * Builds focused starter prompts for discussing the currently attached reading article.
  */
-export function buildArticleStarterPrompts(articleTitle: string): ArticleStarterPrompt[] {
-  const title = articleTitle.trim() || "当前文章";
+export function buildArticleStarterPrompts(
+  articleTitle: string,
+  t: TranslateFn = defaultZhTranslator
+): ArticleStarterPrompt[] {
+  const title = articleTitle.trim() || t("chat.article.currentLabel");
   return [
     {
-      title: "方法论深度拆解",
-      summary: "结合个人知识库与思维框架拆解核心观点，对照既有立场异同",
-      prompt: `结合我的个人知识库，对《${title}》做方法论深度拆解，并检查与我既有立场的共识与分歧。`,
+      title: t("chat.articleStarter.methodology.title"),
+      summary: t("chat.articleStarter.methodology.summary"),
+      prompt: t("chat.articleStarter.methodology.prompt", { title }),
     },
     {
-      title: "核心论点与脆弱前提",
-      summary: "提炼关键论据、隐含假设，指出论证中最值得质疑的环节",
-      prompt: `请提炼《${title}》的核心论点、关键证据与隐含前提，并指出其中最薄弱或最值得追问的环节。`,
+      title: t("chat.articleStarter.arguments.title"),
+      summary: t("chat.articleStarter.arguments.summary"),
+      prompt: t("chat.articleStarter.arguments.prompt", { title }),
     },
     {
-      title: "与我的知识库对照",
-      summary: "检索本地 Wiki 与历史写作，找出本文带来的真实信息增量",
-      prompt: `检索我的个人知识库，对比《${title}》与我既有观点之间的共识、冲突，以及它带来了哪些新的信息增量。`,
+      title: t("chat.articleStarter.wikiCompare.title"),
+      summary: t("chat.articleStarter.wikiCompare.summary"),
+      prompt: t("chat.articleStarter.wikiCompare.prompt", { title }),
     },
     {
-      title: "反方视角与证伪检验",
-      summary: "从对立视角挑战主要结论，给出可验证的证伪条件与二阶影响",
-      prompt: `请从反方视角挑战《${title}》的主要结论，给出可验证的证伪条件，并推演可能的二阶影响。`,
+      title: t("chat.articleStarter.counterview.title"),
+      summary: t("chat.articleStarter.counterview.summary"),
+      prompt: t("chat.articleStarter.counterview.prompt", { title }),
     },
   ];
 }

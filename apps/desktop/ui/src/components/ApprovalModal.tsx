@@ -1,5 +1,6 @@
 import { Modal } from "./Modal";
 import { ShieldAlert } from "lucide-react";
+import { localizeBackendMessage, useI18n } from "../i18n";
 import type { PiApprovalRequestEvent } from "../lib/types";
 
 interface ApprovalModalProps {
@@ -8,7 +9,13 @@ interface ApprovalModalProps {
 }
 
 export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
+  const { t } = useI18n();
   if (!request) return null;
+
+  const [requestBefore, requestAfter = ""] = t("chrome.approval.requestTool", {
+    tool: "\u0000",
+  }).split("\u0000");
+  const localizedReason = request.reason ? localizeBackendMessage(request.reason, t) : "";
 
   return (
     <Modal labelledBy="approval-modal-title" onDismiss={() => onRespond(request.request_id, false)}>
@@ -22,12 +29,15 @@ export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
         <div className="mb-2 flex items-center gap-2">
           <ShieldAlert size={16} style={{ color: "var(--warning)" }} />
           <h2 id="approval-modal-title" className="text-[14px] font-semibold">
-            Pi Agent 工具执行确认
+            {t("chrome.approval.title")}
           </h2>
         </div>
 
         <p className="mb-3 text-[13px]" style={{ color: "var(--ink-secondary)" }}>
-          会话请求调用工具 <code className="selectable font-mono">{request.tool_name}</code>。{request.reason}
+          {requestBefore}
+          <code className="selectable font-mono">{request.tool_name}</code>
+          {requestAfter}
+          {localizedReason}
         </p>
 
         <pre
@@ -47,14 +57,14 @@ export function ApprovalModal({ request, onRespond }: ApprovalModalProps) {
             onClick={() => onRespond(request.request_id, false)}
             className="btn-base btn-secondary"
           >
-            拒绝执行
+            {t("chrome.approval.deny")}
           </button>
           <button
             type="button"
             onClick={() => onRespond(request.request_id, true)}
             className="btn-base btn-primary"
           >
-            允许本次执行
+            {t("chrome.approval.allow")}
           </button>
         </div>
       </div>

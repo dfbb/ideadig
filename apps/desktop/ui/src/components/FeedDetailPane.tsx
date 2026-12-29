@@ -20,6 +20,7 @@ import {
   ThumbsUp,
   XCircle,
 } from "lucide-react";
+import { defaultZhTranslator, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
 import { useContentProfileNames } from "../lib/contentProfiles";
 import type { VoteStateDto } from "../lib/bindings";
 import type { FeedComment, FeedItem } from "../lib/types";
@@ -54,8 +55,8 @@ export interface FeedDetailPaneProps {
   langToggleSeq?: number;
 }
 
-export function formatAge(iso: string | null): string {
-  if (!iso) return "近期";
+export function formatAge(iso: string | null, t: TranslateFn = defaultZhTranslator): string {
+  if (!iso) return t("reader.age.recent");
   const trimmed = iso.trim();
   const ts = /^\d{9,11}(?:\.\d+)?$/.test(trimmed)
     ? Number(trimmed) * 1000
@@ -64,9 +65,9 @@ export function formatAge(iso: string | null): string {
       : Date.parse(trimmed);
   if (Number.isNaN(ts)) return trimmed;
   const hours = Math.max(0, Math.round((Date.now() - ts) / 3600000));
-  if (hours < 1) return "刚刚";
-  if (hours < 24) return `${hours}小时前`;
-  return `${Math.round(hours / 24)}天前`;
+  if (hours < 1) return t("reader.age.justNow");
+  if (hours < 24) return t("reader.age.hoursAgo", { count: hours });
+  return t("reader.age.daysAgo", { count: Math.round(hours / 24) });
 }
 
 export function deriveConciseHeadline(rawTitle: string): string {
@@ -91,11 +92,11 @@ export function deriveConciseHeadline(rawTitle: string): string {
   return firstLine.length > 88 ? `${firstLine.slice(0, 88)}…` : firstLine;
 }
 
-const EPISTEMIC_TAG_LABELS: Record<string, { label: string; color: string; bg: string }> = {
-  FACT: { label: "客观事实", color: "var(--layer-fact)", bg: "var(--layer-fact-bg)" },
-  EXT_VIEW: { label: "外部观点", color: "var(--layer-ext)", bg: "var(--layer-ext-bg)" },
-  MY_STANCE: { label: "个人立场", color: "var(--layer-stance)", bg: "var(--layer-stance-bg)" },
-  AI_INFERENCE: { label: "AI 推论", color: "var(--layer-infer)", bg: "var(--layer-infer-bg)" },
+const EPISTEMIC_TAG_LABELS: Record<string, { labelKey: TranslationKey; color: string; bg: string }> = {
+  FACT: { labelKey: "reader.epistemic.fact", color: "var(--layer-fact)", bg: "var(--layer-fact-bg)" },
+  EXT_VIEW: { labelKey: "reader.epistemic.ext", color: "var(--layer-ext)", bg: "var(--layer-ext-bg)" },
+  MY_STANCE: { labelKey: "reader.epistemic.stance", color: "var(--layer-stance)", bg: "var(--layer-stance-bg)" },
+  AI_INFERENCE: { labelKey: "reader.epistemic.infer", color: "var(--layer-infer)", bg: "var(--layer-infer-bg)" },
 };
 
 function parseMethodologyInsight(raw: string): Array<{ tag?: string; text: string }> {
@@ -348,8 +349,9 @@ export function FeedDetailPane({
   onToggleZenMode,
   langToggleSeq = 0,
 }: FeedDetailPaneProps) {
+  const { t, locale } = useI18n();
   const [copiedLink, setCopiedLink] = useState(false);
-  const profileNames = useContentProfileNames();
+  const profileNames = useContentProfileNames(locale);
   const itemId = item?.id ?? null;
   const hasTranslation = Boolean(item?.translated_text);
   const [viewLang, setViewLang] = useState<"zh" | "orig">(hasTranslation ? "zh" : "orig");
@@ -435,7 +437,7 @@ export function FeedDetailPane({
           className="flex flex-1 items-center justify-center text-[13px]"
           style={{ color: "var(--ink-muted)" }}
         >
-          {loading ? "正在加载条目详情…" : emptyText}
+          {loading ? t("reader.detail.loading") : emptyText}
         </div>
       </div>
     );
@@ -466,22 +468,22 @@ export function FeedDetailPane({
   const showScoreBasis =
     !hideScores || profileReason.length > 0 || profileTags.length > 0 || hasStructuredFeatures;
   const scoreBreakdown: Array<{ label: string; value: string }> = [
-    ...(item.score_quality !== null ? [{ label: "质量", value: `${(item.score_quality * 100).toFixed(0)}` }] : []),
-    ...(item.score_local_interest !== null ? [{ label: "本地兴趣", value: `${(item.score_local_interest * 100).toFixed(0)}` }] : []),
-    ...(item.score_llm_semantic !== null ? [{ label: "LLM 语义", value: `${(item.score_llm_semantic * 100).toFixed(0)}` }] : []),
-    ...(item.score_info_gain !== null ? [{ label: "信息增量", value: `${(item.score_info_gain * 100).toFixed(0)}` }] : []),
-    ...(item.score_explore !== null ? [{ label: "探索", value: `${(item.score_explore * 100).toFixed(0)}` }] : []),
-    ...(item.score_freshness !== null ? [{ label: "时效衰减", value: item.score_freshness.toFixed(2) }] : []),
+    ...(item.score_quality !== null ? [{ label: t("reader.detail.score.quality"), value: `${(item.score_quality * 100).toFixed(0)}` }] : []),
+    ...(item.score_local_interest !== null ? [{ label: t("shell.score.local_interest"), value: `${(item.score_local_interest * 100).toFixed(0)}` }] : []),
+    ...(item.score_llm_semantic !== null ? [{ label: t("shell.score.llm_semantic"), value: `${(item.score_llm_semantic * 100).toFixed(0)}` }] : []),
+    ...(item.score_info_gain !== null ? [{ label: t("shell.score.info_gain"), value: `${(item.score_info_gain * 100).toFixed(0)}` }] : []),
+    ...(item.score_explore !== null ? [{ label: t("reader.detail.score.explore"), value: `${(item.score_explore * 100).toFixed(0)}` }] : []),
+    ...(item.score_freshness !== null ? [{ label: t("shell.score.time_decay"), value: item.score_freshness.toFixed(2) }] : []),
     ...(item.score_penalty !== null && item.score_penalty > 0
-      ? [{ label: "惩罚", value: `-${(item.score_penalty * 100).toFixed(0)}` }]
+      ? [{ label: t("reader.detail.score.penalty"), value: `-${(item.score_penalty * 100).toFixed(0)}` }]
       : []),
-    { label: "综合分", value: `${(rankScore * 100).toFixed(0)}` },
+    { label: t("reader.detail.score.composite"), value: `${(rankScore * 100).toFixed(0)}` },
   ];
   const rawSubScores: Array<{ label: string; value: string }> = [
-    ...(item.quality_score_10 !== null ? [{ label: "质量/10", value: item.quality_score_10.toFixed(1) }] : []),
-    ...(item.importance_score_10 !== null ? [{ label: "重要性/10", value: item.importance_score_10.toFixed(1) }] : []),
-    ...(item.originality_score_10 !== null ? [{ label: "原创性/10", value: item.originality_score_10.toFixed(1) }] : []),
-    ...(item.info_gain_score_10 !== null ? [{ label: "增量/10", value: item.info_gain_score_10.toFixed(1) }] : []),
+    ...(item.quality_score_10 !== null ? [{ label: t("reader.detail.rawScore.quality10"), value: item.quality_score_10.toFixed(1) }] : []),
+    ...(item.importance_score_10 !== null ? [{ label: t("reader.detail.rawScore.importance10"), value: item.importance_score_10.toFixed(1) }] : []),
+    ...(item.originality_score_10 !== null ? [{ label: t("reader.detail.rawScore.originality10"), value: item.originality_score_10.toFixed(1) }] : []),
+    ...(item.info_gain_score_10 !== null ? [{ label: t("reader.detail.rawScore.infoGain10"), value: item.info_gain_score_10.toFixed(1) }] : []),
   ];
   const activeVote: VoteStateDto | null =
     item.vote_state ??
@@ -551,7 +553,7 @@ export function FeedDetailPane({
               {item.platform}
             </span>
             {item.author && <span>· {item.author}</span>}
-            <span>· {formatAge(item.published_at)}</span>
+            <span>· {formatAge(item.published_at, t)}</span>
             {!hideScores && (
               <>
                 {profileLabel && (
@@ -565,27 +567,29 @@ export function FeedDetailPane({
                     {profileLabel}
                   </span>
                 )}
-                <span title="综合质量、兴趣匹配、语义相关性与时效的统一推荐分（0–100）">
-                  · 推荐分 {rankScore100}
+                <span title={t("reader.detail.meta.rankScoreTitle")}>
+                  {t("reader.detail.meta.rankScore", { score: rankScore100 })}
                 </span>
                 {qualityScore100 !== null && (
-                  <span title="AI 按分类规则评估的内容质量分（0–100）">
-                    · 质量 {qualityScore100}
+                  <span title={t("reader.detail.meta.qualityScoreTitle")}>
+                    {t("reader.detail.meta.qualityScore", { score: qualityScore100 })}
                   </span>
                 )}
-                <span title="相较你已有知识库的新增信息价值（0–100）">
-                  · 增量 {infoGain100}
+                <span title={t("reader.detail.meta.infoGainTitle")}>
+                  {t("reader.detail.meta.infoGain", { score: infoGain100 })}
                 </span>
               </>
             )}
             {item.effective_read && (
-              <span style={{ color: "var(--success)" }}>· 有效阅读</span>
+              <span style={{ color: "var(--success)" }}>{t("reader.detail.meta.effectiveRead")}</span>
             )}
             {item.is_bookmark && (
-              <span style={{ color: "var(--accent)" }}>· 外部收藏（强正样本）</span>
+              <span style={{ color: "var(--accent)" }}>{t("reader.detail.meta.externalBookmark")}</span>
             )}
             {item.cluster_sources.length > 1 && (
-              <span>· 同事件源：{item.cluster_sources.join(" / ")}</span>
+              <span>
+                {t("reader.detail.meta.clusterSources", { sources: item.cluster_sources.join(" / ") })}
+              </span>
             )}
           </div>
 
@@ -608,7 +612,7 @@ export function FeedDetailPane({
             </div>
           )}
 
-          <Suspense fallback={<div role="status">正在排版正文…</div>}>
+          <Suspense fallback={<div role="status">{t("reader.detail.typesetting")}</div>}>
             {/* Top action bar */}
             {showTopActionBar && (
               <div
@@ -620,7 +624,7 @@ export function FeedDetailPane({
                     <>
                       <a
                         href={item.canonical_url}
-                        title={`在浏览器中打开原文 (快捷键 O)：${item.canonical_url}`}
+                        title={t("reader.detail.action.openOriginalTitle", { url: item.canonical_url })}
                         onClick={(e) => {
                           e.preventDefault();
                           if (!actionsDisabled) {
@@ -630,7 +634,7 @@ export function FeedDetailPane({
                         className="inline-flex items-center gap-1 text-[12.5px] font-medium underline-offset-2 hover:underline"
                         style={{ color: "var(--accent)" }}
                       >
-                        <span>阅读原文</span>
+                        <span>{t("reader.detail.action.openOriginal")}</span>
                         <ExternalLink size={12} />
                       </a>
                       {onCopyLink && (
@@ -641,18 +645,27 @@ export function FeedDetailPane({
                             setCopiedLink(true);
                             window.setTimeout(() => setCopiedLink(false), 1600);
                           }}
-                          title="复制原文链接 (快捷键 C)"
+                          title={t("reader.detail.action.copyLinkTitle")}
                           className="btn-base btn-ghost btn-sm px-1.5 text-[11.5px]"
                         >
                           {copiedLink ? <Check size={12} style={{ color: "var(--success)" }} /> : <Copy size={12} />}
-                          <span>{copiedLink ? "已复制" : "复制链接"}</span>
+                          <span>
+                            {copiedLink
+                              ? t("reader.detail.action.copied")
+                              : t("reader.detail.action.copyLink")}
+                          </span>
                         </button>
                       )}
                     </>
                   )}
 
                   {hasTranslation ? (
-                    <div className="segmented" role="tablist" aria-label="译文与原文切换" title="快捷键 T 切换中/原文">
+                    <div
+                      className="segmented"
+                      role="tablist"
+                      aria-label={t("reader.detail.action.langSwitchAria")}
+                      title={t("reader.detail.action.langSwitchTitle")}
+                    >
                       <button
                         type="button"
                         role="tab"
@@ -660,7 +673,7 @@ export function FeedDetailPane({
                         onClick={() => setViewLang("zh")}
                         className="segmented-item"
                       >
-                        中文译文
+                        {t("reader.detail.action.translatedView")}
                       </button>
                       <button
                         type="button"
@@ -669,7 +682,7 @@ export function FeedDetailPane({
                         onClick={() => setViewLang("orig")}
                         className="segmented-item"
                       >
-                        查看原文
+                        {t("reader.detail.action.originalView")}
                       </button>
                     </div>
                   ) : (
@@ -678,18 +691,18 @@ export function FeedDetailPane({
                         type="button"
                         disabled={actionsDisabled || translating || hydrating}
                         onClick={onTranslate}
-                        title="翻译为中文 (T)"
+                        title={t("reader.detail.action.translateTitle")}
                         className="btn-base btn-secondary btn-sm"
                       >
                         <Languages size={12} />
                         <span>
                           {translating
                             ? needsTranscribe
-                              ? "转写翻译中…"
-                              : "翻译中…"
+                              ? t("reader.detail.action.transcribingAndTranslating")
+                              : t("reader.detail.action.translating")
                             : needsTranscribe
-                              ? "转写并翻译"
-                              : "翻译全文"}
+                              ? t("reader.detail.action.transcribeAndTranslate")
+                              : t("reader.detail.action.translateFullText")}
                         </span>
                         <kbd className="kbd-hint">T</kbd>
                       </button>
@@ -707,7 +720,11 @@ export function FeedDetailPane({
                         className="btn-base btn-secondary btn-sm"
                       >
                         <FileText size={12} />
-                        <span>{hydrating ? "解析中…" : "深度解析 PDF"}</span>
+                        <span>
+                          {hydrating
+                            ? t("reader.detail.action.parsingPdf")
+                            : t("reader.detail.action.parsePdf")}
+                        </span>
                       </button>
                     )}
                     {!item.full_text_fetched && !item.is_arxiv && (
@@ -718,18 +735,30 @@ export function FeedDetailPane({
                         className="btn-base btn-secondary btn-sm"
                       >
                         <FileText size={12} />
-                        <span>{hydrating ? "抓取中…" : "补抓全文"}</span>
+                        <span>
+                          {hydrating
+                            ? t("reader.detail.action.fetchingFullText")
+                            : t("reader.detail.action.fetchFullText")}
+                        </span>
                       </button>
                     )}
                     {onToggleZenMode && (
                       <button
                         type="button"
                         onClick={onToggleZenMode}
-                        title={zenMode ? "退出专注阅读并显示文章列表 (Z)" : "隐藏文章列表进入专注精读模式 (Z)"}
+                        title={
+                          zenMode
+                            ? t("reader.detail.action.exitZenTitle")
+                            : t("reader.detail.action.enterZenTitle")
+                        }
                         className={`btn-base btn-sm ${zenMode ? "btn-primary" : "btn-ghost"}`}
                       >
                         {zenMode ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-                        <span>{zenMode ? "退出专注" : "专注阅读"}</span>
+                        <span>
+                          {zenMode
+                            ? t("reader.detail.action.exitZen")
+                            : t("reader.detail.action.enterZen")}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -740,7 +769,7 @@ export function FeedDetailPane({
             {/* Executive AI Briefing Card placed ABOVE full text (0px scroll to value!) */}
             {hasDigestSection && (
               <section
-                aria-label="AI 速览与洞察"
+                aria-label={t("reader.detail.digest.aria")}
                 className="mb-5 overflow-hidden rounded-[6px] border"
                 style={{
                   borderColor: "color-mix(in srgb, var(--accent) 30%, var(--border))",
@@ -761,10 +790,11 @@ export function FeedDetailPane({
                     style={{ color: "var(--ink)" }}
                   >
                     <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                    <span>AI 速览与洞察</span>
+                    <span>{t("reader.detail.digest.title")}</span>
                     {!digestExpanded && showRecommendReason && (
                       <span
                         className="ml-1 truncate font-normal"
+                        title={item.recommend_reason}
                         style={{ color: "var(--ink-muted)" }}
                       >
                         — {item.recommend_reason}
@@ -779,12 +809,12 @@ export function FeedDetailPane({
                     {digestExpanded ? (
                       <>
                         <ChevronDown size={12} />
-                        <span>收起</span>
+                        <span>{t("reader.detail.digest.collapse")}</span>
                       </>
                     ) : (
                       <>
                         <ChevronRight size={12} />
-                        <span>展开</span>
+                        <span>{t("reader.detail.digest.expand")}</span>
                       </>
                     )}
                   </button>
@@ -802,7 +832,7 @@ export function FeedDetailPane({
                         }}
                       >
                         <span className="font-semibold" style={{ color: "var(--accent)" }}>
-                          推荐理由：
+                          {t("reader.detail.digest.recommendReason")}
                         </span>
                         {item.recommend_reason}
                       </div>
@@ -835,7 +865,9 @@ export function FeedDetailPane({
                                 size={12}
                                 className="shrink-0 transition-transform group-open:rotate-90"
                               />
-                              <span>参考来源（{enrichmentSources.length}）</span>
+                              <span>
+                                {t("reader.detail.digest.references", { count: enrichmentSources.length })}
+                              </span>
                             </summary>
                             <ul
                               className="selectable m-0 list-none space-y-1 border-t px-2.5 py-2 text-[11.5px]"
@@ -875,7 +907,9 @@ export function FeedDetailPane({
                     ) : (
                       showSummary && (
                         <div>
-                          <h3 className="mb-1 text-[12.5px] font-semibold">中文精炼摘要</h3>
+                          <h3 className="mb-1 text-[12.5px] font-semibold">
+                            {t("reader.detail.digest.summaryTitle")}
+                          </h3>
                           <MarkdownView markdown={item.summary_md} className="prose-article" />
                         </div>
                       )
@@ -885,7 +919,7 @@ export function FeedDetailPane({
                       <div>
                         <h3 className="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-semibold">
                           <Sparkles size={12} style={{ color: "var(--layer-infer)" }} />
-                          <span>方法论初析</span>
+                          <span>{t("reader.detail.digest.methodologyTitle")}</span>
                         </h3>
                         <div className="space-y-1.5">
                           {item.methodology_notes.map((note, idx) => {
@@ -900,7 +934,7 @@ export function FeedDetailPane({
                                 }}
                               >
                                 <span className="font-semibold" style={{ color: "var(--layer-infer)" }}>
-                                  {note.method}：
+                                  {t("reader.detail.digest.methodLabel", { method: note.method })}
                                 </span>
                                 {segments.map((seg, sIdx) => {
                                   const badge = seg.tag ? EPISTEMIC_TAG_LABELS[seg.tag] : null;
@@ -915,7 +949,7 @@ export function FeedDetailPane({
                                             border: `1px solid color-mix(in srgb, ${badge.color} 35%, transparent)`,
                                           }}
                                         >
-                                          {badge.label}
+                                          {t(badge.labelKey)}
                                         </span>
                                       )}
                                       <span>{seg.text}</span>
@@ -950,7 +984,7 @@ export function FeedDetailPane({
                     size={12}
                     className="shrink-0 transition-transform group-open:rotate-90"
                   />
-                  <span>评分依据与结构化特征</span>
+                  <span>{t("reader.detail.basis.title")}</span>
                 </summary>
                 <div
                   className="selectable space-y-2 border-t px-3 py-2.5 text-[12px]"
@@ -963,7 +997,9 @@ export function FeedDetailPane({
                   )}
                   {topics.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>话题：</span>
+                      <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                        {t("reader.detail.basis.topics")}
+                      </span>
                       {topics.map((topic) => (
                         <span
                           key={topic}
@@ -980,7 +1016,9 @@ export function FeedDetailPane({
                   )}
                   {keywords.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>关键词：</span>
+                      <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                        {t("reader.detail.basis.keywords")}
+                      </span>
                       {keywords.map((kw) => (
                         <span
                           key={kw}
@@ -1015,7 +1053,9 @@ export function FeedDetailPane({
                   )}
                   {claims.length > 0 && (
                     <div className="space-y-1">
-                      <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>核心观点：</div>
+                      <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                        {t("reader.detail.basis.claims")}
+                      </div>
                       <ul className="m-0 list-disc space-y-0.5 pl-4 text-[11.5px]" style={{ color: "var(--ink)" }}>
                         {claims.map((claim, idx) => (
                           <li key={idx}>{claim}</li>
@@ -1025,7 +1065,9 @@ export function FeedDetailPane({
                   )}
                   {innovation && (
                     <div className="text-[11.5px] leading-relaxed" style={{ color: "var(--ink)" }}>
-                      <span style={{ color: "var(--ink-muted)" }}>技术创新：</span>
+                      <span style={{ color: "var(--ink-muted)" }}>
+                        {t("reader.detail.basis.innovation")}
+                      </span>
                       {innovation}
                     </div>
                   )}
@@ -1069,7 +1111,9 @@ export function FeedDetailPane({
                     size={12}
                     className="shrink-0 transition-transform group-open:rotate-90"
                   />
-                  <span>其他报道（{clusterRelated.length}）</span>
+                  <span>
+                    {t("reader.detail.cluster.otherCoverage", { count: clusterRelated.length })}
+                  </span>
                 </summary>
                 <ul
                   className="selectable m-0 list-none space-y-1.5 border-t px-3 py-2 text-[12px]"
@@ -1097,12 +1141,12 @@ export function FeedDetailPane({
                             {relTitle}
                           </a>
                         ) : (
-                          <span className="min-w-0 flex-1 truncate" style={{ color: "var(--ink)" }}>
+                          <span className="min-w-0 flex-1 truncate" title={relTitle} style={{ color: "var(--ink)" }}>
                             {relTitle}
                           </span>
                         )}
                         <span className="shrink-0 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                          {relSource} · {formatAge(rel.published_at)}
+                          {relSource} · {formatAge(rel.published_at, t)}
                         </span>
                       </li>
                     );
@@ -1117,7 +1161,7 @@ export function FeedDetailPane({
                 <MarkdownView markdown={formattedRawText} className="prose-article" />
               ) : (
                 <div className="text-[13px]" style={{ color: "var(--ink-muted)" }}>
-                  暂无原文正文，可点击上方「阅读原文」在外部浏览器查看，或点击「补抓全文」。
+                  {t("reader.detail.body.empty")}
                 </div>
               )}
             </section>
@@ -1126,7 +1170,7 @@ export function FeedDetailPane({
             {comments && (
               <section className="mb-4 border-t pt-4" style={{ borderColor: "var(--border)" }}>
                 <h3 className="mb-2 text-[13px] font-semibold">
-                  社区讨论（{comments.length} 条）
+                  {t("reader.detail.comments.title", { count: comments.length })}
                 </h3>
                 <div className="space-y-2.5">
                   {comments.map((c) => (
@@ -1157,7 +1201,7 @@ export function FeedDetailPane({
       {/* Sticky compact single-row bottom feedback bar */}
       <div
         role="toolbar"
-        aria-label="阅读反馈操作栏"
+        aria-label={t("reader.detail.bar.aria")}
         className="reader-actions chrome relative flex shrink-0 items-center justify-between gap-2 border-t px-4 py-1.5"
         style={{
           backgroundColor: "var(--bg-canvas)",
@@ -1170,7 +1214,7 @@ export function FeedDetailPane({
             aria-pressed={activeVote === "like"}
             disabled={actionsDisabled || submitting}
             onClick={() => onFeedback(item, "like")}
-            title="内容优质且符合兴趣，提高同类推荐权重 (1)"
+            title={t("reader.detail.bar.likeTitle")}
             className="btn-base btn-secondary btn-sm"
             style={
               activeVote === "like"
@@ -1183,7 +1227,9 @@ export function FeedDetailPane({
             }
           >
             <ThumbsUp size={12} />
-            <span>{activeVote === "like" ? "已赞同" : "赞同"}</span>
+            <span>
+              {activeVote === "like" ? t("reader.detail.bar.liked") : t("reader.detail.bar.like")}
+            </span>
             <kbd
               className="kbd-hint"
               style={
@@ -1205,7 +1251,7 @@ export function FeedDetailPane({
             aria-pressed={activeVote === "dislike"}
             disabled={actionsDisabled || submitting}
             onClick={() => onFeedback(item, "dislike")}
-            title="内容质量低或水文，降低同类内容质量评分 (2)"
+            title={t("reader.detail.bar.dislikeTitle")}
             className="btn-base btn-secondary btn-sm"
             style={
               activeVote === "dislike"
@@ -1218,7 +1264,11 @@ export function FeedDetailPane({
             }
           >
             <ThumbsDown size={12} />
-            <span>{activeVote === "dislike" ? "已标低质" : "质量差"}</span>
+            <span>
+              {activeVote === "dislike"
+                ? t("reader.detail.bar.disliked")
+                : t("reader.detail.bar.dislike")}
+            </span>
             <kbd
               className="kbd-hint"
               style={
@@ -1240,7 +1290,7 @@ export function FeedDetailPane({
             aria-pressed={activeVote === "not_interested"}
             disabled={actionsDisabled || submitting}
             onClick={() => onFeedback(item, "not_interested")}
-            title="对该主题不感兴趣，减少类似话题推荐 (3)"
+            title={t("reader.detail.bar.notInterestedTitle")}
             className="btn-base btn-secondary btn-sm"
             style={
               activeVote === "not_interested"
@@ -1253,7 +1303,11 @@ export function FeedDetailPane({
             }
           >
             <XCircle size={12} />
-            <span>{activeVote === "not_interested" ? "已少看" : "少看此类"}</span>
+            <span>
+              {activeVote === "not_interested"
+                ? t("reader.detail.bar.notInterestedActive")
+                : t("reader.detail.bar.notInterested")}
+            </span>
             <kbd
               className="kbd-hint"
               style={
@@ -1282,7 +1336,7 @@ export function FeedDetailPane({
               aria-pressed={activeVote === "disagree"}
               aria-expanded={disagreeOpen}
               disabled={actionsDisabled || submitting}
-              title="话题有价值但不同意作者结论：记录个人异议进知识库，不会降权该话题 (4)"
+              title={t("reader.detail.bar.disagreeTitle")}
               onClick={() => {
                 if (activeVote === "disagree") {
                   onFeedback(item, "disagree");
@@ -1302,7 +1356,11 @@ export function FeedDetailPane({
                   : undefined
               }
             >
-              <span>{activeVote === "disagree" ? "已记异议" : "有异议"}</span>
+              <span>
+                {activeVote === "disagree"
+                  ? t("reader.detail.bar.disagreed")
+                  : t("reader.detail.bar.disagree")}
+              </span>
               <kbd
                 className="kbd-hint"
                 style={
@@ -1328,7 +1386,7 @@ export function FeedDetailPane({
                 }}
               >
                 <div className="mb-1.5 text-[11.5px] font-medium" style={{ color: "var(--ink)" }}>
-                  记录反方立场（存入知识库，不会减少该话题推荐）
+                  {t("reader.detail.bar.disagreeHeading")}
                 </div>
                 <textarea
                   value={disagreeNote}
@@ -1344,7 +1402,7 @@ export function FeedDetailPane({
                   }}
                   autoFocus
                   rows={2}
-                  placeholder="写下你的不同看法（可选，⌘Enter 提交）"
+                  placeholder={t("reader.detail.bar.disagreePlaceholder")}
                   className="mb-2 w-full rounded-[4px] border px-2 py-1.5 text-[12px]"
                   style={{
                     borderColor: "var(--border-strong)",
@@ -1358,7 +1416,7 @@ export function FeedDetailPane({
                     className="btn-base btn-secondary btn-sm"
                     onClick={() => setDisagreeOpen(false)}
                   >
-                    取消
+                    {t("common.cancel")}
                   </button>
                   <button
                     type="button"
@@ -1370,7 +1428,7 @@ export function FeedDetailPane({
                       onFeedback(item, "disagree", trimmed || undefined);
                     }}
                   >
-                    提交立场
+                    {t("reader.detail.bar.submitDisagree")}
                   </button>
                 </div>
               </div>
@@ -1383,7 +1441,7 @@ export function FeedDetailPane({
               aria-pressed={item.bookmarked_in_app}
               disabled={actionsDisabled || submitting}
               onClick={() => onToggleBookmark(item)}
-              title="收藏本文并强化相关兴趣权重 (S)"
+              title={t("reader.detail.bar.bookmarkTitle")}
               className="btn-base btn-secondary btn-sm"
               style={
                 item.bookmarked_in_app
@@ -1396,7 +1454,11 @@ export function FeedDetailPane({
               }
             >
               <Bookmark size={12} />
-              <span>{item.bookmarked_in_app ? "已收藏" : "收藏"}</span>
+              <span>
+                {item.bookmarked_in_app
+                  ? t("reader.detail.bar.bookmarked")
+                  : t("reader.detail.bar.bookmark")}
+              </span>
               <kbd
                 className="kbd-hint"
                 style={
@@ -1420,8 +1482,8 @@ export function FeedDetailPane({
                 type="button"
                 aria-expanded={blockMenuOpen}
                 aria-haspopup="menu"
-                aria-label="更多操作（屏蔽与推荐日志）"
-                title="屏蔽来源/话题或查看推荐流日志 (I)"
+                aria-label={t("reader.detail.bar.moreAria")}
+                title={t("reader.detail.bar.moreTitle")}
                 disabled={actionsDisabled || submitting}
                 onClick={() => {
                   setDisagreeOpen(false);
@@ -1435,7 +1497,7 @@ export function FeedDetailPane({
               {blockMenuOpen && (
                 <div
                   role="menu"
-                  aria-label="更多操作"
+                  aria-label={t("reader.detail.bar.moreMenuAria")}
                   className="absolute bottom-full left-0 z-30 mb-2 min-w-[210px] max-w-[290px] rounded-[6px] border p-1 shadow-lg"
                   style={{
                     backgroundColor: "var(--bg-surface)",
@@ -1455,7 +1517,7 @@ export function FeedDetailPane({
                     >
                       <span className="flex items-center gap-2">
                         <FileSearch size={12} className="shrink-0" style={{ color: "var(--ink-secondary)" }} />
-                        <span>查看推荐流日志</span>
+                        <span>{t("reader.detail.bar.viewFilterLog")}</span>
                       </span>
                       <kbd className="kbd-hint">I</kbd>
                     </button>
@@ -1475,7 +1537,12 @@ export function FeedDetailPane({
                       style={{ color: "var(--ink)" }}
                     >
                       <Ban size={12} className="shrink-0" style={{ color: "var(--danger)" }} />
-                      <span className="truncate">屏蔽来源：{sourceBlockLabel}</span>
+                      <span
+                        className="truncate"
+                        title={t("reader.detail.bar.blockSource", { label: sourceBlockLabel })}
+                      >
+                        {t("reader.detail.bar.blockSource", { label: sourceBlockLabel })}
+                      </span>
                     </button>
                   )}
                   {canBlockTopics && (
@@ -1484,7 +1551,7 @@ export function FeedDetailPane({
                         <div className="my-1 border-t" style={{ borderColor: "var(--border)" }} />
                       )}
                       <div className="px-2.5 py-1 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                        屏蔽话题
+                        {t("reader.detail.bar.blockTopic")}
                       </div>
                       {topics.map((topic) => (
                         <button
@@ -1498,7 +1565,7 @@ export function FeedDetailPane({
                           className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
                           style={{ color: "var(--ink)" }}
                         >
-                          <span className="truncate">#{topic}</span>
+                          <span className="truncate" title={`#${topic}`}>#{topic}</span>
                         </button>
                       ))}
                     </>
@@ -1515,11 +1582,11 @@ export function FeedDetailPane({
               type="button"
               disabled={actionsDisabled}
               onClick={() => onTransferToStudio(item)}
-              title="直接以本文为素材转入创作台起草文章或 PPT (W)"
+              title={t("reader.detail.bar.studioTitle")}
               className="btn-base btn-secondary btn-sm"
             >
               <PenTool size={12} />
-              <span>转创作台</span>
+              <span>{t("reader.detail.bar.studio")}</span>
               <kbd className="kbd-hint">W</kbd>
             </button>
           )}
@@ -1527,11 +1594,11 @@ export function FeedDetailPane({
             type="button"
             disabled={actionsDisabled}
             onClick={() => onAskPiWithFeed(item)}
-            title="结合个人知识库对本文做深度分析与立场对照 (A)"
+            title={t("reader.detail.bar.askAiTitle")}
             className="btn-base btn-primary btn-sm"
           >
             <MessageSquarePlus size={12} />
-            <span>AI 追问</span>
+            <span>{t("reader.detail.bar.askAi")}</span>
             <kbd
               className="kbd-hint"
               style={{

@@ -35,6 +35,7 @@ import type {
 } from "../lib/types";
 import { Modal } from "../components/Modal";
 import { MarkdownView } from "../components/MarkdownView";
+import { useI18n, type TranslationKey } from "../i18n";
 
 interface StudioViewProps {
   onDirtyChange: (dirty: boolean) => void;
@@ -48,12 +49,24 @@ interface StudioViewProps {
 type StudioMode = "doc" | "ppt";
 type DraftViewMode = "split" | "edit" | "preview";
 
-const OUTPUT_KIND_LABELS: Record<string, string> = {
-  article: "深度文章",
-  report: "分析报告",
-  speech: "演讲稿",
-  ppt: "PPT 演示",
+const OUTPUT_KIND_KEYS: Record<string, TranslationKey> = {
+  article: "studio.kind.article",
+  report: "studio.kind.report",
+  speech: "studio.kind.speech",
+  ppt: "studio.kind.ppt",
 };
+
+const DOC_SAMPLE_KEYS: ReadonlyArray<TranslationKey> = [
+  "studio.doc.sampleTopic1",
+  "studio.doc.sampleTopic2",
+  "studio.doc.sampleTopic3",
+];
+
+const PPT_SAMPLE_KEYS: ReadonlyArray<TranslationKey> = [
+  "studio.ppt.sampleTopic1",
+  "studio.ppt.sampleTopic2",
+  "studio.ppt.sampleTopic3",
+];
 
 const draftStorageKey = (projectId: string) => `ideadig-studio-draft:${projectId}`;
 
@@ -90,6 +103,11 @@ export function StudioView({
   onConsumeSeed,
   onNotify,
 }: StudioViewProps) {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const defaultAudience = t("studio.ppt.defaultAudience");
+  const keyPointSeparator = t("studio.doc.keyPointSeparator");
   const [projects, setProjects] = useState<StudioProject[]>([]);
   const [projectFilter, setProjectFilter] = useState("");
   const [loadingProjects, setLoadingProjects] = useState(true);
@@ -119,7 +137,8 @@ export function StudioView({
 
   // PPT mode state
   const [pptTopic, setPptTopic] = useState("");
-  const [pptAudience, setPptAudience] = useState("管理与技术决策者");
+  const [pptAudience, setPptAudience] = useState<string | null>(null);
+  const effectivePptAudience = pptAudience ?? defaultAudience;
   const [pptSlidesCount, setPptSlidesCount] = useState(8);
   const [pptOutline, setPptOutline] = useState<SlideOutlineItem[]>([]);
   const [pptLogs, setPptLogs] = useState<string[]>([]);
@@ -138,7 +157,7 @@ export function StudioView({
   const docDirty = draftSaved === false || blueprintChanged || docTopic !== (docProject?.topic ?? "") ||
     docKind !== (docProject?.output_kind ?? "article");
   const pptDirty = !!pptRevision || outlineChanged || pptTopic !== (pptProject?.topic ?? "") ||
-    (!pptProject && (pptAudience !== "管理与技术决策者" || pptSlidesCount !== 8));
+    (!pptProject && ((pptAudience !== null && pptAudience !== defaultAudience) || pptSlidesCount !== 8));
   const dirty = isBusy || docDirty || pptDirty;
   const hasDraft = !!draftMd || restoredDraft || draftSaved !== null;
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
@@ -172,7 +191,7 @@ export function StudioView({
       setPptProjectId(p.id);
       setPptLogs([]);
       setPptRevision("");
-      setPptAudience("管理与技术决策者");
+      setPptAudience(null);
       setPptSlidesCount(p.pptx_outline.length || 8);
       setMode("ppt");
       setPptTopic(p.topic);
@@ -214,7 +233,7 @@ export function StudioView({
         }
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载创作项目失败：${String(err)}`);
+        if (!cancelled) onNotify(tRef.current("studio.error.loadProjects", { error: String(err) }));
       })
       .finally(() => {
         if (!cancelled) setLoadingProjects(false);
@@ -245,13 +264,13 @@ export function StudioView({
     onConsumeSeed();
     if (docDirty && !isBusyRef.current) {
       setPendingAction({
-        message: `新传入选题「${incomingTopic}」，是否替换当前未保存的内容？`,
+        message: tRef.current("studio.confirm.seedReplace", { topic: incomingTopic }),
         run: applySeed,
       });
     } else if (!isBusyRef.current) {
       applySeed();
     } else {
-      onNotify("当前正在生成内容，请完成后再切换新选题");
+      onNotify(tRef.current("studio.error.busySwitchTopic"));
     }
   }, [seedTopic, seedWikiIds, docDirty, onConsumeSeed, onNotify]);
 
@@ -281,7 +300,7 @@ export function StudioView({
         }
       };
       if (dirty) {
-        setPendingAction({ message: "新建选题将清空当前未保存的内容，是否继续？", run: startBlank });
+        setPendingAction({ message: tRef.current("studio.confirm.newProjectDiscard"), run: startBlank });
       } else {
         startBlank();
       }
@@ -310,24 +329,24 @@ export function StudioView({
         draftStartedRef.current = false;
         streamingProjectIdRef.current = null;
         setDocStreaming(false);
-        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
-        onNotify("文稿已流式生成完成");
+        void refreshProjects(ev.project_id).catch(() => onNotify(tRef.current("studio.error.refreshProjects")));
+        onNotify(tRef.current("studio.notice.docDone"));
       } else if (ev.kind === "pptx_log" && ev.text) {
         setPptLogs((prev) => [...prev, ev.text!]);
       } else if (ev.kind === "pptx_outline" && ev.outline) {
         streamingProjectIdRef.current = null;
         setPptOutline(ev.outline);
         setPptBusy(false);
-        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
-        onNotify(`已生成 ${ev.outline.length} 页演示大纲，请核对后触发沙盒构建`);
+        void refreshProjects(ev.project_id).catch(() => onNotify(tRef.current("studio.error.refreshProjects")));
+        onNotify(tRef.current("studio.notice.outlineGenerated", { count: ev.outline.length }));
       } else if (ev.kind === "pptx_done") {
         streamingProjectIdRef.current = null;
         lastPptRevisionRef.current = null;
         setPptPath(ev.pptx_path ?? null);
         setPptSummaries(ev.slide_summaries ?? []);
         setPptBusy(false);
-        void refreshProjects(ev.project_id).catch(() => onNotify("刷新项目列表失败"));
-        onNotify("PPT 演示文稿已生成完成");
+        void refreshProjects(ev.project_id).catch(() => onNotify(tRef.current("studio.error.refreshProjects")));
+        onNotify(tRef.current("studio.notice.pptxDone"));
       } else if (ev.kind === "error") {
         const prior = previousDraftRef.current;
         const hadStarted = draftStartedRef.current;
@@ -349,7 +368,10 @@ export function StudioView({
         streamingProjectIdRef.current = null;
         setDocStreaming(false);
         setPptBusy(false);
-        onNotify(`创作台错误：${ev.error ?? "未知错误"}`, true);
+        onNotify(
+          tRef.current("studio.error.runtime", { error: ev.error ?? tRef.current("studio.error.unknown") }),
+          true
+        );
       }
     });
     return () => {
@@ -360,7 +382,7 @@ export function StudioView({
   const handleSwitchMode = (nextMode: StudioMode) => {
     if (nextMode === mode) return;
     if (isBusy) {
-      onNotify("当前正在生成内容，请等待完成后再切换模式");
+      onNotify(t("studio.error.busySwitchMode"));
       return;
     }
     setMode(nextMode);
@@ -378,9 +400,9 @@ export function StudioView({
         void refreshProjects(project.id)
           .then((updated) => {
             if (updated) selectProject(updated);
-            else onNotify("项目已移除，请选择其他项目");
+            else onNotify(t("studio.error.projectMissing"));
           })
-          .catch((err) => onNotify(`读取项目失败：${String(err)}`))
+          .catch((err) => onNotify(t("studio.error.readProject", { error: String(err) })))
           .finally(() => setLoadingProjects(false));
         return;
       }
@@ -397,7 +419,7 @@ export function StudioView({
       } else {
         setPptProjectId(null);
         setPptTopic("");
-        setPptAudience("管理与技术决策者");
+        setPptAudience(null);
         setPptSlidesCount(8);
         setPptOutline([]);
         setPptPath(null);
@@ -407,7 +429,10 @@ export function StudioView({
       }
     };
     if (target === "doc" ? docDirty : pptDirty) {
-      setPendingAction({ message: `切换项目会放弃当前${target === "doc" ? "文档" : "演示"}未保存的更改。`, run });
+      setPendingAction({
+        message: t(target === "doc" ? "studio.confirm.switchProjectDoc" : "studio.confirm.switchProjectPpt"),
+        run,
+      });
     } else run();
   };
 
@@ -430,9 +455,9 @@ export function StudioView({
       setDraftMd("");
       setRestoredDraft(false);
       setExportPath(null);
-      onNotify("已生成可编辑蓝图与证据汇编");
+      onNotify(t("studio.notice.blueprintCreated"));
     } catch (err) {
-      onNotify(`生成蓝图失败：${String(err)}`);
+      onNotify(t("studio.error.createBlueprint", { error: String(err) }));
     } finally {
       setCreatingBlueprint(false);
     }
@@ -468,7 +493,7 @@ export function StudioView({
       }
       streamingProjectIdRef.current = null;
       setDocStreaming(false);
-      onNotify(`生成文稿失败：${String(err)}`);
+      onNotify(t("studio.error.generateDraft", { error: String(err) }));
     }
   };
 
@@ -485,10 +510,10 @@ export function StudioView({
       setDraftSaved(null);
       setRestoredDraft(false);
       setExportPath(res.output_path);
-      void refreshProjects(activeProjectId).catch(() => onNotify("刷新项目列表失败"));
-      onNotify(`已导出 ${format.toUpperCase()} 至 ${res.output_path}`);
+      void refreshProjects(activeProjectId).catch(() => onNotify(t("studio.error.refreshProjects")));
+      onNotify(t("studio.notice.exported", { format: format.toUpperCase(), path: res.output_path }));
     } catch (err) {
-      onNotify(`导出失败：${String(err)}`);
+      onNotify(t("studio.error.exportFailed", { error: String(err) }));
     } finally {
       setExporting(false);
     }
@@ -506,12 +531,12 @@ export function StudioView({
       }`;
     streamingProjectIdRef.current = targetProjectId;
     setPptBusy(true);
-    setPptLogs(["启动 StudioPptx（Outline 只读阶段），加载 /skill:pptx 与个人 PPT 规范…"]);
+    setPptLogs([t("studio.ppt.logStartOutline")]);
     try {
       const res = await studioStartPptx({
         project_id: targetProjectId,
         topic: pptTopic.trim(),
-        audience: pptAudience.trim(),
+        audience: effectivePptAudience.trim(),
         target_slides: pptSlidesCount,
         phase: "outline",
         skill_name: "pptx",
@@ -523,7 +548,7 @@ export function StudioView({
     } catch (err) {
       streamingProjectIdRef.current = null;
       setPptBusy(false);
-      onNotify(`启动 PPT 大纲失败：${String(err)}`);
+      onNotify(t("studio.error.startPptOutline", { error: String(err) }));
     }
   };
 
@@ -531,12 +556,12 @@ export function StudioView({
     if (!activeProjectId || pptOutline.length === 0 || isBusy) return;
     streamingProjectIdRef.current = activeProjectId;
     setPptBusy(true);
-    setPptLogs((prev) => [...prev, "用户已确认大纲，进入 Build 隔离沙盒阶段…"]);
+    setPptLogs((prev) => [...prev, t("studio.ppt.logStartBuild")]);
     try {
       await studioStartPptx({
         project_id: activeProjectId,
         topic: pptTopic.trim(),
-        audience: pptAudience.trim(),
+        audience: effectivePptAudience.trim(),
         target_slides: pptOutline.length,
         phase: "build",
         outline: pptOutline,
@@ -545,7 +570,7 @@ export function StudioView({
     } catch (err) {
       streamingProjectIdRef.current = null;
       setPptBusy(false);
-      onNotify(`构建 PPTX 失败：${String(err)}`);
+      onNotify(t("studio.error.buildPptx", { error: String(err) }));
     }
   };
 
@@ -555,12 +580,12 @@ export function StudioView({
     lastPptRevisionRef.current = prompt;
     streamingProjectIdRef.current = activeProjectId;
     setPptBusy(true);
-    setPptLogs((prev) => [...prev, `执行局部修改指令：${prompt}`]);
+    setPptLogs((prev) => [...prev, t("studio.ppt.logStartRevise", { prompt })]);
     try {
       await studioStartPptx({
         project_id: activeProjectId,
         topic: pptTopic.trim(),
-        audience: pptAudience.trim(),
+        audience: effectivePptAudience.trim(),
         target_slides: pptOutline.length,
         phase: "revise",
         outline: pptOutline,
@@ -572,7 +597,7 @@ export function StudioView({
       streamingProjectIdRef.current = null;
       lastPptRevisionRef.current = null;
       setPptBusy(false);
-      onNotify(`局部微调失败：${String(err)}`, true);
+      onNotify(t("studio.error.revisePptx", { error: String(err) }), true);
     }
   };
 
@@ -588,8 +613,8 @@ export function StudioView({
     if (!activeProjectId || !draftMd) return;
     const ok = writeSavedDraft(activeProjectId, draftMd);
     setDraftSaved(ok);
-    if (ok) onNotify("草稿已保存至本机");
-    else onNotify("本地存储空间不足，建议立即导出 .md", true);
+    if (ok) onNotify(t("studio.notice.draftSaved"));
+    else onNotify(t("studio.error.storageFull"), true);
   };
 
   const moveBlueprintSection = (idx: number, delta: -1 | 1) => {
@@ -626,10 +651,10 @@ export function StudioView({
             disabled={isBusy || loadingProjects}
             onClick={() => changeProject(mode)}
             className="btn-base btn-secondary w-full justify-start"
-            title="新建创作选题 (⌘N)"
+            title={t("studio.sidebar.newTooltip")}
           >
             <Plus size={13} />
-            <span>新建创作选题</span>
+            <span>{t("studio.sidebar.newButton")}</span>
           </button>
           {projects.length > 3 && (
             <div className="search-field relative flex items-center">
@@ -642,8 +667,8 @@ export function StudioView({
                 type="text"
                 value={projectFilter}
                 onChange={(e) => setProjectFilter(e.target.value)}
-                placeholder="筛选历史项目…"
-                aria-label="筛选历史项目"
+                placeholder={t("studio.sidebar.filterPlaceholder")}
+                aria-label={t("studio.sidebar.filterAria")}
                 className="input-desktop w-full text-[12px]"
                 style={{ height: "25px" }}
               />
@@ -654,14 +679,14 @@ export function StudioView({
         <div className="scroll-region flex-1 space-y-0.5 p-2">
           {loadingProjects && projects.length === 0 ? (
             <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              正在加载创作项目…
+              {t("studio.sidebar.loading")}
             </div>
           ) : (
             filteredProjects.length === 0 ? (
               <p className="px-2 py-3 text-[12px] leading-relaxed text-[var(--ink-muted)]">
                 {projectFilter
-                  ? "未找到匹配的创作项目。"
-                  : "生成蓝图或大纲后，项目会保存在这里。"}
+                  ? t("studio.sidebar.emptyFiltered")
+                  : t("studio.sidebar.empty")}
               </p>
             ) : filteredProjects.map((p) => (
               <button
@@ -676,7 +701,7 @@ export function StudioView({
                   {p.topic}
                 </span>
                 <span className="mt-0.5 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  <span>{OUTPUT_KIND_LABELS[p.output_kind] ?? p.output_kind}</span>
+                  <span>{OUTPUT_KIND_KEYS[p.output_kind] ? t(OUTPUT_KIND_KEYS[p.output_kind]) : p.output_kind}</span>
                   <span className="tabular-nums">{p.updated_at.slice(5, 10)}</span>
                 </span>
               </button>
@@ -698,7 +723,7 @@ export function StudioView({
           className="chrome flex shrink-0 items-center justify-between border-b px-5 py-2"
           style={{ borderColor: "var(--border)" }}
         >
-          <div className="segmented" role="tablist" aria-label="创作模式">
+          <div className="segmented" role="tablist" aria-label={t("studio.mode.ariaLabel")}>
             <button
               type="button"
               role="tab"
@@ -707,7 +732,7 @@ export function StudioView({
               className="segmented-item"
             >
               <FileText size={12} />
-              <span>文档模式</span>{docDirty && <span aria-label="有未保存的文档" className="size-1.5 rounded-full bg-[var(--accent)]" />}
+              <span>{t("studio.mode.doc")}</span>{docDirty && <span aria-label={t("studio.mode.docDirtyAria")} className="size-1.5 rounded-full bg-[var(--accent)]" />}
             </button>
             <button
               type="button"
@@ -717,7 +742,7 @@ export function StudioView({
               className="segmented-item"
             >
               <Presentation size={12} />
-              <span>PPT 模式</span>{pptDirty && <span aria-label="有未保存的演示" className="size-1.5 rounded-full bg-[var(--accent)]" />}
+              <span>{t("studio.mode.ppt")}</span>{pptDirty && <span aria-label={t("studio.mode.pptDirtyAria")} className="size-1.5 rounded-full bg-[var(--accent)]" />}
             </button>
           </div>
 
@@ -728,11 +753,11 @@ export function StudioView({
                 data-save
                 disabled={isBusy || !activeProjectId || !draftMd.trim()}
                 onClick={handleSaveDraftNow}
-                title="保存本地草稿 (⌘S)"
+                title={t("studio.toolbar.saveDraftTooltip")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <Save size={12} />
-                <span>保存草稿</span>
+                <span>{t("studio.toolbar.saveDraft")}</span>
               </button>
               <button
                 type="button"
@@ -741,22 +766,22 @@ export function StudioView({
                 className="btn-base btn-secondary btn-sm"
               >
                 <Download size={12} />
-                <span>导出 .md</span>
+                <span>{t("studio.toolbar.exportMd")}</span>
               </button>
               <button
                 type="button"
                 disabled={isBusy || !draftMd.trim()}
                 onClick={() => {
                   const currentTopic =
-                    docTopic || projects.find((p) => p.id === activeProjectId)?.topic || "演示文稿";
+                    docTopic || projects.find((p) => p.id === activeProjectId)?.topic || t("studio.ppt.defaultTopic");
                   setPptTopic(currentTopic);
                   setMode("ppt");
                 }}
-                title="基于当前文档选题切换到 PPT 模式生成演示文稿"
+                title={t("studio.toolbar.toPptTooltip")}
                 className="btn-base btn-secondary btn-sm"
               >
                 <Presentation size={12} />
-                <span>转为 PPT</span>
+                <span>{t("studio.toolbar.toPpt")}</span>
               </button>
               <button
                 type="button"
@@ -765,7 +790,7 @@ export function StudioView({
                 className="btn-base btn-primary btn-sm"
               >
                 <Download size={12} />
-                <span>导出 .docx</span>
+                <span>{t("studio.toolbar.exportDocx")}</span>
               </button>
             </div>
           )}
@@ -778,16 +803,16 @@ export function StudioView({
               {!blueprint && !hasDraft && (
                 <div className="pt-[10vh] text-center">
                   <FileText size={26} className="mx-auto mb-3.5 text-[var(--accent)]" />
-                  <h2 className="mb-2 text-[19px] font-semibold">从一个选题开始写作</h2>
+                  <h2 className="mb-2 text-[19px] font-semibold">{t("studio.doc.emptyTitle")}</h2>
                   <p className="text-[13px] text-[var(--ink-secondary)]">
-                    基于你的个人知识库整理观点与证据，先审阅蓝图再生成文稿。支持导出 Markdown、Word 与 PPTX。
+                    {t("studio.doc.emptySubtitle")}
                   </p>
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
-                  aria-label="写作选题"
+                  aria-label={t("studio.doc.topicAria")}
                   disabled={isBusy || loadingProjects}
                   value={docTopic}
                   onChange={(e) => setDocTopic(e.target.value)}
@@ -796,11 +821,11 @@ export function StudioView({
                     if (e.key === "Enter" && docTopic.trim() && !isBusy && !loadingProjects) {
                       e.preventDefault();
                       if (blueprintChanged || draftSaved === false) {
-                        setPendingAction({ message: "生成新蓝图会替换当前未保存的内容。", run: handleCreateBlueprint });
+                        setPendingAction({ message: t("studio.confirm.newBlueprintReplace"), run: handleCreateBlueprint });
                       } else void handleCreateBlueprint();
                     }
                   }}
-                  placeholder="输入文章、分析报告或演讲稿选题…（Enter 生成蓝图）"
+                  placeholder={t("studio.doc.topicPlaceholder")}
                   className="input-desktop min-w-[260px] flex-1"
                 />
                 <select
@@ -808,38 +833,36 @@ export function StudioView({
                   value={docKind}
                   onChange={(e) => setDocKind(e.target.value as "article" | "report" | "speech")}
                   className="input-desktop"
-                  aria-label="文档类型"
+                  aria-label={t("studio.doc.kindAria")}
                 >
-                  <option value="article">深度文章</option>
-                  <option value="report">分析报告</option>
-                  <option value="speech">演讲稿</option>
+                  <option value="article">{t("studio.kind.article")}</option>
+                  <option value="report">{t("studio.kind.report")}</option>
+                  <option value="speech">{t("studio.kind.speech")}</option>
                 </select>
                 <button
                   type="button"
                   disabled={loadingProjects || isBusy || !docTopic.trim()}
                   onClick={() => {
                     if (blueprintChanged || draftSaved === false) {
-                      setPendingAction({ message: "生成新蓝图会替换当前未保存的内容。", run: handleCreateBlueprint });
+                      setPendingAction({ message: t("studio.confirm.newBlueprintReplace"), run: handleCreateBlueprint });
                     } else void handleCreateBlueprint();
                   }}
                   className="btn-base btn-primary"
                 >
-                  {creatingBlueprint ? "正在生成蓝图…" : "生成蓝图与证据"}
+                  {creatingBlueprint ? t("studio.doc.creatingBlueprint") : t("studio.doc.createBlueprint")}
                 </button>
               </div>
 
               {!blueprint && !hasDraft && !docTopic.trim() && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                    快捷起手：
+                    {t("studio.quickStart.label")}
                   </span>
-                  {[
-                    "梳理近期 AI 工程趋势与关键拐点",
-                    "结合我的知识库写一篇深度思考长文",
-                    "盘点最近高分阅读中的反共识洞察",
-                  ].map((sample) => (
+                  {DOC_SAMPLE_KEYS.map((key) => {
+                    const sample = t(key);
+                    return (
                     <button
-                      key={sample}
+                      key={key}
                       type="button"
                       onClick={() => setDocTopic(sample)}
                       className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
@@ -851,13 +874,14 @@ export function StudioView({
                     >
                       {sample}
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
               {docSourceIds.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                  <span style={{ color: "var(--ink-muted)" }}>已关联参考知识页：</span>
+                  <span style={{ color: "var(--ink-muted)" }}>{t("studio.doc.linkedRefsLabel")}</span>
                   {docSourceIds.map((wid) => (
                     <span
                       key={wid}
@@ -871,7 +895,7 @@ export function StudioView({
                       <span>{wid}</span>
                       <button
                         type="button"
-                        aria-label={`移除参考 ${wid}`}
+                        aria-label={t("studio.doc.removeRefAria", { id: wid })}
                         onClick={() => setDocSourceIds((prev) => prev.filter((id) => id !== wid))}
                         className="btn-ghost rounded p-0.5"
                       >
@@ -898,7 +922,7 @@ export function StudioView({
                       className="flex items-center gap-1.5 text-[13px] font-semibold"
                     >
                       {blueprintCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                      <span>写作蓝图（{blueprint.sections.length} 节）</span>
+                      <span>{t("studio.doc.blueprintHeading", { count: blueprint.sections.length })}</span>
                     </button>
                     <div className="flex items-center gap-1.5">
                       {!blueprintCollapsed && (
@@ -912,7 +936,7 @@ export function StudioView({
                                 ...blueprint.sections,
                                 {
                                   id: `sec-${Date.now()}`,
-                                  heading: `第 ${blueprint.sections.length + 1} 节`,
+                                  heading: t("studio.doc.newSectionHeading", { index: blueprint.sections.length + 1 }),
                                   key_points: [""],
                                   citations: [],
                                 },
@@ -922,20 +946,20 @@ export function StudioView({
                           className="btn-base btn-secondary btn-sm"
                         >
                           <Plus size={12} />
-                          <span>加一节</span>
+                          <span>{t("studio.doc.addSection")}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => {
-                          if (hasDraft) setPendingAction({ message: "重新生成会替换当前文稿，包括本地编辑。", run: handleGenerateDraft });
+                          if (hasDraft) setPendingAction({ message: t("studio.confirm.regenerateDraftReplace"), run: handleGenerateDraft });
                           else void handleGenerateDraft();
                         }}
                         className="btn-base btn-primary btn-sm"
                       >
                         <Play size={12} />
-                        <span>{docStreaming ? "正在生成文稿…" : "确认蓝图并生成文稿"}</span>
+                        <span>{docStreaming ? t("studio.doc.generatingDraft") : t("studio.doc.generateDraft")}</span>
                       </button>
                     </div>
                   </div>
@@ -943,7 +967,7 @@ export function StudioView({
                   {!blueprintCollapsed && (
                     <>
                       <label className="mb-2 mt-3 block text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                        核心论点
+                        {t("studio.doc.thesisLabel")}
                         <input
                           type="text"
                           readOnly={isBusy}
@@ -966,7 +990,7 @@ export function StudioView({
                             <div className="mb-1.5 flex items-center gap-1.5">
                               <input
                                 type="text"
-                                aria-label={`第 ${idx + 1} 节标题`}
+                                aria-label={t("studio.doc.sectionTitleAria", { index: idx + 1 })}
                                 value={sec.heading}
                                 onChange={(e) => {
                                   const next = [...blueprint.sections];
@@ -980,8 +1004,8 @@ export function StudioView({
                                 disabled={idx === 0}
                                 onClick={() => moveBlueprintSection(idx, -1)}
                                 className="btn-base btn-ghost btn-sm px-1"
-                                title="上移本节"
-                                aria-label="上移本节"
+                                title={t("studio.doc.moveSectionUp")}
+                                aria-label={t("studio.doc.moveSectionUp")}
                               >
                                 <ArrowUp size={12} />
                               </button>
@@ -990,8 +1014,8 @@ export function StudioView({
                                 disabled={idx === blueprint.sections.length - 1}
                                 onClick={() => moveBlueprintSection(idx, 1)}
                                 className="btn-base btn-ghost btn-sm px-1"
-                                title="下移本节"
-                                aria-label="下移本节"
+                                title={t("studio.doc.moveSectionDown")}
+                                aria-label={t("studio.doc.moveSectionDown")}
                               >
                                 <ArrowDown size={12} />
                               </button>
@@ -1004,26 +1028,26 @@ export function StudioView({
                                   })
                                 }
                                 className="btn-base btn-ghost btn-sm px-1.5"
-                                title="删除小节"
-                                aria-label="删除小节"
+                                title={t("studio.doc.deleteSection")}
+                                aria-label={t("studio.doc.deleteSection")}
                               >
                                 <Trash2 size={12} />
                               </button>
                             </div>
                             <input
                               type="text"
-                              aria-label={`第 ${idx + 1} 节要点`}
-                              value={sec.key_points.join("；")}
+                              aria-label={t("studio.doc.sectionPointsAria", { index: idx + 1 })}
+                              value={sec.key_points.join(keyPointSeparator)}
                               onChange={(e) => {
                                 const next = [...blueprint.sections];
                                 next[idx] = {
                                   ...sec,
-                                  key_points: e.target.value.split("；"),
+                                  key_points: e.target.value.split(keyPointSeparator),
                                 };
                                 setBlueprint({ ...blueprint, sections: next });
                               }}
                               className="input-desktop w-full text-[12px]"
-                              placeholder="分节要点（以中文分号「；」分隔）"
+                              placeholder={t("studio.doc.sectionPointsPlaceholder")}
                             />
                           </div>
                         ))}
@@ -1037,25 +1061,25 @@ export function StudioView({
                 <section className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-[13px] font-semibold">成稿编辑与实时预览</h3>
+                      <h3 className="text-[13px] font-semibold">{t("studio.doc.draftHeading")}</h3>
                       <span className="text-[11.5px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                        {draftWordCount} 字
+                        {t("studio.doc.charCount", { count: draftWordCount })}
                       </span>
-                      {draftSaved === false && <span role="alert" className="text-[11.5px] text-[var(--danger)]">草稿尚未保存，请及时导出</span>}
-                      {draftSaved && <span className="text-[11.5px] text-[var(--ink-muted)]">已保存本机草稿</span>}
+                      {draftSaved === false && <span role="alert" className="text-[11.5px] text-[var(--danger)]">{t("studio.doc.draftUnsaved")}</span>}
+                      {draftSaved && <span className="text-[11.5px] text-[var(--ink-muted)]">{t("studio.doc.draftSaved")}</span>}
                       {restoredDraft && (
                         <span className="text-[11.5px]" style={{ color: "var(--accent)" }}>
-                          已从本地草稿恢复
+                          {t("studio.doc.draftRestored")}
                         </span>
                       )}
                     </div>
                     <div className="flex items-center gap-2">
-                      <div className="segmented" role="tablist" aria-label="文稿视图模式">
+                      <div className="segmented" role="tablist" aria-label={t("studio.doc.viewModeAria")}>
                         {(
                           [
-                            ["edit", "仅编辑"],
-                            ["split", "分栏"],
-                            ["preview", "仅预览"],
+                            ["edit", t("studio.doc.viewEdit")],
+                            ["split", t("studio.doc.viewSplit")],
+                            ["preview", t("studio.doc.viewPreview")],
                           ] as const
                         ).map(([id, label]) => (
                           <button
@@ -1078,7 +1102,7 @@ export function StudioView({
                           className="btn-base btn-ghost btn-sm text-[11.5px]"
                         >
                           <FolderOpen size={12} />
-                          <span>定位导出文件</span>
+                          <span>{t("studio.doc.revealExport")}</span>
                         </button>
                       )}
                     </div>
@@ -1092,7 +1116,7 @@ export function StudioView({
                   >
                     {draftViewMode !== "preview" && (
                       <textarea
-                        aria-label="文稿 Markdown 编辑区"
+                        aria-label={t("studio.doc.editorAria")}
                         readOnly={isBusy}
                         value={draftMd}
                         onChange={(e) => {
@@ -1129,9 +1153,9 @@ export function StudioView({
               {!pptOutline.length && !pptLogs.length && !pptPath && (
                 <div className="pt-[12vh] text-center">
                   <Presentation size={26} className="mx-auto mb-4 text-[var(--accent)]" />
-                  <h2 className="mb-2 text-[19px] font-semibold">准备一场演示</h2>
+                  <h2 className="mb-2 text-[19px] font-semibold">{t("studio.ppt.emptyTitle")}</h2>
                   <p className="text-[13px] text-[var(--ink-secondary)]">
-                    确定主题、听众和页数。先审阅逐页大纲，再生成可编辑的 PowerPoint 文件。
+                    {t("studio.ppt.emptySubtitle")}
                   </p>
                 </div>
               )}
@@ -1144,26 +1168,26 @@ export function StudioView({
               >
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="text-[13px] font-semibold">
-                    演示主题、听众与页数
+                    {t("studio.ppt.setupHeading")}
                   </h3>
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
                   <input
                     type="text"
-                    aria-label="演示主题"
+                    aria-label={t("studio.ppt.topicAria")}
                     disabled={isBusy || loadingProjects}
                     value={pptTopic}
                     onChange={(e) => setPptTopic(e.target.value)}
-                    placeholder="演示主题…"
+                    placeholder={t("studio.ppt.topicPlaceholder")}
                     className="input-desktop sm:col-span-2"
                   />
                   <input
                     type="text"
-                    aria-label="目标听众"
+                    aria-label={t("studio.ppt.audienceAria")}
                     disabled={isBusy || loadingProjects}
-                    value={pptAudience}
+                    value={effectivePptAudience}
                     onChange={(e) => setPptAudience(e.target.value)}
-                    placeholder="目标受众"
+                    placeholder={t("studio.ppt.audiencePlaceholder")}
                     className="input-desktop"
                   />
                   <div className="flex items-center gap-2">
@@ -1175,24 +1199,24 @@ export function StudioView({
                       value={pptSlidesCount}
                       onChange={(e) => setPptSlidesCount(Number(e.target.value) || 8)}
                       className="input-desktop w-[70px] tabular-nums"
-                      aria-label="页数"
+                      aria-label={t("studio.ppt.slidesAria")}
                     />
                     <button
                       type="button"
                       disabled={loadingProjects || isBusy || !pptTopic.trim() || !Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30}
                       onClick={() => {
-                        if (outlineChanged) setPendingAction({ message: "重新生成大纲会替换已编辑的页面。", run: handlePptOutline });
+                        if (outlineChanged) setPendingAction({ message: t("studio.confirm.regenerateOutlineReplace"), run: handlePptOutline });
                         else void handlePptOutline();
                       }}
                       className="btn-base btn-primary flex-1"
                     >
-                      生成大纲
+                      {t("studio.ppt.generateOutline")}
                     </button>
                   </div>
                 </div>
                 {(!Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30) && (
                   <p role="alert" className="mt-2 text-[11.5px]" style={{ color: "var(--danger)" }}>
-                    演示页数需为 3 到 30 之间的整数。
+                    {t("studio.ppt.slidesError")}
                   </p>
                 )}
               </div>
@@ -1200,15 +1224,13 @@ export function StudioView({
               {!pptOutline.length && !pptLogs.length && !pptPath && !pptTopic.trim() && (
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                    快捷起手：
+                    {t("studio.quickStart.label")}
                   </span>
-                  {[
-                    "AI Agent 架构演进与工程落地复盘",
-                    "季度行业关键趋势与战略判断汇报",
-                    "个人知识库高置信度洞察分享",
-                  ].map((sample) => (
+                  {PPT_SAMPLE_KEYS.map((key) => {
+                    const sample = t(key);
+                    return (
                     <button
-                      key={sample}
+                      key={key}
                       type="button"
                       onClick={() => setPptTopic(sample)}
                       className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
@@ -1220,7 +1242,8 @@ export function StudioView({
                     >
                       {sample}
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1229,7 +1252,7 @@ export function StudioView({
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <h3 className="text-[13px] font-semibold">
-                      逐页大纲（{pptOutline.length} 页 · 可直接修改主张与图表建议）
+                      {t("studio.ppt.outlineHeading", { count: pptOutline.length })}
                     </h3>
                     <div className="flex items-center gap-2">
                       <button
@@ -1239,7 +1262,7 @@ export function StudioView({
                             ...prev,
                             {
                               index: prev.length + 1,
-                              title: "新增页面标题",
+                              title: t("studio.ppt.newSlideTitle"),
                               core_claim: "",
                               visual_suggestion: "",
                               citations: [],
@@ -1250,7 +1273,7 @@ export function StudioView({
                         className="btn-base btn-secondary btn-sm"
                       >
                         <Plus size={12} />
-                        <span>加一页</span>
+                        <span>{t("studio.ppt.addSlide")}</span>
                       </button>
                       <button
                         type="button"
@@ -1259,7 +1282,7 @@ export function StudioView({
                         className="btn-base btn-primary btn-sm"
                       >
                         <Play size={12} />
-                        <span>{pptBusy ? "正在构建 PPT…" : "确认大纲并生成 .pptx"}</span>
+                        <span>{pptBusy ? t("studio.ppt.buildingPpt") : t("studio.ppt.buildPpt")}</span>
                       </button>
                     </div>
                   </div>
@@ -1280,7 +1303,7 @@ export function StudioView({
                           </span>
                           <input
                             type="text"
-                            aria-label={`第 ${slide.index} 页标题`}
+                            aria-label={t("studio.ppt.slideTitleAria", { index: slide.index })}
                             value={slide.title}
                             onChange={(e) => {
                               const next = [...pptOutline];
@@ -1294,8 +1317,8 @@ export function StudioView({
                             disabled={idx === 0}
                             onClick={() => movePptSlide(idx, -1)}
                             className="btn-base btn-ghost btn-sm px-1"
-                            title="上移本页"
-                            aria-label="上移本页"
+                            title={t("studio.ppt.moveSlideUp")}
+                            aria-label={t("studio.ppt.moveSlideUp")}
                           >
                             <ArrowUp size={12} />
                           </button>
@@ -1304,8 +1327,8 @@ export function StudioView({
                             disabled={idx === pptOutline.length - 1}
                             onClick={() => movePptSlide(idx, 1)}
                             className="btn-base btn-ghost btn-sm px-1"
-                            title="下移本页"
-                            aria-label="下移本页"
+                            title={t("studio.ppt.moveSlideDown")}
+                            aria-label={t("studio.ppt.moveSlideDown")}
                           >
                             <ArrowDown size={12} />
                           </button>
@@ -1319,8 +1342,8 @@ export function StudioView({
                               )
                             }
                             className="btn-base btn-ghost btn-sm px-1.5"
-                            title="删除本页"
-                            aria-label="删除本页"
+                            title={t("studio.ppt.deleteSlide")}
+                            aria-label={t("studio.ppt.deleteSlide")}
                           >
                             <Trash2 size={12} />
                           </button>
@@ -1334,7 +1357,7 @@ export function StudioView({
                               next[idx] = { ...slide, core_claim: e.target.value };
                               setPptOutline(next);
                             }}
-                            placeholder="本页核心论点"
+                            placeholder={t("studio.ppt.slideClaimPlaceholder")}
                             className="input-desktop text-[12px]"
                           />
                           <input
@@ -1345,7 +1368,7 @@ export function StudioView({
                               next[idx] = { ...slide, visual_suggestion: e.target.value };
                               setPptOutline(next);
                             }}
-                            placeholder="图表 / 版式建议"
+                            placeholder={t("studio.ppt.slideVisualPlaceholder")}
                             className="input-desktop text-[12px]"
                           />
                         </div>
@@ -1359,7 +1382,7 @@ export function StudioView({
               {pptLogs.length > 0 && (
                 <section>
                   <h4 className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    演示文稿生成日志
+                    {t("studio.ppt.logsHeading")}
                   </h4>
                   <pre
                     className="selectable max-h-[150px] overflow-auto rounded-[5px] border p-2.5 text-[11.5px]"
@@ -1386,7 +1409,7 @@ export function StudioView({
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <div className="text-[13px] font-semibold" style={{ color: "var(--layer-stance)" }}>
-                        演示文稿已生成
+                        {t("studio.ppt.doneHeading")}
                       </div>
                       <div className="selectable font-mono text-[12px]" style={{ color: "var(--ink)" }}>
                         {pptPath}
@@ -1399,7 +1422,7 @@ export function StudioView({
                         className="btn-base btn-primary btn-sm"
                       >
                         <ExternalLink size={12} />
-                        <span>系统应用打开</span>
+                        <span>{t("studio.ppt.openSystem")}</span>
                       </button>
                       <button
                         type="button"
@@ -1407,7 +1430,7 @@ export function StudioView({
                         className="btn-base btn-secondary btn-sm"
                       >
                         <FolderOpen size={12} />
-                        <span>定位文件</span>
+                        <span>{t("studio.ppt.revealFile")}</span>
                       </button>
                     </div>
                   </div>
@@ -1424,7 +1447,7 @@ export function StudioView({
                   <div className="flex items-center gap-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
                     <input
                       type="text"
-                      aria-label="演示修改指令"
+                      aria-label={t("studio.ppt.revisionAria")}
                       readOnly={pptBusy}
                       value={pptRevision}
                       onChange={(e) => setPptRevision(e.target.value)}
@@ -1435,7 +1458,7 @@ export function StudioView({
                           void handlePptRevise();
                         }
                       }}
-                      placeholder="多轮局部修改指令，例如：把第 2 页改成左右双栏对比并强化数字字号…"
+                      placeholder={t("studio.ppt.revisionPlaceholder")}
                       className="input-desktop flex-1"
                     />
                     <button
@@ -1445,7 +1468,7 @@ export function StudioView({
                       className="btn-base btn-secondary"
                     >
                       <RefreshCw size={12} />
-                      <span>微调并重新生成</span>
+                      <span>{t("studio.ppt.reviseButton")}</span>
                     </button>
                   </div>
                 </section>
@@ -1457,15 +1480,15 @@ export function StudioView({
       {pendingAction && (
         <Modal labelledBy="studio-confirm-title" onDismiss={() => setPendingAction(null)} dismissOnBackdrop>
           <div className="w-full max-w-[380px] rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-lg">
-            <h2 id="studio-confirm-title" className="mb-2 text-[15px] font-semibold">要替换当前内容吗？</h2>
+            <h2 id="studio-confirm-title" className="mb-2 text-[15px] font-semibold">{t("studio.confirm.title")}</h2>
             <p className="mb-5 text-[var(--ink-secondary)]">{pendingAction.message}</p>
             <div className="flex justify-end gap-2">
               <button type="button" className="btn-base btn-secondary" onClick={() => setPendingAction(null)}>
-                继续编辑
+                {t("shell.exitConfirm.continueEditing")}
               </button>
               <button type="button" className="btn-base btn-secondary text-[var(--danger)]"
                 onClick={() => { setPendingAction(null); pendingAction.run(); }}>
-                确认替换
+                {t("studio.confirm.replace")}
               </button>
             </div>
           </div>

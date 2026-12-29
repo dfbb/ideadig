@@ -14,6 +14,13 @@ import {
   Upload,
   XCircle,
 } from "lucide-react";
+import {
+  localizeBackendMessage,
+  type TranslateFn,
+  type TranslationKey,
+  useI18n,
+} from "../../i18n";
+import { resolveContentProfileDisplayName } from "../../lib/contentProfiles";
 import { Modal } from "../../components/Modal";
 import { openExternalPath } from "../../lib/ipc";
 import type {
@@ -31,35 +38,43 @@ import type {
 import {
   ACTIVE_SEARCH_PIPELINE_STAGES,
   type CollectionTab,
-  formatBackoffUntilTime,
   INTEREST_PIPELINE_STAGES,
-  LOG_STAGE_LABELS,
   resolveSyncLogCategory,
   RSS_PIPELINE_STAGES,
   type SyncLogCategory,
-  TRANSLATION_TIER_LABELS,
 } from "./settingsState";
 
 const OPENCLI_EXTENSION_STORE_URL =
   "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk";
 
-const DITING_SOURCE_LABELS: Record<string, string> = {
-  env_override: "环境变量",
-  auto_updated: "自动更新",
-  bundled: "内置",
-  path: "PATH",
-};
+// Backend protocol constant for terminal sync completion events (matches App.tsx).
+const BACKEND_SYNC_DONE_STAGE = "同步完成";
 
-const SCHEDULE_INTERVAL_OPTIONS = [
-  { value: 0, label: "仅手动" },
-  { value: 30, label: "每 30 分钟" },
-  { value: 60, label: "每 1 小时" },
-  { value: 120, label: "每 2 小时" },
-  { value: 240, label: "每 4 小时" },
-  { value: 360, label: "每 6 小时" },
-  { value: 720, label: "每 12 小时" },
-  { value: 1440, label: "每 24 小时" },
-] as const;
+function getDitingSourceLabel(source: string, t: TranslateFn): string {
+  switch (source) {
+    case "env_override":
+      return t("settingsSub.collection.ditingSource.envOverride");
+    case "auto_updated":
+      return t("settingsSub.collection.ditingSource.autoUpdated");
+    case "bundled":
+      return t("settingsSub.collection.ditingSource.bundled");
+    case "path":
+      return "PATH";
+    default:
+      return source;
+  }
+}
+
+const SCHEDULE_INTERVAL_OPTIONS: ReadonlyArray<{ value: number; labelKey: TranslationKey }> = [
+  { value: 0, labelKey: "settingsSub.collection.schedule.manualOnly" },
+  { value: 30, labelKey: "settingsSub.collection.schedule.every30Mins" },
+  { value: 60, labelKey: "settingsSub.collection.schedule.every1Hour" },
+  { value: 120, labelKey: "settingsSub.collection.schedule.every2Hours" },
+  { value: 240, labelKey: "settingsSub.collection.schedule.every4Hours" },
+  { value: 360, labelKey: "settingsSub.collection.schedule.every6Hours" },
+  { value: 720, labelKey: "settingsSub.collection.schedule.every12Hours" },
+  { value: 1440, labelKey: "settingsSub.collection.schedule.every24Hours" },
+];
 
 export type PendingResetAction =
   | "bookmarks"
@@ -123,44 +138,234 @@ interface CollectionScheduleSubviewProps {
   onNotify: (msg: string) => void;
 }
 
-const PLATFORM_DISPLAY_NAMES: Record<string, string> = {
-  twitter: "Twitter / X",
-  zhihu: "知乎",
-  weibo: "微博",
-  reddit: "Reddit",
-  hn: "Hacker News",
-  arxiv: "arXiv",
-  youtube: "YouTube",
-};
-
-function formatPlatformName(platform: string): string {
-  return PLATFORM_DISPLAY_NAMES[platform.toLowerCase()] ?? platform.toUpperCase();
+function formatPlatformName(platform: string, t: TranslateFn): string {
+  switch (platform.toLowerCase()) {
+    case "twitter":
+      return "Twitter / X";
+    case "zhihu":
+      return t("desktop.source.zhihu");
+    case "weibo":
+      return t("settingsSub.collection.platform.weibo");
+    case "reddit":
+      return "Reddit";
+    case "hn":
+      return "Hacker News";
+    case "arxiv":
+      return "arXiv";
+    case "youtube":
+      return "YouTube";
+    default:
+      return platform.toUpperCase();
+  }
 }
 
-function formatLoginStatusMessage(message: string): string {
-  if (message === "logged_in") return "会话有效（已登录）";
-  if (message === "not_logged_in") return "未登录";
-  return message;
+function formatLoginStatusMessage(message: string, t: TranslateFn): string {
+  if (message === "logged_in") return t("settingsSub.collection.login.loggedIn");
+  if (message === "not_logged_in") return t("settingsSub.collection.login.notLoggedIn");
+  return localizeBackendMessage(message, t);
 }
 
-const JOB_KIND_ZH: Record<string, string> = {
-  daily_sync: "每日推荐同步",
-  rss_sync: "RSS 同步",
-  bookmark_sync: "社媒收藏同步",
-  active_search: "主动搜索",
-  cold_start: "冷启动关注点",
-  persona_evolve: "兴趣画像演化",
-  content_translation: "后台内容翻译",
-};
+function getJobKindLabel(kind: string, t: TranslateFn): string {
+  switch (kind) {
+    case "daily_sync":
+      return t("settingsSub.collection.jobKind.dailySync");
+    case "rss_sync":
+      return t("settingsSub.collection.jobKind.rssSync");
+    case "bookmark_sync":
+      return t("settingsSub.collection.jobKind.bookmarkSync");
+    case "active_search":
+      return t("desktop.source.activeSearch");
+    case "cold_start":
+      return t("settingsSub.collection.jobKind.coldStart");
+    case "persona_evolve":
+      return t("settingsSub.collection.jobKind.personaEvolve");
+    case "content_translation":
+      return t("settingsSub.collection.jobKind.contentTranslation");
+    default:
+      return kind;
+  }
+}
 
-const JOB_STATUS_ZH: Record<string, string> = {
-  succeeded: "已完成",
-  failed: "失败",
-  running: "运行中",
-  cancelled: "已取消",
-};
+function getJobStatusLabel(status: string, t: TranslateFn): string {
+  switch (status) {
+    case "succeeded":
+      return t("settingsSub.collection.jobStatus.succeeded");
+    case "failed":
+      return t("settingsSub.collection.jobStatus.failed");
+    case "running":
+      return t("settingsSub.collection.jobStatus.running");
+    case "cancelled":
+      return t("settingsSub.collection.jobStatus.cancelled");
+    default:
+      return status;
+  }
+}
 
-function formatJobStatsSummary(raw: string): string {
+function getPipelineStageLabel(stageId: string, t: TranslateFn): string | undefined {
+  switch (stageId) {
+    case "rss":
+      return t("settingsSub.collection.stage.rss");
+    case "active_search":
+      return t("desktop.source.activeSearch");
+    case "dedupe":
+      return t("settingsSub.collection.stage.dedupe");
+    case "prefilter":
+      return t("shell.pipeline.stage.vector_prefilter");
+    case "understand":
+      return t("shell.pipeline.stage.understand_score");
+    case "coarse_rank":
+      return t("shell.pipeline.stage.coarse_rank");
+    case "rerank":
+      return t("shell.pipeline.stage.llm_rerank");
+    case "select_pool":
+      return t("settingsSub.collection.stage.selectPool");
+    case "enrich":
+      return t("shell.pipeline.stage.deep_analysis");
+    case "corpus_scan":
+      return t("settingsSub.collection.stage.corpusScan");
+    case "bookmark_cluster":
+      return t("settingsSub.collection.stage.bookmarkCluster");
+    case "doc_map":
+      return t("settingsSub.collection.stage.docMap");
+    case "profile_reduce":
+      return t("settingsSub.collection.stage.profileReduce");
+    case "wiki_seed":
+      return t("settingsSub.collection.stage.wikiSeed");
+    case "rss_classify":
+      return t("settingsSub.collection.stage.rssClassify");
+    case "finalize":
+      return t("settingsSub.collection.stage.finalize");
+    default:
+      return undefined;
+  }
+}
+
+function getLogStageLabel(stage: string, t: TranslateFn): string {
+  if (stage === BACKEND_SYNC_DONE_STAGE) return t("settingsSub.collection.logStage.syncDone");
+  switch (stage) {
+    case "rss":
+      return t("settingsSub.collection.stage.rss");
+    case "active_search":
+      return t("desktop.source.activeSearch");
+    case "bookmarks":
+    case "bookmark_sync":
+      return t("settingsSub.collection.logStage.bookmarks");
+    case "dedupe":
+      return t("settingsSub.collection.stage.dedupe");
+    case "prefilter":
+      return t("shell.pipeline.stage.vector_prefilter");
+    case "understand":
+      return t("shell.pipeline.stage.understand_score");
+    case "coarse_rank":
+      return t("shell.pipeline.stage.coarse_rank");
+    case "rerank":
+      return t("shell.pipeline.stage.llm_rerank");
+    case "select_pool":
+    case "rank":
+      return t("settingsSub.collection.stage.selectPool");
+    case "enrich":
+    case "summarize":
+      return t("shell.pipeline.stage.deep_analysis");
+    case "hydrate":
+      return t("settingsSub.collection.logStage.hydrate");
+    case "translate":
+      return t("settingsSub.collection.logStage.translate");
+    case "persona_evolve":
+      return t("settingsSub.collection.logStage.personaEvolve");
+    case "cancelled":
+    case "tq_paused":
+      return t("settingsSub.collection.logStage.cancelled");
+    case "failed":
+      return t("settingsSub.collection.logStage.failed");
+    case "corpus_scan":
+      return t("settingsSub.collection.stage.corpusScan");
+    case "bookmark_cluster":
+      return t("settingsSub.collection.stage.bookmarkCluster");
+    case "doc_map":
+      return t("settingsSub.collection.logStage.docMapShort");
+    case "profile_reduce":
+      return t("settingsSub.collection.logStage.profileReduceShort");
+    case "wiki_seed":
+      return t("settingsSub.collection.stage.wikiSeed");
+    case "interest_bootstrap":
+      return t("settingsSub.collection.logStage.interestBootstrap");
+    case "rss_classify":
+      return t("settingsSub.collection.stage.rssClassify");
+    case "finalize":
+      return t("settingsSub.collection.logStage.finalizeShort");
+    case "interest_queue":
+      return t("settingsSub.collection.logStage.interestQueue");
+    case "interest_gen":
+      return t("settingsSub.collection.logStage.interestGen");
+    case "cold_start":
+      return t("settingsSub.collection.logStage.coldStart");
+    case "daily_sync":
+      return t("settingsSub.collection.logStage.dailySync");
+    case "tq_enqueue":
+      return t("settingsSub.collection.logStage.tqEnqueue");
+    case "tq_probe":
+      return t("settingsSub.collection.logStage.tqProbe");
+    case "tq_start":
+      return t("settingsSub.collection.logStage.tqStart");
+    case "tq_item":
+      return t("settingsSub.collection.logStage.tqItem");
+    case "tq_titles":
+      return t("settingsSub.collection.logStage.tqTitles");
+    case "tq_failed":
+      return t("settingsSub.collection.logStage.tqFailed");
+    case "tq_backoff":
+      return t("settingsSub.collection.logStage.tqBackoff");
+    case "tq_preempt":
+      return t("settingsSub.collection.logStage.tqPreempt");
+    case "tq_completed":
+      return t("settingsSub.collection.logStage.tqCompleted");
+    case "tq_evicted":
+      return t("settingsSub.collection.logStage.tqEvicted");
+    case "tq_idle":
+      return t("settingsSub.collection.logStage.tqIdle");
+    case "tq_cancelled":
+      return t("settingsSub.collection.logStage.tqCancelled");
+    default:
+      return stage;
+  }
+}
+
+function getTranslationTierLabel(tier: string, t: TranslateFn): string {
+  switch (tier) {
+    case "active_search":
+      return t("shell.translationTier.active_search");
+    case "rss_pool":
+      return t("shell.translationTier.rss_pool");
+    case "bookmarks":
+      return t("shell.translationTier.bookmarks");
+    case "rss_rest":
+      return t("shell.translationTier.rss_rest");
+    default:
+      return tier;
+  }
+}
+
+function formatShortTimestamp(
+  raw: string,
+  formatDateTime: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => string
+): string {
+  const normalized = raw.includes(" ") && !raw.includes("T") ? raw.replace(" ", "T") : raw;
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) return raw.slice(5, 16).replace("T", " ");
+  return formatDateTime(parsed, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function formatJobStatsSummary(
+  raw: string,
+  t: TranslateFn,
+  formatNumber: (value: number) => string
+): string {
   const trimmed = raw.trim();
   if (!trimmed) return "—";
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
@@ -168,23 +373,47 @@ function formatJobStatsSummary(raw: string): string {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
       const parts: string[] = [];
       if (typeof obj.trigger === "string") {
-        const triggerMap: Record<string, string> = {
-          scheduled: "定时触发",
-          manual: "手动触发",
-          startup: "启动补抓",
-          catch_up: "启动补抓",
-        };
-        parts.push(triggerMap[obj.trigger] ?? obj.trigger);
+        if (obj.trigger === "scheduled") {
+          parts.push(t("settingsSub.collection.jobStats.triggerScheduled"));
+        } else if (obj.trigger === "manual") {
+          parts.push(t("settingsSub.collection.jobStats.triggerManual"));
+        } else if (obj.trigger === "startup" || obj.trigger === "catch_up") {
+          parts.push(t("settingsSub.collection.jobStats.triggerStartup"));
+        } else {
+          parts.push(obj.trigger);
+        }
       }
-      if (typeof obj.rss_fetched === "number") parts.push(`RSS 抓取 ${obj.rss_fetched}`);
-      if (typeof obj.search_fetched === "number") parts.push(`主动搜索 ${obj.search_fetched}`);
-      if (typeof obj.bookmarks_fetched === "number") parts.push(`收藏同步 ${obj.bookmarks_fetched}`);
-      if (typeof obj.fetched_count === "number") parts.push(`新增抓取 ${obj.fetched_count}`);
-      if (typeof obj.total_bookmarks === "number") parts.push(`累计收藏 ${obj.total_bookmarks}`);
-      if (typeof obj.selected_count === "number") parts.push(`入选推荐 ${obj.selected_count}`);
-      if (typeof obj.new_items === "number") parts.push(`新条目 ${obj.new_items}`);
-      if (typeof obj.deduped_count === "number") parts.push(`去重 ${obj.deduped_count}`);
-      if (typeof obj.stage === "string" && obj.stage) parts.push(`阶段 ${obj.stage}`);
+      if (typeof obj.rss_fetched === "number") {
+        parts.push(t("settingsSub.collection.jobStats.rssFetched", { count: formatNumber(obj.rss_fetched) }));
+      }
+      if (typeof obj.search_fetched === "number") {
+        parts.push(t("settingsSub.collection.jobStats.searchFetched", { count: formatNumber(obj.search_fetched) }));
+      }
+      if (typeof obj.bookmarks_fetched === "number") {
+        parts.push(t("settingsSub.collection.jobStats.bookmarksFetched", { count: formatNumber(obj.bookmarks_fetched) }));
+      }
+      if (typeof obj.fetched_count === "number") {
+        parts.push(t("settingsSub.collection.jobStats.fetchedCount", { count: formatNumber(obj.fetched_count) }));
+      }
+      if (typeof obj.total_bookmarks === "number") {
+        parts.push(t("settingsSub.collection.jobStats.totalBookmarks", { count: formatNumber(obj.total_bookmarks) }));
+      }
+      if (typeof obj.selected_count === "number") {
+        parts.push(t("settingsSub.collection.jobStats.selectedCount", { count: formatNumber(obj.selected_count) }));
+      }
+      if (typeof obj.new_items === "number") {
+        parts.push(t("settingsSub.collection.jobStats.newItems", { count: formatNumber(obj.new_items) }));
+      }
+      if (typeof obj.deduped_count === "number") {
+        parts.push(t("settingsSub.collection.jobStats.dedupedCount", { count: formatNumber(obj.deduped_count) }));
+      }
+      if (typeof obj.stage === "string" && obj.stage) {
+        parts.push(
+          t("settingsSub.collection.jobStats.stage", {
+            stage: getLogStageLabel(obj.stage, t),
+          })
+        );
+      }
       if (parts.length > 0) return parts.join(" · ");
       const compactKeys = Object.entries(obj)
         .filter(([k, v]) => k !== "job_id" && (typeof v === "number" || typeof v === "string" || typeof v === "boolean"))
@@ -195,7 +424,7 @@ function formatJobStatsSummary(raw: string): string {
       // fall back to raw string
     }
   }
-  return trimmed;
+  return localizeBackendMessage(trimmed, t);
 }
 
 export function CollectionScheduleSubview({
@@ -249,6 +478,7 @@ export function CollectionScheduleSubview({
   onRefreshJobs,
   onNotify,
 }: CollectionScheduleSubviewProps) {
+  const { locale, t, formatDateTime, formatNumber } = useI18n();
   const [logFilter, setLogFilter] = useState<"all" | SyncLogCategory>("all");
   const [rssFilter, setRssFilter] = useState("");
   const [rssExpanded, setRssExpanded] = useState(false);
@@ -276,8 +506,8 @@ export function CollectionScheduleSubview({
           rss_feeds: settings.rss_feeds.filter((f) => f.id !== target.id),
         },
         {
-          successMessage: `已删除订阅源：${target.title}`,
-          errorMessage: "删除订阅源失败",
+          successMessage: t("settingsSub.collection.deleteFeed.success", { title: target.title }),
+          errorMessage: t("settingsSub.collection.deleteFeed.error"),
         }
       );
       if (ok) setPendingDeleteFeed(null);
@@ -290,14 +520,18 @@ export function CollectionScheduleSubview({
     try {
       await openExternalPath({ target: OPENCLI_EXTENSION_STORE_URL });
     } catch (err) {
-      onNotify(`打开 Chrome 扩展商店失败：${String(err)}`);
+      onNotify(
+        t("settingsSub.collection.openExtStoreFailed", {
+          error: localizeBackendMessage(String(err), t),
+        })
+      );
     }
   };
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="segmented" role="tablist" aria-label="采集源、进度与调度子页签">
+        <div className="segmented" role="tablist" aria-label={t("settingsSub.collection.tabs.ariaLabel")}>
           <button
             type="button"
             role="tab"
@@ -305,7 +539,7 @@ export function CollectionScheduleSubview({
             onClick={() => onTabChange("sources")}
             className="segmented-item"
           >
-            采集配置
+            {t("settingsSub.collection.tabs.sources")}
           </button>
           <button
             type="button"
@@ -314,7 +548,7 @@ export function CollectionScheduleSubview({
             onClick={() => onTabChange("progress")}
             className="segmented-item"
           >
-            采集进度
+            {t("settingsSub.collection.tabs.progress")}
           </button>
           <button
             type="button"
@@ -323,7 +557,7 @@ export function CollectionScheduleSubview({
             onClick={() => onTabChange("schedule")}
             className="segmented-item"
           >
-            调度与日志
+            {t("settingsSub.collection.tabs.schedule")}
           </button>
         </div>
       </div>
@@ -331,7 +565,9 @@ export function CollectionScheduleSubview({
       {/* Sources */}
       {activeTab === "sources" && !settings && (
         <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingSettings ? "正在读取订阅源与采集配置…" : "暂未读取到配置"}
+          {loadingSettings
+            ? t("settingsSub.collection.sources.loading")
+            : t("settingsSub.collection.sources.empty")}
         </div>
       )}
       {activeTab === "sources" && settings && (
@@ -339,9 +575,12 @@ export function CollectionScheduleSubview({
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">RSS 订阅源与 OPML 导入</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.rss.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  {`共 ${settings.rss_feeds.length} 个订阅源（已启用 ${settings.rss_feeds.filter((f) => f.enabled).length} 个）。`}
+                  {t("settingsSub.collection.rss.summary", {
+                    total: settings.rss_feeds.length,
+                    enabled: settings.rss_feeds.filter((f) => f.enabled).length,
+                  })}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -356,8 +595,8 @@ export function CollectionScheduleSubview({
                       type="text"
                       value={rssFilter}
                       onChange={(e) => setRssFilter(e.target.value)}
-                      placeholder="筛选订阅源…"
-                      aria-label="筛选 RSS 订阅源"
+                      placeholder={t("settingsSub.collection.rss.filterPlaceholder")}
+                      aria-label={t("settingsSub.collection.rss.filterAriaLabel")}
                       className="input-desktop w-[184px] text-[12px]"
                       style={{ height: "26px" }}
                     />
@@ -365,7 +604,7 @@ export function CollectionScheduleSubview({
                 )}
                 <label className="btn-base btn-secondary">
                   <Upload size={12} />
-                  <span>导入 OPML 文件</span>
+                  <span>{t("settingsSub.collection.rss.importOpml")}</span>
                   <input
                     type="file"
                     accept=".opml,.xml"
@@ -407,14 +646,16 @@ export function CollectionScheduleSubview({
                         color: "var(--ink-muted)",
                       }}
                     >
-                      <span>订阅源与站点</span>
-                      <span className="pr-7">内容分类路由</span>
+                      <span>{t("settingsSub.collection.rss.headerSource")}</span>
+                      <span className="pr-7">{t("settingsSub.collection.rss.headerRoute")}</span>
                     </div>
                   )}
                   <div className="max-h-[300px] overflow-auto">
                   {visibleFeeds.length === 0 ? (
                     <div className="px-3 py-4 text-center text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                      {q ? "未找到匹配的订阅源。" : "暂无 RSS 订阅源，可点击右上角导入 OPML 文件。"}
+                      {q
+                        ? t("settingsSub.collection.rss.emptyFiltered")
+                        : t("settingsSub.collection.rss.emptyNone")}
                     </div>
                   ) : (
                     visibleFeeds.map(({ feed, idx }) => {
@@ -461,8 +702,10 @@ export function CollectionScheduleSubview({
                           </label>
                           <div className="flex shrink-0 items-center gap-1.5">
                             <select
-                              aria-label={`${feed.title} 的内容分类路由`}
-                              title="指定此订阅源归属的内容分类，默认由 AI 自动匹配"
+                              aria-label={t("settingsSub.collection.rss.routeAriaLabel", {
+                                name: feed.title,
+                              })}
+                              title={t("settingsSub.collection.rss.routeTitle")}
                               value={currentRoute}
                               onChange={(e) => {
                                 const next = [...settings.rss_feeds];
@@ -471,15 +714,17 @@ export function CollectionScheduleSubview({
                               }}
                               className="input-desktop h-[22px] w-[124px] py-0 text-[11.5px]"
                             >
-                              <option value="">自动匹配</option>
+                              <option value="">{t("settingsSub.collection.rss.routeAuto")}</option>
                               {isDisabledRoute && currentProfile && (
                                 <option value={currentProfile.id} disabled>
-                                  {currentProfile.display_name || currentProfile.name}（已停用）
+                                  {t("settingsSub.collection.rss.routeDisabled", {
+                                    name: resolveContentProfileDisplayName(currentProfile, locale),
+                                  })}
                                 </option>
                               )}
                               {enabledProfiles.map((p) => (
                                 <option key={p.id} value={p.id}>
-                                  {p.display_name || p.name}
+                                  {resolveContentProfileDisplayName(p, locale)}
                                 </option>
                               ))}
                             </select>
@@ -487,8 +732,8 @@ export function CollectionScheduleSubview({
                               type="button"
                               onClick={() => setPendingDeleteFeed(feed)}
                               className="btn-base btn-ghost btn-sm px-1 opacity-45 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                              title="删除此订阅源"
-                              aria-label="删除订阅源"
+                              title={t("settingsSub.collection.rss.deleteTitle")}
+                              aria-label={t("settingsSub.collection.rss.deleteAriaLabel")}
                             >
                               <Trash2 size={12} />
                             </button>
@@ -509,7 +754,10 @@ export function CollectionScheduleSubview({
                         className="btn-base btn-ghost btn-sm text-[12px]"
                         style={{ color: "var(--accent)" }}
                       >
-                        展开剩余 {hiddenCount} 个订阅源（共 {indexed.length} 个）
+                        {t("settingsSub.collection.rss.expandMore", {
+                          hidden: hiddenCount,
+                          total: indexed.length,
+                        })}
                       </button>
                     </div>
                   )}
@@ -524,7 +772,7 @@ export function CollectionScheduleSubview({
                         className="btn-base btn-ghost btn-sm text-[12px]"
                         style={{ color: "var(--ink-muted)" }}
                       >
-                        收起列表
+                        {t("settingsSub.collection.rss.collapse")}
                       </button>
                     </div>
                   )}
@@ -539,9 +787,9 @@ export function CollectionScheduleSubview({
           >
             <div>
               <div className="mb-2 flex items-center justify-between gap-2">
-                <h3 className="text-[13px] font-semibold">6 平台主动搜索开关</h3>
+                <h3 className="text-[13px] font-semibold">{t("settingsSub.collection.search.title")}</h3>
                 <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  右侧指定内容分类
+                  {t("settingsSub.collection.search.routeHint")}
                 </span>
               </div>
               <div className="space-y-1.5">
@@ -570,11 +818,13 @@ export function CollectionScheduleSubview({
                             void onCommitSettings({ ...settings, active_search_platforms: next });
                           }}
                         />
-                        <span className="font-medium">{formatPlatformName(p.platform)}</span>
+                        <span className="font-medium">{formatPlatformName(p.platform, t)}</span>
                       </label>
                       <select
-                        aria-label={`${p.platform} 的内容分类路由`}
-                        title="指定此平台归属的内容分类，默认自动匹配"
+                        aria-label={t("settingsSub.collection.rss.routeAriaLabel", {
+                          name: formatPlatformName(p.platform, t),
+                        })}
+                        title={t("settingsSub.collection.search.platformRouteTitle")}
                         value={currentRoute}
                         onChange={(e) => {
                           const next = [...settings.active_search_platforms];
@@ -583,15 +833,17 @@ export function CollectionScheduleSubview({
                         }}
                         className="input-desktop h-[22px] w-[124px] shrink-0 py-0 text-[11.5px]"
                       >
-                        <option value="">自动匹配</option>
+                        <option value="">{t("settingsSub.collection.rss.routeAuto")}</option>
                         {isDisabledRoute && currentProfile && (
                           <option value={currentProfile.id} disabled>
-                            {currentProfile.display_name || currentProfile.name}（已停用）
+                            {t("settingsSub.collection.rss.routeDisabled", {
+                              name: resolveContentProfileDisplayName(currentProfile, locale),
+                            })}
                           </option>
                         )}
                         {enabledProfiles.map((cp) => (
                           <option key={cp.id} value={cp.id}>
-                            {cp.display_name || cp.name}
+                            {resolveContentProfileDisplayName(cp, locale)}
                           </option>
                         ))}
                       </select>
@@ -605,7 +857,7 @@ export function CollectionScheduleSubview({
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
               >
                 <label className="flex items-center justify-between gap-2 text-[12.5px]">
-                  <span>每平台每小时搜索次数上限（默认 15）</span>
+                  <span>{t("settingsSub.collection.search.maxPerHourLabel")}</span>
                   <div className="flex items-center gap-1.5">
                     <input
                       type="number"
@@ -621,12 +873,12 @@ export function CollectionScheduleSubview({
                       className="input-desktop w-[72px] text-right tabular-nums"
                     />
                     <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                      次/时
+                      {t("settingsSub.collection.search.maxPerHourUnit")}
                     </span>
                   </div>
                 </label>
                 <label className="flex items-center justify-between gap-2 text-[12.5px]">
-                  <span>同平台搜索间隔（默认 2 分钟）</span>
+                  <span>{t("settingsSub.collection.search.intervalLabel")}</span>
                   <div className="flex items-center gap-1.5">
                     <input
                       type="number"
@@ -643,42 +895,46 @@ export function CollectionScheduleSubview({
                       className="input-desktop w-[72px] text-right tabular-nums"
                     />
                     <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                      分钟
+                      {t("settingsSub.collection.search.intervalUnit")}
                     </span>
                   </div>
                 </label>
                 <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  单平台达到每小时搜索上限后，将等待至下个小时再继续搜索。
+                  {t("settingsSub.collection.search.rateLimitHint")}
                 </div>
               </div>
             </div>
 
             <div>
               <div className="mb-2 flex items-center justify-between gap-2">
-                <h3 className="text-[13px] font-semibold">4 平台外部收藏同步</h3>
+                <h3 className="text-[13px] font-semibold">{t("settingsSub.collection.bookmarks.title")}</h3>
                 <button
                   type="button"
                   disabled={syncingBookmarks}
                   onClick={onSyncBookmarksClick}
                   onContextMenu={onSyncBookmarksContextMenu}
-                  title="按住 Ctrl 点击可清空已抓取收藏并重新抓取"
+                  title={t("settingsSub.collection.bookmarks.syncTooltip")}
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Bookmark size={12} />
-                  <span>{syncingBookmarks ? "抓取中…" : "抓取社媒收藏"}</span>
+                  <span>
+                    {syncingBookmarks
+                      ? t("settingsSub.collection.bookmarks.syncing")
+                      : t("settingsSub.collection.bookmarks.sync")}
+                  </span>
                 </button>
               </div>
               <div className="space-y-1.5">
                 {settings.bookmark_platforms.map((p, idx) => {
                   const scopeHint =
                     p.platform === "weibo"
-                      ? "收藏 + 点赞"
+                      ? t("settingsSub.collection.bookmarks.scopeWeibo")
                       : p.platform === "twitter"
-                        ? "书签 + 喜欢"
+                        ? t("settingsSub.collection.bookmarks.scopeTwitter")
                         : p.platform === "zhihu"
-                          ? "全部收藏夹"
+                          ? t("settingsSub.collection.bookmarks.scopeZhihu")
                           : p.platform === "reddit"
-                            ? "已保存帖子"
+                            ? t("settingsSub.collection.bookmarks.scopeReddit")
                             : "";
                   const stat = settings.bookmark_platform_stats?.find(
                     (s) => s.platform === p.platform
@@ -701,7 +957,7 @@ export function CollectionScheduleSubview({
                             void onCommitSettings({ ...settings, bookmark_platforms: next });
                           }}
                         />
-                        <span className="font-medium">{formatPlatformName(p.platform)}</span>
+                        <span className="font-medium">{formatPlatformName(p.platform, t)}</span>
                         {scopeHint && (
                           <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                             {scopeHint}
@@ -711,9 +967,18 @@ export function CollectionScheduleSubview({
                       <span
                         className="shrink-0 text-[11.5px] tabular-nums"
                         style={{ color: "var(--ink-secondary)" }}
-                        title={`历史已缓存 ${fetchedCount} 条 / 平台收藏总数 ${remoteTotal ?? "尚未获取"}（单次同步拉取上限受下方配置约束，历史记录会保留）`}
+                        title={t("settingsSub.collection.bookmarks.cachedTitle", {
+                          fetched: formatNumber(fetchedCount),
+                          total:
+                            remoteTotal !== null
+                              ? formatNumber(remoteTotal)
+                              : t("settingsSub.collection.bookmarks.remoteUnknown"),
+                        })}
                       >
-                        已存 {fetchedCount} / {remoteTotal ?? "—"}
+                        {t("settingsSub.collection.bookmarks.cachedBadge", {
+                          fetched: formatNumber(fetchedCount),
+                          total: remoteTotal !== null ? formatNumber(remoteTotal) : "—",
+                        })}
                       </span>
                     </label>
                   );
@@ -725,7 +990,7 @@ export function CollectionScheduleSubview({
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
               >
                 <label className="flex items-center justify-between text-[12.5px]">
-                  <span>单次同步拉取上限（≤ 500）</span>
+                  <span>{t("settingsSub.collection.bookmarks.maxLabel")}</span>
                   <input
                     type="number"
                     min={1}
@@ -741,7 +1006,7 @@ export function CollectionScheduleSubview({
                   />
                 </label>
                 <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  每次增量抓取最多拉取该上限条数；历史已保存记录会累计保留。
+                  {t("settingsSub.collection.bookmarks.maxHint")}
                 </div>
               </div>
             </div>
@@ -754,9 +1019,9 @@ export function CollectionScheduleSubview({
           >
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-[14px] font-semibold">浏览器引擎（Diting / Chrome 19825）实时诊断</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.chrome.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  默认使用内置 Diting 引擎执行只读检索，登录态或风控场景按需回退到本地 Chrome 扩展桥。
+                  {t("settingsSub.collection.chrome.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -767,7 +1032,11 @@ export function CollectionScheduleSubview({
                   className="btn-base btn-secondary"
                 >
                   <RefreshCw size={12} className={checkingChrome ? "animate-spin" : ""} />
-                  <span>{checkingChrome ? "检测中…" : "重新检测"}</span>
+                  <span>
+                    {checkingChrome
+                      ? t("settingsSub.collection.chrome.checking")
+                      : t("settingsSub.collection.chrome.recheck")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -782,7 +1051,7 @@ export function CollectionScheduleSubview({
                     ? `Diting v${chromeDiag.diting_version ?? "unknown"}`
                     : status?.diting_running
                       ? `Diting v${status.diting_version ?? "unknown"}`
-                      : "Diting 未运行"}
+                      : t("settingsSub.collection.chrome.ditingStopped")}
                 </span>
                 {(() => {
                   const src = chromeDiag?.diting_source ?? status?.diting_source ?? null;
@@ -796,15 +1065,14 @@ export function CollectionScheduleSubview({
                         color: "var(--ink-secondary)",
                       }}
                     >
-                      {DITING_SOURCE_LABELS[src] ?? src}
+                      {getDitingSourceLabel(src, t)}
                     </span>
                   );
                 })()}
                 <span className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  · Chrome 扩展：
                   {(chromeDiag?.extension_connected ?? status?.extension_connected)
-                    ? "已连接"
-                    : "未连接，按需回退"}
+                    ? t("settingsSub.collection.chrome.extConnected")
+                    : t("settingsSub.collection.chrome.extDisconnected")}
                 </span>
                 {!(chromeDiag?.extension_connected ?? status?.extension_connected) && (
                   <button
@@ -814,7 +1082,7 @@ export function CollectionScheduleSubview({
                     style={{ color: "var(--accent)" }}
                   >
                     <ExternalLink size={11} />
-                    <span>安装 OpenCLI 扩展</span>
+                    <span>{t("settingsSub.collection.chrome.installExt")}</span>
                   </button>
                 )}
               </div>
@@ -828,7 +1096,7 @@ export function CollectionScheduleSubview({
                       void onCommitSettings({ ...settings, diting_auto_update: e.target.checked })
                     }
                   />
-                  <span>自动更新 Diting</span>
+                  <span>{t("settingsSub.collection.chrome.autoUpdateDiting")}</span>
                 </label>
                 <button
                   type="button"
@@ -837,7 +1105,11 @@ export function CollectionScheduleSubview({
                   className="btn-base btn-secondary btn-sm"
                 >
                   <RefreshCw size={11} className={checkingDitingUpdate ? "animate-spin" : ""} />
-                  <span>{checkingDitingUpdate ? "检查中…" : "检查更新"}</span>
+                  <span>
+                    {checkingDitingUpdate
+                      ? t("settingsSub.collection.chrome.checkingUpdate")
+                      : t("settingsSub.collection.chrome.checkUpdate")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -847,7 +1119,7 @@ export function CollectionScheduleSubview({
                 className="rounded-[6px] border px-4 py-3 text-[12.5px]"
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)", color: "var(--ink-muted)" }}
               >
-                正在检测浏览器引擎（Diting 与本地 Chrome 扩展桥 127.0.0.1:19825）及平台登录态…
+                {t("settingsSub.collection.chrome.detecting")}
               </div>
             )}
 
@@ -866,14 +1138,19 @@ export function CollectionScheduleSubview({
                       <Chrome size={15} />
                       <span>
                         {chromeDiag.diting_running
-                          ? `Diting L1 就绪 · Chrome 扩展${
-                              chromeDiag.extension_connected
-                                ? `已连接（v${chromeDiag.extension_version ?? "unknown"}）`
-                                : "未连接（按需回退）"
-                            }`
+                          ? chromeDiag.extension_connected
+                            ? t("settingsSub.collection.chrome.banner.ditingWithExt", {
+                                version: chromeDiag.extension_version ?? "unknown",
+                              })
+                            : t("settingsSub.collection.chrome.banner.ditingNoExt")
                           : chromeDiag.connected
-                            ? `已连接本地 Chrome 桥（${chromeDiag.endpoint} · 扩展 v${chromeDiag.extension_version ?? "unknown"}）`
-                            : `浏览器引擎离线（未检测到 Diting 与 Chrome 扩展桥 ${chromeDiag.endpoint}）`}
+                            ? t("settingsSub.collection.chrome.banner.chromeOnly", {
+                                endpoint: chromeDiag.endpoint,
+                                version: chromeDiag.extension_version ?? "unknown",
+                              })
+                            : t("settingsSub.collection.chrome.banner.offline", {
+                                endpoint: chromeDiag.endpoint,
+                              })}
                       </span>
                     </div>
                   </div>
@@ -893,11 +1170,11 @@ export function CollectionScheduleSubview({
                           )}
                           <div>
                             <div className="text-[13px] font-semibold">
-                              {formatPlatformName(p.platform)}
+                              {formatPlatformName(p.platform, t)}
                             </div>
                             <div className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
                               {p.account_hint ? `${p.account_hint} · ` : ""}
-                              {formatLoginStatusMessage(p.message)}
+                              {formatLoginStatusMessage(p.message, t)}
                             </div>
                           </div>
                         </div>
@@ -907,7 +1184,9 @@ export function CollectionScheduleSubview({
                           onClick={() => onPlatformLogin(p.platform)}
                           className={`btn-base btn-sm ${p.logged_in ? "btn-secondary" : "btn-primary"}`}
                         >
-                          {p.logged_in ? "刷新会话" : "一键登录"}
+                          {p.logged_in
+                            ? t("settingsSub.collection.chrome.refreshSession")
+                            : t("settingsSub.collection.chrome.login")}
                         </button>
                       </div>
                     ))}
@@ -929,9 +1208,9 @@ export function CollectionScheduleSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">关注点生成进度（排他单例）</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.interest.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  展示本地文档扫描、社媒收藏聚类、P01 分批提取、P02 归约、初始 Wiki 演化与导入 RSS 源自动分类的实时进度与排队状态。
+                  {t("settingsSub.collection.interest.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -940,19 +1219,23 @@ export function CollectionScheduleSubview({
                   disabled={isInterestRunning || clearingProfileWiki || switchingDir || !settings}
                   onClick={onColdStartClick}
                   onContextMenu={onColdStartContextMenu}
-                  title="按住 Ctrl 点击可清空已抓取内容并重新冷启动"
+                  title={t("settingsSub.collection.interest.coldStartTooltip")}
                   className="btn-base btn-primary btn-sm"
                 >
                   <Play size={12} className={isInterestRunning ? "animate-pulse" : ""} />
-                  <span>{isInterestRunning ? "冷启动/生成中…" : "执行分阶段认知冷启动"}</span>
+                  <span>
+                    {isInterestRunning
+                      ? t("settingsSub.collection.interest.running")
+                      : t("settingsSub.collection.interest.start")}
+                  </span>
                 </button>
                 {isInterestRunning && (
                   <button
                     type="button"
                     disabled={cancellingTask === "cold_start"}
                     onClick={() => onCancelTask("cold_start")}
-                    title="中断执行"
-                    aria-label="中断执行"
+                    title={t("settingsSub.collection.action.cancelRun")}
+                    aria-label={t("settingsSub.collection.action.cancelRun")}
                     className="btn-base btn-secondary btn-sm px-2"
                     style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
                   >
@@ -963,11 +1246,15 @@ export function CollectionScheduleSubview({
                   type="button"
                   disabled={anyCollectionRunning || clearingProfileWiki || switchingDir}
                   onClick={() => onRequestReset("clear_profile_wiki")}
-                  title="清除自动生成的兴趣方向、用户立场与个人知识库（保留自定义关键词与本地/上传原文档）"
+                  title={t("settingsSub.collection.interest.clearTooltip")}
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Trash2 size={12} />
-                  <span>{clearingProfileWiki ? "清除中…" : "清除"}</span>
+                  <span>
+                    {clearingProfileWiki
+                      ? t("settingsSub.collection.status.clearing")
+                      : t("settingsSub.collection.interest.clear")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1002,24 +1289,26 @@ export function CollectionScheduleSubview({
                 return status?.interests_ready ? 100 : 0;
               })();
               const stageName =
-                INTEREST_PIPELINE_STAGES.find((s) => s.id === liveInterestProgress?.stage)?.label ??
+                (liveInterestProgress?.stage
+                  ? getPipelineStageLabel(liveInterestProgress.stage, t)
+                  : undefined) ??
                 (liveInterestProgress?.stage === "interest_queue"
-                  ? "排队等待更新"
+                  ? t("settingsSub.collection.interest.stageQueue")
                   : interestRunning
-                    ? "正在生成关注点"
+                    ? t("settingsSub.collection.interest.stageRunning")
                     : interestFailed
-                      ? "关注点生成失败"
+                      ? t("settingsSub.collection.interest.stageFailed")
                       : interestCancelled
-                        ? "已中断"
+                        ? t("settingsSub.collection.logStage.cancelled")
                         : status?.interests_ready
-                          ? "关注点已就绪"
-                          : "待生成关注点");
-              const detailText =
-                liveInterestProgress?.detail ??
-                status?.interest_gen_stage ??
-                (status?.interests_ready
-                  ? "关注点已生成，可直接触发采集或等待定时任务"
-                  : "选择本地文档目录、上传写作内容或抓取社媒收藏后将自动启动生成");
+                          ? t("settingsSub.collection.interest.stageReady")
+                          : t("settingsSub.collection.interest.stagePending"));
+              const rawDetailText = liveInterestProgress?.detail ?? status?.interest_gen_stage;
+              const detailText = rawDetailText
+                ? localizeBackendMessage(rawDetailText, t)
+                : status?.interests_ready
+                  ? t("settingsSub.collection.interest.detailReady")
+                  : t("settingsSub.collection.interest.detailPending");
               const seenInterestStages = new Set(
                 syncLogs
                   .filter(
@@ -1057,7 +1346,9 @@ export function CollectionScheduleSubview({
                             color: "var(--accent)",
                           }}
                         >
-                          排队 +{interestQueued}
+                          {t("settingsSub.collection.interest.queuedBadge", {
+                            count: formatNumber(interestQueued),
+                          })}
                         </span>
                       )}
                       {detailText && (
@@ -1072,12 +1363,12 @@ export function CollectionScheduleSubview({
                         : interestRunning
                           ? `${pct}%`
                           : interestFailed
-                            ? "失败"
+                            ? t("settingsSub.collection.jobStatus.failed")
                             : interestCancelled
-                              ? "已中断"
+                              ? t("settingsSub.collection.logStage.cancelled")
                               : status?.interests_ready
-                                ? "已就绪"
-                                : "待触发"}
+                                ? t("settingsSub.collection.interest.badgeReady")
+                                : t("settingsSub.collection.interest.badgePending")}
                     </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: "var(--bg-subtle)" }}>
@@ -1120,7 +1411,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {st.label}
+                          {getPipelineStageLabel(st.id, t) ?? st.label}
                         </span>
                       );
                     })}
@@ -1137,9 +1428,9 @@ export function CollectionScheduleSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">RSS 每日采集与推荐进度（独立线程）</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.rssProgress.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  独立拉取 RSS 订阅源并执行三层去重、向量初筛、理解与评分、粗排/精排、入选池筛选与深度分析。
+                  {t("settingsSub.collection.rssProgress.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1151,7 +1442,11 @@ export function CollectionScheduleSubview({
                     className="btn-base btn-primary btn-sm"
                   >
                     <RefreshCw size={12} className={isRssSyncing ? "animate-spin" : ""} />
-                    <span>{isRssSyncing ? "RSS 采集中…" : "立即抓取 RSS"}</span>
+                    <span>
+                      {isRssSyncing
+                        ? t("settingsSub.collection.rssProgress.running")
+                        : t("settingsSub.collection.rssProgress.start")}
+                    </span>
                   </button>
                 )}
                 {isRssSyncing && (
@@ -1159,8 +1454,8 @@ export function CollectionScheduleSubview({
                     type="button"
                     disabled={cancellingTask === "rss_sync"}
                     onClick={() => onCancelTask("rss_sync")}
-                    title="中断执行"
-                    aria-label="中断执行"
+                    title={t("settingsSub.collection.action.cancelRun")}
+                    aria-label={t("settingsSub.collection.action.cancelRun")}
                     className="btn-base btn-secondary btn-sm px-2"
                     style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
                   >
@@ -1174,14 +1469,18 @@ export function CollectionScheduleSubview({
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Trash2 size={12} />
-                  <span>{clearingFetched ? "清除中…" : "清除抓取"}</span>
+                  <span>
+                    {clearingFetched
+                      ? t("settingsSub.collection.status.clearing")
+                      : t("settingsSub.collection.progress.clearFetched")}
+                  </span>
                 </button>
               </div>
             </div>
             {(() => {
               const isFailed = liveProgress?.stage === "failed";
               const isCancelled = !isRssSyncing && liveProgress?.stage === "cancelled";
-              const isDone = !isRssSyncing && liveProgress?.stage === "同步完成";
+              const isDone = !isRssSyncing && liveProgress?.stage === BACKEND_SYNC_DONE_STAGE;
               const pct =
                 isFailed || isCancelled
                   ? 0
@@ -1192,11 +1491,11 @@ export function CollectionScheduleSubview({
                       : isDone
                         ? 100
                         : 0;
-              const stageName =
-                RSS_PIPELINE_STAGES.find((s) => s.id === liveProgress?.stage)?.label ??
-                LOG_STAGE_LABELS[liveProgress?.stage ?? ""] ??
-                liveProgress?.stage ??
-                (isRssSyncing ? "正在启动 RSS 采集" : "等待开始");
+              const stageName = liveProgress?.stage
+                ? getLogStageLabel(liveProgress.stage, t)
+                : isRssSyncing
+                  ? t("settingsSub.collection.rssProgress.starting")
+                  : t("settingsSub.collection.status.waiting");
               const seenStages = new Set(
                 syncLogs.filter((l) => l.category === "daily_sync").map((l) => l.stage)
               );
@@ -1222,7 +1521,7 @@ export function CollectionScheduleSubview({
                       <span className="shrink-0 font-medium">{stageName}</span>
                       {liveProgress?.detail && (
                         <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
-                          — {liveProgress.detail}
+                          — {localizeBackendMessage(liveProgress.detail, t)}
                         </span>
                       )}
                     </div>
@@ -1232,12 +1531,12 @@ export function CollectionScheduleSubview({
                         : isRssSyncing
                           ? `${pct}%`
                           : isFailed
-                            ? "失败"
+                            ? t("settingsSub.collection.jobStatus.failed")
                             : isCancelled
-                              ? "已中断"
+                              ? t("settingsSub.collection.logStage.cancelled")
                               : isDone
-                                ? "已完成"
-                                : "空闲"}
+                                ? t("settingsSub.collection.jobStatus.succeeded")
+                                : t("settingsSub.collection.status.idle")}
                     </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: "var(--bg-subtle)" }}>
@@ -1280,7 +1579,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {st.label}
+                          {getPipelineStageLabel(st.id, t) ?? st.label}
                         </span>
                       );
                     })}
@@ -1297,9 +1596,9 @@ export function CollectionScheduleSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">6 平台主动搜索进度（独立线程）</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.searchProgress.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  按本地兴趣分动态规划 P03 查询、按每小时频控抓取 6 平台线索，并走同一新推荐管线入流。
+                  {t("settingsSub.collection.searchProgress.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1311,7 +1610,11 @@ export function CollectionScheduleSubview({
                     className="btn-base btn-primary btn-sm"
                   >
                     <Search size={12} className={isActiveSearching ? "animate-pulse" : ""} />
-                    <span>{isActiveSearching ? "主动搜索中…" : "立即主动搜索"}</span>
+                    <span>
+                      {isActiveSearching
+                        ? t("settingsSub.collection.searchProgress.running")
+                        : t("settingsSub.collection.searchProgress.start")}
+                    </span>
                   </button>
                 )}
                 {isActiveSearching && (
@@ -1319,8 +1622,8 @@ export function CollectionScheduleSubview({
                     type="button"
                     disabled={cancellingTask === "active_search"}
                     onClick={() => onCancelTask("active_search")}
-                    title="中断执行"
-                    aria-label="中断执行"
+                    title={t("settingsSub.collection.action.cancelRun")}
+                    aria-label={t("settingsSub.collection.action.cancelRun")}
                     className="btn-base btn-secondary btn-sm px-2"
                     style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
                   >
@@ -1334,7 +1637,11 @@ export function CollectionScheduleSubview({
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Trash2 size={12} />
-                  <span>{clearingActiveSearch ? "清除中…" : "清除抓取"}</span>
+                  <span>
+                    {clearingActiveSearch
+                      ? t("settingsSub.collection.status.clearing")
+                      : t("settingsSub.collection.progress.clearFetched")}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1342,7 +1649,8 @@ export function CollectionScheduleSubview({
               const isFailed = liveActiveSearchProgress?.stage === "failed";
               const isCancelled =
                 !isActiveSearching && liveActiveSearchProgress?.stage === "cancelled";
-              const isDone = !isActiveSearching && liveActiveSearchProgress?.stage === "同步完成";
+              const isDone =
+                !isActiveSearching && liveActiveSearchProgress?.stage === BACKEND_SYNC_DONE_STAGE;
               const pct =
                 isFailed || isCancelled
                   ? 0
@@ -1359,13 +1667,11 @@ export function CollectionScheduleSubview({
                       : isDone
                         ? 100
                         : 0;
-              const stageName =
-                ACTIVE_SEARCH_PIPELINE_STAGES.find(
-                  (s) => s.id === liveActiveSearchProgress?.stage
-                )?.label ??
-                LOG_STAGE_LABELS[liveActiveSearchProgress?.stage ?? ""] ??
-                liveActiveSearchProgress?.stage ??
-                (isActiveSearching ? "正在启动主动搜索" : "等待开始");
+              const stageName = liveActiveSearchProgress?.stage
+                ? getLogStageLabel(liveActiveSearchProgress.stage, t)
+                : isActiveSearching
+                  ? t("settingsSub.collection.searchProgress.starting")
+                  : t("settingsSub.collection.status.waiting");
               const seenStages = new Set(
                 syncLogs.filter((l) => l.category === "active_search").map((l) => l.stage)
               );
@@ -1391,7 +1697,7 @@ export function CollectionScheduleSubview({
                       <span className="shrink-0 font-medium">{stageName}</span>
                       {liveActiveSearchProgress?.detail && (
                         <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
-                          — {liveActiveSearchProgress.detail}
+                          — {localizeBackendMessage(liveActiveSearchProgress.detail, t)}
                         </span>
                       )}
                     </div>
@@ -1403,12 +1709,12 @@ export function CollectionScheduleSubview({
                         : isActiveSearching
                           ? `${pct}%`
                           : isFailed
-                            ? "失败"
+                            ? t("settingsSub.collection.jobStatus.failed")
                             : isCancelled
-                              ? "已中断"
+                              ? t("settingsSub.collection.logStage.cancelled")
                               : isDone
-                                ? "已完成"
-                                : "空闲"}
+                                ? t("settingsSub.collection.jobStatus.succeeded")
+                                : t("settingsSub.collection.status.idle")}
                     </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: "var(--bg-subtle)" }}>
@@ -1451,7 +1757,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {st.label}
+                          {getPipelineStageLabel(st.id, t) ?? st.label}
                         </span>
                       );
                     })}
@@ -1468,9 +1774,9 @@ export function CollectionScheduleSubview({
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[14px] font-semibold">4 平台外部收藏抓取进度（独立线程）</h2>
+                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.bookmarksProgress.title")}</h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  独立抓取 Twitter / 知乎 / 微博 / Reddit 外部收藏与点赞并作为强正样本入库，不进入推荐排序。
+                  {t("settingsSub.collection.bookmarksProgress.subtitle")}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -1478,11 +1784,11 @@ export function CollectionScheduleSubview({
                   type="button"
                   disabled={syncingBookmarks || anyCollectionRunning || switchingDir}
                   onClick={() => onRequestReset("bookmarks")}
-                  title="清空本地已抓取的外部收藏并重新全量抓取"
+                  title={t("settingsSub.collection.bookmarksProgress.resetTooltip")}
                   className="btn-base btn-secondary btn-sm"
                 >
                   <Trash2 size={12} />
-                  <span>清空重抓</span>
+                  <span>{t("settingsSub.collection.bookmarksProgress.reset")}</span>
                 </button>
                 <button
                   type="button"
@@ -1492,13 +1798,18 @@ export function CollectionScheduleSubview({
                   className="btn-base btn-primary btn-sm"
                 >
                   <Bookmark size={12} className={syncingBookmarks ? "animate-pulse" : ""} />
-                  <span>{syncingBookmarks ? "抓取收藏中…" : "抓取社媒收藏"}</span>
+                  <span>
+                    {syncingBookmarks
+                      ? t("settingsSub.collection.bookmarksProgress.running")
+                      : t("settingsSub.collection.bookmarks.sync")}
+                  </span>
                 </button>
               </div>
             </div>
             {(() => {
               const isFailed = liveBookmarkProgress?.stage === "failed";
-              const isDone = !syncingBookmarks && liveBookmarkProgress?.stage === "同步完成";
+              const isDone =
+                !syncingBookmarks && liveBookmarkProgress?.stage === BACKEND_SYNC_DONE_STAGE;
               const pct = isFailed
                 ? 0
                 : liveBookmarkProgress && liveBookmarkProgress.total > 0
@@ -1511,10 +1822,11 @@ export function CollectionScheduleSubview({
                     : isDone
                       ? 100
                       : 0;
-              const stageName =
-                LOG_STAGE_LABELS[liveBookmarkProgress?.stage ?? ""] ??
-                liveBookmarkProgress?.stage ??
-                (syncingBookmarks ? "正在抓取社媒收藏" : "等待开始");
+              const stageName = liveBookmarkProgress?.stage
+                ? getLogStageLabel(liveBookmarkProgress.stage, t)
+                : syncingBookmarks
+                  ? t("settingsSub.collection.bookmarksProgress.starting")
+                  : t("settingsSub.collection.status.waiting");
               return (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between text-[12px]">
@@ -1534,7 +1846,7 @@ export function CollectionScheduleSubview({
                       <span className="shrink-0 font-medium">{stageName}</span>
                       {liveBookmarkProgress?.detail && (
                         <span className="truncate" style={{ color: "var(--ink-secondary)" }}>
-                          — {liveBookmarkProgress.detail}
+                          — {localizeBackendMessage(liveBookmarkProgress.detail, t)}
                         </span>
                       )}
                     </div>
@@ -1544,10 +1856,10 @@ export function CollectionScheduleSubview({
                         : syncingBookmarks
                           ? `${pct}%`
                           : isFailed
-                            ? "失败"
+                            ? t("settingsSub.collection.jobStatus.failed")
                             : isDone
-                              ? "已完成"
-                              : "空闲"}
+                              ? t("settingsSub.collection.jobStatus.succeeded")
+                              : t("settingsSub.collection.status.idle")}
                     </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full" style={{ backgroundColor: "var(--bg-subtle)" }}>
@@ -1594,7 +1906,17 @@ export function CollectionScheduleSubview({
             const failed = translationStatus?.failed ?? 0;
             const pct =
               total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : isDone ? 100 : 0;
-            const backoffTime = formatBackoffUntilTime(translationStatus?.backoff_until);
+            const backoffTime = (() => {
+              const iso = translationStatus?.backoff_until;
+              if (!iso) return null;
+              const parsed = new Date(iso);
+              if (Number.isNaN(parsed.getTime())) return null;
+              return formatDateTime(parsed, {
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+              });
+            })();
             const canPause =
               !translationActionPending && (isRunning || isBackoff || remainingTotal > 0);
             const dotColor = showIdleHint
@@ -1616,30 +1938,33 @@ export function CollectionScheduleSubview({
                     ? "var(--ink-muted)"
                     : "var(--accent)";
             const badgeText = showIdleHint
-              ? "已全部翻译"
+              ? t("settingsSub.collection.logStage.tqIdle")
               : isRunning
-                ? "翻译中"
+                ? t("settingsSub.collection.translation.runningBadge")
                 : isBackoff
                   ? backoffTime
-                    ? `冷却中 · ${backoffTime} 恢复`
-                    : "冷却中"
+                    ? t("settingsSub.collection.translation.backoffWithTime", { time: backoffTime })
+                    : t("settingsSub.collection.translation.backoff")
                   : isPaused
-                    ? "已中断"
+                    ? t("settingsSub.collection.logStage.cancelled")
                     : isDone
-                      ? `已完成 · 成功 ${succeeded} / 失败 ${failed}`
-                      : "空闲";
+                      ? t("settingsSub.collection.translation.doneSummary", {
+                          succeeded: formatNumber(succeeded),
+                          failed: formatNumber(failed),
+                        })
+                      : t("settingsSub.collection.status.idle");
             const counterText =
               total > 0
                 ? `${completed}/${total} (${pct}%)`
                 : showIdleHint
-                  ? "已全部翻译"
+                  ? t("settingsSub.collection.logStage.tqIdle")
                   : isDone
-                    ? "已完成"
+                    ? t("settingsSub.collection.jobStatus.succeeded")
                     : isBackoff
-                      ? "冷却中"
+                      ? t("settingsSub.collection.translation.backoff")
                       : isPaused
-                        ? "已中断"
-                        : "空闲";
+                        ? t("settingsSub.collection.logStage.cancelled")
+                        : t("settingsSub.collection.status.idle");
             return (
               <section
                 className="space-y-3 rounded-[6px] border p-4"
@@ -1647,9 +1972,9 @@ export function CollectionScheduleSubview({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-[14px] font-semibold">内容翻译进度（独立线程）</h2>
+                    <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.translation.title")}</h2>
                     <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                      仅使用免费翻译服务，按 主动搜索 &gt; RSS 推荐 &gt; 外部收藏 &gt; RSS 其余 依次翻译标题与正文。
+                      {t("settingsSub.collection.translation.subtitle")}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1665,7 +1990,11 @@ export function CollectionScheduleSubview({
                       className="btn-base btn-primary btn-sm"
                     >
                       <Play size={12} className={isRunning ? "animate-pulse" : ""} />
-                      <span>{isRunning ? "翻译中…" : "立即翻译"}</span>
+                      <span>
+                        {isRunning
+                          ? t("settingsSub.collection.translation.running")
+                          : t("settingsSub.collection.translation.start")}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1679,7 +2008,7 @@ export function CollectionScheduleSubview({
                       }
                     >
                       <Square size={12} />
-                      <span>中断</span>
+                      <span>{t("settingsSub.collection.translation.pause")}</span>
                     </button>
                   </div>
                 </div>
@@ -1716,7 +2045,7 @@ export function CollectionScheduleSubview({
                       >
                         {translationStatus.active_tier && (
                           <span className="mr-1.5 font-medium" style={{ color: "var(--ink)" }}>
-                            [{TRANSLATION_TIER_LABELS[translationStatus.active_tier]}]
+                            [{getTranslationTierLabel(translationStatus.active_tier, t)}]
                           </span>
                         )}
                         <span>{translationStatus.current_title ?? ""}</span>
@@ -1726,8 +2055,12 @@ export function CollectionScheduleSubview({
                     className="text-[11.5px] tabular-nums"
                     style={{ color: "var(--ink-secondary)" }}
                   >
-                    主动搜索 {remaining.active_search} · RSS 推荐 {remaining.rss_pool} · 外部收藏{" "}
-                    {remaining.bookmarks} · RSS 其余 {remaining.rss_rest}
+                    {t("settingsSub.collection.translation.remaining", {
+                      activeSearch: formatNumber(remaining.active_search),
+                      rssPool: formatNumber(remaining.rss_pool),
+                      bookmarks: formatNumber(remaining.bookmarks),
+                      rssRest: formatNumber(remaining.rss_rest),
+                    })}
                   </div>
                 </div>
               </section>
@@ -1758,17 +2091,47 @@ export function CollectionScheduleSubview({
               <section className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-[13px] font-semibold">
-                    实时运行日志（{filteredLogs.length} 条）
+                    {t("settingsSub.collection.logs.title", { count: filteredLogs.length })}
                   </h3>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
                     {(
                       [
-                        { id: "all", label: `全部 (${syncLogs.length})` },
-                        { id: "interest_gen", label: `关注点生成 (${interestLogCount})` },
-                        { id: "daily_sync", label: `RSS 采集 (${rssLogCount})` },
-                        { id: "active_search", label: `主动搜索 (${searchLogCount})` },
-                        { id: "bookmark_sync", label: `平台收藏 (${bookmarkLogCount})` },
-                        { id: "content_translation", label: `内容翻译 (${translationLogCount})` },
+                        {
+                          id: "all",
+                          label: t("settingsSub.collection.logs.filterAll", {
+                            count: formatNumber(syncLogs.length),
+                          }),
+                        },
+                        {
+                          id: "interest_gen",
+                          label: t("settingsSub.collection.logs.filterInterest", {
+                            count: formatNumber(interestLogCount),
+                          }),
+                        },
+                        {
+                          id: "daily_sync",
+                          label: t("settingsSub.collection.logs.filterRss", {
+                            count: formatNumber(rssLogCount),
+                          }),
+                        },
+                        {
+                          id: "active_search",
+                          label: t("settingsSub.collection.logs.filterSearch", {
+                            count: formatNumber(searchLogCount),
+                          }),
+                        },
+                        {
+                          id: "bookmark_sync",
+                          label: t("settingsSub.collection.logs.filterBookmarks", {
+                            count: formatNumber(bookmarkLogCount),
+                          }),
+                        },
+                        {
+                          id: "content_translation",
+                          label: t("settingsSub.collection.logs.filterTranslation", {
+                            count: formatNumber(translationLogCount),
+                          }),
+                        },
                       ] as const
                     ).map((tab) => (
                       <button
@@ -1795,7 +2158,7 @@ export function CollectionScheduleSubview({
                         onClick={onClearSyncLogs}
                         className="btn-base btn-secondary btn-sm ml-1"
                       >
-                        清空日志
+                        {t("settingsSub.collection.logs.clear")}
                       </button>
                     )}
                   </div>
@@ -1806,12 +2169,12 @@ export function CollectionScheduleSubview({
                 >
                   {filteredLogs.length === 0 ? (
                     <div style={{ color: "var(--ink-muted)" }}>
-                      暂无匹配的实时日志。触发关注点生成、RSS 采集、6 平台主动搜索、抓取社媒收藏或内容翻译后，将在此实时输出各阶段进度与报错详情。
+                      {t("settingsSub.collection.logs.empty")}
                     </div>
                   ) : (
                     <div className="space-y-1">
                       {[...filteredLogs].reverse().map((entry) => {
-                        const stageLabel = LOG_STAGE_LABELS[entry.stage] ?? entry.stage;
+                        const stageLabel = getLogStageLabel(entry.stage, t);
                         const isInterest = resolveSyncLogCategory(entry) === "interest_gen";
                         return (
                           <div key={entry.id} className="flex items-start gap-2">
@@ -1852,7 +2215,7 @@ export function CollectionScheduleSubview({
                                       : "var(--ink)",
                               }}
                             >
-                              {entry.detail}
+                              {localizeBackendMessage(entry.detail, t)}
                             </span>
                           </div>
                         );
@@ -1871,17 +2234,19 @@ export function CollectionScheduleSubview({
         <div className="space-y-5">
           {!settings ? (
             <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-              {loadingSettings ? "正在读取定时调度配置…" : "暂未读取到配置"}
+              {loadingSettings
+                ? t("settingsSub.collection.schedule.loading")
+                : t("settingsSub.collection.sources.empty")}
             </div>
           ) : (
             <section
               className="space-y-3 rounded-[6px] border p-4"
               style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
             >
-              <h2 className="text-[14px] font-semibold">自动调度周期</h2>
+              <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.schedule.title")}</h2>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <label className="block text-[12px]">
-                  RSS 每日采集与推荐
+                  {t("settingsSub.collection.schedule.rssLabel")}
                   <select
                     value={settings.rss_interval_mins ?? 60}
                     onChange={(e) =>
@@ -1891,14 +2256,14 @@ export function CollectionScheduleSubview({
                   >
                     {SCHEDULE_INTERVAL_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </option>
                     ))}
                   </select>
                 </label>
 
                 <label className="block text-[12px]">
-                  4 平台外部收藏抓取
+                  {t("settingsSub.collection.schedule.bookmarksLabel")}
                   <select
                     value={settings.bookmark_interval_mins ?? 240}
                     onChange={(e) =>
@@ -1911,14 +2276,14 @@ export function CollectionScheduleSubview({
                   >
                     {SCHEDULE_INTERVAL_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </option>
                     ))}
                   </select>
                 </label>
 
                 <label className="block text-[12px]">
-                  6 平台主动搜索
+                  {t("settingsSub.collection.schedule.searchLabel")}
                   <select
                     value={settings.active_search_schedule_mins ?? 720}
                     onChange={(e) =>
@@ -1931,7 +2296,7 @@ export function CollectionScheduleSubview({
                   >
                     {SCHEDULE_INTERVAL_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {t(opt.labelKey)}
                       </option>
                     ))}
                   </select>
@@ -1943,15 +2308,15 @@ export function CollectionScheduleSubview({
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
               >
                 <div className="font-medium" style={{ color: "var(--ink)" }}>
-                  兴趣画像与关注点周期演化
+                  {t("settingsSub.collection.schedule.evolveTitle")}
                 </div>
                 <p className="mt-0.5 leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  每日首轮采集完成后，距上一版本新增有效交互满 10 篇自动演化新版自然语言兴趣画像与各 Content Profile 个性化评分规则；也可在「内容配置」中手动立即演化。
+                  {t("settingsSub.collection.schedule.evolveDesc")}
                 </p>
               </div>
 
               <p className="text-[11.5px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
-                启动及休眠唤醒后延迟 5 分钟后台执行；本机回环模型在 Mac GPU &gt; 50% 时自动按优先级单发排队；仅在异常时发送系统通知。
+                {t("settingsSub.collection.schedule.runtimeNote")}
               </p>
 
               <div
@@ -1969,10 +2334,10 @@ export function CollectionScheduleSubview({
                       })
                     }
                   />
-                  <span>调试推荐系统</span>
+                  <span>{t("settingsSub.collection.schedule.debugLabel")}</span>
                 </label>
                 <p className="mt-1 pl-5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  开启后，新采集的文章将在数据目录 filter-logs/ 下记录每一轮三层去重、向量初筛、理解与评分、粗排/精排、入选池与深度分析日志；在「今日阅读流」条目标题右键「查看流日志」可查看。
+                  {t("settingsSub.collection.schedule.debugDesc")}
                 </p>
               </div>
             </section>
@@ -1980,7 +2345,7 @@ export function CollectionScheduleSubview({
 
           <section className="space-y-2">
             <div className="flex items-center justify-between">
-              <h3 className="text-[13.5px] font-semibold">后台任务运行日志</h3>
+              <h3 className="text-[13.5px] font-semibold">{t("settingsSub.collection.jobs.title")}</h3>
               <button
                 type="button"
                 disabled={loadingJobs}
@@ -1988,7 +2353,9 @@ export function CollectionScheduleSubview({
                 className="btn-base btn-secondary btn-sm"
               >
                 <RefreshCw size={12} className={loadingJobs ? "animate-spin" : ""} />
-                <span>{loadingJobs ? "加载中…" : "刷新日志"}</span>
+                <span>
+                  {loadingJobs ? t("common.loading") : t("settingsSub.collection.jobs.refresh")}
+                </span>
               </button>
             </div>
 
@@ -1997,31 +2364,39 @@ export function CollectionScheduleSubview({
                 className="rounded-[6px] border px-3 py-4 text-[12px]"
                 style={{ borderColor: "var(--border)", color: "var(--ink-muted)" }}
               >
-                正在加载后台任务日志…
+                {t("settingsSub.collection.jobs.loading")}
               </div>
             ) : (
               <div className="overflow-x-auto rounded-[6px] border" style={{ borderColor: "var(--border)" }}>
                 <table className="w-full table-fixed border-collapse text-[12px]">
                   <thead>
                     <tr style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-secondary)" }}>
-                      <th className="w-[124px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>任务类型</th>
-                      <th className="w-[72px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>状态</th>
-                      <th className="w-[104px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>时间</th>
-                      <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>摘要 / 错误</th>
+                      <th className="w-[124px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>
+                        {t("settingsSub.collection.jobs.colType")}
+                      </th>
+                      <th className="w-[72px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>
+                        {t("settingsSub.collection.jobs.colStatus")}
+                      </th>
+                      <th className="w-[104px] whitespace-nowrap border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>
+                        {t("settingsSub.collection.jobs.colTime")}
+                      </th>
+                      <th className="border-b px-3 py-1.5 text-left font-medium" style={{ borderColor: "var(--border)" }}>
+                        {t("settingsSub.collection.jobs.colSummary")}
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {jobRuns.length === 0 && (
                       <tr>
                         <td colSpan={4} className="px-3 py-3 text-center" style={{ color: "var(--ink-muted)" }}>
-                          暂无后台任务记录
+                          {t("settingsSub.collection.jobs.empty")}
                         </td>
                       </tr>
                     )}
                     {jobRuns.map((job) => (
                       <tr key={job.id} className="border-b align-top last:border-b-0" style={{ borderColor: "var(--border)" }}>
                         <td className="whitespace-nowrap px-3 py-2 font-medium" title={job.job_kind}>
-                          {JOB_KIND_ZH[job.job_kind] ?? job.job_kind}
+                          {getJobKindLabel(job.job_kind, t)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2">
                           <span
@@ -2041,17 +2416,19 @@ export function CollectionScheduleSubview({
                                     : "var(--accent)",
                             }}
                           >
-                            {JOB_STATUS_ZH[job.status] ?? job.status}
+                            {getJobStatusLabel(job.status, t)}
                           </span>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2 tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                          {job.started_at.slice(5, 16).replace("T", " ")}
+                          {formatShortTimestamp(job.started_at, formatDateTime)}
                         </td>
                         <td className="selectable break-words px-3 py-2 [overflow-wrap:anywhere]">
-                          <div className="leading-snug">{formatJobStatsSummary(job.stats_summary)}</div>
+                          <div className="leading-snug">
+                            {formatJobStatsSummary(job.stats_summary, t, formatNumber)}
+                          </div>
                           {job.error_summary && (
                             <div role="alert" className="mt-1 break-all text-[11.5px] leading-snug" style={{ color: "var(--danger)" }}>
-                              {job.error_summary}
+                              {localizeBackendMessage(job.error_summary, t)}
                             </div>
                           )}
                         </td>
@@ -2081,11 +2458,13 @@ export function CollectionScheduleSubview({
             <div className="mb-2 flex items-center gap-2">
               <AlertTriangle size={16} style={{ color: "var(--warning)" }} />
               <h2 id="delete-rss-feed-modal-title" className="text-[14px] font-semibold">
-                删除 RSS 订阅源
+                {t("settingsSub.collection.deleteFeed.title")}
               </h2>
             </div>
             <p className="mb-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-              确认删除订阅源「<strong style={{ color: "var(--ink)" }}>{pendingDeleteFeed.title}</strong>」？删除后将立即保存并不再抓取该源。
+              {t("settingsSub.collection.deleteFeed.confirmBefore")}
+              <strong style={{ color: "var(--ink)" }}>{pendingDeleteFeed.title}</strong>
+              {t("settingsSub.collection.deleteFeed.confirmAfter")}
             </p>
             <div
               className="selectable mb-4 truncate rounded-[5px] border px-2.5 py-1.5 font-mono text-[11.5px]"
@@ -2105,7 +2484,7 @@ export function CollectionScheduleSubview({
                 onClick={() => setPendingDeleteFeed(null)}
                 className="btn-base btn-secondary btn-sm"
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -2113,7 +2492,9 @@ export function CollectionScheduleSubview({
                 onClick={() => void handleConfirmDeleteFeed()}
                 className="btn-base btn-danger btn-sm"
               >
-                {deletingFeed ? "删除中…" : "确认删除"}
+                {deletingFeed
+                  ? t("settingsSub.collection.deleteFeed.deleting")
+                  : t("settingsSub.collection.deleteFeed.confirm")}
               </button>
             </div>
           </div>

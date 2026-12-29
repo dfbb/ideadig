@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useI18n, type TranslationKey } from "../i18n";
 import type { WikiEdgeRelation, WikiGraph, WikiPageSummary, WikiPageType } from "../lib/types";
 
 interface WikiGraphPanelProps {
@@ -17,21 +18,20 @@ const NODE_COLORS: Record<WikiPageType, string> = {
   opportunity: "var(--layer-infer)",
 };
 
-const NODE_LEGEND: Array<{ type: WikiPageType; label: string }> = [
-  { type: "direction", label: "方向" },
-  { type: "claim", label: "主张" },
-  { type: "concept", label: "概念" },
-  { type: "contradiction", label: "矛盾" },
-  { type: "opportunity", label: "机会" },
-  { type: "digest", label: "摘要" },
+const NODE_LEGEND: Array<{ type: WikiPageType; labelKey: TranslationKey }> = [
+  { type: "direction", labelKey: "reader.graph.node.direction" },
+  { type: "claim", labelKey: "reader.graph.node.claim" },
+  { type: "concept", labelKey: "reader.graph.node.concept" },
+  { type: "contradiction", labelKey: "reader.graph.node.contradiction" },
+  { type: "opportunity", labelKey: "reader.graph.node.opportunity" },
+  { type: "digest", labelKey: "reader.graph.node.digest" },
 ];
 
-const RELATION_LABELS: Record<WikiEdgeRelation, string> = {
-  related: "",
-  builds_on: "构建于",
-  supports: "支持",
-  contradicts: "矛盾",
-  inspires: "启发",
+const RELATION_LABEL_KEYS: Partial<Record<WikiEdgeRelation, TranslationKey>> = {
+  builds_on: "reader.graph.relation.builds_on",
+  supports: "reader.graph.relation.supports",
+  contradicts: "reader.graph.relation.contradicts",
+  inspires: "reader.graph.relation.inspires",
 };
 
 export function WikiGraphPanel({
@@ -40,6 +40,7 @@ export function WikiGraphPanel({
   activePageId,
   onSelectPage,
 }: WikiGraphPanelProps) {
+  const { t } = useI18n();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
   const layout = useMemo(() => {
@@ -91,7 +92,7 @@ export function WikiGraphPanel({
   if (!graph || graph.nodes.length === 0) {
     return (
       <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-        当前页面暂无关联概念图谱边。
+        {t("reader.graph.empty")}
       </div>
     );
   }
@@ -127,7 +128,7 @@ export function WikiGraphPanel({
                   strokeDasharray={isContra ? "4 3" : undefined}
                   opacity={highlighted ? 0.95 : 0.55}
                 />
-                {RELATION_LABELS[edge.relation] && (
+                {RELATION_LABEL_KEYS[edge.relation] && (
                   <text
                     x={mx}
                     y={my - 3}
@@ -135,7 +136,7 @@ export function WikiGraphPanel({
                     fontSize="9"
                     fill={isContra ? "var(--danger)" : "var(--ink-muted)"}
                   >
-                    {RELATION_LABELS[edge.relation]}
+                    {t(RELATION_LABEL_KEYS[edge.relation]!)}
                   </text>
                 )}
               </g>
@@ -200,7 +201,7 @@ export function WikiGraphPanel({
               className="inline-block h-1.5 w-1.5 rounded-full"
               style={{ backgroundColor: NODE_COLORS[item.type] }}
             />
-            <span>{item.label}</span>
+            <span>{t(item.labelKey)}</span>
           </span>
         ))}
       </div>
@@ -208,8 +209,8 @@ export function WikiGraphPanel({
       {/* Node list for reliable keyboard access */}
       <div className="space-y-1">
         <div className="text-[11px] font-medium" style={{ color: "var(--ink-muted)" }}>
-          {graph.nodes.length} 个关联节点 · {graph.edges.length} 条关系
-          {graph.nodes.length > layout.nodes.length && ` · 图中显示 ${layout.nodes.length} 个`}
+          {t("reader.graph.summaryNodes", { count: graph.nodes.length })} · {t("reader.graph.summaryEdges", { count: graph.edges.length })}
+          {graph.nodes.length > layout.nodes.length && ` · ${t("reader.graph.summaryShown", { count: layout.nodes.length })}`}
         </div>
         {graph.nodes.map((node) => {
           const confidence = pagesById.get(node.id)?.confidence ?? node.confidence;
@@ -232,9 +233,9 @@ export function WikiGraphPanel({
               <span
                 className="shrink-0 pl-1.5 text-[10.5px] tabular-nums"
                 style={{ color: "var(--ink-muted)" }}
-                title="AI 综合把握度"
+                title={t("reader.graph.confidenceTitle")}
               >
-                把握度 {Math.round(confidence * 100)}%
+                {t("reader.graph.confidenceLabel", { pct: Math.round(confidence * 100) })}
               </span>
             )}
           </button>

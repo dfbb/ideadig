@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { NotifyFn } from "../App";
+import { useI18n, type TranslationKey } from "../i18n";
 import type { FeedItemDto_Serialize, VoteStateDto } from "../lib/bindings";
 import {
   addBlockRule,
@@ -44,12 +45,12 @@ interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated
   onToggleZenMode?: () => void;
 }
 
-const VOTE_NOTIFY: Record<string, string> = {
-  like: "已点赞",
-  dislike: "已点踩",
-  not_interested: "已标记不感兴趣",
-  disagree: "已记录反对立场（已送 Wiki）",
-  clear_vote: "已取消投票",
+const VOTE_NOTIFY_KEYS: Record<string, TranslationKey> = {
+  like: "reader.pane.vote.like",
+  dislike: "reader.pane.vote.dislike",
+  not_interested: "reader.pane.vote.not_interested",
+  disagree: "reader.pane.vote.disagree",
+  clear_vote: "reader.pane.vote.clear_vote",
 };
 
 export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "translated_title">>({
@@ -72,6 +73,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   zenMode,
   onToggleZenMode,
 }: ReaderProps<T>) {
+  const { t } = useI18n();
   const id = selection?.id;
   const [detail, setDetail] = useState<FeedItem | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -280,9 +282,10 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
         note: note ?? null,
       });
       applyFeedbackResult(target.id, res);
-      onNotify(VOTE_NOTIFY[action] ?? "已更新反馈");
+      const notifyKey = VOTE_NOTIFY_KEYS[action];
+      onNotify(notifyKey ? t(notifyKey) : t("reader.pane.vote.updated"));
     } catch (err) {
-      onNotify(`提交反馈失败：${String(err)}`);
+      onNotify(t("reader.pane.vote.failed", { error: String(err) }));
     } finally {
       setSubmitting(target.id, false);
     }
@@ -295,9 +298,11 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     try {
       const res = await submitFeedback({ item_id: target.id, action });
       applyFeedbackResult(target.id, res);
-      onNotify(action === "bookmark" ? "已收藏" : "已取消收藏");
+      onNotify(
+        action === "bookmark" ? t("reader.pane.bookmark.added") : t("reader.pane.bookmark.removed")
+      );
     } catch (err) {
-      onNotify(`更新收藏失败：${String(err)}`);
+      onNotify(t("reader.pane.bookmark.failed", { error: String(err) }));
     } finally {
       setSubmitting(target.id, false);
     }
@@ -310,22 +315,22 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     setSubmitting(target.id, true);
     try {
       const rule = await addBlockRule({ kind: "source", value: sourceId, label });
-      onNotify(`已屏蔽来源：${label}`, {
-        actionLabel: "撤销",
+      onNotify(t("reader.pane.block.sourceAdded", { label }), {
+        actionLabel: t("reader.pane.block.undo"),
         onAction: () => {
           void removeBlockRule(rule.id)
             .then(() => {
               onBlocked?.();
               onRefreshStatus?.();
-              onNotify(`已恢复来源：${label}`);
+              onNotify(t("reader.pane.block.sourceRestored", { label }));
             })
-            .catch((e) => onNotify(`撤销屏蔽失败：${String(e)}`, true));
+            .catch((e) => onNotify(t("reader.pane.block.undoFailed", { error: String(e) }), true));
         },
       });
       onBlocked?.();
       onRefreshStatus?.();
     } catch (err) {
-      onNotify(`屏蔽来源失败：${String(err)}`, true);
+      onNotify(t("reader.pane.block.sourceFailed", { error: String(err) }), true);
     } finally {
       setSubmitting(target.id, false);
     }
@@ -337,22 +342,22 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     setSubmitting(target.id, true);
     try {
       const rule = await addBlockRule({ kind: "topic", value: normalized, label: normalized });
-      onNotify(`已屏蔽话题：${normalized}`, {
-        actionLabel: "撤销",
+      onNotify(t("reader.pane.block.topicAdded", { topic: normalized }), {
+        actionLabel: t("reader.pane.block.undo"),
         onAction: () => {
           void removeBlockRule(rule.id)
             .then(() => {
               onBlocked?.();
               onRefreshStatus?.();
-              onNotify(`已恢复话题：${normalized}`);
+              onNotify(t("reader.pane.block.topicRestored", { topic: normalized }));
             })
-            .catch((e) => onNotify(`撤销屏蔽失败：${String(e)}`, true));
+            .catch((e) => onNotify(t("reader.pane.block.undoFailed", { error: String(e) }), true));
         },
       });
       onBlocked?.();
       onRefreshStatus?.();
     } catch (err) {
-      onNotify(`屏蔽话题失败：${String(err)}`, true);
+      onNotify(t("reader.pane.block.topicFailed", { error: String(err) }), true);
     } finally {
       setSubmitting(target.id, false);
     }
@@ -388,9 +393,11 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
           )
         );
       }
-      onNotify(res.full_text_fetched ? "已补全正文" : "未获取到更多正文");
+      onNotify(
+        res.full_text_fetched ? t("reader.pane.hydrate.done") : t("reader.pane.hydrate.none")
+      );
     } catch (err) {
-      onNotify(`正文补全失败：${String(err)}`);
+      onNotify(t("reader.pane.hydrate.failed", { error: String(err) }));
     } finally {
       setHydratingId((prev) => (prev === targetId ? null : prev));
     }
@@ -420,9 +427,9 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
           )
         );
       }
-      onNotify("已完成中文翻译");
+      onNotify(t("reader.pane.translate.done"));
     } catch (err) {
-      onNotify(`翻译失败：${String(err)}`);
+      onNotify(t("reader.pane.translate.failed", { error: String(err) }));
     } finally {
       setTranslatingId((prev) => (prev === targetId ? null : prev));
     }
@@ -435,7 +442,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       const rows = await loadComments({ item_id: item.id, limit: 20 });
       setComments((prev) => ({ ...prev, [item.id]: rows }));
     } catch (err) {
-      onNotify(`加载评论失败：${String(err)}`);
+      onNotify(t("reader.pane.comments.failed", { error: String(err) }));
     } finally {
       setCommentsId((prev) => (prev === item.id ? null : prev));
     }
@@ -443,15 +450,17 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
   const open = (target: string) => {
     if (!/^https?:\/\//.test(target)) return;
-    void openExternalPath({ target }).catch((err) => onNotify(`无法打开原文：${String(err)}`, true));
+    void openExternalPath({ target }).catch((err) =>
+      onNotify(t("reader.pane.openFailed", { error: String(err) }), true)
+    );
   };
 
   const copyLink = (target: string) => {
     if (!target) return;
     void navigator.clipboard
       ?.writeText(target)
-      .then(() => onNotify("已复制原文链接"))
-      .catch(() => onNotify("复制链接失败", true));
+      .then(() => onNotify(t("reader.pane.copySuccess")))
+      .catch(() => onNotify(t("reader.pane.copyFailed"), true));
   };
 
   useEffect(() => {
@@ -538,10 +547,10 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     return (
       <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6">
         <p role="alert" className="break-all">
-          无法读取正文 · {loadError}
+          {t("reader.pane.loadError", { error: loadError })}
         </p>
         <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>
-          重试
+          {t("common.retry")}
         </button>
       </div>
     );

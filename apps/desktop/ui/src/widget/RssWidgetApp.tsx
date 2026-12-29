@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   applyTheme,
   computeWidgetItemsPerPage,
@@ -114,12 +115,24 @@ interface WidgetEntry {
   title: string;
   translated_title: string | null;
   source_title: string;
+  platform?: string;
+  rss_source_title?: string | null;
+  author?: string | null;
   url: string;
   read_state: ReadState;
   clickedInWidget: boolean;
 }
 
 export default function RssWidgetApp() {
+  const { t, locale } = useI18n();
+  const resolveEntrySource = useCallback(
+    (entry: WidgetEntry) =>
+      entry.platform
+        ? formatWidgetItemSourceTitle(entry.platform, entry.rss_source_title, entry.author, t)
+        : entry.source_title,
+    [t]
+  );
+
   const [theme, setTheme] = useState<ThemePreference>(() =>
     normalizeThemePreference(document.documentElement.dataset.theme, "system")
   );
@@ -195,10 +208,14 @@ export default function RssWidgetApp() {
 
   const layoutKey = useMemo(
     () =>
+      `${locale}\u0003` +
       items
-        .map((it) => `${it.id}\u0001${it.translated_title || it.title}\u0001${it.source_title}`)
+        .map(
+          (it) =>
+            `${it.id}\u0001${it.translated_title || it.title}\u0001${resolveEntrySource(it)}`
+        )
         .join("\u0002"),
-    [items]
+    [items, locale, resolveEntrySource]
   );
 
   // Observe live list viewport width & height so resize / font changes repack pages instantaneously
@@ -304,6 +321,7 @@ export default function RssWidgetApp() {
     }
   }, [
     items,
+    locale,
     layoutKey,
     widgetFontFamily,
     widgetFontSize,
@@ -460,11 +478,10 @@ export default function RssWidgetApp() {
               id: r.id,
               title: r.title,
               translated_title: r.translated_title,
-              source_title: formatWidgetItemSourceTitle(
-                r.platform,
-                rssMap.get(r.source_id),
-                r.author
-              ),
+              source_title: "",
+              platform: r.platform,
+              rss_source_title: rssMap.get(r.source_id),
+              author: r.author,
               url: r.canonical_url,
               read_state: r.read_state,
               clickedInWidget: Boolean(r.widget_clicked),
@@ -520,7 +537,10 @@ export default function RssWidgetApp() {
               id: r.id,
               title: r.title,
               translated_title: r.translated_title,
-              source_title: formatWidgetItemSourceTitle(r.platform, null, r.author),
+              source_title: "",
+              platform: r.platform,
+              rss_source_title: null,
+              author: r.author,
               url: r.canonical_url,
               read_state: r.read_state,
               clickedInWidget: Boolean(r.widget_clicked),
@@ -1078,7 +1098,7 @@ export default function RssWidgetApp() {
                   overflow: "hidden",
                 }}
               >
-                单行标题高度基准 Ag
+                {t("widget.probeLine")}
               </div>
               <div
                 className="truncate"
@@ -1120,7 +1140,7 @@ export default function RssWidgetApp() {
                       className="truncate"
                       style={{ fontSize: sourceFontSize, lineHeight: 1.2 }}
                     >
-                      {entry.source_title}
+                      {resolveEntrySource(entry)}
                     </div>
                   </div>
                 </div>
@@ -1136,10 +1156,10 @@ export default function RssWidgetApp() {
           >
             <div>
               {loading
-                ? "加载中…"
+                ? t("common.loading")
                 : widgetFeedMode === "recommended"
-                  ? "近期暂无未读推荐条目"
-                  : "近期暂无未读订阅与搜索条目"}
+                  ? t("widget.emptyRecommended")
+                  : t("widget.emptyAll")}
             </div>
             {!loading && (
               <div className="flex items-center gap-2">
@@ -1163,7 +1183,7 @@ export default function RssWidgetApp() {
                   }}
                 >
                   <RefreshCw size={11} className={syncTriggered ? "animate-spin" : ""} />
-                  <span>{syncTriggered ? "已启动同步" : "立即同步"}</span>
+                  <span>{syncTriggered ? t("widget.syncTriggered") : t("widget.syncNow")}</span>
                 </button>
                 <button
                   type="button"
@@ -1179,7 +1199,7 @@ export default function RssWidgetApp() {
                   }}
                 >
                   <ExternalLink size={11} />
-                  <span>打开主窗口</span>
+                  <span>{t("widget.openMainWindow")}</span>
                 </button>
               </div>
             )}
@@ -1195,7 +1215,7 @@ export default function RssWidgetApp() {
               <button
                 key={entry.id}
                 type="button"
-                title="左键打开原文 · 右键在 IdeaDig 主窗口中深度阅读"
+                title={t("widget.itemTooltip")}
                 onClick={(e) => handleItemClick(e, entry)}
                 onContextMenu={(e) => handleItemContextMenu(e, entry)}
                 className="group flex w-full shrink-0 items-start gap-2 px-4 text-left transition-colors"
@@ -1243,7 +1263,7 @@ export default function RssWidgetApp() {
                       color: metaColor,
                     }}
                   >
-                    {entry.source_title}
+                    {resolveEntrySource(entry)}
                   </div>
                 </div>
               </button>
@@ -1265,7 +1285,7 @@ export default function RssWidgetApp() {
               e.stopPropagation();
               if (isTauriRuntime()) void emit("widget-show-main");
             }}
-            title="点击打开 IdeaDig 主窗口"
+            title={t("widget.openMainTooltip")}
             className="shrink-0 font-semibold tracking-tight transition-opacity hover:opacity-80"
             style={{
               fontSize: Math.max(10.5, Math.round(widgetFontSize * 0.78 * 10) / 10),
@@ -1276,7 +1296,7 @@ export default function RssWidgetApp() {
           </button>
           {displayDate !== getTodayLocalDate() && items.length > 0 && (
             <span
-              title={`今日暂无新内容，已自动展示最近更新的 ${displayDate}`}
+              title={t("widget.fallbackDateTooltip", { date: displayDate })}
               className="rounded px-1 py-[1px] tabular-nums"
               style={{
                 fontSize: Math.max(9.5, Math.round(widgetFontSize * 0.68 * 10) / 10),
@@ -1298,8 +1318,8 @@ export default function RssWidgetApp() {
                   e.stopPropagation();
                   advancePage(-1);
                 }}
-                aria-label="上一页"
-                title="上一页"
+                aria-label={t("widget.prevPage")}
+                title={t("widget.prevPage")}
                 className="rounded p-0.5 transition-opacity hover:opacity-80"
                 style={{ color: metaColor }}
               >
@@ -1312,8 +1332,8 @@ export default function RssWidgetApp() {
                   e.stopPropagation();
                   advancePage(1);
                 }}
-                aria-label="下一页"
-                title="下一页"
+                aria-label={t("widget.nextPage")}
+                title={t("widget.nextPage")}
                 className="rounded p-0.5 transition-opacity hover:opacity-80"
                 style={{ color: metaColor }}
               >
@@ -1329,8 +1349,8 @@ export default function RssWidgetApp() {
                 e.stopPropagation();
                 void fetchWidgetItems(widgetFeedModeRef.current, false);
               }}
-              aria-label="刷新列表"
-              title="刷新小组件列表"
+              aria-label={t("widget.refreshList")}
+              title={t("widget.refreshTooltip")}
               className="rounded p-0.5 transition-opacity hover:opacity-80"
               style={{ color: metaColor }}
             >
@@ -1345,7 +1365,9 @@ export default function RssWidgetApp() {
             }}
           >
             {totalPages > 1 ? `${safePageIndex + 1}/${totalPages} · ` : ""}
-            更新 {lastUpdatedLabel.split(" ")[1] ?? lastUpdatedLabel}
+            {t("widget.updatedAt", {
+              time: lastUpdatedLabel.split(" ")[1] ?? lastUpdatedLabel,
+            })}
           </span>
         </div>
       </footer>
@@ -1353,7 +1375,7 @@ export default function RssWidgetApp() {
       {/* Bottom-right 18x18 resize grip (fixed top-left anchor) */}
       <div
         role="separator"
-        aria-label="调整 Widget 大小"
+        aria-label={t("widget.resizeLabel")}
         className="absolute right-[3px] bottom-[3px] flex h-[18px] w-[18px] items-end justify-end p-[2px]"
         style={{ cursor: "nwse-resize" }}
         onMouseDown={(e) => e.stopPropagation()}

@@ -1,28 +1,14 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as tsJsonHook from "../../lib/__tests__/ts-json-hook.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const viewsDir = path.resolve(__dirname, "..");
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, specifier);
-      if (!path.extname(candidate) && fs.existsSync(`${candidate}.ts`)) {
-        return { url: pathToFileURL(`${candidate}.ts`).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
+registerHooks(tsJsonHook);
 
 const chatState = await import(pathToFileURL(path.join(viewsDir, "chatSessionState.ts")).href);
 
@@ -98,4 +84,43 @@ test("withEvolutionTimeout rejects hung promise so button never stays stuck in æ
   );
   const fast = await chatState.withEvolutionTimeout(Promise.resolve("ok-commit"), 500);
   assert.equal(fast, "ok-commit");
+});
+
+test("chatSessionState helpers honor injected non-zh translator", async () => {
+  const dict = {
+    "chat.evolution.timeout": "Evolution timed out after {seconds}s. Please retry.",
+    "chat.article.currentLabel": "current article",
+    "chat.articleStarter.methodology.title": "Methodology breakdown",
+    "chat.articleStarter.methodology.summary": "Deconstruct the core claims with your framework.",
+    "chat.articleStarter.methodology.prompt": "Break down \"{title}\" with my framework.",
+    "chat.articleStarter.arguments.title": "Arguments & fragile premises",
+    "chat.articleStarter.arguments.summary": "Extract key evidence and hidden assumptions.",
+    "chat.articleStarter.arguments.prompt": "Extract core arguments of \"{title}\".",
+    "chat.articleStarter.wikiCompare.title": "Compare with my wiki",
+    "chat.articleStarter.wikiCompare.summary": "Find net information gain against prior notes.",
+    "chat.articleStarter.wikiCompare.prompt": "Compare \"{title}\" with my personal wiki.",
+    "chat.articleStarter.counterview.title": "Counterarguments & falsification",
+    "chat.articleStarter.counterview.summary": "Challenge the thesis with falsifiable checks.",
+    "chat.articleStarter.counterview.prompt": "Challenge \"{title}\" from the opposite angle.",
+  };
+  const mockT = (key, params) => {
+    const template = dict[key] ?? key;
+    if (!params) return template;
+    return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) =>
+      Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : `{${k}}`
+    );
+  };
+
+  const starters = chatState.buildArticleStarterPrompts("   ", mockT);
+  assert.equal(starters.length, 4);
+  assert.equal(starters[0].title, "Methodology breakdown");
+  assert.equal(starters[0].summary, "Deconstruct the core claims with your framework.");
+  assert.equal(starters[0].prompt, "Break down \"current article\" with my framework.");
+  assert.equal(starters[3].prompt, "Challenge \"current article\" from the opposite angle.");
+
+  const never = new Promise(() => {});
+  await assert.rejects(
+    () => chatState.withEvolutionTimeout(never, 2000 - 1960, mockT),
+    /Evolution timed out after 0s\. Please retry\./
+  );
 });

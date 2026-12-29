@@ -17,6 +17,7 @@ import {
   Sparkles,
   UserCheck,
 } from "lucide-react";
+import { useI18n, type TranslationKey } from "../i18n";
 import { formatShortcut } from "../lib/desktopShell";
 import { listFeed, wikiSearch } from "../lib/ipc";
 import type { FeedItem, ViewId, WikiSearchHit } from "../lib/types";
@@ -42,9 +43,19 @@ export interface CommandPaletteProps {
   onNewStudio: () => void;
 }
 
+type PaletteGroup = "navigation" | "actions" | "settings" | "wiki" | "feed";
+
+const GROUP_LABEL_KEYS: Record<PaletteGroup, TranslationKey> = {
+  navigation: "chrome.palette.group.navigation",
+  actions: "chrome.palette.group.actions",
+  settings: "chrome.palette.group.settings",
+  wiki: "chrome.palette.group.wiki",
+  feed: "chrome.palette.group.feed",
+};
+
 interface PaletteEntry {
   id: string;
-  group: "导航" | "常用操作" | "设置直达" | "知识库" | "阅读流";
+  group: PaletteGroup;
   title: string;
   subtitle?: string;
   keywords?: string;
@@ -71,6 +82,7 @@ export function CommandPalette({
   onNewChat,
   onNewStudio,
 }: CommandPaletteProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [wikiHits, setWikiHits] = useState<WikiSearchHit[]>([]);
@@ -128,7 +140,11 @@ export function CommandPalette({
         }
         setWikiHits(wikis);
         setFeedHits(mergedFeeds);
-        setSearchError(failed && wikis.length === 0 && mergedFeeds.length === 0 ? "部分检索源暂不可用" : null);
+        setSearchError(
+          failed && wikis.length === 0 && mergedFeeds.length === 0
+            ? t("chrome.palette.searchError")
+            : null
+        );
         setSearching(false);
       });
     }, 150);
@@ -136,67 +152,67 @@ export function CommandPalette({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, query, feedDate]);
+  }, [open, query, feedDate, t]);
 
   const staticEntries = useMemo<PaletteEntry[]>(
     () => [
       // Primary workspaces
       {
         id: "nav-feed",
-        group: "导航",
-        title: "今日阅读流",
-        subtitle: "查看 AI 精选推荐、全部 RSS、主动搜索与外部收藏",
-        keywords: "feed rss read 阅读 推荐 信息流",
+        group: "navigation",
+        title: t("shell.menu.navFeed"),
+        subtitle: t("chrome.palette.nav.feed.subtitle"),
+        keywords: t("chrome.palette.nav.feed.keywords"),
         shortcut: "Mod+1",
         icon: Rss,
         run: () => onSelectView("feed"),
       },
       {
         id: "nav-wiki",
-        group: "导航",
-        title: "个人知识库",
-        subtitle: "浏览四层认知 Wiki、概念图谱与修订历史",
-        keywords: "wiki knowledge 知识库 图谱 主张",
+        group: "navigation",
+        title: t("shell.menu.navWiki"),
+        subtitle: t("chrome.palette.nav.wiki.subtitle"),
+        keywords: t("chrome.palette.nav.wiki.keywords"),
         shortcut: "Mod+2",
         icon: BookOpen,
         run: () => onSelectView("wiki"),
       },
       {
         id: "nav-chat",
-        group: "导航",
-        title: "知识对话",
-        subtitle: "基于个人知识库与文章深度追问、方法论分析",
-        keywords: "chat pi ai 对话 提问 问答",
+        group: "navigation",
+        title: t("shell.menu.navChat"),
+        subtitle: t("chrome.palette.nav.chat.subtitle"),
+        keywords: t("chrome.palette.nav.chat.keywords"),
         shortcut: "Mod+3",
         icon: MessageSquareText,
         run: () => onSelectView("chat"),
       },
       {
         id: "nav-studio",
-        group: "导航",
-        title: "创作台",
-        subtitle: "基于知识库证据生成深度文章、研报或 PPT 演示",
-        keywords: "studio write doc ppt 创作 写作 演示",
+        group: "navigation",
+        title: t("shell.menu.navStudio"),
+        subtitle: t("chrome.palette.nav.studio.subtitle"),
+        keywords: t("chrome.palette.nav.studio.keywords"),
         shortcut: "Mod+4",
         icon: PenTool,
         run: () => onSelectView("studio"),
       },
       {
         id: "nav-profile",
-        group: "导航",
-        title: "认知与兴趣",
-        subtitle: "管理兴趣方向关键词、个人立场与思维方法论",
-        keywords: "profile interest stance methodology 认知 兴趣 立场 方法论",
+        group: "navigation",
+        title: t("shell.menu.navProfile"),
+        subtitle: t("chrome.palette.nav.profile.subtitle"),
+        keywords: t("chrome.palette.nav.profile.keywords"),
         shortcut: "Mod+5",
         icon: UserCheck,
         run: () => onSelectView("profile"),
       },
       {
         id: "nav-settings",
-        group: "导航",
-        title: "采集与设置",
-        subtitle: "信息源、AI 模型、内容分类、推荐策略与外观",
-        keywords: "settings config 设置 配置",
+        group: "navigation",
+        title: t("chrome.sidebar.navSettings"),
+        subtitle: t("chrome.palette.nav.settings.subtitle"),
+        keywords: t("chrome.palette.nav.settings.keywords"),
         shortcut: "Mod+,",
         icon: Settings,
         run: () => onSelectView("settings"),
@@ -204,64 +220,64 @@ export function CommandPalette({
       // Quick actions
       {
         id: "act-sync-all",
-        group: "常用操作",
-        title: "立即全面同步",
-        subtitle: "并行启动 RSS、6 平台主动搜索与外部收藏抓取",
-        keywords: "sync fetch refresh 同步 抓取 刷新",
+        group: "actions",
+        title: t("chrome.palette.act.syncAll.title"),
+        subtitle: t("chrome.palette.act.syncAll.subtitle"),
+        keywords: t("chrome.palette.act.syncAll.keywords"),
         icon: RefreshCw,
         run: onTriggerSync,
       },
       {
         id: "act-sync-rss",
-        group: "常用操作",
-        title: "仅抓取 RSS 与推荐",
-        subtitle: "拉取订阅源并运行评分、去重与推荐排序",
-        keywords: "rss sync 订阅 抓取",
+        group: "actions",
+        title: t("chrome.palette.act.syncRss.title"),
+        subtitle: t("chrome.palette.act.syncRss.subtitle"),
+        keywords: t("chrome.palette.act.syncRss.keywords"),
         icon: Rss,
         run: onTriggerRssSync,
       },
       {
         id: "act-active-search",
-        group: "常用操作",
-        title: "启动主动搜索",
-        subtitle: "围绕兴趣方向在 6 平台主动发现高增量内容",
-        keywords: "search active 主动搜索 探索",
+        group: "actions",
+        title: t("chrome.palette.act.activeSearch.title"),
+        subtitle: t("chrome.palette.act.activeSearch.subtitle"),
+        keywords: t("chrome.palette.act.activeSearch.keywords"),
         icon: Compass,
         run: onTriggerActiveSearch,
       },
       {
         id: "act-bookmarks",
-        group: "常用操作",
-        title: "抓取社媒收藏",
-        subtitle: "同步外部平台收藏作为强正样本",
-        keywords: "bookmark social 收藏 同步",
+        group: "actions",
+        title: t("chrome.palette.act.bookmarks.title"),
+        subtitle: t("chrome.palette.act.bookmarks.subtitle"),
+        keywords: t("chrome.palette.act.bookmarks.keywords"),
         icon: Sparkles,
         run: onTriggerBookmarkSync,
       },
       {
         id: "act-new-chat",
-        group: "常用操作",
-        title: "新建知识对话",
-        subtitle: "打开知识对话并开启空白会话",
-        keywords: "new chat 新建 对话",
+        group: "actions",
+        title: t("chrome.palette.act.newChat.title"),
+        subtitle: t("chrome.palette.act.newChat.subtitle"),
+        keywords: t("chrome.palette.act.newChat.keywords"),
         icon: MessageSquareText,
         run: onNewChat,
       },
       {
         id: "act-new-studio",
-        group: "常用操作",
-        title: "新建创作选题",
-        subtitle: "前往创作台开始新的文章或 PPT 项目",
-        keywords: "new studio write 新建 创作 写作",
+        group: "actions",
+        title: t("chrome.palette.act.newStudio.title"),
+        subtitle: t("chrome.palette.act.newStudio.subtitle"),
+        keywords: t("chrome.palette.act.newStudio.keywords"),
         icon: PenTool,
         run: onNewStudio,
       },
       {
         id: "act-theme",
-        group: "常用操作",
-        title: "切换浅色 / 深色主题",
-        subtitle: "在当前主题组的浅色与深色模式间切换",
-        keywords: "theme dark light 主题 暗色 浅色 外观",
+        group: "actions",
+        title: t("chrome.palette.act.theme.title"),
+        subtitle: t("chrome.palette.act.theme.subtitle"),
+        keywords: t("chrome.palette.act.theme.keywords"),
         icon: Moon,
         run: onToggleTheme,
       },
@@ -269,10 +285,10 @@ export function CommandPalette({
         ? [
             {
               id: "act-sidebar",
-              group: "常用操作" as const,
-              title: "展开 / 收起左侧导航栏",
-              subtitle: "释放更多横向空间用于精读、知识库与写作",
-              keywords: "sidebar collapse zen focus 侧边栏 收起 专注",
+              group: "actions" as const,
+              title: t("shell.menu.toggleSidebar"),
+              subtitle: t("chrome.palette.act.sidebar.subtitle"),
+              keywords: t("chrome.palette.act.sidebar.keywords"),
               shortcut: "Mod+\\",
               icon: Sliders,
               run: onToggleSidebar,
@@ -281,10 +297,10 @@ export function CommandPalette({
         : []),
       {
         id: "act-shortcuts",
-        group: "常用操作",
-        title: "查看键盘快捷键一览",
-        subtitle: "快速掌握阅读、导航与创作的全部快捷键",
-        keywords: "shortcut hotkey help 快捷键 帮助",
+        group: "actions",
+        title: t("chrome.palette.act.shortcuts.title"),
+        subtitle: t("chrome.palette.act.shortcuts.subtitle"),
+        keywords: t("chrome.palette.act.shortcuts.keywords"),
         shortcut: "?",
         icon: HelpCircle,
         run: onOpenShortcuts,
@@ -292,78 +308,79 @@ export function CommandPalette({
       // Direct settings jumps
       {
         id: "set-sources",
-        group: "设置直达",
-        title: "设置 · 采集源与浏览器诊断",
-        subtitle: "导入 OPML、管理 RSS 订阅源、主动搜索与浏览器连接",
-        keywords: "opml rss chrome diting browser 采集源 浏览器 诊断 登录",
+        group: "settings",
+        title: t("chrome.palette.set.sources.title"),
+        subtitle: t("chrome.palette.set.sources.subtitle"),
+        keywords: t("chrome.palette.set.sources.keywords"),
         icon: Rss,
         run: () => onJumpSettings("sources"),
       },
       {
         id: "set-progress",
-        group: "设置直达",
-        title: "设置 · 采集进度与实时日志",
-        subtitle: "查看关注点生成、RSS、搜索、收藏与翻译进度",
-        keywords: "progress log translate coldstart 进度 日志 翻译 冷启动",
+        group: "settings",
+        title: t("chrome.palette.set.progress.title"),
+        subtitle: t("chrome.palette.set.progress.subtitle"),
+        keywords: t("chrome.palette.set.progress.keywords"),
         icon: Activity,
         run: () => onJumpSettings("progress"),
       },
       {
         id: "set-schedule",
-        group: "设置直达",
-        title: "设置 · 自动调度与推荐调试日志",
-        subtitle: "配置自动同步周期、开启推荐过滤全链路调试日志",
-        keywords: "schedule cron debug filter log 调度 定时 调试 过滤日志",
+        group: "settings",
+        title: t("chrome.palette.set.schedule.title"),
+        subtitle: t("chrome.palette.set.schedule.subtitle"),
+        keywords: t("chrome.palette.set.schedule.keywords"),
         icon: Activity,
         run: () => onJumpSettings("schedule"),
       },
       {
         id: "set-models",
-        group: "设置直达",
-        title: "设置 · AI 模型、免费兜底与翻译服务",
-        subtitle: "配置外部/本地 LLM、语音转写、免费模型与翻译兜底",
-        keywords: "llm api key model ollama lmstudio translate deeplx 模型 连接 翻译 兜底",
+        group: "settings",
+        title: t("chrome.palette.set.models.title"),
+        subtitle: t("chrome.palette.set.models.subtitle"),
+        keywords: t("chrome.palette.set.models.keywords"),
         icon: Cpu,
         run: () => onJumpSettings("models"),
       },
       {
         id: "set-profiles",
-        group: "设置直达",
-        title: "设置 · 内容分类 Profile 与兴趣画像版本",
-        subtitle: "编辑内容分类规则、提示词模板及兴趣画像回滚",
-        keywords: "profile horizon prompt persona 内容配置 分类 画像 版本 回滚",
+        group: "settings",
+        title: t("chrome.palette.set.profiles.title"),
+        subtitle: t("chrome.palette.set.profiles.subtitle"),
+        keywords: t("chrome.palette.set.profiles.keywords"),
         icon: Sliders,
         run: () => onJumpSettings("content_profiles"),
       },
       {
         id: "set-recommendation",
-        group: "设置直达",
-        title: "设置 · 推荐效果、评分权重与屏蔽规则",
-        subtitle: "查看 7/30 天推荐指标、调整权重、管理已屏蔽来源与话题",
-        keywords: "rank weight block effectiveness 推荐 效果 权重 屏蔽",
+        group: "settings",
+        title: t("chrome.palette.set.recommendation.title"),
+        subtitle: t("chrome.palette.set.recommendation.subtitle"),
+        keywords: t("chrome.palette.set.recommendation.keywords"),
         icon: Sparkles,
         run: () => onJumpSettings("recommendation"),
       },
       {
         id: "set-corpus",
-        group: "设置直达",
-        title: "设置 · 数据目录、个人文档与扩展技能",
-        subtitle: "切换数据主目录、添加本地写作目录与技能目录",
-        keywords: "data dir storage corpus skills 目录 存储 文档 语料",
+        group: "settings",
+        title: t("chrome.palette.set.corpus.title"),
+        subtitle: t("chrome.palette.set.corpus.subtitle"),
+        keywords: t("chrome.palette.set.corpus.keywords"),
         icon: FolderOpen,
         run: () => onJumpSettings("corpus"),
       },
       {
         id: "set-appearance",
-        group: "设置直达",
-        title: "设置 · 主题外观、字体与桌面组件",
-        subtitle: "切换 13 款配色主题、调整字号与桌面 RSS 悬浮组件",
-        keywords: "appearance theme font widget tray 主题 字体 桌面组件 托盘",
+        group: "settings",
+        title: t("chrome.palette.set.appearance.title"),
+        subtitle: t("chrome.palette.set.appearance.subtitle"),
+        keywords: t("chrome.palette.set.appearance.keywords"),
         icon: Moon,
         run: () => onJumpSettings("appearance"),
       },
     ],
     [
+      t,
       onSelectView,
       onJumpSettings,
       onTriggerSync,
@@ -382,7 +399,8 @@ export function CommandPalette({
     const q = query.trim().toLowerCase();
     const filteredStatic = q
       ? staticEntries.filter((entry) => {
-          const haystack = `${entry.title} ${entry.subtitle ?? ""} ${entry.keywords ?? ""} ${entry.group}`.toLowerCase();
+          const groupLabel = t(GROUP_LABEL_KEYS[entry.group]);
+          const haystack = `${entry.title} ${entry.subtitle ?? ""} ${entry.keywords ?? ""} ${groupLabel}`.toLowerCase();
           return q.split(/\s+/).every((part) => haystack.includes(part));
         })
       : staticEntries;
@@ -401,7 +419,7 @@ export function CommandPalette({
 
     const dynamicWiki: PaletteEntry[] = wikiHits.map((hit) => ({
       id: `wiki-${hit.id}`,
-      group: "知识库",
+      group: "wiki",
       title: hit.title,
       subtitle: cleanSnippet(hit.snippet, hit.path),
       icon: BookOpen,
@@ -410,7 +428,7 @@ export function CommandPalette({
 
     const dynamicFeed: PaletteEntry[] = feedHits.map((item) => ({
       id: `feed-${item.id}`,
-      group: "阅读流",
+      group: "feed",
       title: item.translated_title || item.title,
       subtitle: item.source_title || item.platform,
       icon: Rss,
@@ -418,7 +436,7 @@ export function CommandPalette({
     }));
 
     return [...filteredStatic, ...dynamicWiki, ...dynamicFeed];
-  }, [query, staticEntries, wikiHits, feedHits, onJumpWikiPage, onJumpFeedItem]);
+  }, [query, staticEntries, wikiHits, feedHits, onJumpWikiPage, onJumpFeedItem, t]);
 
   useEffect(() => {
     setSelectedIndex((prev) => {
@@ -451,7 +469,7 @@ export function CommandPalette({
         }}
       >
         <h2 id="command-palette-title" className="sr-only">
-          全局命令面板
+          {t("chrome.palette.modalTitle")}
         </h2>
         <div
           className="flex items-center gap-2 border-b px-3.5 py-2.5"
@@ -481,16 +499,16 @@ export function CommandPalette({
                 execute(entries[selectedIndex]);
               }
             }}
-            placeholder="跳转工作区、搜索设置项、执行同步或检索知识库与文章…"
-            aria-label="全局命令与检索"
+            placeholder={t("chrome.palette.inputPlaceholder")}
+            aria-label={t("chrome.palette.inputAria")}
             spellCheck={false}
             autoComplete="off"
-            className="w-full bg-transparent text-[13.5px] outline-none"
+            className="min-w-0 w-full bg-transparent text-[13.5px] outline-none"
             style={{ color: "var(--ink)" }}
           />
           {searching && (
             <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-              检索中…
+              {t("chrome.palette.searching")}
             </span>
           )}
           {!searching && searchError && (
@@ -502,7 +520,7 @@ export function CommandPalette({
 
         <div
           role="listbox"
-          aria-label="命令结果"
+          aria-label={t("chrome.palette.resultsAria")}
           className="scroll-region max-h-[358px] px-1.5 pb-2.5 pt-1"
         >
           {entries.length === 0 ? (
@@ -510,7 +528,7 @@ export function CommandPalette({
               className="px-4 py-8 text-center text-[12.5px]"
               style={{ color: "var(--ink-muted)" }}
             >
-              未找到与「{query}」匹配的命令、设置或内容
+              {t("chrome.palette.empty", { query })}
             </div>
           ) : (
             entries.map((entry, idx) => {
@@ -525,7 +543,7 @@ export function CommandPalette({
                       className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-wide"
                       style={{ color: "var(--ink-muted)" }}
                     >
-                      {entry.group}
+                      {t(GROUP_LABEL_KEYS[entry.group])}
                     </div>
                   )}
                   <button
@@ -552,12 +570,16 @@ export function CommandPalette({
                         }}
                       />
                       <span className="min-w-0">
-                        <span className="block truncate text-[13px] font-medium">
+                        <span
+                          className="block truncate text-[13px] font-medium"
+                          title={entry.title}
+                        >
                           {entry.title}
                         </span>
                         {entry.subtitle && (
                           <span
                             className="block truncate text-[11.5px]"
+                            title={entry.subtitle}
                             style={{ color: "var(--ink-muted)" }}
                           >
                             {entry.subtitle}
@@ -578,15 +600,15 @@ export function CommandPalette({
         </div>
 
         <div
-          className="flex items-center justify-between border-t px-3.5 py-1.5 text-[11px]"
+          className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-t px-3.5 py-1.5 text-[11px]"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--bg-canvas)",
             color: "var(--ink-muted)",
           }}
         >
-          <span>↑↓ 选择 · Enter 执行 · Esc 关闭</span>
-          <span>输入 2 字以上自动联合检索知识库与当日文章</span>
+          <span>{t("chrome.palette.footerKeys")}</span>
+          <span>{t("chrome.palette.footerHint")}</span>
         </div>
       </div>
     </Modal>

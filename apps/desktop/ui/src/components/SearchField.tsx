@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
+import { useI18n } from "../i18n";
 import { formatShortcut, isPlatformMod } from "../lib/desktopShell";
 
 interface SearchFieldProps {
@@ -8,6 +9,7 @@ interface SearchFieldProps {
 }
 
 export function SearchField({ label, onSearch }: SearchFieldProps) {
+  const { t } = useI18n();
   const input = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState("");
   const [composing, setComposing] = useState(false);
@@ -66,7 +68,8 @@ export function SearchField({ label, onSearch }: SearchFieldProps) {
       {value ? (
         <button
           type="button"
-          aria-label="清空搜索"
+          aria-label={t("chrome.search.clear")}
+          title={t("chrome.search.clear")}
           className="btn-ghost absolute right-1 rounded p-1"
           onClick={() => { setValue(""); input.current?.focus(); }}
         >

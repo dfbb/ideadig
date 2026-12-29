@@ -13,7 +13,6 @@ import {
   X,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
-import { formatAge } from "../components/FeedDetailPane";
 import { FeedReader } from "../components/FeedReader";
 import { SplitHandle, useResizableWidth } from "../components/SplitHandle";
 import {
@@ -29,6 +28,7 @@ import {
   type FilterLogTarget,
 } from "../components/FilterLogModal";
 import { SearchField } from "../components/SearchField";
+import { localizeBackendMessage, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
 import type { FeedItemDto_Serialize } from "../lib/bindings";
 import { useContentProfileNames } from "../lib/contentProfiles";
 import { formatWidgetItemSourceTitle } from "../lib/desktopShell";
@@ -73,13 +73,38 @@ interface FeedViewProps {
 
 const DAILY_FEED_TABS: Array<{
   id: Exclude<FeedTabFilter, "bookmarks" | "unread">;
-  label: string;
+  labelKey: TranslationKey;
 }> = [
-  { id: "recommended", label: "推荐" },
-  { id: "all", label: "全部 RSS" },
-  { id: "high_gain", label: "高增量" },
-  { id: "active_search", label: "主动搜索" },
+  { id: "recommended", labelKey: "feed.tab.recommended" },
+  { id: "all", labelKey: "feed.tab.allRss" },
+  { id: "high_gain", labelKey: "feed.tab.highGain" },
+  { id: "active_search", labelKey: "shell.translationTier.active_search" },
 ];
+
+const FEEDBACK_LABEL_KEYS: Record<string, TranslationKey> = {
+  like: "feed.feedback.like",
+  dislike: "feed.feedback.dislike",
+  not_interested: "feed.feedback.not_interested",
+  disagree: "feed.feedback.disagree",
+  read: "feed.feedback.read",
+};
+
+const AUTO_FALLBACK_DATE_TOKEN = "__IDEADIG_FALLBACK_DATE__";
+
+function formatFeedAge(iso: string | null, t: TranslateFn): string {
+  if (!iso) return t("feed.age.recent");
+  const trimmed = iso.trim();
+  const ts = /^\d{9,11}(?:\.\d+)?$/.test(trimmed)
+    ? Number(trimmed) * 1000
+    : /^\d{12,14}$/.test(trimmed)
+      ? Number(trimmed)
+      : Date.parse(trimmed);
+  if (Number.isNaN(ts)) return trimmed;
+  const hours = Math.max(0, Math.round((Date.now() - ts) / 3600000));
+  if (hours < 1) return t("feed.age.justNow");
+  if (hours < 24) return t("feed.age.hoursAgo", { count: hours });
+  return t("feed.age.daysAgo", { count: Math.round(hours / 24) });
+}
 
 const FEED_PAGE_SIZE = 300;
 
@@ -103,7 +128,8 @@ function itemInfoGainPercent(item: FeedItem): number {
 }
 
 function SourceKindIcon({ kind }: { kind: "rss" | "search" }) {
-  const label = kind === "rss" ? "RSS" : "主动搜索";
+  const { t } = useI18n();
+  const label = kind === "rss" ? t("feed.sourceKind.rss") : t("shell.translationTier.active_search");
   const Icon = kind === "rss" ? Rss : Search;
   return (
     <span className="inline-flex shrink-0 items-center" title={label}>
@@ -142,6 +168,7 @@ export const FeedView = memo(function FeedView({
   onRefreshStatus,
   refreshToken,
 }: FeedViewProps) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<FeedTabFilter>("recommended");
   const [query, setQuery] = useState("");
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -208,7 +235,7 @@ export const FeedView = memo(function FeedView({
       {/* Filter toolbar */}
       <div
         role="toolbar"
-        aria-label="阅读流筛选"
+        aria-label={t("feed.toolbar.ariaLabel")}
         className="chrome flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
         style={{
           backgroundColor: "var(--bg-surface)",
@@ -216,17 +243,17 @@ export const FeedView = memo(function FeedView({
         }}
       >
         <div className="flex items-center gap-2">
-          <div className="segmented" role="tablist" aria-label="每日信息流视图切换">
-            {DAILY_FEED_TABS.map((t) => (
+          <div className="segmented" role="tablist" aria-label={t("feed.toolbar.tablistAria")}>
+            {DAILY_FEED_TABS.map((tabItem) => (
               <button
-                key={t.id}
+                key={tabItem.id}
                 type="button"
                 role="tab"
-                aria-selected={tab === t.id}
-                onClick={() => setTab(t.id)}
+                aria-selected={tab === tabItem.id}
+                onClick={() => setTab(tabItem.id)}
                 className="segmented-item"
               >
-                {t.label}
+                {t(tabItem.labelKey)}
               </button>
             ))}
           </div>
@@ -244,7 +271,7 @@ export const FeedView = memo(function FeedView({
             className={`btn-base text-[12px] ${tab === "bookmarks" ? "btn-primary" : "btn-secondary"}`}
           >
             <Bookmark size={12} />
-            <span>外部收藏</span>
+            <span>{t("feed.toolbar.bookmarks")}</span>
           </button>
 
           {tab !== "bookmarks" && tab !== "all" && (
@@ -252,11 +279,11 @@ export const FeedView = memo(function FeedView({
               type="button"
               aria-pressed={unreadOnly}
               onClick={() => setUnreadOnly((prev) => !prev)}
-              title="只显示尚未阅读的文章 (快捷键 U)"
+              title={t("feed.toolbar.unreadOnlyTitle")}
               className={`btn-base btn-sm text-[12px] ${unreadOnly ? "btn-primary" : "btn-secondary"}`}
             >
               <Filter size={11} />
-              <span>仅未读</span>
+              <span>{t("feed.toolbar.unreadOnly")}</span>
               <kbd
                 className="kbd-hint"
                 style={
@@ -280,19 +307,24 @@ export const FeedView = memo(function FeedView({
             key={searchResetKey}
             label={
               tab === "bookmarks"
-                ? "搜索收藏"
+                ? t("feed.search.bookmarks")
                 : tab === "all"
-                  ? "搜索当日 RSS"
+                  ? t("feed.search.allRss")
                   : tab === "active_search"
-                    ? "搜索主动搜索结果"
-                    : "搜索标题、摘要或正文"
+                    ? t("feed.search.activeSearch")
+                    : t("feed.search.default")
             }
             onSearch={setQuery}
           />
         </div>
       </div>
 
-      {autoFallbackNotice && tab === "recommended" && (
+      {autoFallbackNotice && tab === "recommended" && (() => {
+        const parts = t("feed.autoFallback.notice", {
+          fromDate: autoFallbackNotice.fromDate,
+          toDate: AUTO_FALLBACK_DATE_TOKEN,
+        }).split(AUTO_FALLBACK_DATE_TOKEN);
+        return (
         <div
           className="chrome flex shrink-0 items-center justify-between gap-2 border-b px-4 py-1 text-[11.5px]"
           style={{
@@ -302,24 +334,26 @@ export const FeedView = memo(function FeedView({
           }}
         >
           <span className="truncate">
-            今日（{autoFallbackNotice.fromDate}）暂未产生推荐，已自动展示最近更新的{" "}
+            {parts[0]}
             <strong className="tabular-nums" style={{ color: "var(--ink)" }}>
               {autoFallbackNotice.toDate}
             </strong>
+            {parts.slice(1).join(autoFallbackNotice.toDate)}
           </span>
           <button
             type="button"
             onClick={() => setAutoFallbackNotice(null)}
             className="btn-base btn-ghost btn-sm px-1"
-            aria-label="关闭提示"
+            aria-label={t("common.dismiss")}
           >
             <X size={12} />
           </button>
         </div>
-      )}
+        );
+      })()}
 
       {/* Main content */}
-      <Suspense fallback={<div role="status" className="p-4">正在打开目录…</div>}>
+      <Suspense fallback={<div role="status" className="p-4">{t("feed.openingDirectory")}</div>}>
         {tab === "bookmarks" ? (
           <BookmarksPanel
             query={query}
@@ -405,7 +439,8 @@ function DailyList({
   onNotify,
   onRefreshStatus,
 }: DailyListProps) {
-  const profileNames = useContentProfileNames();
+  const { locale, t, formatNumber } = useI18n();
+  const profileNames = useContentProfileNames(locale);
   const [listWidth, adjustListWidth, resetListWidth] = useResizableWidth(
     "ideadig.feedListWidth",
     360,
@@ -638,8 +673,8 @@ function DailyList({
     ).finally(() => {
       onRefreshStatus?.();
     });
-    onNotify(`已将当前列表 ${unreadIds.length} 篇文章标为已读`);
-  }, [displayItems, onNotify, onRefreshStatus]);
+    onNotify(t("feed.notify.markedRead", { count: unreadIds.length }));
+  }, [displayItems, onNotify, onRefreshStatus, t]);
 
   const handleNextUnread = useCallback(() => {
     if (displayItems.length === 0) return;
@@ -652,8 +687,8 @@ function DailyList({
         return;
       }
     }
-    onNotify("当前列表已全部读完");
-  }, [displayItems, selectedId, onNotify]);
+    onNotify(t("feed.notify.allRead"));
+  }, [displayItems, selectedId, onNotify, t]);
 
   const handleQuickBlockSource = useCallback(
     (item: FeedItem) => {
@@ -662,24 +697,38 @@ function DailyList({
       const label = item.source_title || item.author || sourceId;
       void addBlockRule({ kind: "source", value: sourceId, label })
         .then((rule) => {
-          onNotify(`已屏蔽来源：${label}`, {
-            actionLabel: "撤销",
+          onNotify(t("feed.notify.sourceBlocked", { label }), {
+            actionLabel: t("feed.notify.undo"),
             onAction: () => {
               void removeBlockRule(rule.id)
                 .then(() => {
                   setRetry((n) => n + 1);
                   onRefreshStatus?.();
-                  onNotify(`已恢复来源：${label}`);
+                  onNotify(t("feed.notify.sourceRestored", { label }));
                 })
-                .catch((e) => onNotify(`撤销屏蔽失败：${String(e)}`, true));
+                .catch((e) =>
+                  onNotify(
+                    t("feed.notify.unblockFailed", {
+                      error: localizeBackendMessage(e instanceof Error ? e.message : String(e), t),
+                    }),
+                    true
+                  )
+                );
             },
           });
           setRetry((n) => n + 1);
           onRefreshStatus?.();
         })
-        .catch((err) => onNotify(`屏蔽来源失败：${String(err)}`, true));
+        .catch((err) =>
+          onNotify(
+            t("feed.notify.blockFailed", {
+              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+            }),
+            true
+          )
+        );
     },
-    [onNotify, onRefreshStatus]
+    [onNotify, onRefreshStatus, t]
   );
 
   // Monitor recommended list rows for continuous >=1s viewport exposure (deduped daily per item).
@@ -712,11 +761,11 @@ function DailyList({
   const selected = displayItems.find((item) => item.id === selectedId);
   const unreadInList = items.filter((i) => i.read_state === "unread").length;
   const isFirstRunEmpty = Boolean(status && !status.interests_ready && items.length === 0);
-  const empty = query ? "没有匹配的文章，试试更短的关键词。"
-    : unreadOnly && items.length > 0 ? "当前日期的推荐已全部阅读完毕！"
-    : tab === "active_search" ? "暂无主动搜索结果，可在「设置 → 采集进度」执行 6 平台主动搜索。"
-    : tab === "high_gain" ? "当天暂无高增量文章，可切换到推荐或全部 RSS。"
-    : "这一天暂无推荐，试试其他日期或立即同步。";
+  const empty = query ? t("feed.empty.query")
+    : unreadOnly && items.length > 0 ? t("feed.empty.unreadAllDone")
+    : tab === "active_search" ? t("feed.empty.activeSearch")
+    : tab === "high_gain" ? t("feed.empty.highGain")
+    : t("feed.empty.default");
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -727,7 +776,7 @@ function DailyList({
         ref={listRef}
         aria-busy={loading}
         role="listbox"
-        aria-label="今日条目列表"
+        aria-label={t("feed.list.ariaLabel")}
         className="daily-list scroll-region shrink-0"
         style={{
           width: `${listWidth}px`,
@@ -758,12 +807,12 @@ function DailyList({
                       color: profileFilter === "all" ? "var(--accent)" : "var(--ink-muted)",
                     }}
                   >
-                    全部 ({unreadBaseItems.length})
+                    {t("feed.profileFilter.all", { count: formatNumber(unreadBaseItems.length) })}
                   </button>
                   {profileCounts.map(([pid, count]) => {
                     const active = profileFilter === pid;
                     const label =
-                      pid === "__uncategorized__" ? "其他" : (profileNames[pid] ?? pid);
+                      pid === "__uncategorized__" ? t("feed.profileFilter.other") : (profileNames[pid] ?? pid);
                     return (
                       <button
                         key={pid}
@@ -775,14 +824,17 @@ function DailyList({
                           color: active ? "var(--accent)" : "var(--ink-muted)",
                         }}
                       >
-                        {label} ({count})
+                        {label} ({formatNumber(count)})
                       </button>
                     );
                   })}
                 </>
               ) : (
                 <span className="px-1 tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                  当日 {displayItems.length} 篇 · 未读 {unreadInList}
+                  {t("feed.list.stats", {
+                    total: formatNumber(displayItems.length),
+                    unread: formatNumber(unreadInList),
+                  })}
                 </span>
               )}
             </div>
@@ -790,33 +842,33 @@ function DailyList({
               <button
                 type="button"
                 onClick={handleMarkAllVisibleRead}
-                title={`将当前筛选列表中的未读文章全部标为已读`}
+                title={t("feed.list.markAllReadTitle")}
                 className="btn-base btn-ghost btn-sm shrink-0 px-1.5 text-[11px]"
               >
                 <CheckCheck size={12} />
-                <span>全读</span>
+                <span>{t("feed.list.markAllRead")}</span>
               </button>
             )}
           </div>
         )}
         {error && (
           <div role="alert" className="break-all p-3">
-            {error}
-            <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>重试</button>
+            {localizeBackendMessage(error, t)}
+            <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>{t("common.retry")}</button>
           </div>
         )}
         {loading && displayItems.length === 0 ? (
           <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-            正在加载 {feedDate} 阅读流…
+            {t("feed.list.loadingDate", { date: feedDate })}
           </div>
         ) : displayItems.length === 0 ? (
           <div className="space-y-2.5 p-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
             <div>
               {query
-                ? "未找到匹配项"
+                ? t("feed.empty.noMatch")
                 : unreadOnly && items.length > 0
-                  ? `${feedDate} · 全部 ${items.length} 篇已读完`
-                  : `${feedDate} · 暂无条目`}
+                  ? t("feed.empty.dateAllRead", { date: feedDate, count: items.length })
+                  : t("feed.empty.dateNoItems", { date: feedDate })}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {unreadOnly && items.length > 0 && (
@@ -825,7 +877,7 @@ function DailyList({
                   onClick={onClearUnreadOnly}
                   className="btn-base btn-secondary btn-sm"
                 >
-                  显示全部已读 ({items.length})
+                  {t("feed.empty.showAllRead", { count: items.length })}
                 </button>
               )}
               {latestAvailableDate && onChangeFeedDate && (
@@ -834,7 +886,7 @@ function DailyList({
                   onClick={() => onChangeFeedDate(latestAvailableDate)}
                   className="btn-base btn-primary btn-sm"
                 >
-                  <span>查看 {latestAvailableDate}</span>
+                  <span>{t("feed.empty.viewDate", { date: latestAvailableDate })}</span>
                   <ArrowRight size={11} />
                 </button>
               )}
@@ -844,7 +896,7 @@ function DailyList({
                   onClick={() => onSwitchTab("all")}
                   className="btn-base btn-secondary btn-sm"
                 >
-                  查看全部 RSS
+                  {t("feed.empty.viewAllRss")}
                 </button>
               )}
               {!unreadOnly && onTriggerSync && status?.interests_ready && (
@@ -854,13 +906,13 @@ function DailyList({
                   className="btn-base btn-secondary btn-sm"
                 >
                   <RefreshCw size={11} />
-                  <span>立即同步</span>
+                  <span>{t("feed.empty.syncNow")}</span>
                 </button>
               )}
             </div>
             {unreadInList === 0 && !unreadOnly && !query && status && status.unread_feed_count > 0 && !latestAvailableDate && (
               <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                提示：你还有 {status.unread_feed_count} 篇未读内容分布在更早日期，可点击左上角「‹」翻阅。
+                {t("feed.empty.olderUnreadHint", { count: status.unread_feed_count })}
               </div>
             )}
           </div>
@@ -870,13 +922,19 @@ function DailyList({
             const isUnread = item.read_state === "unread";
             const isDimmed =
               item.read_state === "dislike" || item.read_state === "not_interested";
-            const feedbackMeta = formatFeedbackLabel(item.read_state);
+            const rawFeedbackMeta = formatFeedbackLabel(item.read_state);
+            const feedbackLabelKey = FEEDBACK_LABEL_KEYS[item.read_state];
+            const feedbackMeta =
+              rawFeedbackMeta && feedbackLabelKey
+                ? { tone: rawFeedbackMeta.tone, text: t(feedbackLabelKey) }
+                : rawFeedbackMeta;
             const isCompactTab = tab === "recommended" || tab === "active_search";
             const isRss = item.platform.toLowerCase() === "rss";
             const rawSourceLabel = formatWidgetItemSourceTitle(
               item.platform,
               item.source_title,
-              item.author
+              item.author,
+              t
             );
             const sourceLabel = rawSourceLabel.replace(/^Twitter \/ X\s*·\s*/, "X · ");
             const profileName = item.profile_id
@@ -938,7 +996,7 @@ function DailyList({
                         <span
                           className="mt-[6.5px] h-1.5 w-1.5 shrink-0 rounded-full"
                           style={{ backgroundColor: "var(--accent)" }}
-                          aria-label="未读"
+                          aria-label={t("feed.item.unread")}
                         />
                       )}
                       <div
@@ -980,7 +1038,7 @@ function DailyList({
                               color: "var(--accent)",
                             }}
                           >
-                            推荐
+                            {t("feed.item.recommendedBadge")}
                           </span>
                         )}
                         {relatedCount > 0 && (
@@ -991,7 +1049,7 @@ function DailyList({
                               color: "var(--ink-secondary)",
                             }}
                           >
-                            其他报道 {relatedCount}
+                            {t("feed.item.relatedCount", { count: relatedCount })}
                           </span>
                         )}
                         {item.bookmarked_in_app && (
@@ -999,7 +1057,7 @@ function DailyList({
                             size={10}
                             className="ml-0.5 shrink-0"
                             style={{ color: "var(--accent)" }}
-                            aria-label="已收藏"
+                            aria-label={t("feed.item.bookmarked")}
                           />
                         )}
                         {feedbackMeta && (
@@ -1014,9 +1072,13 @@ function DailyList({
                       <span
                         className="shrink-0"
                         style={{ color: "var(--ink-muted)" }}
-                        title="推荐分（0–100 综合分） · 信息增量（0–100 相对知识库的新增价值）"
+                        title={t("feed.item.scoreTooltip")}
                       >
-                        推荐 {rankScorePct} · 增量 {infoGainPct} · {formatAge(item.published_at)}
+                        {t("feed.item.scoreSummary", {
+                          rank: formatNumber(rankScorePct),
+                          gain: formatNumber(infoGainPct),
+                          age: formatFeedAge(item.published_at, t),
+                        })}
                       </span>
                     </div>
                   </>
@@ -1031,7 +1093,7 @@ function DailyList({
                           <span
                             className="h-1.5 w-1.5 shrink-0 rounded-full"
                             style={{ backgroundColor: "var(--accent)" }}
-                            aria-label="未读"
+                            aria-label={t("feed.item.unread")}
                           />
                         )}
                         <span className="uppercase">{item.platform}</span>
@@ -1043,7 +1105,7 @@ function DailyList({
                               color: "var(--accent)",
                             }}
                           >
-                            主动搜索
+                            {t("shell.translationTier.active_search")}
                           </span>
                         )}
                         {relatedCount > 0 && (
@@ -1054,14 +1116,14 @@ function DailyList({
                               color: "var(--ink-secondary)",
                             }}
                           >
-                            其他报道 {relatedCount}
+                            {t("feed.item.relatedCount", { count: relatedCount })}
                           </span>
                         )}
                         {item.bookmarked_in_app && (
                           <Bookmark
                             size={10}
                             style={{ color: "var(--accent)" }}
-                            aria-label="已收藏"
+                            aria-label={t("feed.item.bookmarked")}
                           />
                         )}
                         {feedbackMeta && (
@@ -1072,9 +1134,13 @@ function DailyList({
                       </span>
                       <span
                         style={{ color: "var(--ink-muted)" }}
-                        title="推荐分（0–100 综合分） · 信息增量（0–100 相对知识库的新增价值）"
+                        title={t("feed.item.scoreTooltip")}
                       >
-                        推荐 {rankScorePct} · 增量 {infoGainPct} · {formatAge(item.published_at)}
+                        {t("feed.item.scoreSummary", {
+                          rank: formatNumber(rankScorePct),
+                          gain: formatNumber(infoGainPct),
+                          age: formatFeedAge(item.published_at, t),
+                        })}
                       </span>
                     </div>
 
@@ -1122,7 +1188,7 @@ function DailyList({
               onClick={() => setLimit((prev) => prev + FEED_PAGE_SIZE)}
               className="btn-base btn-secondary btn-sm"
             >
-              加载更多（当前已展示 {displayItems.length} 条）
+              {t("feed.list.loadMore", { count: displayItems.length })}
             </button>
           </div>
         )}
@@ -1130,7 +1196,7 @@ function DailyList({
       <SplitHandle
         onDragDelta={adjustListWidth}
         onReset={resetListWidth}
-        ariaLabel="拖动调整文章列表宽度，双击恢复默认"
+        ariaLabel={t("feed.splitHandleAria")}
       />
       </>
       )}
@@ -1145,11 +1211,11 @@ function DailyList({
               <div className="flex items-center gap-2">
                 <Sparkles size={18} style={{ color: "var(--accent)" }} />
                 <h2 className="text-[17px] font-semibold tracking-tight">
-                  3 步开启你的个人认知信息流
+                  {t("feed.onboarding.title")}
                 </h2>
               </div>
               <p className="text-[13px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                IdeaDig 会从你的历史写作与收藏中提炼兴趣和立场，每天自动过滤噪声、提炼结构化洞察，并沉淀进你的个人知识库。
+                {t("feed.onboarding.subtitle")}
               </p>
             </div>
 
@@ -1157,28 +1223,28 @@ function DailyList({
               {[
                 {
                   done: Boolean((status?.corpus_count ?? 0) > 0 || status?.interests_ready),
-                  step: "1. 建立个人兴趣基线",
-                  desc: "添加一个本地写作/笔记文件夹，或同步外部平台收藏，让 AI 了解你的关注领域。",
-                  cta: "配置文档目录",
+                  step: t("feed.onboarding.step1.title"),
+                  desc: t("feed.onboarding.step1.desc"),
+                  cta: t("feed.onboarding.step1.cta"),
                   section: "corpus" as SettingsSection,
                 },
                 {
                   done: Boolean(status?.diting_running || status?.chrome_bridge_connected),
-                  step: "2. 导入 RSS 订阅并确认采集引擎",
-                  desc: "导入 OPML 订阅源或开启 6 平台主动搜索，支持免费大模型与翻译自动兜底。",
-                  cta: "前往采集配置",
+                  step: t("feed.onboarding.step2.title"),
+                  desc: t("feed.onboarding.step2.desc"),
+                  cta: t("feed.onboarding.step2.cta"),
                   section: "sources" as SettingsSection,
                 },
                 {
                   done: Boolean(status?.interests_ready),
-                  step: "3. 配置 AI 模型并启动首次采集",
-                  desc: "配置任意外部或本地模型（不配置也可使用内置免费兜底），一键启动采集与推荐。",
-                  cta: "配置模型与连接",
+                  step: t("feed.onboarding.step3.title"),
+                  desc: t("feed.onboarding.step3.desc"),
+                  cta: t("feed.onboarding.step3.cta"),
                   section: "models" as SettingsSection,
                 },
               ].map((row) => (
                 <div
-                  key={row.step}
+                  key={row.section}
                   className="flex items-center justify-between gap-3 rounded-[6px] border px-3.5 py-3"
                   style={{
                     borderColor: "var(--border)",
@@ -1254,7 +1320,7 @@ function DailyList({
               },
             })
           }
-          emptyText={error ? "阅读流加载失败" : empty}
+          emptyText={error ? t("feed.loadFailed") : empty}
         />
       )}
 

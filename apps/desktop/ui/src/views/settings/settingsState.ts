@@ -1,3 +1,4 @@
+import { defaultZhTranslator, type TranslateFn } from "../../i18n/core";
 import type {
   AddBlockRuleRequest,
   BlockRuleKindDto,
@@ -40,13 +41,19 @@ export interface SettingsSubviewMeta {
   label: string;
 }
 
-export const SETTINGS_SUBVIEWS: SettingsSubviewMeta[] = [
-  { id: "collection", label: "采集源、进度与调度" },
-  { id: "models", label: "模型与连接" },
-  { id: "content_profiles", label: "内容配置" },
-  { id: "recommendation", label: "推荐策略与推荐效果" },
-  { id: "storage_appearance", label: "存储、目录与界面" },
-];
+export function getLocalizedSettingsSubviews(
+  t: TranslateFn = defaultZhTranslator
+): SettingsSubviewMeta[] {
+  return [
+    { id: "collection", label: t("settingsCore.subview.collection") },
+    { id: "models", label: t("settingsCore.subview.models") },
+    { id: "content_profiles", label: t("settingsCore.subview.content_profiles") },
+    { id: "recommendation", label: t("settingsCore.subview.recommendation") },
+    { id: "storage_appearance", label: t("settingsCore.subview.storage_appearance") },
+  ];
+}
+
+export const SETTINGS_SUBVIEWS: SettingsSubviewMeta[] = getLocalizedSettingsSubviews();
 
 export interface ResolvedSubviewRoute {
   subview: SettingsSubviewId;
@@ -200,7 +207,8 @@ export interface RecommendationValidationResult {
 }
 
 export function validateRecommendationConfig(
-  cfg: RecommendationConfigDto
+  cfg: RecommendationConfigDto,
+  t: TranslateFn = defaultZhTranslator
 ): RecommendationValidationResult {
   const normalized = normalizeRecommendationConfig(cfg);
   const errors: string[] = [];
@@ -209,27 +217,27 @@ export function validateRecommendationConfig(
     normalized.prefilter_budget_k !== null &&
     (!Number.isFinite(normalized.prefilter_budget_k) || normalized.prefilter_budget_k < 1)
   ) {
-    errors.push("单日向量初筛预算 K 必须为空（使用默认 daily_max × 5）或大于等于 1。");
+    errors.push(t("settingsCore.validation.rec.prefilterK"));
   }
   if (!Number.isFinite(normalized.rerank_budget_m) || normalized.rerank_budget_m < 1) {
-    errors.push("单日精排上限 M 必须大于等于 1。");
+    errors.push(t("settingsCore.validation.rec.rerankM"));
   }
 
   let rankWeightSum = 0;
   for (const [key, val] of Object.entries(normalized.rank_weights)) {
     if (!Number.isFinite(val) || val < 0) {
-      errors.push(`推荐分权重 ${key} 必须为非负数字。`);
+      errors.push(t("settingsCore.validation.rec.rankWeightNonNegative", { key }));
     } else {
       rankWeightSum += val;
     }
   }
   if (rankWeightSum <= 0) {
-    errors.push("五项全局推荐分权重之和必须大于 0。");
+    errors.push(t("settingsCore.validation.rec.rankWeightSumPositive"));
   }
 
   for (const [key, val] of Object.entries(normalized.feedback_weights)) {
     if (!Number.isFinite(val) || val < 0) {
-      errors.push(`反馈信号权重 ${key} 必须为非负数字。`);
+      errors.push(t("settingsCore.validation.rec.feedbackWeightNonNegative", { key }));
     }
   }
 
@@ -336,37 +344,49 @@ export interface EffectivenessCard {
   detail: string;
 }
 
-export function buildEffectivenessCards(summary: EffectivenessSummaryDto): EffectivenessCard[] {
+export function buildEffectivenessCards(
+  summary: EffectivenessSummaryDto,
+  t: TranslateFn = defaultZhTranslator
+): EffectivenessCard[] {
   return [
     {
       id: "like_rate",
-      label: "点赞率",
+      label: t("settingsCore.metrics.likeRate"),
       value: formatEffectivenessRate(summary.like_rate),
-      detail: `${summary.likes} / ${summary.exposures} 次曝光`,
+      detail: t("settingsCore.metrics.exposureRatio", {
+        count: summary.likes,
+        exposures: summary.exposures,
+      }),
     },
     {
       id: "dislike_rate",
-      label: "点踩率",
+      label: t("settingsCore.metrics.dislikeRate"),
       value: formatEffectivenessRate(summary.dislike_rate),
-      detail: `${summary.dislikes} / ${summary.exposures} 次曝光`,
+      detail: t("settingsCore.metrics.exposureRatio", {
+        count: summary.dislikes,
+        exposures: summary.exposures,
+      }),
     },
     {
       id: "effective_read_rate",
-      label: "有效阅读率",
+      label: t("settingsCore.metrics.effectiveReadRate"),
       value: formatEffectivenessRate(summary.effective_read_rate),
-      detail: `${summary.effective_reads} / ${summary.exposures} 次曝光`,
+      detail: t("settingsCore.metrics.exposureRatio", {
+        count: summary.effective_reads,
+        exposures: summary.exposures,
+      }),
     },
     {
       id: "topic_dedup_ratio",
-      label: "话题去重比",
+      label: t("settingsCore.metrics.topicDedupRatio"),
       value: formatDiversityMetric(summary.avg_topic_dedup_ratio),
-      detail: `入选池共 ${summary.pool_size} 篇`,
+      detail: t("settingsCore.metrics.poolSize", { count: summary.pool_size }),
     },
     {
       id: "avg_pairwise_cosine_distance",
-      label: "平均两两余弦距离",
+      label: t("settingsCore.metrics.avgPairwiseCosineDistance"),
       value: formatDiversityMetric(summary.avg_pairwise_cosine_distance),
-      detail: "越高代表入选池越多样",
+      detail: t("settingsCore.metrics.diversityHint"),
     },
   ];
 }
@@ -412,93 +432,128 @@ export function normalizeBlockRuleInput(
   };
 }
 
-export const RSS_PIPELINE_STAGES: Array<{ id: string; label: string }> = [
-  { id: "rss", label: "RSS 拉取" },
-  { id: "dedupe", label: "三层去重" },
-  { id: "prefilter", label: "向量初筛" },
-  { id: "understand", label: "理解与评分" },
-  { id: "coarse_rank", label: "粗排" },
-  { id: "rerank", label: "精排" },
-  { id: "select_pool", label: "入选池筛选" },
-  { id: "enrich", label: "深度分析" },
-];
+export function getLocalizedRssPipelineStages(
+  t: TranslateFn = defaultZhTranslator
+): Array<{ id: string; label: string }> {
+  return [
+    { id: "rss", label: t("settingsCore.stage.rss") },
+    { id: "dedupe", label: t("settingsCore.stage.dedupe") },
+    { id: "prefilter", label: t("shell.pipeline.stage.vector_prefilter") },
+    { id: "understand", label: t("shell.pipeline.stage.understand_score") },
+    { id: "coarse_rank", label: t("shell.pipeline.stage.coarse_rank") },
+    { id: "rerank", label: t("shell.pipeline.stage.llm_rerank") },
+    { id: "select_pool", label: t("settingsCore.stage.select_pool") },
+    { id: "enrich", label: t("shell.pipeline.stage.deep_analysis") },
+  ];
+}
 
-export const ACTIVE_SEARCH_PIPELINE_STAGES: Array<{ id: string; label: string }> = [
-  { id: "active_search", label: "主动搜索" },
-  { id: "dedupe", label: "三层去重" },
-  { id: "prefilter", label: "向量初筛" },
-  { id: "understand", label: "理解与评分" },
-  { id: "coarse_rank", label: "粗排" },
-  { id: "rerank", label: "精排" },
-  { id: "select_pool", label: "入选池筛选" },
-  { id: "enrich", label: "深度分析" },
-];
+export const RSS_PIPELINE_STAGES: Array<{ id: string; label: string }> =
+  getLocalizedRssPipelineStages();
 
-export const INTEREST_PIPELINE_STAGES: Array<{ id: string; label: string }> = [
-  { id: "corpus_scan", label: "扫描文档" },
-  { id: "bookmark_cluster", label: "收藏聚类" },
-  { id: "doc_map", label: "P01 分批提取" },
-  { id: "profile_reduce", label: "P02 归约关注点" },
-  { id: "wiki_seed", label: "Wiki 演化" },
-  { id: "rss_classify", label: "RSS 源分类" },
-  { id: "finalize", label: "生成完成" },
-];
+export function getLocalizedActiveSearchPipelineStages(
+  t: TranslateFn = defaultZhTranslator
+): Array<{ id: string; label: string }> {
+  return [
+    { id: "active_search", label: t("shell.translationTier.active_search") },
+    { id: "dedupe", label: t("settingsCore.stage.dedupe") },
+    { id: "prefilter", label: t("shell.pipeline.stage.vector_prefilter") },
+    { id: "understand", label: t("shell.pipeline.stage.understand_score") },
+    { id: "coarse_rank", label: t("shell.pipeline.stage.coarse_rank") },
+    { id: "rerank", label: t("shell.pipeline.stage.llm_rerank") },
+    { id: "select_pool", label: t("settingsCore.stage.select_pool") },
+    { id: "enrich", label: t("shell.pipeline.stage.deep_analysis") },
+  ];
+}
 
-export const LOG_STAGE_LABELS: Record<string, string> = {
-  rss: "RSS 拉取",
-  active_search: "主动搜索",
-  bookmarks: "平台收藏",
-  bookmark_sync: "平台收藏",
-  dedupe: "三层去重",
-  prefilter: "向量初筛",
-  understand: "理解与评分",
-  coarse_rank: "粗排",
-  rerank: "精排",
-  select_pool: "入选池筛选",
-  enrich: "深度分析",
-  hydrate: "全文抓取",
-  translate: "内容翻译",
-  summarize: "深度分析",
-  rank: "入选池筛选",
-  persona_evolve: "画像演化",
-  同步完成: "同步完成",
-  cancelled: "已中断",
-  failed: "执行失败",
-  corpus_scan: "扫描文档",
-  bookmark_cluster: "收藏聚类",
-  doc_map: "P01 提取",
-  profile_reduce: "P02 归约",
-  wiki_seed: "Wiki 演化",
-  interest_bootstrap: "画像初始化",
-  rss_classify: "RSS 源分类",
-  finalize: "关注点完成",
-  interest_queue: "更新队列",
-  interest_gen: "关注点生成",
-  cold_start: "冷启动",
-  daily_sync: "RSS 采集",
-  tq_enqueue: "入队",
-  tq_probe: "连通性探测",
-  tq_start: "开始翻译",
-  tq_item: "单篇完成",
-  tq_titles: "标题批完成",
-  tq_failed: "单篇失败",
-  tq_backoff: "冷却退避",
-  tq_preempt: "优先级切换",
-  tq_completed: "本轮完成",
-  tq_paused: "已中断",
-  tq_evicted: "来源清除",
-  tq_idle: "已全部翻译",
-  tq_cancelled: "已取消",
-};
+export const ACTIVE_SEARCH_PIPELINE_STAGES: Array<{ id: string; label: string }> =
+  getLocalizedActiveSearchPipelineStages();
+
+export function getLocalizedInterestPipelineStages(
+  t: TranslateFn = defaultZhTranslator
+): Array<{ id: string; label: string }> {
+  return [
+    { id: "corpus_scan", label: t("settingsCore.stage.corpus_scan") },
+    { id: "bookmark_cluster", label: t("settingsCore.stage.bookmark_cluster") },
+    { id: "doc_map", label: t("settingsCore.stage.doc_map_batch") },
+    { id: "profile_reduce", label: t("settingsCore.stage.profile_reduce_focus") },
+    { id: "wiki_seed", label: t("settingsCore.stage.wiki_seed") },
+    { id: "rss_classify", label: t("settingsCore.stage.rss_classify") },
+    { id: "finalize", label: t("settingsCore.stage.finalize_done") },
+  ];
+}
+
+export const INTEREST_PIPELINE_STAGES: Array<{ id: string; label: string }> =
+  getLocalizedInterestPipelineStages();
+
+export function getLocalizedLogStageLabels(
+  t: TranslateFn = defaultZhTranslator
+): Record<string, string> {
+  return {
+    rss: t("settingsCore.stage.rss"),
+    active_search: t("shell.translationTier.active_search"),
+    bookmarks: t("settingsCore.stage.bookmarks"),
+    bookmark_sync: t("settingsCore.stage.bookmarks"),
+    dedupe: t("settingsCore.stage.dedupe"),
+    prefilter: t("shell.pipeline.stage.vector_prefilter"),
+    understand: t("shell.pipeline.stage.understand_score"),
+    coarse_rank: t("shell.pipeline.stage.coarse_rank"),
+    rerank: t("shell.pipeline.stage.llm_rerank"),
+    select_pool: t("settingsCore.stage.select_pool"),
+    enrich: t("shell.pipeline.stage.deep_analysis"),
+    hydrate: t("settingsCore.stage.hydrate"),
+    translate: t("settingsCore.stage.translate"),
+    summarize: t("shell.pipeline.stage.deep_analysis"),
+    rank: t("settingsCore.stage.select_pool"),
+    persona_evolve: t("settingsCore.stage.persona_evolve"),
+    // Backend protocol stage key emitted by state.rs & task_coordinator.rs
+    同步完成: t("settingsCore.stage.sync_done"),
+    cancelled: t("settingsCore.stage.cancelled"),
+    failed: t("settingsCore.stage.failed"),
+    corpus_scan: t("settingsCore.stage.corpus_scan"),
+    bookmark_cluster: t("settingsCore.stage.bookmark_cluster"),
+    doc_map: t("settingsCore.stage.doc_map"),
+    profile_reduce: t("settingsCore.stage.profile_reduce"),
+    wiki_seed: t("settingsCore.stage.wiki_seed"),
+    interest_bootstrap: t("settingsCore.stage.interest_bootstrap"),
+    rss_classify: t("settingsCore.stage.rss_classify"),
+    finalize: t("settingsCore.stage.finalize"),
+    interest_queue: t("settingsCore.stage.interest_queue"),
+    interest_gen: t("settingsCore.stage.interest_gen"),
+    cold_start: t("settingsCore.stage.cold_start"),
+    daily_sync: t("settingsCore.stage.daily_sync"),
+    tq_enqueue: t("settingsCore.stage.tq_enqueue"),
+    tq_probe: t("settingsCore.stage.tq_probe"),
+    tq_start: t("settingsCore.stage.tq_start"),
+    tq_item: t("settingsCore.stage.tq_item"),
+    tq_titles: t("settingsCore.stage.tq_titles"),
+    tq_failed: t("settingsCore.stage.tq_failed"),
+    tq_backoff: t("settingsCore.stage.tq_backoff"),
+    tq_preempt: t("settingsCore.stage.tq_preempt"),
+    tq_completed: t("settingsCore.stage.tq_completed"),
+    tq_paused: t("settingsCore.stage.tq_paused"),
+    tq_evicted: t("settingsCore.stage.tq_evicted"),
+    tq_idle: t("settingsCore.stage.tq_idle"),
+    tq_cancelled: t("settingsCore.stage.tq_cancelled"),
+  };
+}
+
+export const LOG_STAGE_LABELS: Record<string, string> = getLocalizedLogStageLabels();
 
 export type SyncLogCategory = SyncLogEntry["category"];
 
-export const TRANSLATION_TIER_LABELS: Record<TranslationTierDto, string> = {
-  active_search: "主动搜索",
-  rss_pool: "RSS 推荐",
-  bookmarks: "外部收藏",
-  rss_rest: "RSS 其余",
-};
+export function getLocalizedTranslationTierLabels(
+  t: TranslateFn = defaultZhTranslator
+): Record<TranslationTierDto, string> {
+  return {
+    active_search: t("shell.translationTier.active_search"),
+    rss_pool: t("shell.translationTier.rss_pool"),
+    bookmarks: t("shell.translationTier.bookmarks"),
+    rss_rest: t("shell.translationTier.rss_rest"),
+  };
+}
+
+export const TRANSLATION_TIER_LABELS: Record<TranslationTierDto, string> =
+  getLocalizedTranslationTierLabels();
 
 export function formatBackoffUntilTime(iso: string | null | undefined): string | null {
   if (!iso) return null;
@@ -583,47 +638,48 @@ export function hasUrlOriginChanged(prevUrl: string, nextUrl: string): boolean {
 }
 
 export function validateContentProfilesRules(
-  state: ContentProfilesStateDto
+  state: ContentProfilesStateDto,
+  t: TranslateFn = defaultZhTranslator
 ): { valid: boolean; error: string | null } {
   if (!Number.isInteger(state.daily_max_items) || state.daily_max_items < 1 || state.daily_max_items > 500) {
-    return { valid: false, error: "每日总上限须为 1–500 的整数" };
+    return { valid: false, error: t("settingsCore.validation.cp.dailyMaxItems") };
   }
   const ratio = state.max_topic_ratio ?? 0.25;
   if (!Number.isFinite(ratio) || ratio < 0.05 || ratio > 1) {
-    return { valid: false, error: "单话题占比上限须在 0.05–1 之间" };
+    return { valid: false, error: t("settingsCore.validation.cp.maxTopicRatio") };
   }
   for (const p of state.profiles) {
     const label = p.display_name || p.name || p.id;
     const r = p.rules;
     if (r.min_score != null && (!Number.isFinite(r.min_score) || r.min_score < 0 || r.min_score > 10)) {
-      return { valid: false, error: `${label} 的最低通过分须在 0–10 之间` };
+      return { valid: false, error: t("settingsCore.validation.cp.minScore", { label }) };
     }
     if (
       r.decay_half_life_days != null &&
       (!Number.isFinite(r.decay_half_life_days) || r.decay_half_life_days < 0.5 || r.decay_half_life_days > 365)
     ) {
-      return { valid: false, error: `${label} 的半衰期须在 0.5–365 天之间` };
+      return { valid: false, error: t("settingsCore.validation.cp.decayHalfLife", { label }) };
     }
     if (!Number.isInteger(r.tools_max_requests) || r.tools_max_requests < 0 || r.tools_max_requests > 3) {
-      return { valid: false, error: `${label} 的单条最大请求数须为 0–3 的整数` };
+      return { valid: false, error: t("settingsCore.validation.cp.toolsMaxRequests", { label }) };
     }
     if (
       r.quota_max_daily_items != null &&
       (!Number.isInteger(r.quota_max_daily_items) || r.quota_max_daily_items < 1 || r.quota_max_daily_items > 500)
     ) {
-      return { valid: false, error: `${label} 的每日上限须为 1–500 的整数` };
+      return { valid: false, error: t("settingsCore.validation.cp.quotaMaxDaily", { label }) };
     }
     if (
       r.quota_max_topic_ratio != null &&
       (!Number.isFinite(r.quota_max_topic_ratio) || r.quota_max_topic_ratio < 0.05 || r.quota_max_topic_ratio > 1)
     ) {
-      return { valid: false, error: `${label} 的单话题占比须在 0.05–1 之间` };
+      return { valid: false, error: t("settingsCore.validation.cp.quotaMaxTopicRatio", { label }) };
     }
     if (
       r.quota_max_per_source != null &&
       (!Number.isInteger(r.quota_max_per_source) || r.quota_max_per_source < 1 || r.quota_max_per_source > 500)
     ) {
-      return { valid: false, error: `${label} 的单来源上限须为 1–500 的整数` };
+      return { valid: false, error: t("settingsCore.validation.cp.quotaMaxPerSource", { label }) };
     }
   }
   return { valid: true, error: null };

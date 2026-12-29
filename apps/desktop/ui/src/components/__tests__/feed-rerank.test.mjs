@@ -4,25 +4,12 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as tsJsonHook from "../../lib/__tests__/ts-json-hook.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const componentsDir = path.resolve(__dirname, "..");
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, specifier);
-      if (!path.extname(candidate) && fs.existsSync(`${candidate}.ts`)) {
-        return { url: pathToFileURL(`${candidate}.ts`).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
+registerHooks(tsJsonHook);
 
 const logic = await import(pathToFileURL(path.join(componentsDir, "feedRerankLogic.ts")).href);
 
@@ -367,4 +354,33 @@ test("Slice 5: background feed refreshes never flicker already-loaded article or
     false,
     "App must not pass an inline arrow for onTriggerSync (defeats memo(FeedView))",
   );
+});
+
+test("Slice 6: pure reader helpers accept custom TranslateFn while defaulting to zh-CN", () => {
+  const dict = {
+    "reader.rerank.feedback.like": "Liked",
+    "reader.rerank.feedback.dislike": "Disliked",
+    "reader.rerank.feedback.not_interested": "Not interested",
+    "reader.rerank.feedback.disagree": "Disagreed",
+    "reader.rerank.feedback.read": "Read",
+    "shell.pipeline.stage.understand_score": "Understand & Score",
+    "shell.pipeline.stage.select_quota_mmr": "Select, Quota & MMR",
+    "shell.pipeline.stage.bookmark_positive_sample": "Positive Sample Injection",
+  };
+  const customT = (key) => dict[key] ?? key;
+
+  assert.deepEqual(logic.formatFeedbackLabel("like", customT), { text: "Liked", tone: "success" });
+  assert.deepEqual(logic.formatFeedbackLabel("disagree", customT), { text: "Disagreed", tone: "warning" });
+  assert.equal(logic.formatFeedbackLabel("unread", customT), null);
+
+  assert.equal(logic.getFilterStageLabel("understand_score", undefined, customT), "Understand & Score");
+  assert.equal(logic.getFilterStageLabel("select_quota_mmr", "fallback", customT), "Select, Quota & MMR");
+  assert.equal(logic.getFilterStageLabel("legacy_stage", "Legacy Label", customT), "Legacy Label");
+
+  const bmOverview = logic.buildFilterStageOverview(
+    "bookmarks",
+    [{ stage: "bookmark_positive_sample", outcome: "passed" }],
+    customT,
+  );
+  assert.equal(bmOverview[1].label, "Positive Sample Injection");
 });

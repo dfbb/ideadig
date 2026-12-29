@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 
 export function useResizableWidth(
   storageKey: string,
@@ -52,8 +53,10 @@ interface SplitHandleProps {
 export function SplitHandle({
   onDragDelta,
   onReset,
-  ariaLabel = "拖动调整分栏宽度，双击重置",
+  ariaLabel,
 }: SplitHandleProps) {
+  const { t } = useI18n();
+  const resolvedAriaLabel = ariaLabel ?? t("chrome.split.resizeAria");
   const draggingRef = useRef(false);
   const lastXRef = useRef(0);
   const [dragging, setDragging] = useState(false);
@@ -89,8 +92,8 @@ export function SplitHandle({
     <div
       role="separator"
       aria-orientation="vertical"
-      aria-label={ariaLabel}
-      title={ariaLabel}
+      aria-label={resolvedAriaLabel}
+      title={resolvedAriaLabel}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

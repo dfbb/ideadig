@@ -1,3 +1,4 @@
+import { defaultZhTranslator, type TranslateFn, type TranslationKey } from "../i18n/core";
 import type { FeedbackActionDto, VoteStateDto } from "../lib/bindings";
 
 export interface FeedbackBadgeMeta {
@@ -102,18 +103,21 @@ export function resolveVoteAction(
   return currentVote === clickedVote ? "clear_vote" : clickedVote;
 }
 
-export function formatFeedbackLabel(readState: string): FeedbackBadgeMeta | null {
+export function formatFeedbackLabel(
+  readState: string,
+  t: TranslateFn = defaultZhTranslator,
+): FeedbackBadgeMeta | null {
   switch (readState) {
     case "like":
-      return { text: "已点赞", tone: "success" };
+      return { text: t("reader.rerank.feedback.like"), tone: "success" };
     case "dislike":
-      return { text: "已点踩", tone: "muted" };
+      return { text: t("reader.rerank.feedback.dislike"), tone: "muted" };
     case "not_interested":
-      return { text: "不感兴趣", tone: "danger" };
+      return { text: t("reader.rerank.feedback.not_interested"), tone: "danger" };
     case "disagree":
-      return { text: "已反对", tone: "warning" };
+      return { text: t("reader.rerank.feedback.disagree"), tone: "warning" };
     case "read":
-      return { text: "已读", tone: "muted" };
+      return { text: t("reader.rerank.feedback.read"), tone: "muted" };
     default:
       return null;
   }
@@ -348,27 +352,43 @@ export class ReadingTracker {
   }
 }
 
-export const PIPELINE_FILTER_STAGES = [
-  { stage: "dedupe_cluster", label: "去重与聚类" },
-  { stage: "vector_prefilter", label: "向量初筛" },
-  { stage: "understand_score", label: "理解与评分" },
-  { stage: "coarse_rank", label: "粗排" },
-  { stage: "llm_rerank", label: "精排" },
-  { stage: "select_quota_mmr", label: "筛选、配额与 MMR" },
-  { stage: "deep_analysis", label: "深度分析" },
-] as const;
+const PIPELINE_STAGE_DEFS: ReadonlyArray<{ stage: string; key: TranslationKey }> = [
+  { stage: "dedupe_cluster", key: "shell.pipeline.stage.dedupe_cluster" },
+  { stage: "vector_prefilter", key: "shell.pipeline.stage.vector_prefilter" },
+  { stage: "understand_score", key: "shell.pipeline.stage.understand_score" },
+  { stage: "coarse_rank", key: "shell.pipeline.stage.coarse_rank" },
+  { stage: "llm_rerank", key: "shell.pipeline.stage.llm_rerank" },
+  { stage: "select_quota_mmr", key: "shell.pipeline.stage.select_quota_mmr" },
+  { stage: "deep_analysis", key: "shell.pipeline.stage.deep_analysis" },
+];
 
-export const BOOKMARK_FILTER_STAGES = [
-  { stage: "bookmark_ingest", label: "外部收藏入库" },
-  { stage: "bookmark_positive_sample", label: "正样本注入" },
-] as const;
+const BOOKMARK_STAGE_DEFS: ReadonlyArray<{ stage: string; key: TranslationKey }> = [
+  { stage: "bookmark_ingest", key: "shell.pipeline.stage.bookmark_ingest" },
+  { stage: "bookmark_positive_sample", key: "shell.pipeline.stage.bookmark_positive_sample" },
+];
 
-const STAGE_LABELS = new Map<string, string>(
-  [...PIPELINE_FILTER_STAGES, ...BOOKMARK_FILTER_STAGES].map((s) => [s.stage, s.label]),
+export const PIPELINE_FILTER_STAGES = PIPELINE_STAGE_DEFS.map((def) => ({
+  stage: def.stage,
+  label: defaultZhTranslator(def.key),
+}));
+
+export const BOOKMARK_FILTER_STAGES = BOOKMARK_STAGE_DEFS.map((def) => ({
+  stage: def.stage,
+  label: defaultZhTranslator(def.key),
+}));
+
+const STAGE_LABEL_KEYS = new Map<string, TranslationKey>(
+  [...PIPELINE_STAGE_DEFS, ...BOOKMARK_STAGE_DEFS].map((def) => [def.stage, def.key]),
 );
 
-export function getFilterStageLabel(stage: string, fallback?: string): string {
-  return STAGE_LABELS.get(stage) ?? fallback ?? stage;
+export function getFilterStageLabel(
+  stage: string,
+  fallback?: string,
+  t: TranslateFn = defaultZhTranslator,
+): string {
+  const key = STAGE_LABEL_KEYS.get(stage);
+  if (key) return t(key);
+  return fallback ?? stage;
 }
 
 export interface StageOverviewEntry {
@@ -380,15 +400,16 @@ export interface StageOverviewEntry {
 export function buildFilterStageOverview(
   track: string,
   steps: ReadonlyArray<{ stage: string; outcome: string }>,
+  t: TranslateFn = defaultZhTranslator,
 ): StageOverviewEntry[] {
-  const canonical = track === "bookmarks" ? BOOKMARK_FILTER_STAGES : PIPELINE_FILTER_STAGES;
+  const canonical = track === "bookmarks" ? BOOKMARK_STAGE_DEFS : PIPELINE_STAGE_DEFS;
   const byStage = new Map<string, string>();
   for (const step of steps) {
     byStage.set(step.stage, step.outcome);
   }
   return canonical.map((def) => ({
     stage: def.stage,
-    label: def.label,
+    label: t(def.key),
     outcome: byStage.get(def.stage) ?? null,
   }));
 }

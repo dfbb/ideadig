@@ -15,6 +15,7 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
+import { useI18n, type TranslateFn, type TranslationKey } from "../i18n";
 import { getItemFilterLog, openExternalPath } from "../lib/ipc";
 import type {
   GetItemFilterLogRequest,
@@ -54,6 +55,7 @@ export function ItemFilterContextMenu({
   onClose,
   onViewLog,
 }: ItemFilterContextMenuProps) {
+  const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({
     left: menu?.x ?? 0,
@@ -124,7 +126,7 @@ export function ItemFilterContextMenu({
     <div
       ref={menuRef}
       role="menu"
-      aria-label="条目操作菜单"
+      aria-label={t("reader.filterLog.menu.ariaLabel")}
       onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 min-w-[168px] rounded-[6px] border p-1 shadow-lg"
       style={{
@@ -147,7 +149,7 @@ export function ItemFilterContextMenu({
           style={{ color: "var(--ink)" }}
         >
           <ExternalLink size={13} style={{ color: "var(--ink-secondary)" }} />
-          <span>浏览器阅读原文</span>
+          <span>{t("reader.filterLog.menu.openOriginal")}</span>
         </button>
       )}
       {menu.onAskAi && (
@@ -163,7 +165,7 @@ export function ItemFilterContextMenu({
           style={{ color: "var(--ink)" }}
         >
           <MessageSquarePlus size={13} style={{ color: "var(--ink-secondary)" }} />
-          <span>AI 追问拆解</span>
+          <span>{t("reader.filterLog.menu.askAi")}</span>
         </button>
       )}
       {menu.onSendToStudio && (
@@ -179,7 +181,7 @@ export function ItemFilterContextMenu({
           style={{ color: "var(--ink)" }}
         >
           <PenTool size={13} style={{ color: "var(--ink-secondary)" }} />
-          <span>转入创作台</span>
+          <span>{t("reader.filterLog.menu.sendToStudio")}</span>
         </button>
       )}
       {(hasUrl || menu.onAskAi || menu.onSendToStudio) && (
@@ -197,7 +199,7 @@ export function ItemFilterContextMenu({
         style={{ color: "var(--ink)" }}
       >
         <FileSearch size={13} style={{ color: "var(--ink-secondary)" }} />
-        <span>查看推荐流日志</span>
+        <span>{t("reader.detail.bar.viewFilterLog")}</span>
       </button>
       {menu.onBlockSource && (
         <>
@@ -214,8 +216,17 @@ export function ItemFilterContextMenu({
             style={{ color: "var(--danger)" }}
           >
             <Ban size={13} className="shrink-0" />
-            <span className="truncate">
-              屏蔽来源{menu.blockSourceLabel ? `：${menu.blockSourceLabel}` : ""}
+            <span
+              className="truncate"
+              title={
+                menu.blockSourceLabel
+                  ? t("reader.detail.bar.blockSource", { label: menu.blockSourceLabel })
+                  : t("reader.filterLog.menu.blockSource")
+              }
+            >
+              {menu.blockSourceLabel
+                ? t("reader.detail.bar.blockSource", { label: menu.blockSourceLabel })
+                : t("reader.filterLog.menu.blockSource")}
             </span>
           </button>
         </>
@@ -230,81 +241,126 @@ interface FilterLogModalProps {
   onNotify?: (message: string) => void;
 }
 
-function formatTrackLabel(track: string): string {
+const SCORE_KEY_LABELS: Readonly<Record<string, TranslationKey>> = {
+  quality: "shell.score.quality",
+  local_interest: "shell.score.local_interest",
+  llm_semantic: "shell.score.llm_semantic",
+  info_gain: "shell.score.info_gain",
+  explore: "shell.score.explore",
+  pre_decay: "shell.score.pre_decay",
+  time_decay: "shell.score.time_decay",
+  topic_penalty: "shell.score.topic_penalty",
+  cluster_penalty: "shell.score.cluster_penalty",
+  final_score: "shell.score.final_score",
+  platform: "reader.filterLog.score.platform",
+  cluster_cos: "reader.filterLog.score.cluster_cos",
+  cluster_related_count: "reader.filterLog.score.cluster_related_count",
+  remaining_today: "reader.filterLog.score.remaining_today",
+  prefilter_score: "reader.filterLog.score.prefilter_score",
+  profile_id: "reader.filterLog.score.profile_id",
+  quality_10: "reader.filterLog.score.quality_10",
+  info_gain_10: "reader.filterLog.score.info_gain_10",
+  pool_rank: "reader.filterLog.score.pool_rank",
+  tool_hits: "reader.filterLog.score.tool_hits",
+  blocks: "reader.filterLog.score.blocks",
+  score: "reader.filterLog.score.score",
+};
+
+function formatScoreLabel(key: string, persistedLabel: string, t: TranslateFn): string {
+  const msgKey = SCORE_KEY_LABELS[key];
+  if (msgKey) return t(msgKey);
+  return persistedLabel || key;
+}
+
+function formatTrackLabel(track: string, t: TranslateFn): string {
   switch (track) {
     case "rss":
-      return "RSS";
+      return t("reader.filterLog.track.rss");
     case "active-search":
-      return "主动搜索";
+      return t("shell.translationTier.active_search");
     case "bookmarks":
-      return "外部收藏";
+      return t("shell.translationTier.bookmarks");
     default:
       return track;
   }
 }
 
-function getFinalOutcomeMeta(outcome: string): {
+function getFinalOutcomeMeta(
+  outcome: string,
+  t: TranslateFn
+): {
   label: string;
   color: string;
   bg: string;
 } {
   switch (outcome) {
     case "recommended":
-      return { label: "已推荐", color: "var(--success)", bg: "var(--success-soft)" };
+      return { label: t("reader.filterLog.outcome.recommended"), color: "var(--success)", bg: "var(--success-soft)" };
     case "bookmarked":
-      return { label: "外部收藏已入库", color: "var(--accent)", bg: "var(--accent-soft)" };
+      return { label: t("reader.filterLog.outcome.bookmarked"), color: "var(--accent)", bg: "var(--accent-soft)" };
     case "duplicate_skipped":
-      return { label: "去重跳过", color: "var(--ink-muted)", bg: "var(--bg-subtle)" };
+      return { label: t("reader.filterLog.outcome.duplicate_skipped"), color: "var(--ink-muted)", bg: "var(--bg-subtle)" };
     case "cluster_secondary":
-      return { label: "同事件次文", color: "var(--ink-secondary)", bg: "var(--bg-subtle)" };
+      return { label: t("reader.filterLog.outcome.cluster_secondary"), color: "var(--ink-secondary)", bg: "var(--bg-subtle)" };
     case "skipped_pool_full":
-      return { label: "入选池已满跳过", color: "var(--warning)", bg: "var(--warning-soft)" };
+      return { label: t("reader.filterLog.outcome.skipped_pool_full"), color: "var(--warning)", bg: "var(--warning-soft)" };
     case "blocked_source":
-      return { label: "来源已屏蔽", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.blocked_source"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "blocked_topic":
-      return { label: "话题已屏蔽", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.blocked_topic"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "filtered_prefilter":
-      return { label: "向量初筛淘汰", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.filtered_prefilter"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "filtered_coarse":
-      return { label: "粗排淘汰", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.filtered_coarse"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "filtered_quota":
-      return { label: "门槛/配额淘汰", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.filtered_quota"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "dropped":
     case "filtered":
-      return { label: "已淘汰", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.outcome.filtered"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "skipped":
-      return { label: "已跳过", color: "var(--warning)", bg: "var(--warning-soft)" };
+      return { label: t("reader.filterLog.outcome.skipped"), color: "var(--warning)", bg: "var(--warning-soft)" };
     case "aborted":
-      return { label: "已中断", color: "var(--warning)", bg: "var(--warning-soft)" };
+      return { label: t("reader.filterLog.outcome.aborted"), color: "var(--warning)", bg: "var(--warning-soft)" };
     default:
-      return { label: outcome || "未知", color: "var(--ink-secondary)", bg: "var(--bg-subtle)" };
+      return {
+        label: outcome || t("reader.filterLog.outcome.unknown"),
+        color: "var(--ink-secondary)",
+        bg: "var(--bg-subtle)",
+      };
   }
 }
 
-function getStepOutcomeMeta(outcome: string): {
+function getStepOutcomeMeta(
+  outcome: string,
+  t: TranslateFn
+): {
   label: string;
   color: string;
   bg: string;
 } {
   switch (outcome) {
     case "passed":
-      return { label: "通过", color: "var(--success)", bg: "var(--success-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.passed"), color: "var(--success)", bg: "var(--success-soft)" };
     case "filtered":
     case "dropped":
-      return { label: "淘汰", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.filtered"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "failed":
     case "error":
-      return { label: "失败", color: "var(--danger)", bg: "var(--danger-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.failed"), color: "var(--danger)", bg: "var(--danger-soft)" };
     case "skipped":
-      return { label: "跳过", color: "var(--ink-muted)", bg: "var(--bg-subtle)" };
+      return { label: t("reader.filterLog.stepOutcome.skipped"), color: "var(--ink-muted)", bg: "var(--bg-subtle)" };
     case "degraded":
-      return { label: "降级", color: "var(--warning)", bg: "var(--warning-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.degraded"), color: "var(--warning)", bg: "var(--warning-soft)" };
     case "bookmarked":
-      return { label: "保留收藏", color: "var(--accent)", bg: "var(--accent-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.bookmarked"), color: "var(--accent)", bg: "var(--accent-soft)" };
     case "recommended":
-      return { label: "已推荐", color: "var(--success)", bg: "var(--success-soft)" };
+      return { label: t("reader.filterLog.stepOutcome.recommended"), color: "var(--success)", bg: "var(--success-soft)" };
     default:
-      return { label: outcome || "记录", color: "var(--ink-secondary)", bg: "var(--bg-subtle)" };
+      return {
+        label: outcome || t("reader.filterLog.stepOutcome.recorded"),
+        color: "var(--ink-secondary)",
+        bg: "var(--bg-subtle)",
+      };
   }
 }
 
@@ -373,6 +429,7 @@ function CollapsibleCodeSection({
   content: string;
   onCopy: (label: string, text: string) => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
 
   return (
@@ -389,9 +446,9 @@ function CollapsibleCodeSection({
           style={{ color: "var(--ink-secondary)" }}
         >
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          <span className="truncate">{title}</span>
+          <span className="truncate" title={title}>{title}</span>
           <span className="tabular-nums text-[10px]" style={{ color: "var(--ink-muted)" }}>
-            ({content.length} 字符)
+            {t("reader.filterLog.charCount", { count: content.length })}
           </span>
         </button>
         <button
@@ -401,7 +458,7 @@ function CollapsibleCodeSection({
           style={{ height: "22px", padding: "0 8px", fontSize: "11px" }}
         >
           <Copy size={11} />
-          <span>复制</span>
+          <span>{t("reader.filterLog.copy")}</span>
         </button>
       </div>
       {open && (
@@ -429,7 +486,8 @@ function FilterStepCard({
   step: ResolvedFilterStepDto;
   onCopy: (label: string, text: string) => void;
 }) {
-  const outcome = getStepOutcomeMeta(step.outcome);
+  const { t } = useI18n();
+  const outcome = getStepOutcomeMeta(step.outcome, t);
   const hasPayload = Boolean(step.prompt_system || step.prompt_user || step.raw_output);
 
   return (
@@ -448,7 +506,7 @@ function FilterStepCard({
           {index + 1}
         </span>
         <span className="text-[12.5px] font-semibold" style={{ color: "var(--ink)" }}>
-          {getFilterStageLabel(step.stage, step.stage_label)}
+          {getFilterStageLabel(step.stage, step.stage_label, t)}
         </span>
         <span
           className="rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium"
@@ -466,7 +524,7 @@ function FilterStepCard({
             }}
             title={step.batch_ref}
           >
-            批:{step.batch_ref}
+            {t("reader.filterLog.batchRef", { ref: step.batch_ref })}
           </span>
         )}
         {step.retried && (
@@ -475,7 +533,7 @@ function FilterStepCard({
             style={{ color: "var(--warning)", backgroundColor: "var(--warning-soft)" }}
           >
             <RotateCcw size={10} />
-            已重试
+            {t("reader.filterLog.retried")}
           </span>
         )}
         {step.batch_error && (
@@ -485,7 +543,7 @@ function FilterStepCard({
             title={step.batch_error}
           >
             <AlertTriangle size={10} />
-            批次错误
+            {t("reader.filterLog.batchError")}
           </span>
         )}
         <span className="ml-auto flex items-center gap-2 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
@@ -499,12 +557,12 @@ function FilterStepCard({
         style={{ color: "var(--ink-secondary)" }}
       >
         <span>
-          <span style={{ color: "var(--ink-muted)" }}>算法：</span>
+          <span style={{ color: "var(--ink-muted)" }}>{t("reader.filterLog.algorithmLabel")}</span>
           <span className="selectable">{step.algorithm || "—"}</span>
         </span>
         {step.model && (
           <span>
-            <span style={{ color: "var(--ink-muted)" }}>模型：</span>
+            <span style={{ color: "var(--ink-muted)" }}>{t("reader.filterLog.modelLabel")}</span>
             <code className="selectable font-mono text-[10.5px]">{step.model}</code>
           </span>
         )}
@@ -522,7 +580,9 @@ function FilterStepCard({
                 color: "var(--ink)",
               }}
             >
-              <span style={{ color: "var(--ink-muted)" }}>{entry.label}:</span>
+              <span style={{ color: "var(--ink-muted)" }}>
+                {formatScoreLabel(entry.key, entry.label, t)}:
+              </span>
               <span className="font-mono text-[10.5px]">{entry.value}</span>
             </span>
           ))}
@@ -552,21 +612,21 @@ function FilterStepCard({
         <div className="mt-2.5 flex flex-col gap-1.5">
           {step.prompt_system && (
             <CollapsibleCodeSection
-              title="System 提示词"
+              title={t("reader.filterLog.promptSystem")}
               content={step.prompt_system}
               onCopy={onCopy}
             />
           )}
           {step.prompt_user && (
             <CollapsibleCodeSection
-              title="User 提示词 / 请求载荷"
+              title={t("reader.filterLog.promptUser")}
               content={step.prompt_user}
               onCopy={onCopy}
             />
           )}
           {step.raw_output && (
             <CollapsibleCodeSection
-              title="模型原始输出"
+              title={t("reader.filterLog.rawOutput")}
               content={step.raw_output}
               onCopy={onCopy}
             />
@@ -578,6 +638,7 @@ function FilterStepCard({
 }
 
 export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProps) {
+  const { t } = useI18n();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ItemFilterLogResponse | null>(null);
@@ -627,15 +688,15 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
   const runs = data?.runs ?? [];
   const activeRun = runs[selectedRunIdx] ?? runs[0] ?? null;
   const logFilePath = activeRun?.log_file_path || data?.log_file_path || null;
-  const headerTitle = data?.item_title || target.title || "筛选调试日志";
-  const finalMeta = activeRun ? getFinalOutcomeMeta(activeRun.final_outcome) : null;
+  const headerTitle = data?.item_title || target.title || t("reader.filterLog.defaultTitle");
+  const finalMeta = activeRun ? getFinalOutcomeMeta(activeRun.final_outcome, t) : null;
 
   const handleRevealInFolder = async () => {
     if (!logFilePath) return;
     try {
       await openExternalPath({ target: logFilePath, reveal_in_folder: true });
     } catch (err) {
-      onNotify?.(`无法定位日志文件：${String(err)}`);
+      onNotify?.(t("reader.filterLog.revealFailed", { error: String(err) }));
     }
   };
 
@@ -645,16 +706,20 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
     const ok = await writeClipboardText(JSON.stringify(payload, null, 2));
     if (ok) {
       setCopiedJson(true);
-      onNotify?.("已复制筛选调试日志 JSON");
+      onNotify?.(t("reader.filterLog.copyJsonSuccess"));
       window.setTimeout(() => setCopiedJson(false), 1600);
     } else {
-      onNotify?.("复制失败，请检查剪贴板权限");
+      onNotify?.(t("reader.filterLog.copyJsonFailed"));
     }
   };
 
   const handleCopySection = async (label: string, text: string) => {
     const ok = await writeClipboardText(text);
-    onNotify?.(ok ? `已复制「${label}」` : `复制「${label}」失败`);
+    onNotify?.(
+      ok
+        ? t("reader.filterLog.copySectionSuccess", { label })
+        : t("reader.filterLog.copySectionFailed", { label })
+    );
   };
 
   return (
@@ -694,13 +759,14 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                     color: "var(--ink-secondary)",
                   }}
                 >
-                  {formatTrackLabel(activeRun.track)} · {activeRun.feed_date}
+                  {formatTrackLabel(activeRun.track, t)} · {activeRun.feed_date}
                 </span>
               )}
             </div>
             {(data?.canonical_url || target.request.canonical_url) && (
               <p
                 className="selectable mt-0.5 truncate text-[11px]"
+                title={data?.canonical_url || target.request.canonical_url || undefined}
                 style={{ color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}
               >
                 {data?.canonical_url || target.request.canonical_url}
@@ -716,7 +782,7 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
               className="btn-base btn-secondary btn-sm"
             >
               <FolderOpen size={12} />
-              <span>在目录中定位</span>
+              <span>{t("reader.filterLog.revealInFolder")}</span>
             </button>
             <button
               type="button"
@@ -725,11 +791,11 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
               className="btn-base btn-secondary btn-sm"
             >
               {copiedJson ? <Check size={12} /> : <Copy size={12} />}
-              <span>{copiedJson ? "已复制" : "复制 JSON"}</span>
+              <span>{copiedJson ? t("reader.detail.action.copied") : t("reader.filterLog.copyJson")}</span>
             </button>
             <button
               type="button"
-              aria-label="关闭"
+              aria-label={t("common.close")}
               onClick={onClose}
               className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-[4px] transition-colors hover:bg-[var(--bg-hover)]"
               style={{ color: "var(--ink-secondary)" }}
@@ -747,7 +813,7 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
               style={{ color: "var(--ink-muted)" }}
             >
               <Loader2 size={15} className="animate-spin" />
-              <span>正在加载筛选调试日志…</span>
+              <span>{t("reader.filterLog.loading")}</span>
             </div>
           )}
 
@@ -760,7 +826,7 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                 color: "var(--danger)",
               }}
             >
-              加载筛选调试日志失败：{error}
+              {t("reader.filterLog.loadFailed", { error })}
             </div>
           )}
 
@@ -775,7 +841,7 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
             >
               <FileSearch size={22} />
               <p className="text-[12.5px] leading-[1.6]">
-                该条目暂无筛选调试日志（采集时未开启「调试推荐系统」，或对应日志已被清除）。
+                {t("reader.filterLog.empty")}
               </p>
             </div>
           )}
@@ -786,11 +852,11 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
               {runs.length > 1 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                    运行记录 ({runs.length})：
+                    {t("reader.filterLog.runCount", { count: runs.length })}
                   </span>
                   {runs.map((run, idx) => {
                     const active = idx === selectedRunIdx;
-                    const meta = getFinalOutcomeMeta(run.final_outcome);
+                    const meta = getFinalOutcomeMeta(run.final_outcome, t);
                     const pureSkip = isPureExistingDedupeSkipped(run);
                     return (
                       <button
@@ -804,13 +870,13 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                           color: active ? "var(--ink)" : "var(--ink-secondary)",
                         }}
                       >
-                        <span className="font-medium">{formatTrackLabel(run.track)}</span>
+                        <span className="font-medium">{formatTrackLabel(run.track, t)}</span>
                         <span>{formatRunTimestamp(run.started_at)}</span>
                         <span
                           className="rounded-[3px] px-1 py-px text-[10px]"
                           style={{ color: meta.color, backgroundColor: meta.bg }}
                         >
-                          {pureSkip ? "去重跳过" : meta.label}
+                          {pureSkip ? t("reader.filterLog.outcome.duplicate_skipped") : meta.label}
                         </span>
                       </button>
                     );
@@ -834,13 +900,13 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                     {finalMeta.label}
                   </span>
                   <span style={{ color: "var(--ink-secondary)" }}>
-                    <span style={{ color: "var(--ink-muted)" }}>Profile：</span>
+                    <span style={{ color: "var(--ink-muted)" }}>{t("reader.filterLog.profileLabel")}</span>
                     <code className="selectable font-mono text-[11px]">
                       {activeRun.final_profile_id || "—"}
                     </code>
                   </span>
                   <span className="tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                    <span style={{ color: "var(--ink-muted)" }}>最终分：</span>
+                    <span style={{ color: "var(--ink-muted)" }}>{t("reader.filterLog.finalScoreLabel")}</span>
                     <span className="font-mono text-[11.5px]">
                       {activeRun.final_rank_score !== null
                         ? activeRun.final_rank_score.toFixed(3)
@@ -848,7 +914,7 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                     </span>
                   </span>
                   <span className="tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-                    <span style={{ color: "var(--ink-muted)" }}>阶段记录：</span>
+                    <span style={{ color: "var(--ink-muted)" }}>{t("reader.filterLog.stepCountLabel")}</span>
                     {activeRun.steps.length}
                   </span>
                   <span className="ml-auto text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
@@ -865,10 +931,12 @@ export function FilterLogModal({ target, onClose, onNotify }: FilterLogModalProp
                   style={{ borderColor: "var(--border)" }}
                 >
                   <span className="mr-1 text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                    {activeRun.track === "bookmarks" ? "收藏轨道（2 阶段）：" : "推荐管线（7 阶段）："}
+                    {activeRun.track === "bookmarks"
+                      ? t("reader.filterLog.trackOverview.bookmarks")
+                      : t("reader.filterLog.trackOverview.pipeline")}
                   </span>
-                  {buildFilterStageOverview(activeRun.track, activeRun.steps).map((stage, idx) => {
-                    const meta = stage.outcome ? getStepOutcomeMeta(stage.outcome) : null;
+                  {buildFilterStageOverview(activeRun.track, activeRun.steps, t).map((stage, idx) => {
+                    const meta = stage.outcome ? getStepOutcomeMeta(stage.outcome, t) : null;
                     return (
                       <span
                         key={stage.stage}

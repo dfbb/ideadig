@@ -1,6 +1,7 @@
 import { memo, useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useI18n, type TranslateFn } from "../i18n";
 import { openExternalPath } from "../lib/ipc";
 
 interface MarkdownViewProps {
@@ -21,22 +22,26 @@ interface MarkdownSection {
   body: string;
 }
 
-function classifyHeading(heading: string): { layer: LayerKind; label: string | null } {
+// Match persisted Wiki/markdown epistemic heading protocol markers (language-agnostic).
+function classifyHeading(
+  heading: string,
+  t: TranslateFn
+): { layer: LayerKind; label: string | null } {
   const upper = heading.toUpperCase();
   if (upper.includes("[FACT]") || heading.includes("客观事实")) {
-    return { layer: "fact", label: "客观事实" };
+    return { layer: "fact", label: t("reader.epistemic.fact") };
   }
   if (upper.includes("[EXT_VIEW]") || heading.includes("外部观点")) {
-    return { layer: "ext", label: "外部观点" };
+    return { layer: "ext", label: t("reader.epistemic.ext") };
   }
   if (upper.includes("[MY_STANCE]") || heading.includes("个人立场")) {
-    return { layer: "stance", label: "个人立场" };
+    return { layer: "stance", label: t("reader.epistemic.stance") };
   }
   if (upper.includes("[AI_INFERENCE]") || heading.includes("方法论推论") || heading.includes("AI 推论")) {
-    return { layer: "infer", label: "AI 推论" };
+    return { layer: "infer", label: t("reader.epistemic.infer") };
   }
   if (heading.includes("观点演化记录")) {
-    return { layer: "history", label: "观点演化记录" };
+    return { layer: "history", label: t("reader.epistemic.history") };
   }
   return { layer: "plain", label: null };
 }
@@ -51,7 +56,7 @@ function humanizeWikiSlug(raw: string): string {
   return leaf.replace(/[-_]+/g, " ");
 }
 
-function splitIntoEpistemicSections(md: string): MarkdownSection[] {
+function splitIntoEpistemicSections(md: string, t: TranslateFn): MarkdownSection[] {
   const lines = md.split(/\r?\n/);
   const sections: MarkdownSection[] = [];
   let current: MarkdownSection = { layer: "plain", label: null, heading: null, body: "" };
@@ -62,7 +67,7 @@ function splitIntoEpistemicSections(md: string): MarkdownSection[] {
         sections.push(current);
       }
       const title = line.slice(3).trim();
-      const { layer, label } = classifyHeading(title);
+      const { layer, label } = classifyHeading(title, t);
       current = { layer, label, heading: title, body: "" };
     } else {
       current.body += (current.body ? "\n" : "") + line;
@@ -78,12 +83,13 @@ function splitIntoEpistemicSections(md: string): MarkdownSection[] {
 function preprocessCitations(
   md: string,
   enableSourceLinks: boolean,
+  t: TranslateFn,
   resolveWikiLabel?: (target: string) => string
 ): string {
   const labelFor = (target: string) =>
     resolveWikiLabel ? resolveWikiLabel(target) : humanizeWikiSlug(target);
   let out = md
-    .replace(/`?wiki_propose_evolution`?/g, "**提交知识库演化提案**")
+    .replace(/`?wiki_propose_evolution`?/g, `**${t("reader.markdown.proposeEvolution")}**`)
     .replace(/\[\[([^\]]+)\]\]/g, (_, target: string) => {
       const clean = target.trim();
       return `[${labelFor(clean)}](ideadig-wiki:${encodeURIComponent(clean)})`;
@@ -171,6 +177,7 @@ export const MarkdownView = memo(function MarkdownView({
   resolveWikiLabel,
   className = "",
 }: MarkdownViewProps) {
+  const { t } = useI18n();
   const components = useMemo(
     () => ({
       a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
@@ -186,7 +193,7 @@ export const MarkdownView = memo(function MarkdownView({
             <button
               type="button"
               onClick={() => onSelectWikiId(target)}
-              title={`跳转到知识页：${target}`}
+              title={t("reader.markdown.jumpToWikiTitle", { target })}
               className="mx-0.5 inline-flex items-center rounded px-1.5 py-[0.5px] text-[12px] font-medium transition-opacity hover:opacity-85"
               style={{
                 backgroundColor: "var(--accent-soft)",
@@ -208,7 +215,7 @@ export const MarkdownView = memo(function MarkdownView({
             <button
               type="button"
               onClick={() => onSelectSourceId?.(sid)}
-              title={`查看出处 ${sid}`}
+              title={t("reader.markdown.viewSourceTitle", { sid })}
               className="mx-0.5 inline-flex items-center rounded px-1 py-0 align-super font-mono text-[10.5px] font-semibold transition-opacity hover:opacity-85"
               style={{
                 backgroundColor: "var(--bg-subtle)",
@@ -252,7 +259,7 @@ export const MarkdownView = memo(function MarkdownView({
         );
       },
     }),
-    [onSelectWikiId, onSelectSourceId]
+    [onSelectWikiId, onSelectSourceId, t]
   );
 
   if (!epistemicLayers) {
@@ -263,13 +270,13 @@ export const MarkdownView = memo(function MarkdownView({
           urlTransform={IDENTITY_URL_TRANSFORM}
           components={components}
         >
-          {preprocessCitations(markdown, Boolean(onSelectSourceId), resolveWikiLabel)}
+          {preprocessCitations(markdown, Boolean(onSelectSourceId), t, resolveWikiLabel)}
         </ReactMarkdown>
       </div>
     );
   }
 
-  const sections = splitIntoEpistemicSections(markdown);
+  const sections = splitIntoEpistemicSections(markdown, t);
 
   return (
     <div className={`prose-editorial selectable ${className}`}>
@@ -283,7 +290,7 @@ export const MarkdownView = memo(function MarkdownView({
                 urlTransform={IDENTITY_URL_TRANSFORM}
                 components={components}
               >
-                {preprocessCitations(combined, Boolean(onSelectSourceId), resolveWikiLabel)}
+                {preprocessCitations(combined, Boolean(onSelectSourceId), t, resolveWikiLabel)}
               </ReactMarkdown>
             </div>
           );
@@ -303,7 +310,7 @@ export const MarkdownView = memo(function MarkdownView({
               urlTransform={IDENTITY_URL_TRANSFORM}
               components={components}
             >
-              {preprocessCitations(sec.body, Boolean(onSelectSourceId), resolveWikiLabel)}
+              {preprocessCitations(sec.body, Boolean(onSelectSourceId), t, resolveWikiLabel)}
             </ReactMarkdown>
           </section>
         );

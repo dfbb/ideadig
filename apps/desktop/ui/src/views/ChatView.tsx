@@ -45,6 +45,12 @@ import type {
 } from "../lib/types";
 import { MarkdownView } from "../components/MarkdownView";
 import {
+  defaultZhTranslator,
+  useI18n,
+  type TranslateFn,
+  type TranslationKey,
+} from "../i18n";
+import {
   PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
   applyCrossViewSeedDraft,
   buildArticleStarterPrompts,
@@ -54,66 +60,92 @@ import {
   type ChatDraftState,
 } from "./chatSessionState";
 
-const SKILL_ZH_META: Record<string, { title: string; summary: string }> = {
+const SKILL_META_KEYS: Record<string, { titleKey: TranslationKey; summaryKey: TranslationKey }> = {
   "contradiction-audit": {
-    title: "立场矛盾审计",
-    summary: "排查知识库中互相冲突的主张与脆弱前提，给出证伪检验清单",
+    titleKey: "chat.skill.contradiction-audit.title",
+    summaryKey: "chat.skill.contradiction-audit.summary",
   },
   "methodology-deep-dive": {
-    title: "方法论深度拆解",
-    summary: "调用你的思维方法论框架，从多视角深度剖析文章或话题",
+    titleKey: "chat.skill.methodology-deep-dive.title",
+    summaryKey: "chat.skill.methodology-deep-dive.summary",
   },
   pptx: {
-    title: "PPT 演示构建",
-    summary: "结合知识库证据与演示规范，起草或修改专业 PPT 幻灯片",
+    titleKey: "chat.skill.pptx.title",
+    summaryKey: "chat.skill.pptx.summary",
   },
   "topic-research": {
-    title: "跨源主题核查",
-    summary: "融合个人知识库与实时外部检索，对比事实增量与核心分歧",
+    titleKey: "chat.skill.topic-research.title",
+    summaryKey: "chat.skill.topic-research.summary",
   },
   "writing-coach": {
-    title: "写作教练与蓝图",
-    summary: "对照你的写作风格与知识库证据打磨选题，一键转入创作台",
+    titleKey: "chat.skill.writing-coach.title",
+    summaryKey: "chat.skill.writing-coach.summary",
   },
 };
 
-const TOOL_ZH_LABELS: Record<string, string> = {
-  wiki_search: "检索个人知识库",
-  wiki_read: "阅读知识页",
-  wiki_list: "浏览知识目录",
-  wiki_graph: "查看概念关联",
-  corpus_search: "检索个人历史写作",
-  feed_query: "检索阅读流文章",
-  feed_search: "检索阅读流文章",
-  social_search: "实时检索外部讨论",
-  web_search: "实时网络检索",
-  wiki_propose_evolution: "提交知识库演化提案",
-  studio_create_blueprint: "创建创作台蓝图",
+const TOOL_LABEL_KEYS: Record<string, TranslationKey> = {
+  wiki_search: "chat.tool.wiki_search",
+  wiki_read: "chat.tool.wiki_read",
+  wiki_list: "chat.tool.wiki_list",
+  wiki_graph: "chat.tool.wiki_graph",
+  corpus_search: "chat.tool.corpus_search",
+  feed_query: "chat.tool.feed_query",
+  feed_search: "chat.tool.feed_search",
+  social_search: "chat.tool.social_search",
+  web_search: "chat.tool.web_search",
+  wiki_propose_evolution: "chat.tool.wiki_propose_evolution",
+  studio_create_blueprint: "chat.tool.studio_create_blueprint",
 };
 
-const STARTER_PROMPTS = [
+const WIKI_DIR_KEYS: Record<string, TranslationKey> = {
+  claims: "chat.wikiDir.claims",
+  concepts: "chat.wikiDir.concepts",
+  digests: "chat.wikiDir.digests",
+  contradictions: "chat.wikiDir.contradictions",
+  opportunities: "chat.wikiDir.opportunities",
+  directions: "chat.wikiDir.directions",
+};
+
+const STARTER_PROMPT_SPECS: ReadonlyArray<{
+  id: string;
+  titleKey: TranslationKey;
+  promptKey: TranslationKey;
+  commandPrefix?: string;
+}> = [
   {
-    title: "审视我最近的认知盲区",
-    prompt: "基于我的个人知识库，帮我找出置信度最高但最值得做证伪检验的 3 个核心立场。",
+    id: "blindspot",
+    titleKey: "chat.starter.blindspot.title",
+    promptKey: "chat.starter.blindspot.prompt",
   },
   {
-    title: "跨源核查热门议题",
-    prompt: "/skill:topic-research 结合我的知识库和最新外部动态，分析当前最值得关注的一个技术拐点。",
+    id: "topic-research",
+    titleKey: "chat.starter.topicResearch.title",
+    promptKey: "chat.starter.topicResearch.prompt",
+    commandPrefix: "/skill:topic-research ",
   },
   {
-    title: "用我的方法论拆解问题",
-    prompt: "/skill:methodology-deep-dive 请用我的思维方法论框架，拆解：",
+    id: "methodology",
+    titleKey: "chat.starter.methodology.title",
+    promptKey: "chat.starter.methodology.prompt",
+    commandPrefix: "/skill:methodology-deep-dive ",
   },
   {
-    title: "打磨一篇深度文章选题",
-    prompt: "/skill:writing-coach 基于我最近沉淀的知识页，帮我构思一个高信息增量的文章选题和大纲。",
+    id: "writing-coach",
+    titleKey: "chat.starter.writingCoach.title",
+    promptKey: "chat.starter.writingCoach.prompt",
+    commandPrefix: "/skill:writing-coach ",
   },
 ];
 
-function getSkillDisplay(skill: PiSkillSummary): { title: string; summary: string } {
-  const mapped = SKILL_ZH_META[skill.name];
-  if (mapped) return mapped;
+function getSkillDisplay(skill: PiSkillSummary, t: TranslateFn): { title: string; summary: string } {
+  const mapped = SKILL_META_KEYS[skill.name];
+  if (mapped) return { title: t(mapped.titleKey), summary: t(mapped.summaryKey) };
   return { title: `/${skill.name}`, summary: skill.description };
+}
+
+function getSkillTitle(skillName: string, t: TranslateFn): string {
+  const mapped = SKILL_META_KEYS[skillName];
+  return mapped ? t(mapped.titleKey) : `/${skillName}`;
 }
 
 /**
@@ -175,6 +207,7 @@ interface ChatMessage {
   thinking?: string;
   streamingText?: string;
   aborted?: boolean;
+  isError?: boolean;
   tools: ChatToolCall[];
   citations: ChatCitation[];
   proposalSummary?: string;
@@ -208,6 +241,9 @@ export function ChatView({
   onJumpSettings,
   onNotify,
 }: ChatViewProps) {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [leftPanelOpen, setLeftPanelOpen] = useState(true);
   const [wikiTitleMap, setWikiTitleMap] = useState<Map<string, { id: string; title: string }>>(
     () => new Map()
@@ -256,15 +292,6 @@ export function ChatView({
     [wikiTitleMap]
   );
 
-  const WIKI_DIR_ZH: Record<string, string> = {
-    claims: "历史主张",
-    concepts: "历史概念",
-    digests: "历史摘要",
-    contradictions: "历史矛盾",
-    opportunities: "历史机会",
-    directions: "历史方向",
-  };
-
   const resolveWikiLabel = useCallback(
     (target: string) => {
       const found = lookupWikiEntry(target);
@@ -272,10 +299,10 @@ export function ChatView({
       const noPages = target.trim().replace(/^W:/i, "").replace(/\.md$/i, "").replace(/^pages\//i, "");
       const [dir, ...rest] = noPages.split("/");
       const leaf = (rest.length > 0 ? rest.join("/") : dir).replace(/[-_]+/g, " ");
-      const prefix = rest.length > 0 ? WIKI_DIR_ZH[dir.toLowerCase()] : undefined;
-      return prefix ? `${prefix} · ${leaf}` : leaf;
+      const prefixKey = rest.length > 0 ? WIKI_DIR_KEYS[dir.toLowerCase()] : undefined;
+      return prefixKey ? `${t(prefixKey)} · ${leaf}` : leaf;
     },
-    [lookupWikiEntry]
+    [lookupWikiEntry, t]
   );
 
   const handleJumpResolvedWiki = useCallback(
@@ -284,12 +311,12 @@ export function ChatView({
       if (found) {
         onJumpToWiki(found.id);
       } else if (wikiIndexReady) {
-        onNotify("该历史引用对应的知识页已归档或重命名，已为您保留原文脉络");
+        onNotify(t("chat.citation.archivedNotice"));
       } else {
         onJumpToWiki(target.trim().replace(/^W:/i, "").replace(/\.md$/i, ""));
       }
     },
-    [lookupWikiEntry, wikiIndexReady, onJumpToWiki, onNotify]
+    [lookupWikiEntry, wikiIndexReady, onJumpToWiki, onNotify, t]
   );
   const hasInitialSeed = Boolean(seedReference || seedPrompt);
   const [sessions, setSessions] = useState<PiSessionSummary[]>([]);
@@ -407,7 +434,7 @@ export function ChatView({
         if (!cancelled) setSkills(skillList);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载 Pi Skills 失败：${String(err)}`);
+        if (!cancelled) onNotify(tRef.current("chat.error.loadSkills", { error: String(err) }));
       });
 
     piListSessions()
@@ -419,7 +446,7 @@ export function ChatView({
         );
       })
       .catch((err) => {
-        if (!cancelled) onNotify(`加载历史对话失败：${String(err)}`);
+        if (!cancelled) onNotify(tRef.current("chat.error.loadSessions", { error: String(err) }));
       })
       .finally(() => {
         if (!cancelled) setLoadingSessions(false);
@@ -499,7 +526,8 @@ export function ChatView({
         } else if (ev.kind === "evolution_proposal" && ev.proposal_summary) {
           msg.proposalSummary = ev.proposal_summary;
         } else if (ev.kind === "error" && ev.error) {
-          msg.content += `\n\n> 错误：${ev.error}`;
+          msg.isError = true;
+          msg.content += `\n\n> ${tRef.current("chat.error.message", { error: ev.error })}`;
           delete msg.streamingText;
         } else if (ev.kind === "done") {
           if (ev.text?.trim()) {
@@ -533,7 +561,9 @@ export function ChatView({
           setAtWikiHits(wHits);
           setAtCorpusHits(cHits);
         })
-        .catch((err) => { if (!cancelled) onNotify(`检索引用失败：${String(err)}`); })
+        .catch((err) => {
+          if (!cancelled) onNotify(tRef.current("chat.error.searchReferences", { error: String(err) }));
+        })
         .finally(() => { if (!cancelled) setSearching(false); });
     }, 120);
     return () => { cancelled = true; window.clearTimeout(timer); };
@@ -640,21 +670,23 @@ export function ChatView({
           };
         });
 
-        void piListSessions().then(setSessions).catch(() => onNotify("刷新会话列表失败", true));
+        void piListSessions()
+          .then(setSessions)
+          .catch(() => onNotify(t("chat.error.refreshSessions"), true));
       } catch (err) {
         setStreaming(false);
         setStreamingSessionId(null);
         if (overrideText === undefined) {
           setInput((draft) => (draft ? `${text}\n${draft}` : text));
         }
-        onNotify(`发送消息失败：${String(err)}`, {
+        onNotify(t("chat.error.sendMessage", { error: String(err) }), {
           isError: true,
-          actionLabel: onJumpSettings ? "检查模型配置" : undefined,
+          actionLabel: onJumpSettings ? t("chat.error.checkModelConfig") : undefined,
           onAction: onJumpSettings ? () => onJumpSettings("models") : undefined,
         });
       }
     },
-    [input, streaming, waitingInitialSession, needsHistory, activeSessionId, references, draftKey, setInput, onNotify, onJumpSettings]
+    [input, streaming, waitingInitialSession, needsHistory, activeSessionId, references, draftKey, setInput, onNotify, onJumpSettings, t]
   );
 
   const handleAbort = async () => {
@@ -672,9 +704,9 @@ export function ChatView({
             : m
         ),
       }));
-      onNotify("已中断当前回答生成");
+      onNotify(t("chat.notice.aborted"));
     } catch (err) {
-      onNotify(`中断失败：${String(err)}`, true);
+      onNotify(t("chat.error.abortFailed", { error: String(err) }), true);
     }
   };
 
@@ -698,7 +730,8 @@ export function ChatView({
           summary_note: payload.summary_note,
           source_refs: payload.source_refs,
         }),
-        PI_CONFIRM_EVOLUTION_TIMEOUT_MS
+        PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
+        t
       );
       setMessagesBySession((prev) => ({
         ...prev,
@@ -706,9 +739,9 @@ export function ChatView({
           m.id === msg.id ? { ...m, evolvedCommit: res.commit_oid } : m
         ),
       }));
-      onNotify(`已沉淀至知识库（${res.commit_oid.slice(0, 7)}）`);
+      onNotify(t("chat.notice.evolved", { commit: res.commit_oid.slice(0, 7) }));
     } catch (err) {
-      onNotify(`沉淀知识库失败：${String(err)}`, true);
+      onNotify(t("chat.error.evolutionFailed", { error: String(err) }), true);
     } finally {
       setEvolvingIds((prev) => {
         const next = new Set(prev);
@@ -731,7 +764,7 @@ export function ChatView({
         setCopiedId(msg.id);
         window.setTimeout(() => setCopiedId((cur) => (cur === msg.id ? null : cur)), 1500);
       })
-      .catch(() => onNotify("复制失败", true));
+      .catch(() => onNotify(t("chat.error.copyFailed"), true));
   };
 
   const filteredSessions = useMemo(() => {
@@ -749,12 +782,15 @@ export function ChatView({
   const newSessionFeedRef =
     activeSessionId === null ? references.find((r) => r.kind === "feed") ?? null : null;
   const articleStarterPrompts = useMemo(
-    () => (newSessionFeedRef ? buildArticleStarterPrompts(newSessionFeedRef.title) : []),
-    [newSessionFeedRef]
+    () => (newSessionFeedRef ? buildArticleStarterPrompts(newSessionFeedRef.title, t) : []),
+    [newSessionFeedRef, t]
   );
   const headerTitle =
     activeSession?.title ??
-    (newSessionFeedRef ? `新对话 · 《${newSessionFeedRef.title}》` : "新对话");
+    (newSessionFeedRef
+      ? t("chat.header.newSessionWithArticle", { title: newSessionFeedRef.title })
+      : t("chat.header.newSession"));
+  const wikiPageLabel = t("chat.citation.wikiPage");
   const uniqueCitations = useMemo(() => {
     const map = new Map<string, { code: string; kind: string; target_id: string; title: string }>();
     for (const m of currentMessages) {
@@ -774,7 +810,7 @@ export function ChatView({
           if (!map.has(slug)) {
             const resolved = lookupWikiEntry(slug);
             map.set(slug, {
-              code: resolved ? "知识页" : "已归档引用",
+              code: resolved ? wikiPageLabel : t("chat.citation.archivedRef"),
               kind: "wiki",
               target_id: resolved?.id ?? slug,
               title: resolveWikiLabel(slug),
@@ -784,14 +820,14 @@ export function ChatView({
       }
     }
     return Array.from(map.values());
-  }, [currentMessages, wikiTitleMap]);
+  }, [currentMessages, wikiTitleMap, lookupWikiEntry, resolveWikiLabel, wikiPageLabel, t]);
 
   const options = useMemo(() => {
     if (slashOpen) {
       const q = input.trim().replace(/^\/(skill:)?/, "").toLowerCase();
       return skills
         .filter((s) => {
-          const disp = getSkillDisplay(s);
+          const disp = getSkillDisplay(s, t);
           return (
             !q ||
             s.name.toLowerCase().includes(q) ||
@@ -800,16 +836,16 @@ export function ChatView({
           );
         })
         .map((skill) => {
-          const disp = getSkillDisplay(skill);
+          const disp = getSkillDisplay(skill, t);
           return { title: `${disp.title} (/${skill.name})`, hint: disp.summary, skill };
         });
     }
     if (!atOpen) return [];
     return [
-      ...atWikiHits.map((hit) => ({ ...hit, kind: "wiki" as const, hint: "知识库" })),
+      ...atWikiHits.map((hit) => ({ ...hit, kind: "wiki" as const, hint: t("chat.citation.knowledgeBase") })),
       ...atCorpusHits.map((hit) => ({ ...hit, kind: "corpus" as const, hint: hit.format.toUpperCase() })),
     ];
-  }, [slashOpen, input, skills, atOpen, atWikiHits, atCorpusHits]);
+  }, [slashOpen, input, skills, atOpen, atWikiHits, atCorpusHits, t]);
   const pickerOpen = slashOpen || atOpen;
   const selectOption = (index: number) => {
     const opt = options[index];
@@ -842,10 +878,10 @@ export function ChatView({
               composer.current?.focus();
             }}
             className="btn-base btn-secondary w-full justify-start"
-            title="新建空白知识对话 (⌘N)"
+            title={t("chat.sessions.newTooltip")}
           >
             <Plus size={13} />
-            <span>新建知识对话</span>
+            <span>{t("chat.sessions.newButton")}</span>
           </button>
           {sessions.length > 3 && (
             <div className="search-field relative flex items-center">
@@ -858,8 +894,8 @@ export function ChatView({
                 type="text"
                 value={sessionFilter}
                 onChange={(e) => setSessionFilter(e.target.value)}
-                placeholder="筛选历史对话…"
-                aria-label="筛选历史对话"
+                placeholder={t("chat.sessions.filterPlaceholder")}
+                aria-label={t("chat.sessions.filterAria")}
                 className="input-desktop w-full text-[12px]"
                 style={{ height: "25px" }}
               />
@@ -869,11 +905,11 @@ export function ChatView({
         <div className="scroll-region flex-1 space-y-0.5 p-2">
           {loadingSessions && sessions.length === 0 ? (
             <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              正在加载历史对话…
+              {t("chat.sessions.loading")}
             </div>
           ) : filteredSessions.length === 0 ? (
             <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              {sessionFilter ? "未找到匹配的对话" : "暂无历史对话，可在右侧直接提问。"}
+              {sessionFilter ? t("chat.sessions.emptyFiltered") : t("chat.sessions.empty")}
             </div>
           ) : (
             filteredSessions.map((s) => (
@@ -895,11 +931,13 @@ export function ChatView({
                 <span className="mt-0.5 flex w-full items-center justify-between text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
                   <span className="truncate">
                     {s.active_skill
-                      ? (SKILL_ZH_META[s.active_skill]?.title ?? `/${s.active_skill}`)
-                      : "知识对话"}
+                      ? getSkillTitle(s.active_skill, t)
+                      : t("shell.menu.navChat")}
                   </span>
                   <span className="shrink-0 pl-1">
-                    {streaming && streamingSessionId === s.session_id ? "生成中…" : `${s.message_count} 条`}
+                    {streaming && streamingSessionId === s.session_id
+                      ? t("chat.sessions.streaming")
+                      : t("common.itemCount", { count: s.message_count })}
                   </span>
                 </span>
               </button>
@@ -923,8 +961,8 @@ export function ChatView({
               type="button"
               onClick={() => setLeftPanelOpen((v) => !v)}
               className="btn-base btn-ghost btn-sm shrink-0 px-1.5"
-              title={leftPanelOpen ? "收起历史会话栏" : "展开历史会话栏"}
-              aria-label={leftPanelOpen ? "收起历史会话栏" : "展开历史会话栏"}
+              title={leftPanelOpen ? t("chat.panel.collapseLeft") : t("chat.panel.expandLeft")}
+              aria-label={leftPanelOpen ? t("chat.panel.collapseLeft") : t("chat.panel.expandLeft")}
             >
               {leftPanelOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
             </button>
@@ -940,8 +978,8 @@ export function ChatView({
             type="button"
             onClick={() => setRightPanelOpen((v) => !v)}
             className="btn-base btn-ghost btn-sm px-1.5"
-            title={rightPanelOpen ? "收起技能与引用面板" : "展开技能与引用面板"}
-            aria-label={rightPanelOpen ? "收起技能与引用面板" : "展开技能与引用面板"}
+            title={rightPanelOpen ? t("chat.panel.collapseRight") : t("chat.panel.expandRight")}
+            aria-label={rightPanelOpen ? t("chat.panel.collapseRight") : t("chat.panel.expandRight")}
           >
             {rightPanelOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
           </button>
@@ -957,13 +995,13 @@ export function ChatView({
           <div className="mx-auto max-w-[740px] space-y-4">
             {needsHistory && historyError ? (
               <div className="space-y-3 py-10 text-center">
-                <p role="alert">无法读取这段对话，{historyError}</p>
+                <p role="alert">{t("chat.error.loadHistory", { error: historyError })}</p>
                 <button type="button" className="btn-base btn-secondary" onClick={() => setRetryHistory((n) => n + 1)}>
-                  重试
+                  {t("common.retry")}
                 </button>
               </div>
             ) : waitingInitialSession || needsHistory ? (
-              <p role="status" className="py-10 text-center">正在加载历史对话…</p>
+              <p role="status" className="py-10 text-center">{t("chat.sessions.loading")}</p>
             ) : currentMessages.length === 0 && newSessionFeedRef ? (
               <div className="mx-auto max-w-[580px] py-[6vh] text-center">
                 <div
@@ -975,13 +1013,13 @@ export function ChatView({
                   }}
                 >
                   <BookOpen size={12} />
-                  <span>新会话 · 以当前阅读文章为上下文</span>
+                  <span>{t("chat.article.contextBadge")}</span>
                 </div>
                 <h2 className="mb-1.5 text-[17px] font-semibold leading-snug" style={{ color: "var(--ink)" }}>
-                  《{newSessionFeedRef.title}》
+                  {t("chat.article.titleQuoted", { title: newSessionFeedRef.title })}
                 </h2>
                 <p className="mb-5 text-[12.5px] text-[var(--ink-secondary)]">
-                  已载入本文正文与摘要作为讨论上下文。直接在下方输入你的追问，或点击快捷切入点开始：
+                  {t("chat.article.contextHint")}
                 </p>
                 <div className="mb-5 grid grid-cols-1 gap-2 text-left sm:grid-cols-2">
                   {articleStarterPrompts.map((item) => (
@@ -1012,17 +1050,19 @@ export function ChatView({
             ) : currentMessages.length === 0 && (
               <div className="mx-auto max-w-[540px] py-[8vh] text-center">
                 <Sparkles size={24} className="mx-auto mb-3 text-[var(--accent)]" />
-                <h2 className="mb-1.5 text-[17px] font-semibold">想基于你的知识库探讨什么？</h2>
+                <h2 className="mb-1.5 text-[17px] font-semibold">{t("chat.empty.title")}</h2>
                 <p className="mb-5 text-[12.5px] text-[var(--ink-secondary)]">
-                  直接提问，或输入 @ 引用知识页与个人写作、输入 / 调用分析技能。
+                  {t("chat.empty.subtitle")}
                 </p>
                 <div className="mb-5 grid grid-cols-1 gap-2 text-left sm:grid-cols-2">
-                  {STARTER_PROMPTS.map((item) => (
+                  {STARTER_PROMPT_SPECS.map((item) => {
+                    const promptBody = t(item.promptKey);
+                    return (
                     <button
-                      key={item.title}
+                      key={item.id}
                       type="button"
                       onClick={() => {
-                        setInput(item.prompt);
+                        setInput(`${item.commandPrefix ?? ""}${promptBody}`);
                         composer.current?.focus();
                       }}
                       className="rounded-[6px] border p-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
@@ -1032,30 +1072,31 @@ export function ChatView({
                       }}
                     >
                       <div className="text-[12.5px] font-semibold" style={{ color: "var(--ink)" }}>
-                        {item.title}
+                        {t(item.titleKey)}
                       </div>
                       <div
                         className="mt-0.5 line-clamp-2 text-[11.5px]"
                         style={{ color: "var(--ink-muted)" }}
                       >
-                        {item.prompt.replace(/^\/skill:\S+\s*/, "")}
+                        {promptBody}
                       </div>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
                 <div className="flex flex-wrap justify-center gap-2">
                   <button type="button" className="btn-base btn-secondary btn-sm" onClick={() => {
                     handleInputChange(`${input}${input && !input.endsWith(" ") ? " " : ""}@`);
                     composer.current?.focus();
                   }}>
-                    <AtSign size={12} />引用知识页 / 文档
+                    <AtSign size={12} />{t("chat.empty.refButton")}
                   </button>
                   {skills.length > 0 && (
                     <button type="button" className="btn-base btn-secondary btn-sm" onClick={() => {
                       handleInputChange("/");
                       composer.current?.focus();
                     }}>
-                      <Terminal size={12} />选择分析技能
+                      <Terminal size={12} />{t("chat.empty.skillButton")}
                     </button>
                   )}
                 </div>
@@ -1067,9 +1108,16 @@ export function ChatView({
                 msg.role === "assistant" && msgIdx > 0 && currentMessages[msgIdx - 1]?.role === "user"
                   ? currentMessages[msgIdx - 1]
                   : null;
+              const errorLabel = t("chat.error.label");
+              const zhErrorLabel = defaultZhTranslator("chat.error.label");
+              const trimmedContent = msg.content.trim();
               const isErrorReply =
                 msg.role === "assistant" &&
-                (msg.content.trim().startsWith("> 错误：") || msg.content.trim().startsWith("错误："));
+                (Boolean(msg.isError) ||
+                  trimmedContent.startsWith(`> ${errorLabel}`) ||
+                  trimmedContent.startsWith(errorLabel) ||
+                  trimmedContent.startsWith(`> ${zhErrorLabel}`) ||
+                  trimmedContent.startsWith(zhErrorLabel));
               return (
               <div
                 key={msg.id}
@@ -1082,7 +1130,7 @@ export function ChatView({
               >
                 <div className="mb-1.5 flex items-center justify-between text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
                   <span className="font-semibold" style={{ color: msg.role === "user" ? "var(--ink)" : "var(--accent)" }}>
-                    {msg.role === "user" ? "你" : "AI 知识助手"}
+                    {msg.role === "user" ? t("chat.message.roleUser") : t("chat.message.roleAssistant")}
                   </span>
                   <div className="flex items-center gap-1">
                     {msg.role === "user" && !streaming && msg.content && (
@@ -1093,10 +1141,10 @@ export function ChatView({
                           composer.current?.focus();
                         }}
                         className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title="回填到输入框修改重发"
+                        title={t("chat.message.editResendTitle")}
                       >
                         <RotateCcw size={11} />
-                        <span>编辑重发</span>
+                        <span>{t("chat.message.editResend")}</span>
                       </button>
                     )}
                     {prevUserMsg && !streaming && (
@@ -1104,10 +1152,10 @@ export function ChatView({
                         type="button"
                         onClick={() => void handleSend(prevUserMsg.content)}
                         className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title="重新生成本轮回答"
+                        title={t("chat.message.regenerateTitle")}
                       >
                         <RotateCcw size={11} />
-                        <span>重新生成</span>
+                        <span>{t("chat.message.regenerate")}</span>
                       </button>
                     )}
                     {msg.content && (
@@ -1115,10 +1163,10 @@ export function ChatView({
                         type="button"
                         onClick={() => handleCopyMessage(msg)}
                         className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title="复制本条内容"
+                        title={t("chat.message.copyTitle")}
                       >
                         {copiedId === msg.id ? <Check size={11} /> : <Copy size={11} />}
-                        <span>{copiedId === msg.id ? "已复制" : "复制"}</span>
+                        <span>{copiedId === msg.id ? t("chat.message.copied") : t("chat.message.copy")}</span>
                       </button>
                     )}
                   </div>
@@ -1138,7 +1186,7 @@ export function ChatView({
                       style={{ color: "var(--ink-muted)" }}
                     >
                       <ChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
-                      <span>思考过程（{msg.thinking.length} 字）</span>
+                      <span>{t("chat.thinking.summary", { count: msg.thinking.length })}</span>
                     </summary>
                     <div
                       className="selectable max-h-[220px] overflow-auto whitespace-pre-wrap border-t px-2.5 py-2 text-[11.5px] leading-relaxed"
@@ -1175,11 +1223,11 @@ export function ChatView({
                               {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                               <Terminal size={11} style={{ color: "var(--layer-fact)" }} />
                               <span className="font-medium">
-                                {TOOL_ZH_LABELS[tool.name] ?? tool.name}
+                                {TOOL_LABEL_KEYS[tool.name] ? t(TOOL_LABEL_KEYS[tool.name]) : tool.name}
                               </span>
                             </span>
                             <span className="text-[11px]" style={{ color: tool.done ? "var(--success)" : "var(--ink-muted)" }}>
-                              {tool.done ? "已完成" : "执行中…"}
+                              {tool.done ? t("chat.tool.done") : t("chat.tool.running")}
                             </span>
                           </button>
                           {open && (
@@ -1187,8 +1235,12 @@ export function ChatView({
                               className="selectable max-h-[200px] overflow-auto border-t px-2.5 py-1.5 font-mono text-[11px]"
                               style={{ borderColor: "var(--border)", color: "var(--ink-secondary)" }}
                             >
-                              <div>参数：{tool.args}</div>
-                              {tool.output && <div className="mt-1 whitespace-pre-wrap">输出：{tool.output}</div>}
+                              <div>{t("chat.tool.args", { args: tool.args })}</div>
+                              {tool.output && (
+                                <div className="mt-1 whitespace-pre-wrap">
+                                  {t("chat.tool.output", { output: tool.output })}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1222,7 +1274,7 @@ export function ChatView({
                             className="btn-base btn-secondary btn-sm"
                           >
                             <RotateCcw size={11} />
-                            <span>重试</span>
+                            <span>{t("common.retry")}</span>
                           </button>
                         )}
                         {onJumpSettings && (
@@ -1232,7 +1284,7 @@ export function ChatView({
                             className="btn-base btn-primary btn-sm"
                           >
                             <Settings size={11} />
-                            <span>前往模型配置</span>
+                            <span>{t("chat.error.goModelConfig")}</span>
                           </button>
                         )}
                       </div>
@@ -1246,7 +1298,7 @@ export function ChatView({
                   )
                 ) : (
                   <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                    {msg.aborted ? "已中断本次生成。" : "正在思考与检索…"}
+                    {msg.aborted ? t("chat.message.abortedPlaceholder") : t("chat.message.thinkingPlaceholder")}
                   </div>
                 )}
 
@@ -1262,11 +1314,11 @@ export function ChatView({
                             if (c.kind === "wiki") {
                               onJumpToWiki(c.target_id);
                             } else {
-                              onNotify(`引用出处：${c.title || c.target_id}`);
+                              onNotify(t("chat.citation.sourceToast", { source: c.title || c.target_id }));
                             }
                           }}
                           className="btn-base btn-secondary btn-sm font-mono text-[11px]"
-                          title={c.kind === "wiki" ? `跳转到知识页：${c.title}` : c.title}
+                          title={c.kind === "wiki" ? t("chat.citation.jumpWikiTitle", { title: c.title }) : c.title}
                         >
                           [{c.code}]
                         </button>
@@ -1276,7 +1328,7 @@ export function ChatView({
                     <div className="flex items-center gap-1.5">
                       {msg.evolvedCommit ? (
                         <span className="font-mono text-[11.5px]" style={{ color: "var(--success)" }}>
-                          已沉淀 ({msg.evolvedCommit})
+                          {t("chat.evolution.committed", { commit: msg.evolvedCommit })}
                         </span>
                       ) : (
                         <button
@@ -1288,8 +1340,13 @@ export function ChatView({
                           <BookMarked size={12} />
                           <span>
                             {evolvingIds.has(msg.id)
-                              ? `沉淀中 ${Math.max(1, Math.floor((evolvingNow - (evolvingStartedAt[msg.id] ?? evolvingNow)) / 1000))}s…`
-                              : "沉淀到知识库"}
+                              ? t("chat.evolution.inProgress", {
+                                  seconds: Math.max(
+                                    1,
+                                    Math.floor((evolvingNow - (evolvingStartedAt[msg.id] ?? evolvingNow)) / 1000)
+                                  ),
+                                })
+                              : t("chat.evolution.save")}
                           </span>
                         </button>
                       )}
@@ -1297,14 +1354,14 @@ export function ChatView({
                         type="button"
                         onClick={() =>
                           onTransferToStudio(
-                            msg.proposalSummary || activeSession?.title || "基于对话的新选题",
+                            msg.proposalSummary || activeSession?.title || t("chat.message.defaultStudioTopic"),
                             msg.citations.filter((c) => c.kind === "wiki").map((c) => c.target_id)
                           )
                         }
                         className="btn-base btn-ghost btn-sm"
                       >
                         <PenTool size={12} />
-                        <span>转入创作台</span>
+                        <span>{t("chat.message.transferToStudio")}</span>
                       </button>
                     </div>
                   </div>
@@ -1327,15 +1384,15 @@ export function ChatView({
             <div
               id="chat-options"
               role="listbox"
-              aria-label={slashOpen ? "选择技能" : "选择参考资料"}
+              aria-label={slashOpen ? t("chat.picker.skillsLabel") : t("chat.picker.referencesLabel")}
               className="absolute bottom-full left-5 right-5 z-20 mb-1 max-h-[220px] overflow-auto rounded-[6px] border p-1 shadow-md"
               style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
             >
               {options.length === 0 && (
                 <p role="status" className="px-2 py-1.5 text-[12px] text-[var(--ink-muted)]">
-                  {slashOpen ? "没有匹配的技能" : searching ? "正在检索…" :
-                    atQuery ? "没有匹配的资料" : "输入关键词检索知识库或个人文档"}
-                  <span className="float-right">Esc 关闭</span>
+                  {slashOpen ? t("chat.picker.noMatchingSkills") : searching ? t("chat.picker.searching") :
+                    atQuery ? t("chat.picker.noMatchingRefs") : t("chat.picker.refHint")}
+                  <span className="float-right">{t("chat.picker.escClose")}</span>
                 </p>
               )}
               {options.map((opt, i) => (
@@ -1378,7 +1435,7 @@ export function ChatView({
                   )}
                   {ref.kind === "feed" && (
                     <span className="shrink-0 font-medium" style={{ color: "var(--accent)" }}>
-                      当前文章
+                      {t("chat.article.currentLabel")}
                     </span>
                   )}
                   <span className="max-w-[220px] truncate" title={ref.title}>
@@ -1389,7 +1446,7 @@ export function ChatView({
                     onClick={() =>
                       setReferences((prev) => prev.filter((r) => !(r.id === ref.id && r.kind === ref.kind)))
                     }
-                    aria-label="移除引用"
+                    aria-label={t("chat.picker.removeRefAria")}
                     className="btn-ghost rounded p-0.5"
                   >
                     <X size={11} />
@@ -1408,7 +1465,7 @@ export function ChatView({
           >
             <textarea
               ref={composer}
-              aria-label="知识对话输入框"
+              aria-label={t("chat.composer.ariaLabel")}
               aria-autocomplete="list"
               aria-controls={pickerOpen ? "chat-options" : undefined}
               aria-activedescendant={options[optionIndex] ? `chat-option-${optionIndex}` : undefined}
@@ -1458,8 +1515,8 @@ export function ChatView({
               rows={2}
               placeholder={
                 newSessionFeedRef
-                  ? `围绕《${newSessionFeedRef.title}》提问，输入 @ 引用更多资料，/ 调用分析技能（Enter 发送，Shift+Enter 换行）`
-                  : "输入问题，@ 引用资料，/ 调用分析技能（Enter 发送，Shift+Enter 换行，空行按 ↑ 召回）"
+                  ? t("chat.composer.placeholderArticle", { title: newSessionFeedRef.title })
+                  : t("chat.composer.placeholderDefault")
               }
               className="w-full resize-none bg-transparent text-[13px] leading-relaxed outline-none"
               style={{ color: "var(--ink)", minHeight: "44px", maxHeight: "180px" }}
@@ -1474,10 +1531,10 @@ export function ChatView({
                     composer.current?.focus();
                   }}
                   className="btn-base btn-ghost btn-sm px-1.5 text-[11.5px]"
-                  title="引用知识库页面或个人写作 (@)"
+                  title={t("chat.composer.refTooltip")}
                 >
                   <AtSign size={12} />
-                  <span>引用资料</span>
+                  <span>{t("chat.composer.refButton")}</span>
                 </button>
                 {skills.length > 0 && (
                   <button
@@ -1487,18 +1544,18 @@ export function ChatView({
                       composer.current?.focus();
                     }}
                     className="btn-base btn-ghost btn-sm px-1.5 text-[11.5px]"
-                    title="选择专业分析技能 (/)"
+                    title={t("chat.composer.skillTooltip")}
                   >
                     <Terminal size={12} />
-                    <span>分析技能</span>
+                    <span>{t("chat.composer.skillButton")}</span>
                   </button>
                 )}
               </div>
 
               {streaming ? (
-                <button type="button" onClick={() => void handleAbort()} className="btn-base btn-secondary btn-sm" title="中断生成 (Esc)">
+                <button type="button" onClick={() => void handleAbort()} className="btn-base btn-secondary btn-sm" title={t("chat.composer.stopTooltip")}>
                   <Square size={11} />
-                  <span>停止</span>
+                  <span>{t("chat.composer.stop")}</span>
                 </button>
               ) : (
                 <button
@@ -1508,7 +1565,7 @@ export function ChatView({
                   className="btn-base btn-primary btn-sm"
                 >
                   <Send size={12} />
-                  <span>发送</span>
+                  <span>{t("chat.composer.send")}</span>
                 </button>
               )}
             </div>
@@ -1526,24 +1583,24 @@ export function ChatView({
         }}
       >
         <h3 className="mb-2 text-[12px] font-semibold" style={{ color: "var(--ink)" }}>
-          当前会话上下文
+          {t("chat.right.title")}
         </h3>
 
         <div className="mb-4 space-y-1.5 text-[12px]">
           <div className="flex items-center justify-between">
-            <span style={{ color: "var(--ink-muted)" }}>模式</span>
-            <span>知识库对话</span>
+            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.modeLabel")}</span>
+            <span>{t("chat.right.modeValue")}</span>
           </div>
           <div className="flex items-center justify-between">
-            <span style={{ color: "var(--ink-muted)" }}>当前技能</span>
+            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.skillLabel")}</span>
             <span style={{ color: "var(--accent)" }}>
               {activeSession?.active_skill
-                ? (SKILL_ZH_META[activeSession.active_skill]?.title ?? `/${activeSession.active_skill}`)
-                : "通用对话"}
+                ? getSkillTitle(activeSession.active_skill, t)
+                : t("chat.right.generalChat")}
             </span>
           </div>
           <div className="flex items-center justify-between tabular-nums">
-            <span style={{ color: "var(--ink-muted)" }}>消息数</span>
+            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.messageCountLabel")}</span>
             <span>{currentMessages.length}</span>
           </div>
           {attachedFeedRef && (
@@ -1556,7 +1613,7 @@ export function ChatView({
             >
               <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--accent)" }}>
                 <BookOpen size={11} />
-                <span>讨论文章上下文</span>
+                <span>{t("chat.right.articleContext")}</span>
               </div>
               <div
                 className="line-clamp-2 text-[11.5px] leading-snug"
@@ -1571,11 +1628,11 @@ export function ChatView({
 
         <h4 className="mb-1.5 flex items-center gap-1 text-[12px] font-semibold">
           <Sparkles size={12} style={{ color: "var(--accent)" }} />
-          <span>专业分析技能（{skills.length}）</span>
+          <span>{t("chat.right.skillsHeading", { count: skills.length })}</span>
         </h4>
         <div className="mb-4 space-y-1">
           {skills.map((sk) => {
-            const disp = getSkillDisplay(sk);
+            const disp = getSkillDisplay(sk, t);
             return (
               <button
                 key={sk.name}
@@ -1597,10 +1654,10 @@ export function ChatView({
           })}
         </div>
 
-        <h4 className="mb-1.5 text-[12px] font-semibold">本会话引用出处</h4>
+        <h4 className="mb-1.5 text-[12px] font-semibold">{t("chat.right.citationsHeading")}</h4>
         {uniqueCitations.length === 0 ? (
           <div className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-            对话触发检索后，引用卡片将汇总在此处。
+            {t("chat.right.citationsEmpty")}
           </div>
         ) : (
           <div className="space-y-1">
@@ -1610,7 +1667,7 @@ export function ChatView({
                 type="button"
                 onClick={() => {
                   if (c.kind === "wiki") handleJumpResolvedWiki(c.target_id);
-                  else onNotify(`引用出处：${c.title || c.target_id}`);
+                  else onNotify(t("chat.citation.sourceToast", { source: c.title || c.target_id }));
                 }}
                 title={c.title}
                 className="list-row block w-full rounded-[4px] px-2 py-1 text-left text-[12px]"
@@ -1618,7 +1675,7 @@ export function ChatView({
                 <div className="truncate font-medium" style={{ color: "var(--ink)" }}>
                   {c.title}
                 </div>
-                {c.code !== "知识页" && c.code !== c.title && (
+                {c.code !== wikiPageLabel && c.code !== c.title && (
                   <div className="font-mono text-[10.5px]" style={{ color: "var(--accent)" }}>
                     [{c.code}]
                   </div>

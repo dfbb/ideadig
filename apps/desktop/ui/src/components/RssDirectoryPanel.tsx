@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
 import type { NotifyFn } from "../App";
+import { useI18n } from "../i18n";
 import { useListNavigation } from "../lib/useListNavigation";
 import { FeedReader } from "./FeedReader";
 import {
@@ -59,6 +60,10 @@ export function RssDirectoryPanel({
   onNotify,
   onRefreshStatus,
 }: RssDirectoryPanelProps) {
+  const { t, locale } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const fallbackSourceTitle = t("desktop.source.rss");
   const [entries, setEntries] = useState<RssDirectoryEntry[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
   const [collapsedSources, setCollapsedSources] = useState<Record<string, boolean>>({});
@@ -86,7 +91,7 @@ export function RssDirectoryPanel({
     } catch (err) {
       if (seq === treeReqSeqRef.current) {
         setEntries([]);
-        onNotify(`加载 RSS 日期目录失败：${String(err)}`);
+        onNotify(tRef.current("reader.rss.loadFailed", { error: String(err) }));
       }
     } finally {
       if (seq === treeReqSeqRef.current) {
@@ -102,7 +107,7 @@ export function RssDirectoryPanel({
   const groups = useMemo<RssSourceGroup[]>(() => {
     const bySource = new Map<string, RssDirectoryEntry[]>();
     for (const entry of entries) {
-      const key = entry.source_title || "RSS 订阅";
+      const key = entry.source_title || "";
       const bucket = bySource.get(key);
       if (bucket) {
         bucket.push(entry);
@@ -111,14 +116,14 @@ export function RssDirectoryPanel({
       }
     }
     return Array.from(bySource.entries())
-      .sort(([a], [b]) => a.localeCompare(b, "zh-CN"))
       .map(([key, items]) => ({
         key,
-        label: key,
+        label: key || fallbackSourceTitle,
         unreadCount: items.filter((i) => i.read_state === "unread").length,
         items,
-      }));
-  }, [entries]);
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label, locale));
+  }, [entries, fallbackSourceTitle, locale]);
 
   const isSearching = query.trim().length > 0;
 
@@ -163,7 +168,7 @@ export function RssDirectoryPanel({
       }
       return;
     }
-    const groupKey = match.source_title || "RSS 订阅";
+    const groupKey = match.source_title || "";
     if (!isSearching && (collapsedSources[groupKey] ?? false)) {
       setCollapsedSources((prev) => ({ ...prev, [groupKey]: false }));
       return;
@@ -188,7 +193,7 @@ export function RssDirectoryPanel({
         ref={listRef}
         role="tree"
         aria-busy={loadingTree}
-        aria-label={`${feedDate} RSS 抓取目录`}
+        aria-label={t("reader.rss.treeAria", { date: feedDate })}
         className="scroll-region w-[340px] shrink-0 border-r p-2"
         style={{
           borderColor: "var(--border)",
@@ -205,10 +210,10 @@ export function RssDirectoryPanel({
               onClick={() => {
                 const target = `${dataDir.replace(/\/+$/, "")}/rss/${feedDate}`;
                 void openExternalPath({ target, reveal_in_folder: true }).catch((err) =>
-                  onNotify(`无法打开目录：${String(err)}`, true)
+                  onNotify(t("reader.rss.openDirFailed", { error: String(err) }), true)
                 );
               }}
-              title="在访达中打开当日 RSS 本地目录"
+              title={t("reader.rss.openDirTitle")}
               className="flex min-w-0 items-center gap-1.5 truncate font-mono underline-offset-2 hover:underline"
               style={{ color: "var(--ink-secondary)" }}
             >
@@ -222,7 +227,7 @@ export function RssDirectoryPanel({
             </span>
           )}
           <span className="flex shrink-0 items-center gap-2 tabular-nums">
-            <span>{entries.length} 篇</span>
+            <span>{t("reader.rss.articleCount", { count: entries.length })}</span>
             {groups.length > 1 && !isSearching && (
               <button
                 type="button"
@@ -235,7 +240,7 @@ export function RssDirectoryPanel({
                 className="underline-offset-2 hover:underline"
                 style={{ color: "var(--accent)" }}
               >
-                {allCollapsed ? "全部展开" : "全部收起"}
+                {allCollapsed ? t("reader.tree.expandAll") : t("reader.tree.collapseAll")}
               </button>
             )}
           </span>
@@ -243,13 +248,13 @@ export function RssDirectoryPanel({
 
         {loadingTree && entries.length === 0 ? (
           <div className="p-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-            正在加载 {feedDate} RSS 目录…
+            {t("reader.rss.loading", { date: feedDate })}
           </div>
         ) : groups.length === 0 ? (
           <div className="p-3 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
             {isSearching
-              ? `在 ${feedDate} 未匹配到对应 RSS 内容。`
-              : `${feedDate} 暂无已保存的 RSS 抓取记录。可切换其他日期或点击右上角「立即同步」。`}
+              ? t("reader.rss.emptySearch", { date: feedDate })
+              : t("reader.rss.emptyDate", { date: feedDate })}
           </div>
         ) : (
           groups.map((group) => {
@@ -272,11 +277,13 @@ export function RssDirectoryPanel({
                 >
                   <span className="flex min-w-0 items-center gap-1">
                     {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                    <span className="truncate">{group.label}</span>
+                    <span className="truncate" title={group.label}>{group.label}</span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
                     {group.unreadCount > 0 && (
-                      <span style={{ color: "var(--accent)" }}>{group.unreadCount} 未读</span>
+                      <span style={{ color: "var(--accent)" }}>
+                        {t("reader.tree.unreadCount", { count: group.unreadCount })}
+                      </span>
                     )}
                     <span>{group.items.length}</span>
                   </span>
@@ -289,7 +296,7 @@ export function RssDirectoryPanel({
                       const isUnread = entry.read_state === "unread";
                       const isDimmed =
                         entry.read_state === "dislike" || entry.read_state === "not_interested";
-                      const feedbackMeta = formatFeedbackLabel(entry.read_state);
+                      const feedbackMeta = formatFeedbackLabel(entry.read_state, t);
                       return (
                         <button
                           key={entry.id}
@@ -326,7 +333,7 @@ export function RssDirectoryPanel({
                               <span
                                 className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
                                 style={{ backgroundColor: "var(--accent)" }}
-                                aria-label="未读"
+                                aria-label={t("reader.rss.unreadAria")}
                               />
                             )}
                             <div
@@ -346,9 +353,11 @@ export function RssDirectoryPanel({
                           >
                             <span className="flex min-w-0 items-center gap-1.5 truncate">
                               {entry.is_recommended && (
-                                <span style={{ color: "var(--accent)" }}>推荐</span>
+                                <span style={{ color: "var(--accent)" }}>
+                                  {t("reader.rss.recommendedBadge")}
+                                </span>
                               )}
-                              <span>{formatAge(entry.published_at ?? entry.fetched_at)}</span>
+                              <span>{formatAge(entry.published_at ?? entry.fetched_at, t)}</span>
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
                               {feedbackMeta && (
@@ -378,7 +387,7 @@ export function RssDirectoryPanel({
         refreshToken={refreshToken}
         onNotify={onNotify}
         onRefreshStatus={onRefreshStatus}
-        emptyText="在左侧 RSS 日期目录中选择条目展开阅读（快捷键 J / K）"
+        emptyText={t("reader.rss.readerEmpty")}
         onAskPiWithFeed={onAskPiWithFeed}
         onTransferToStudio={onTransferToStudio}
         onOpenFilterLog={(targetItem) =>

@@ -4,25 +4,12 @@ import { registerHooks } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as tsJsonHook from "./ts-json-hook.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const libDir = path.resolve(__dirname, "..");
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, specifier);
-      if (!path.extname(candidate) && fs.existsSync(`${candidate}.ts`)) {
-        return { url: pathToFileURL(`${candidate}.ts`).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
+registerHooks(tsJsonHook);
 
 const ipc = await import(pathToFileURL(path.join(libDir, "ipc.ts")).href);
 

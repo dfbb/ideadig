@@ -42,6 +42,34 @@
           if (!isWidget) {
             document.documentElement.style.backgroundColor = bg;
           }
+          var localePref = localStorage.getItem("ideadig-locale") || "auto";
+          var supported = { "zh-CN": 1, "zh-TW": 1, ja: 1, ko: 1, en: 1 };
+          var resolvedLocale = supported[localePref] ? localePref : "";
+          if (!resolvedLocale) {
+            var tags = [];
+            if (navigator.languages && navigator.languages.length) {
+              for (var i = 0; i < navigator.languages.length; i++) tags.push(navigator.languages[i]);
+            }
+            if (navigator.language) tags.push(navigator.language);
+            for (var j = 0; j < tags.length; j++) {
+              var tag = String(tags[j] || "").trim().split("@")[0].split(".")[0].replace(/_/g, "-").toLowerCase();
+              if (!tag || tag === "c" || tag === "posix") continue;
+              if (tag === "zh" || tag.indexOf("zh-") === 0) {
+                resolvedLocale =
+                  tag.indexOf("-hant") !== -1 ||
+                  tag.indexOf("-tw") !== -1 ||
+                  tag.indexOf("-hk") !== -1 ||
+                  tag.indexOf("-mo") !== -1
+                    ? "zh-TW"
+                    : "zh-CN";
+                break;
+              }
+              if (tag === "ja" || tag.indexOf("ja-") === 0) { resolvedLocale = "ja"; break; }
+              if (tag === "ko" || tag.indexOf("ko-") === 0) { resolvedLocale = "ko"; break; }
+              if (tag === "en" || tag.indexOf("en-") === 0) { resolvedLocale = "en"; break; }
+            }
+          }
+          document.documentElement.lang = resolvedLocale || "en";
         } catch (e) {}
       })();
     </script>

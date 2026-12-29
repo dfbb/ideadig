@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   FolderOpen,
@@ -10,9 +11,17 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  detectBrowserLocale,
+  LOCALE_REGISTRY,
+  useI18n,
+  type LocalePreference,
+  type TranslationKey,
+} from "../../i18n";
+import {
   computeWidgetMinSize,
   FONT_FAMILY_PRESETS,
-  THEME_OPTIONS,
+  getLocalizedFontFamilyPresets,
+  getLocalizedThemeOptions,
   type ThemePreference,
 } from "../../lib/desktopShell";
 import type {
@@ -25,6 +34,45 @@ import type {
 import type { StorageAppearanceTab } from "./settingsState";
 
 const CUSTOM_FONT_OPTION = "__custom__";
+
+const STORAGE_SUBDIR_KEYS: Record<string, { label: TranslationKey; desc: TranslationKey }> = {
+  config: {
+    label: "shell.storage.subdir.config.label",
+    desc: "shell.storage.subdir.config.desc",
+  },
+  db: {
+    label: "shell.storage.subdir.db.label",
+    desc: "shell.storage.subdir.db.desc",
+  },
+  wiki: {
+    label: "shell.storage.subdir.wiki.label",
+    desc: "shell.storage.subdir.wiki.desc",
+  },
+  cache: {
+    label: "shell.storage.subdir.cache.label",
+    desc: "shell.storage.subdir.cache.desc",
+  },
+  media: {
+    label: "shell.storage.subdir.media.label",
+    desc: "shell.storage.subdir.media.desc",
+  },
+  uploads: {
+    label: "shell.storage.subdir.uploads.label",
+    desc: "shell.storage.subdir.uploads.desc",
+  },
+  exports: {
+    label: "shell.storage.subdir.exports.label",
+    desc: "shell.storage.subdir.exports.desc",
+  },
+  sessions: {
+    label: "shell.storage.subdir.sessions.label",
+    desc: "shell.storage.subdir.sessions.desc",
+  },
+  "filter-logs": {
+    label: "shell.storage.subdir.filter-logs.label",
+    desc: "shell.storage.subdir.filter-logs.desc",
+  },
+};
 
 function isPresetFontFamily(value: string): boolean {
   return FONT_FAMILY_PRESETS.some((p) => p.value === value);
@@ -81,6 +129,7 @@ interface StorageAppearanceSubviewProps {
   onChangeWidgetFontCustom: (open: boolean, draft: string) => void;
   onChangeWidgetIntervalDraft: (raw: string) => void;
   onBlurWidgetIntervalDraft: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 export function StorageAppearanceSubview({
@@ -127,11 +176,27 @@ export function StorageAppearanceSubview({
   onChangeWidgetFontCustom,
   onChangeWidgetIntervalDraft,
   onBlurWidgetIntervalDraft,
+  onNotify,
 }: StorageAppearanceSubviewProps) {
+  const { t, preference, setPreference } = useI18n();
+  const [systemLocale, setSystemLocale] = useState(() => detectBrowserLocale());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onLanguageChange = () => setSystemLocale(detectBrowserLocale());
+    window.addEventListener("languagechange", onLanguageChange);
+    return () => window.removeEventListener("languagechange", onLanguageChange);
+  }, []);
+
+  const systemAutonym =
+    LOCALE_REGISTRY.find((entry) => entry.code === systemLocale)?.autonym ?? systemLocale;
+  const themeOptions = useMemo(() => getLocalizedThemeOptions(t), [t]);
+  const fontPresets = useMemo(() => getLocalizedFontFamilyPresets(t), [t]);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="segmented" role="tablist" aria-label="存储、目录与界面子页签">
+        <div className="segmented" role="tablist" aria-label={t("settingsCore.storage.tabsAria")}>
           <button
             type="button"
             role="tab"
@@ -139,7 +204,7 @@ export function StorageAppearanceSubview({
             onClick={() => onTabChange("corpus")}
             className="segmented-item"
           >
-            目录设置
+            {t("settingsCore.storage.tabCorpus")}
           </button>
           <button
             type="button"
@@ -148,14 +213,16 @@ export function StorageAppearanceSubview({
             onClick={() => onTabChange("appearance")}
             className="segmented-item"
           >
-            界面设置
+            {t("settingsCore.storage.tabAppearance")}
           </button>
         </div>
       </div>
 
       {activeTab === "corpus" && !settings && (
         <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-          {loadingSettings ? "正在读取目录设置…" : "暂未读取到配置"}
+          {loadingSettings
+            ? t("settingsCore.storage.loadingSettings")
+            : t("settingsCore.storage.noSettings")}
         </div>
       )}
       {activeTab === "corpus" && settings && (
@@ -183,14 +250,16 @@ export function StorageAppearanceSubview({
                 />
                 <span className="truncate">
                   {status.interest_gen_running
-                    ? `${status.interest_gen_stage ?? "正在排他单例生成关注点"}${
+                    ? `${status.interest_gen_stage ?? t("settingsCore.storage.interestGeneratingFallback")}${
                         status.interest_gen_queued > 0
-                          ? ` · 队列待更新 ${status.interest_gen_queued} 项`
+                          ? t("settingsCore.storage.interestQueued", {
+                              count: status.interest_gen_queued,
+                            })
                           : ""
                       }`
                     : status.interests_ready
-                      ? "关注点已生成就绪，可触发采集或等待定时任务触发；更新文档或抓取新收藏会自动排队更新。"
-                      : "尚未生成关注点，当前不会执行内容抓取与智能推荐。选择本地文档目录、上传写作内容或在「采集进度」中抓取社媒收藏后将自动启动生成。"}
+                      ? t("settingsCore.storage.interestReady")
+                      : t("settingsCore.storage.interestNotReady")}
                 </span>
               </div>
             </div>
@@ -209,7 +278,7 @@ export function StorageAppearanceSubview({
               <div className="flex min-w-0 items-center gap-2">
                 <AlertTriangle size={14} className="shrink-0" />
                 <span className="selectable">
-                  {pendingRestartNotice} — 为使进程级环境变量与运行时彻底生效，请重启应用。
+                  {t("settingsCore.storage.restartBanner", { notice: pendingRestartNotice })}
                 </span>
               </div>
               <button
@@ -219,7 +288,11 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-primary btn-sm shrink-0"
               >
                 <RefreshCw size={12} className={restartingApp ? "animate-spin" : ""} />
-                <span>{restartingApp ? "重启中…" : "重启应用"}</span>
+                <span>
+                  {restartingApp
+                    ? t("settingsCore.storage.restarting")
+                    : t("settingsCore.storage.restartApp")}
+                </span>
               </button>
             </div>
           )}
@@ -229,10 +302,10 @@ export function StorageAppearanceSubview({
               <div>
                 <h2 className="flex items-center gap-1.5 text-[14px] font-semibold">
                   <HardDrive size={14} style={{ color: "var(--accent)" }} />
-                  <span>数据主目录</span>
+                  <span>{t("settingsCore.storage.rootTitle")}</span>
                 </h2>
                 <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  仅需设置数据主目录；配置、数据库、Wiki、缓存、社媒图片、上传、导出与会话子目录均自动跟随主目录。
+                  {t("settingsCore.storage.rootDesc")}
                 </p>
               </div>
               <button
@@ -242,7 +315,11 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-secondary btn-sm"
               >
                 <RefreshCw size={12} className={loadingStorageDirs ? "animate-spin" : ""} />
-                <span>{loadingStorageDirs ? "刷新中…" : "刷新目录"}</span>
+                <span>
+                  {loadingStorageDirs
+                    ? t("settingsCore.storage.refreshing")
+                    : t("settingsCore.storage.refreshDirs")}
+                </span>
               </button>
             </div>
 
@@ -255,7 +332,7 @@ export function StorageAppearanceSubview({
                   color: "var(--ink-muted)",
                 }}
               >
-                正在读取数据主目录状态…
+                {t("settingsCore.storage.loadingRoot")}
               </div>
             ) : storageDirs ? (
               <div
@@ -267,7 +344,7 @@ export function StorageAppearanceSubview({
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
-                          当前主目录
+                          {t("settingsCore.storage.currentRoot")}
                         </span>
                         <span
                           className="rounded-[4px] border px-1.5 py-0 text-[10.5px] font-medium"
@@ -285,7 +362,9 @@ export function StorageAppearanceSubview({
                                 }
                           }
                         >
-                          {storageDirs.is_custom ? "自定义" : "默认"}
+                          {storageDirs.is_custom
+                            ? t("settingsCore.storage.badgeCustom")
+                            : t("settingsCore.storage.badgeDefault")}
                         </span>
                         {storageDirs.requires_restart && (
                           <span
@@ -296,7 +375,7 @@ export function StorageAppearanceSubview({
                               color: "var(--warning)",
                             }}
                           >
-                            切换后建议重启
+                            {t("settingsCore.storage.badgeRestartSuggested")}
                           </span>
                         )}
                       </div>
@@ -313,7 +392,9 @@ export function StorageAppearanceSubview({
                           style={{ color: "var(--ink-muted)" }}
                           title={storageDirs.default_path}
                         >
-                          默认路径：{storageDirs.default_path}
+                          {t("settingsCore.storage.defaultPath", {
+                            path: storageDirs.default_path,
+                          })}
                         </div>
                       )}
                       <div
@@ -321,7 +402,9 @@ export function StorageAppearanceSubview({
                         style={{ color: "var(--ink-muted)" }}
                         title={storageDirs.bootstrap_config_path}
                       >
-                        引导配置：{storageDirs.bootstrap_config_path}
+                        {t("settingsCore.storage.bootstrapConfig", {
+                          path: storageDirs.bootstrap_config_path,
+                        })}
                       </div>
                     </div>
 
@@ -333,7 +416,11 @@ export function StorageAppearanceSubview({
                         className="btn-base btn-secondary btn-sm"
                       >
                         <FolderOpen size={12} />
-                        <span>{pickingStorageDir ? "选择中…" : "更改主目录…"}</span>
+                        <span>
+                          {pickingStorageDir
+                            ? t("settingsCore.storage.picking")
+                            : t("settingsCore.storage.changeRoot")}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -344,10 +431,10 @@ export function StorageAppearanceSubview({
                             : onToggleEditStoragePath(true, storageDirs.current_path)
                         }
                         className="btn-base btn-ghost btn-sm"
-                        title="手动输入主目录路径"
+                        title={t("settingsCore.storage.inputPathTooltip")}
                       >
                         <Pencil size={12} />
-                        <span>输入路径</span>
+                        <span>{t("settingsCore.storage.inputPath")}</span>
                       </button>
                       {storageDirs.is_custom && (
                         <button
@@ -358,7 +445,7 @@ export function StorageAppearanceSubview({
                           style={{ color: "var(--accent)" }}
                         >
                           <RotateCcw size={12} />
-                          <span>恢复默认</span>
+                          <span>{t("settingsCore.storage.restoreDefault")}</span>
                         </button>
                       )}
                     </div>
@@ -380,7 +467,7 @@ export function StorageAppearanceSubview({
                             onToggleEditStoragePath(false);
                           }
                         }}
-                        placeholder="输入目标数据主目录绝对路径…"
+                        placeholder={t("settingsCore.storage.inputPathPlaceholder")}
                         spellCheck={false}
                         autoComplete="off"
                         className="input-desktop flex-1 font-mono text-[12px]"
@@ -391,27 +478,89 @@ export function StorageAppearanceSubview({
                         onClick={() => onOpenStorageSwitchModal(editingStoragePath)}
                         className="btn-base btn-primary btn-sm shrink-0"
                       >
-                        下一步
+                        {t("settingsCore.storage.nextStep")}
                       </button>
                       <button
                         type="button"
                         onClick={() => onToggleEditStoragePath(false)}
                         className="btn-base btn-ghost btn-sm shrink-0"
                       >
-                        取消
+                        {t("common.cancel")}
                       </button>
                     </div>
                   )}
                 </div>
+
+                {storageDirs.subdirectories.length > 0 && (
+                  <div
+                    className="space-y-1.5 border-t px-3.5 py-2.5"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                  >
+                    <div
+                      className="text-[11px] font-medium"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      {t("settingsCore.storage.subdirectoriesHeading")}
+                    </div>
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
+                      {storageDirs.subdirectories.map((sub) => {
+                        const keys = STORAGE_SUBDIR_KEYS[sub.name];
+                        const label = keys ? t(keys.label) : sub.label;
+                        const desc = keys ? t(keys.desc) : sub.description;
+                        return (
+                          <div
+                            key={sub.name}
+                            className="min-w-0 rounded-[4px] border px-2.5 py-1.5 text-[11.5px]"
+                            style={{
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--bg-canvas)",
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className="truncate font-medium"
+                                style={{ color: "var(--ink)" }}
+                                title={label}
+                              >
+                                {label}
+                              </span>
+                              <span
+                                className="shrink-0 font-mono text-[10.5px]"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                {sub.name}
+                              </span>
+                            </div>
+                            <div
+                              className="mt-0.5 text-[11px] leading-snug"
+                              style={{ color: "var(--ink-secondary)" }}
+                            >
+                              {desc}
+                            </div>
+                            <div
+                              className="selectable mt-0.5 truncate font-mono text-[10.5px]"
+                              style={{ color: "var(--ink-muted)" }}
+                              title={sub.path}
+                            >
+                              {sub.path}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </section>
 
           <section className="space-y-3 border-t pt-5" style={{ borderColor: "var(--border)" }}>
             <div>
-              <h2 className="text-[14px] font-semibold">本地个人文档目录（.md / .txt / .docx / .pdf）</h2>
+              <h2 className="text-[14px] font-semibold">
+                {t("settingsCore.storage.corpusTitle")}
+              </h2>
               <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                自动忽略 .DS_Store 等隐藏文件，添加目录或更新写作文件将自动触发/排队更新关注点。
+                {t("settingsCore.storage.corpusDesc")}
               </p>
             </div>
 
@@ -423,11 +572,15 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-secondary shrink-0"
               >
                 <FolderOpen size={13} />
-                <span>{pickingCorpusDir ? "选择中…" : "选择本地目录"}</span>
+                <span>
+                  {pickingCorpusDir
+                    ? t("settingsCore.storage.picking")
+                    : t("settingsCore.storage.pickLocalDir")}
+                </span>
               </button>
               <input
                 type="text"
-                aria-label="本地文档目录"
+                aria-label={t("settingsCore.storage.corpusAria")}
                 disabled={saving}
                 value={newCorpusDir}
                 onChange={(e) => onChangeNewCorpusDir(e.target.value)}
@@ -440,7 +593,7 @@ export function StorageAppearanceSubview({
                     onAddCorpusDir(val);
                   }
                 }}
-                placeholder="或手动输入/粘贴本地文档目录绝对路径…"
+                placeholder={t("settingsCore.storage.corpusPlaceholder")}
                 spellCheck={false}
                 className="input-desktop flex-1 font-mono text-[12px]"
               />
@@ -455,7 +608,7 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-secondary shrink-0"
               >
                 <FolderPlus size={13} />
-                <span>添加路径</span>
+                <span>{t("settingsCore.storage.addPath")}</span>
               </button>
             </div>
 
@@ -469,7 +622,7 @@ export function StorageAppearanceSubview({
                     color: "var(--ink-muted)",
                   }}
                 >
-                  暂未添加本地个人文档目录，点击「选择本地目录」选择存放文章、演讲稿或笔记的文件夹。
+                  {t("settingsCore.storage.corpusEmpty")}
                 </div>
               )}
               {settings.corpus_dirs.map((dir, i) => (
@@ -484,7 +637,7 @@ export function StorageAppearanceSubview({
                     disabled={saving}
                     onClick={() => onRemoveCorpusDir(i)}
                     className="btn-base btn-ghost btn-sm px-1"
-                    aria-label="移除本地文档目录"
+                    aria-label={t("settingsCore.storage.removeCorpusAria")}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -494,7 +647,9 @@ export function StorageAppearanceSubview({
           </section>
 
           <section className="space-y-3 border-t pt-5" style={{ borderColor: "var(--border)" }}>
-            <h2 className="text-[14px] font-semibold">Pi Agent Skills 目录管理</h2>
+            <h2 className="text-[14px] font-semibold">
+              {t("settingsCore.storage.skillsTitle")}
+            </h2>
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -503,11 +658,15 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-secondary shrink-0"
               >
                 <FolderOpen size={13} />
-                <span>{pickingSkillDir ? "选择中…" : "选择本地目录"}</span>
+                <span>
+                  {pickingSkillDir
+                    ? t("settingsCore.storage.picking")
+                    : t("settingsCore.storage.pickLocalDir")}
+                </span>
               </button>
               <input
                 type="text"
-                aria-label="Skills 目录"
+                aria-label={t("settingsCore.storage.skillsAria")}
                 disabled={saving}
                 value={newSkillDir}
                 onChange={(e) => onChangeNewSkillDir(e.target.value)}
@@ -520,7 +679,7 @@ export function StorageAppearanceSubview({
                     onAddSkillDir(val);
                   }
                 }}
-                placeholder="或手动输入/粘贴自定义 SKILL.md 目录路径…"
+                placeholder={t("settingsCore.storage.skillsPlaceholder")}
                 spellCheck={false}
                 className="input-desktop flex-1 font-mono text-[12px]"
               />
@@ -535,7 +694,7 @@ export function StorageAppearanceSubview({
                 className="btn-base btn-secondary shrink-0"
               >
                 <FolderPlus size={13} />
-                <span>挂载路径</span>
+                <span>{t("settingsCore.storage.mountPath")}</span>
               </button>
             </div>
             <div className="space-y-1.5">
@@ -548,7 +707,7 @@ export function StorageAppearanceSubview({
                   <span className="selectable truncate font-mono">{dir}</span>
                   {i === 0 ? (
                     <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                      内置默认
+                      {t("settingsCore.storage.builtinDefault")}
                     </span>
                   ) : (
                     <button
@@ -556,7 +715,7 @@ export function StorageAppearanceSubview({
                       disabled={saving}
                       onClick={() => onRemoveSkillDir(i)}
                       className="btn-base btn-ghost btn-sm px-1"
-                      aria-label="移除 Skills 目录"
+                      aria-label={t("settingsCore.storage.removeSkillsAria")}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -572,7 +731,7 @@ export function StorageAppearanceSubview({
         <div className="space-y-5">
           {!appearance ? (
             <div className="py-4 text-[13px]" style={{ color: "var(--ink-muted)" }}>
-              正在读取界面与 Widget 设置…
+              {t("settingsCore.appearance.loading")}
             </div>
           ) : (() => {
             const widgetMetrics = computeWidgetMinSize(appearance.widget_font_size ?? 14);
@@ -583,14 +742,47 @@ export function StorageAppearanceSubview({
                   style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
                 >
                   <div>
-                    <h2 className="text-[14px] font-semibold">外观与窗口行为</h2>
+                    <h2 className="text-[14px] font-semibold">
+                      {t("settingsCore.appearance.title")}
+                    </h2>
                     <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                      所有改动立即生效并自动保存。
+                      {t("settingsCore.appearance.desc")}
                     </p>
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block text-[12px]">
-                      外观模式
+                      {t("settingsCore.appearance.language")}
+                      <select
+                        aria-label={t("settingsCore.appearance.languageAria")}
+                        value={preference}
+                        onChange={(e) => {
+                          const next = e.target.value as LocalePreference;
+                          void setPreference(next).catch((err) => {
+                            onNotify?.(
+                              t("settingsCore.appearance.languageUpdateFailed", {
+                                error: String(err),
+                              })
+                            );
+                          });
+                        }}
+                        className="input-desktop mt-1 w-full"
+                      >
+                        <option value="auto">
+                          {t("settingsCore.appearance.languageAuto", {
+                            systemLocale: systemAutonym,
+                          })}
+                        </option>
+                        {LOCALE_REGISTRY.map((entry) => (
+                          <option key={entry.code} value={entry.code}>
+                            {entry.autonym}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="block text-[12px]">
+                      {t("settingsCore.appearance.themeMode")}
                       <select
                         value={appearance.theme}
                         onChange={(e) => {
@@ -598,15 +790,15 @@ export function StorageAppearanceSubview({
                         }}
                         className="input-desktop mt-1 w-full"
                       >
-                        <optgroup label="默认与系统">
-                          {THEME_OPTIONS.filter((opt) => opt.group === "default").map((opt) => (
+                        <optgroup label={t("settingsCore.appearance.themeGroupDefault")}>
+                          {themeOptions.filter((opt) => opt.group === "default").map((opt) => (
                             <option key={opt.value} value={opt.value}>
                               {opt.label}
                             </option>
                           ))}
                         </optgroup>
-                        <optgroup label="Ropad 内建主题">
-                          {THEME_OPTIONS.filter((opt) => opt.group === "ropad").map((opt) => (
+                        <optgroup label={t("settingsCore.appearance.themeGroupRopad")}>
+                          {themeOptions.filter((opt) => opt.group === "ropad").map((opt) => (
                             <option key={opt.value} value={opt.value}>
                               {opt.label}
                             </option>
@@ -616,11 +808,13 @@ export function StorageAppearanceSubview({
                     </label>
                     {(() => {
                       const activeMeta =
-                        THEME_OPTIONS.find((opt) => opt.value === appearance.theme) ??
-                        THEME_OPTIONS[0];
+                        themeOptions.find((opt) => opt.value === appearance.theme) ??
+                        themeOptions[0];
                       return (
                         <div className="flex flex-col justify-end text-[12px]">
-                          <span style={{ color: "var(--ink-secondary)" }}>当前色板预览</span>
+                          <span style={{ color: "var(--ink-secondary)" }}>
+                            {t("settingsCore.appearance.palettePreview")}
+                          </span>
                           <div
                             className="mt-1 flex h-[28px] items-center justify-between rounded-[6px] border px-2.5"
                             style={{
@@ -656,7 +850,7 @@ export function StorageAppearanceSubview({
                         void onApplyAppearancePatch({ tray_enabled: e.target.checked })
                       }
                     />
-                    <span>关闭主窗口时最小化到系统托盘常驻</span>
+                    <span>{t("settingsCore.appearance.minimizeToTray")}</span>
                   </label>
                 </section>
 
@@ -666,9 +860,11 @@ export function StorageAppearanceSubview({
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <h2 className="text-[14px] font-semibold">主界面字体与字号</h2>
+                      <h2 className="text-[14px] font-semibold">
+                        {t("settingsCore.appearance.uiFontTitle")}
+                      </h2>
                       <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                        等比缩放主窗口全局文字，保持控件间距与桌面布局密度稳定。
+                        {t("settingsCore.appearance.uiFontDesc")}
                       </p>
                     </div>
                     <button
@@ -677,19 +873,19 @@ export function StorageAppearanceSubview({
                         onChangeUiFontCustom(false, "");
                         void onApplyAppearancePatch(
                           { ui_font_family: "", ui_font_size: 13 },
-                          "已恢复主界面默认字体与字号"
+                          t("settingsCore.appearance.uiFontResetDone")
                         );
                       }}
                       className="btn-base btn-secondary btn-sm shrink-0"
                     >
                       <RotateCcw size={12} />
-                      <span>恢复默认</span>
+                      <span>{t("settingsCore.storage.restoreDefault")}</span>
                     </button>
                   </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block text-[12px]">
-                      界面字体
+                      {t("settingsCore.appearance.uiFontLabel")}
                       <select
                         value={
                           uiFontCustomOpen || !isPresetFontFamily(appearance.ui_font_family)
@@ -707,25 +903,27 @@ export function StorageAppearanceSubview({
                         }}
                         className="input-desktop mt-1 w-full"
                       >
-                        {FONT_FAMILY_PRESETS.map((p) => (
-                          <option key={p.label} value={p.value}>
+                        {fontPresets.map((p) => (
+                          <option key={p.value} value={p.value}>
                             {p.label}
                           </option>
                         ))}
-                        <option value={CUSTOM_FONT_OPTION}>自定义字体…</option>
+                        <option value={CUSTOM_FONT_OPTION}>
+                          {t("settingsCore.appearance.customFontOption")}
+                        </option>
                       </select>
                     </label>
 
                     <div className="block text-[12px]">
                       <div className="flex items-center justify-between">
-                        <span>基准字号（11px – 18px）</span>
+                        <span>{t("settingsCore.appearance.baseFontSize")}</span>
                         <span className="font-medium tabular-nums" style={{ color: "var(--ink)" }}>
                           {formatFontSizeLabel(appearance.ui_font_size ?? 13)}
                         </span>
                       </div>
                       <input
                         type="range"
-                        aria-label="主界面基准字号"
+                        aria-label={t("settingsCore.appearance.baseFontSizeAria")}
                         min={11}
                         max={18}
                         step={0.5}
@@ -742,7 +940,7 @@ export function StorageAppearanceSubview({
                     <div className="flex items-center gap-2 pt-0.5">
                       <input
                         type="text"
-                        aria-label="自定义主界面字体名称"
+                        aria-label={t("settingsCore.appearance.customUiFontAria")}
                         value={uiFontCustomDraft}
                         onChange={(e) => onChangeUiFontCustom(true, e.target.value)}
                         onKeyDown={(e) => {
@@ -752,7 +950,7 @@ export function StorageAppearanceSubview({
                             });
                           }
                         }}
-                        placeholder="输入系统已安装字体名，如 LXGW WenKai 或 HarmonyOS Sans SC"
+                        placeholder={t("settingsCore.appearance.customUiFontPlaceholder")}
                         spellCheck={false}
                         className="input-desktop min-w-0 flex-1 text-[12.5px]"
                       />
@@ -765,7 +963,7 @@ export function StorageAppearanceSubview({
                         }
                         className="btn-base btn-secondary btn-sm shrink-0"
                       >
-                        应用字体
+                        {t("settingsCore.appearance.applyFont")}
                       </button>
                     </div>
                   )}
@@ -777,9 +975,11 @@ export function StorageAppearanceSubview({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <h2 className="text-[14px] font-semibold">桌面 Widget</h2>
+                      <h2 className="text-[14px] font-semibold">
+                        {t("settingsCore.appearance.widgetTitle")}
+                      </h2>
                       <p className="mt-0.5 text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                        在桌面壁纸层无边框分页轮播当天未读 RSS 与主动搜索条目，左键打开原文，右键在主界面浏览，小组件点击与主窗口未读状态保持隔离。
+                        {t("settingsCore.appearance.widgetDesc")}
                       </p>
                     </div>
                     <button
@@ -787,13 +987,13 @@ export function StorageAppearanceSubview({
                       onClick={() =>
                         void onApplyAppearancePatch(
                           { reset_widget_bounds: true },
-                          "已重置桌面 Widget 位置与默认大小"
+                          t("settingsCore.appearance.widgetResetDone")
                         )
                       }
                       className="btn-base btn-secondary btn-sm shrink-0"
                     >
                       <RotateCcw size={12} />
-                      <span>重置位置与大小</span>
+                      <span>{t("settingsCore.appearance.widgetResetBounds")}</span>
                     </button>
                   </div>
 
@@ -807,14 +1007,14 @@ export function StorageAppearanceSubview({
                         })
                       }
                     />
-                    <span>显示桌面 Widget</span>
+                    <span>{t("settingsCore.appearance.widgetShow")}</span>
                   </label>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block text-[12px]">
-                      播放内容
+                      {t("settingsCore.appearance.widgetFeedMode")}
                       <select
-                        aria-label="桌面 Widget 播放内容"
+                        aria-label={t("settingsCore.appearance.widgetFeedModeAria")}
                         value={appearance.widget_feed_mode}
                         onChange={(e) => {
                           const nextMode =
@@ -823,17 +1023,19 @@ export function StorageAppearanceSubview({
                         }}
                         className="input-desktop mt-1 w-full"
                       >
-                        <option value="all">今日全部（RSS + 主动搜索，默认）</option>
-                        <option value="recommended">今日推荐（RSS + 主动搜索）</option>
+                        <option value="all">{t("settingsCore.appearance.widgetFeedAll")}</option>
+                        <option value="recommended">
+                          {t("settingsCore.appearance.widgetFeedRecommended")}
+                        </option>
                       </select>
                     </label>
 
                     <label className="block text-[12px]">
-                      翻页时间（2 – 300 秒）
+                      {t("settingsCore.appearance.widgetInterval")}
                       <div className="mt-1 flex items-center gap-1.5">
                         <input
                           type="number"
-                          aria-label="桌面 Widget 翻页时间（秒）"
+                          aria-label={t("settingsCore.appearance.widgetIntervalAria")}
                           min={2}
                           max={300}
                           step={1}
@@ -846,7 +1048,7 @@ export function StorageAppearanceSubview({
                           className="input-desktop w-full tabular-nums"
                         />
                         <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                          秒
+                          {t("settingsCore.appearance.secondsUnit")}
                         </span>
                       </div>
                     </label>
@@ -854,7 +1056,7 @@ export function StorageAppearanceSubview({
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block text-[12px]">
-                      Widget 字体
+                      {t("settingsCore.appearance.widgetFontLabel")}
                       <select
                         value={
                           widgetFontCustomOpen ||
@@ -873,25 +1075,27 @@ export function StorageAppearanceSubview({
                         }}
                         className="input-desktop mt-1 w-full"
                       >
-                        {FONT_FAMILY_PRESETS.map((p) => (
-                          <option key={p.label} value={p.value}>
+                        {fontPresets.map((p) => (
+                          <option key={p.value} value={p.value}>
                             {p.label}
                           </option>
                         ))}
-                        <option value={CUSTOM_FONT_OPTION}>自定义字体…</option>
+                        <option value={CUSTOM_FONT_OPTION}>
+                          {t("settingsCore.appearance.customFontOption")}
+                        </option>
                       </select>
                     </label>
 
                     <div className="block text-[12px]">
                       <div className="flex items-center justify-between">
-                        <span>Widget 字号（11px – 24px）</span>
+                        <span>{t("settingsCore.appearance.widgetFontSize")}</span>
                         <span className="font-medium tabular-nums" style={{ color: "var(--ink)" }}>
                           {formatFontSizeLabel(appearance.widget_font_size ?? 14)}
                         </span>
                       </div>
                       <input
                         type="range"
-                        aria-label="桌面 Widget 字号"
+                        aria-label={t("settingsCore.appearance.widgetFontSizeAria")}
                         min={11}
                         max={24}
                         step={0.5}
@@ -904,7 +1108,10 @@ export function StorageAppearanceSubview({
                         className="mt-2.5 w-full accent-[var(--accent)]"
                       />
                       <div className="mt-1 text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                        最小尺寸锁定 {widgetMetrics.minWidth}×{widgetMetrics.minHeight}px（保证至少 2 条 × 每行 20 字）
+                        {t("settingsCore.appearance.widgetMinSizeHint", {
+                          width: widgetMetrics.minWidth,
+                          height: widgetMetrics.minHeight,
+                        })}
                       </div>
                     </div>
                   </div>
@@ -913,7 +1120,7 @@ export function StorageAppearanceSubview({
                     <div className="flex items-center gap-2 pt-0.5">
                       <input
                         type="text"
-                        aria-label="自定义 Widget 字体名称"
+                        aria-label={t("settingsCore.appearance.customWidgetFontAria")}
                         value={widgetFontCustomDraft}
                         onChange={(e) => onChangeWidgetFontCustom(true, e.target.value)}
                         onKeyDown={(e) => {
@@ -923,7 +1130,7 @@ export function StorageAppearanceSubview({
                             });
                           }
                         }}
-                        placeholder="输入系统已安装字体名，如 LXGW WenKai 或 PingFang SC"
+                        placeholder={t("settingsCore.appearance.customWidgetFontPlaceholder")}
                         spellCheck={false}
                         className="input-desktop min-w-0 flex-1 text-[12.5px]"
                       />
@@ -936,7 +1143,7 @@ export function StorageAppearanceSubview({
                         }
                         className="btn-base btn-secondary btn-sm shrink-0"
                       >
-                        应用字体
+                        {t("settingsCore.appearance.applyFont")}
                       </button>
                     </div>
                   )}
