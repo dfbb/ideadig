@@ -25,7 +25,6 @@
   "chrome.sidebar.shortcutsTooltip": "키보드 단축키 보기 (?)",
   "chrome.sidebar.toggleThemeTooltip": "라이트 / 다크 테마 전환",
   "chrome.sidebar.toggleThemeAria": "라이트 또는 다크 테마 전환",
-
   "chrome.syncPill.stage.rss": "RSS 수집",
   "chrome.syncPill.stage.bookmarks": "플랫폼 북마크",
   "chrome.syncPill.stage.dedupe": "중복 제거",
@@ -76,7 +75,6 @@
   "chrome.syncPill.syncDisabledTooltip": "먼저 관심 포인트를 생성한 후 수집을 시작하세요",
   "chrome.syncPill.syncTooltip": "RSS, 6개 플랫폼 능동 검색 및 소셜 북마크 독립 수집 스레드를 병렬로 시작",
   "chrome.syncPill.syncingAll": "전체 동기화 중",
-
   "chrome.activity.regionAria": "실시간 수집 및 백그라운드 활동",
   "chrome.activity.title": "백그라운드 수집 및 작업 센터",
   "chrome.activity.fullProgress": "전체 진행률",
@@ -97,7 +95,6 @@
   "chrome.activity.run": "실행",
   "chrome.activity.startTrackTooltip": "{label} 시작",
   "chrome.activity.recentLogs": "최근 활동",
-
   "chrome.palette.modalTitle": "전역 명령 팔레트",
   "chrome.palette.inputPlaceholder": "작업 공간 이동, 설정 항목 검색, 동기화 실행 또는 지식 베이스 및 글 검색…",
   "chrome.palette.inputAria": "전역 명령 및 검색",
@@ -112,7 +109,7 @@
   "chrome.palette.group.settings": "설정 바로가기",
   "chrome.palette.group.wiki": "지식 베이스",
   "chrome.palette.group.feed": "피드",
-  "chrome.palette.nav.feed.subtitle": "AI 추천 피드, 전체 RSS, 능동 검색 및 외부 북마크 보기",
+  "chrome.palette.nav.feed.subtitle": "AI 추천 피드, 전체, 능동 검색 및 소셜 북마크 보기",
   "chrome.palette.nav.feed.keywords": "feed rss read 피드 추천 읽기",
   "chrome.palette.nav.wiki.subtitle": "4계층 인지 Wiki, 개념 그래프 및 수정 이력 탐색",
   "chrome.palette.nav.wiki.keywords": "wiki knowledge 지식 베이스 그래프 주장",
@@ -174,7 +171,6 @@
   "chrome.palette.set.appearance.title": "설정 · 테마 외관, 글꼴 및 데스크톱 위젯",
   "chrome.palette.set.appearance.subtitle": "13가지 배색 테마 전환, 글꼴 크기 조정 및 데스크톱 RSS 플로팅 위젯",
   "chrome.palette.set.appearance.keywords": "appearance theme font widget tray 테마 글꼴 데스크톱 위젯 트레이",
-
   "chrome.shortcuts.subtitle": "전체 키보드 고속 조작, 입력창에서 타이핑할 때는 단일 키 단축키가 자동으로 비활성화됩니다",
   "chrome.shortcuts.closeAria": "단축키 보기 닫기",
   "chrome.shortcuts.group.global": "전역 내비게이션",
@@ -190,7 +186,6 @@
   "chrome.shortcuts.item.nextArticle": "다음 글",
   "chrome.shortcuts.item.prevArticle": "이전 글",
   "chrome.shortcuts.item.nextUnread": "다음 읽지 않은 글로 이동",
-  "chrome.shortcuts.item.toggleUnread": "'읽지 않음만 보기' 필터 전환",
   "chrome.shortcuts.item.toggleZen": "집중 정독 모드 전환 (목록 숨기기)",
   "chrome.shortcuts.item.feedback": "좋아요 / 품질 낮음 / 관심 없음 / 반대",
   "chrome.shortcuts.item.bookmark": "북마크 추가 / 해제",
@@ -213,13 +208,10 @@
   "chrome.shortcuts.item.submitInline": "인라인 키워드 / PPT 미세 조정 지시 제출",
   "chrome.shortcuts.item.submitStance": "개인 입장 편집 제출 / 새 글 업로드",
   "chrome.shortcuts.item.cancelInline": "현재 인라인 편집 취소",
-
   "chrome.approval.title": "Pi Agent 도구 실행 확인",
   "chrome.approval.requestTool": "세션에서 도구 {tool} 호출을 요청했습니다.",
   "chrome.approval.deny": "실행 거부",
   "chrome.approval.allow": "이번 실행 허용",
-
   "chrome.search.clear": "검색 지우기",
-
   "chrome.split.resizeAria": "드래그하여 분할 너비 조절, 더블 클릭하여 초기화"
 }

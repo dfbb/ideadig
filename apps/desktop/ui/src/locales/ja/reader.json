@@ -3,23 +3,19 @@
   "reader.age.justNow": "たった今",
   "reader.age.hoursAgo": "{count, plural, other {#時間前}}",
   "reader.age.daysAgo": "{count, plural, other {#日前}}",
-
   "reader.rerank.feedback.like": "いいね済み",
   "reader.rerank.feedback.dislike": "低評価済み",
   "reader.rerank.feedback.not_interested": "興味なし",
   "reader.rerank.feedback.disagree": "異議記録済み",
   "reader.rerank.feedback.read": "既読",
-
   "reader.epistemic.fact": "客観的事実",
   "reader.epistemic.ext": "外部の見解",
   "reader.epistemic.stance": "個人の立場",
   "reader.epistemic.infer": "AI 推論",
   "reader.epistemic.history": "見解の変遷履歴",
-
   "reader.markdown.proposeEvolution": "知識ベース更新提案を送信",
   "reader.markdown.jumpToWikiTitle": "知識ページへ移動：{target}",
   "reader.markdown.viewSourceTitle": "出典を表示 {sid}",
-
   "reader.detail.loading": "記事の詳細を読み込み中…",
   "reader.detail.typesetting": "本文をレイアウト中…",
   "reader.detail.score.quality": "品質",
@@ -107,7 +103,6 @@
   "reader.detail.bar.studio": "執筆へ送る",
   "reader.detail.bar.askAiTitle": "個人知識ベースと照合してこの記事を深層分析・立場比較します (A)",
   "reader.detail.bar.askAi": "AI に質問",
-
   "reader.pane.vote.like": "いいねしました",
   "reader.pane.vote.dislike": "低評価しました",
   "reader.pane.vote.not_interested": "興味なしに設定しました",
@@ -136,7 +131,6 @@
   "reader.pane.copySuccess": "元記事のリンクをコピーしました",
   "reader.pane.copyFailed": "リンクのコピーに失敗しました",
   "reader.pane.loadError": "本文を読み込めません · {error}",
-
   "reader.filterLog.menu.ariaLabel": "記事操作メニュー",
   "reader.filterLog.menu.openOriginal": "ブラウザで元記事を読む",
   "reader.filterLog.menu.askAi": "AI に質問・分解する",
@@ -204,7 +198,6 @@
   "reader.filterLog.stepCountLabel": "ステージ記録：",
   "reader.filterLog.trackOverview.bookmarks": "ブックマーク軌道（2 ステージ）：",
   "reader.filterLog.trackOverview.pipeline": "推薦パイプライン（7 ステージ）：",
-
   "reader.profiles.doc.match": "ルーティングルール",
   "reader.profiles.doc.analysis": "スコアリングルール",
   "reader.profiles.doc.enrichment": "エンリッチメントルール",
@@ -277,15 +270,16 @@
   "reader.profiles.confirm.processing": "処理中…",
   "reader.profiles.confirm.confirmRestore": "復元を確認",
   "reader.profiles.confirm.confirmDelete": "削除を確認",
-
   "reader.tree.expandAll": "すべて展開",
   "reader.tree.collapseAll": "すべて折りたたむ",
   "reader.tree.unreadCount": "{count, plural, other {# 未読}}",
-
   "reader.rss.loadFailed": "RSS 日付ディレクトリの読み込みに失敗しました：{error}",
   "reader.rss.treeAria": "{date} RSS 収集ディレクトリ",
-  "reader.rss.openDirFailed": "ディレクトリを開けませんでした：{error}",
-  "reader.rss.openDirTitle": "Finder で当日の RSS ローカルディレクトリを開く",
+  "reader.rss.sortBySource": "ソース別",
+  "reader.rss.sortByScore": "おすすめ順",
+  "reader.rss.switchToSortByScore": "クリックしておすすめ順に切り替え",
+  "reader.rss.switchToSortBySource": "クリックしてソース別に切り替え",
+  "reader.rss.rankScoreBadge": "スコア {score}",
   "reader.rss.articleCount": "{count, plural, other {# 件}}",
   "reader.rss.loading": "{date} の RSS ディレクトリを読み込み中…",
   "reader.rss.emptySearch": "{date} に一致する RSS コンテンツが見つかりませんでした。",
@@ -293,7 +287,6 @@
   "reader.rss.unreadAria": "未読",
   "reader.rss.recommendedBadge": "推薦",
   "reader.rss.readerEmpty": "左側の RSS 日付ディレクトリから記事を選択して閲覧します（ショートカット J / K）",
-
   "reader.bookmarks.platform.weibo": "Weibo",
   "reader.bookmarks.platform.other": "その他",
   "reader.bookmarks.loadFailed": "外部ブックマークディレクトリの読み込みに失敗しました：{error}",
@@ -304,7 +297,6 @@
   "reader.bookmarks.emptySearch": "一致する外部ブックマークが見つかりませんでした。",
   "reader.bookmarks.empty": "外部ブックマークはありません。「収集と設定」で Chrome 拡張機能を接続し、SNS ブックマークを取得してください。",
   "reader.bookmarks.readerEmpty": "左側のプラットフォームディレクトリからブックマーク記事を選択して精読します（ショートカット J / K）",
-
   "reader.graph.node.direction": "方向性",
   "reader.graph.node.claim": "主張",
   "reader.graph.node.concept": "概念",

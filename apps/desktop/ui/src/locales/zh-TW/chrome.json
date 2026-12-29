@@ -25,7 +25,6 @@
   "chrome.sidebar.shortcutsTooltip": "鍵盤快速鍵一覽 (?)",
   "chrome.sidebar.toggleThemeTooltip": "切換淺色/深色外觀",
   "chrome.sidebar.toggleThemeAria": "切換淺色或深色主題",
-
   "chrome.syncPill.stage.rss": "RSS 擷取",
   "chrome.syncPill.stage.bookmarks": "平台收藏",
   "chrome.syncPill.stage.dedupe": "去重分群",
@@ -76,7 +75,6 @@
   "chrome.syncPill.syncDisabledTooltip": "請先生成關注點後再開始擷取",
   "chrome.syncPill.syncTooltip": "平行啟動 RSS、6 平台主動搜尋與社群媒體收藏獨立擷取執行緒",
   "chrome.syncPill.syncingAll": "全部同步中",
-
   "chrome.activity.regionAria": "即時擷取與背景活動",
   "chrome.activity.title": "背景擷取與任務中心",
   "chrome.activity.fullProgress": "完整進度",
@@ -97,7 +95,6 @@
   "chrome.activity.run": "執行",
   "chrome.activity.startTrackTooltip": "啟動{label}",
   "chrome.activity.recentLogs": "最近動態",
-
   "chrome.palette.modalTitle": "全域命令面板",
   "chrome.palette.inputPlaceholder": "跳轉工作區、搜尋設定項、執行同步或檢索知識庫與文章…",
   "chrome.palette.inputAria": "全域命令與檢索",
@@ -112,7 +109,7 @@
   "chrome.palette.group.settings": "設定直達",
   "chrome.palette.group.wiki": "知識庫",
   "chrome.palette.group.feed": "閱讀流",
-  "chrome.palette.nav.feed.subtitle": "查看 AI 精選推薦、全部 RSS、主動搜尋與外部收藏",
+  "chrome.palette.nav.feed.subtitle": "查看 AI 精選推薦、全部、主動搜尋與社群收藏",
   "chrome.palette.nav.feed.keywords": "feed rss read 閱讀 推薦 資訊流",
   "chrome.palette.nav.wiki.subtitle": "瀏覽四層認知 Wiki、概念圖譜與修訂歷史",
   "chrome.palette.nav.wiki.keywords": "wiki knowledge 知識庫 圖譜 主張",
@@ -174,7 +171,6 @@
   "chrome.palette.set.appearance.title": "設定 · 主題外觀、字體與桌面小工具",
   "chrome.palette.set.appearance.subtitle": "切換 13 款配色主題、調整字級與桌面 RSS 懸浮小工具",
   "chrome.palette.set.appearance.keywords": "appearance theme font widget tray 主題 字體 桌面小工具 系統匣",
-
   "chrome.shortcuts.subtitle": "全鍵盤高效操作，在輸入框內打字時單鍵快速鍵自動停用",
   "chrome.shortcuts.closeAria": "關閉快速鍵一覽",
   "chrome.shortcuts.group.global": "全域導覽",
@@ -190,7 +186,6 @@
   "chrome.shortcuts.item.nextArticle": "下一篇文章",
   "chrome.shortcuts.item.prevArticle": "上一篇文章",
   "chrome.shortcuts.item.nextUnread": "跳到下一篇未讀文章",
-  "chrome.shortcuts.item.toggleUnread": "切換「僅看未讀」篩選",
   "chrome.shortcuts.item.toggleZen": "切換專注精讀模式（隱藏列表）",
   "chrome.shortcuts.item.feedback": "贊同 / 品質差 / 少看此類 / 有異議",
   "chrome.shortcuts.item.bookmark": "收藏 / 取消收藏",
@@ -213,13 +208,10 @@
   "chrome.shortcuts.item.submitInline": "送出行內關鍵字 / PPT 微調指令",
   "chrome.shortcuts.item.submitStance": "送出個人立場編輯 / 上傳新寫作",
   "chrome.shortcuts.item.cancelInline": "取消目前行內編輯",
-
   "chrome.approval.title": "Pi Agent 工具執行確認",
   "chrome.approval.requestTool": "工作階段請求呼叫工具 {tool}。",
   "chrome.approval.deny": "拒絕執行",
   "chrome.approval.allow": "允許本次執行",
-
   "chrome.search.clear": "清空搜尋",
-
   "chrome.split.resizeAria": "拖曳調整分欄寬度，雙擊重設"
 }

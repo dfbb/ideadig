@@ -3,23 +3,19 @@
   "reader.age.justNow": "Just now",
   "reader.age.hoursAgo": "{count, plural, one {#h ago} other {#h ago}}",
   "reader.age.daysAgo": "{count, plural, one {#d ago} other {#d ago}}",
-
   "reader.rerank.feedback.like": "Liked",
   "reader.rerank.feedback.dislike": "Disliked",
   "reader.rerank.feedback.not_interested": "Not Interested",
   "reader.rerank.feedback.disagree": "Disagreed",
   "reader.rerank.feedback.read": "Read",
-
   "reader.epistemic.fact": "Fact",
   "reader.epistemic.ext": "External View",
   "reader.epistemic.stance": "My Stance",
   "reader.epistemic.infer": "AI Inference",
   "reader.epistemic.history": "Stance Evolution",
-
   "reader.markdown.proposeEvolution": "Propose Wiki Evolution",
   "reader.markdown.jumpToWikiTitle": "Jump to wiki page: {target}",
   "reader.markdown.viewSourceTitle": "View source {sid}",
-
   "reader.detail.loading": "Loading article details…",
   "reader.detail.typesetting": "Formatting article…",
   "reader.detail.score.quality": "Quality",
@@ -107,7 +103,6 @@
   "reader.detail.bar.studio": "To Studio",
   "reader.detail.bar.askAiTitle": "Analyze with AI against your Personal Wiki (A)",
   "reader.detail.bar.askAi": "Ask AI",
-
   "reader.pane.vote.like": "Liked",
   "reader.pane.vote.dislike": "Disliked",
   "reader.pane.vote.not_interested": "Marked Not Interested",
@@ -136,7 +131,6 @@
   "reader.pane.copySuccess": "Original link copied",
   "reader.pane.copyFailed": "Failed to copy link",
   "reader.pane.loadError": "Unable to load article · {error}",
-
   "reader.filterLog.menu.ariaLabel": "Article actions menu",
   "reader.filterLog.menu.openOriginal": "Open in Browser",
   "reader.filterLog.menu.askAi": "Ask AI",
@@ -204,7 +198,6 @@
   "reader.filterLog.stepCountLabel": "Steps:",
   "reader.filterLog.trackOverview.bookmarks": "Bookmark Track (2 stages):",
   "reader.filterLog.trackOverview.pipeline": "Recommendation Pipeline (7 stages):",
-
   "reader.profiles.doc.match": "Routing Rules",
   "reader.profiles.doc.analysis": "Scoring Rules",
   "reader.profiles.doc.enrichment": "Enrichment Rules",
@@ -277,15 +270,16 @@
   "reader.profiles.confirm.processing": "Processing…",
   "reader.profiles.confirm.confirmRestore": "Restore",
   "reader.profiles.confirm.confirmDelete": "Delete",
-
   "reader.tree.expandAll": "Expand All",
   "reader.tree.collapseAll": "Collapse All",
   "reader.tree.unreadCount": "{count, plural, one {# unread} other {# unread}}",
-
   "reader.rss.loadFailed": "Failed to load RSS date directory: {error}",
   "reader.rss.treeAria": "{date} RSS feed directory",
-  "reader.rss.openDirFailed": "Unable to open folder: {error}",
-  "reader.rss.openDirTitle": "Reveal today's RSS folder in Finder",
+  "reader.rss.sortBySource": "Group by Source",
+  "reader.rss.sortByScore": "Sort by Score",
+  "reader.rss.switchToSortByScore": "Click to sort by score",
+  "reader.rss.switchToSortBySource": "Click to group by source",
+  "reader.rss.rankScoreBadge": "Score {score}",
   "reader.rss.articleCount": "{count, plural, one {# article} other {# articles}}",
   "reader.rss.loading": "Loading {date} RSS directory…",
   "reader.rss.emptySearch": "No matching RSS items on {date}.",
@@ -293,7 +287,6 @@
   "reader.rss.unreadAria": "Unread",
   "reader.rss.recommendedBadge": "Pick",
   "reader.rss.readerEmpty": "Select an item from the RSS tree on the left to read (J / K)",
-
   "reader.bookmarks.platform.weibo": "Weibo",
   "reader.bookmarks.platform.other": "Other",
   "reader.bookmarks.loadFailed": "Failed to load external bookmarks directory: {error}",
@@ -304,7 +297,6 @@
   "reader.bookmarks.emptySearch": "No matching external bookmarks found.",
   "reader.bookmarks.empty": "No external bookmarks yet. Connect the Chrome extension in \"Sources & Settings\" to sync social bookmarks.",
   "reader.bookmarks.readerEmpty": "Select a bookmarked item on the left to read (J / K)",
-
   "reader.graph.node.direction": "Direction",
   "reader.graph.node.claim": "Claim",
   "reader.graph.node.concept": "Concept",

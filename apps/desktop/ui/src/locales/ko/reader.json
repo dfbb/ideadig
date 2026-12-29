@@ -3,23 +3,19 @@
   "reader.age.justNow": "방금 전",
   "reader.age.hoursAgo": "{count, plural, other {#시간 전}}",
   "reader.age.daysAgo": "{count, plural, other {#일 전}}",
-
   "reader.rerank.feedback.like": "좋아요",
   "reader.rerank.feedback.dislike": "싫어요",
   "reader.rerank.feedback.not_interested": "관심 없음",
   "reader.rerank.feedback.disagree": "반대",
   "reader.rerank.feedback.read": "읽음",
-
   "reader.epistemic.fact": "객관적 사실",
   "reader.epistemic.ext": "외부 관점",
   "reader.epistemic.stance": "개인 입장",
   "reader.epistemic.infer": "AI 추론",
   "reader.epistemic.history": "관점 진화 기록",
-
   "reader.markdown.proposeEvolution": "지식 베이스 진화 제안 제출",
   "reader.markdown.jumpToWikiTitle": "지식 페이지로 이동: {target}",
   "reader.markdown.viewSourceTitle": "출처 보기 {sid}",
-
   "reader.detail.loading": "항목 세부 정보 불러오는 중…",
   "reader.detail.typesetting": "본문 조판 중…",
   "reader.detail.score.quality": "품질",
@@ -107,7 +103,6 @@
   "reader.detail.bar.studio": "스튜디오로",
   "reader.detail.bar.askAiTitle": "개인 지식 베이스와 결합해 이 글에 대한 심층 분석 및 입장 대조 (A)",
   "reader.detail.bar.askAi": "AI 질문",
-
   "reader.pane.vote.like": "좋아요를 눌렀습니다",
   "reader.pane.vote.dislike": "싫어요를 눌렀습니다",
   "reader.pane.vote.not_interested": "관심 없음으로 표시했습니다",
@@ -136,7 +131,6 @@
   "reader.pane.copySuccess": "원문 링크가 복사되었습니다",
   "reader.pane.copyFailed": "링크 복사 실패",
   "reader.pane.loadError": "본문을 읽을 수 없음 · {error}",
-
   "reader.filterLog.menu.ariaLabel": "항목 작업 메뉴",
   "reader.filterLog.menu.openOriginal": "브라우저에서 원문 읽기",
   "reader.filterLog.menu.askAi": "AI 심층 분해 질문",
@@ -204,7 +198,6 @@
   "reader.filterLog.stepCountLabel": "단계 기록: ",
   "reader.filterLog.trackOverview.bookmarks": "북마크 트랙 (2단계): ",
   "reader.filterLog.trackOverview.pipeline": "추천 파이프라인 (7단계): ",
-
   "reader.profiles.doc.match": "라우팅 규칙",
   "reader.profiles.doc.analysis": "평가 규칙",
   "reader.profiles.doc.enrichment": "보강 규칙",
@@ -277,15 +270,16 @@
   "reader.profiles.confirm.processing": "처리 중…",
   "reader.profiles.confirm.confirmRestore": "복원 확인",
   "reader.profiles.confirm.confirmDelete": "삭제 확인",
-
   "reader.tree.expandAll": "모두 펼치기",
   "reader.tree.collapseAll": "모두 접기",
   "reader.tree.unreadCount": "{count, plural, other {# 미독}}",
-
   "reader.rss.loadFailed": "RSS 날짜 디렉터리 불러오기 실패: {error}",
   "reader.rss.treeAria": "{date} RSS 수집 디렉터리",
-  "reader.rss.openDirFailed": "디렉터리를 열 수 없습니다: {error}",
-  "reader.rss.openDirTitle": "Finder에서 해당 날짜 RSS 로컬 디렉터리 열기",
+  "reader.rss.sortBySource": "출처별 묶기",
+  "reader.rss.sortByScore": "추천순 정렬",
+  "reader.rss.switchToSortByScore": "클릭하여 추천순 정렬로 전환",
+  "reader.rss.switchToSortBySource": "클릭하여 출처별 묶기로 전환",
+  "reader.rss.rankScoreBadge": "점수 {score}",
   "reader.rss.articleCount": "{count, plural, other {#편}}",
   "reader.rss.loading": "{date} RSS 디렉터리 불러오는 중…",
   "reader.rss.emptySearch": "{date}에서 일치하는 RSS 콘텐츠를 찾지 못했습니다.",
@@ -293,7 +287,6 @@
   "reader.rss.unreadAria": "미독",
   "reader.rss.recommendedBadge": "추천",
   "reader.rss.readerEmpty": "왼쪽 RSS 날짜 디렉터리에서 항목을 선택해 읽기를 펼치세요 (단축키 J / K)",
-
   "reader.bookmarks.platform.weibo": "웨이보",
   "reader.bookmarks.platform.other": "기타",
   "reader.bookmarks.loadFailed": "외부 북마크 디렉터리 불러오기 실패: {error}",
@@ -304,7 +297,6 @@
   "reader.bookmarks.emptySearch": "일치하는 외부 북마크를 찾지 못했습니다.",
   "reader.bookmarks.empty": "외부 북마크가 없습니다. '수집 및 설정'에서 Chrome 확장을 연결해 소셜 북마크를 수집하세요.",
   "reader.bookmarks.readerEmpty": "왼쪽 플랫폼 디렉터리에서 북마크 항목을 선택해 정독하세요 (단축키 J / K)",
-
   "reader.graph.node.direction": "방향",
   "reader.graph.node.claim": "주장",
   "reader.graph.node.concept": "개념",

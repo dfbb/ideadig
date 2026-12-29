@@ -25,7 +25,6 @@
   "chrome.sidebar.shortcutsTooltip": "Keyboard Shortcuts (?)",
   "chrome.sidebar.toggleThemeTooltip": "Toggle Light/Dark Mode",
   "chrome.sidebar.toggleThemeAria": "Toggle light or dark theme",
-
   "chrome.syncPill.stage.rss": "RSS Fetch",
   "chrome.syncPill.stage.bookmarks": "Bookmarks",
   "chrome.syncPill.stage.dedupe": "Dedupe",
@@ -76,7 +75,6 @@
   "chrome.syncPill.syncDisabledTooltip": "Generate interests before starting sync",
   "chrome.syncPill.syncTooltip": "Run RSS, 6-platform Active Search, and social bookmark sync in parallel",
   "chrome.syncPill.syncingAll": "Syncing All",
-
   "chrome.activity.regionAria": "Live sync and background activity",
   "chrome.activity.title": "Background Sync & Jobs",
   "chrome.activity.fullProgress": "Full Progress",
@@ -97,7 +95,6 @@
   "chrome.activity.run": "Run",
   "chrome.activity.startTrackTooltip": "Start {label}",
   "chrome.activity.recentLogs": "Recent Activity",
-
   "chrome.palette.modalTitle": "Command Palette",
   "chrome.palette.inputPlaceholder": "Jump to workspace, search settings, run sync, or search wiki & articles…",
   "chrome.palette.inputAria": "Global command and search",
@@ -112,7 +109,7 @@
   "chrome.palette.group.settings": "Settings",
   "chrome.palette.group.wiki": "Wiki",
   "chrome.palette.group.feed": "Feed",
-  "chrome.palette.nav.feed.subtitle": "View AI picks, all RSS, active search, and external bookmarks",
+  "chrome.palette.nav.feed.subtitle": "View AI picks, All, active search, and social bookmarks",
   "chrome.palette.nav.feed.keywords": "feed rss read articles stream",
   "chrome.palette.nav.wiki.subtitle": "Browse 4-layer cognitive wiki, concept graph, and revision history",
   "chrome.palette.nav.wiki.keywords": "wiki knowledge graph claims",
@@ -174,7 +171,6 @@
   "chrome.palette.set.appearance.title": "Settings · Theme, Font & Desktop Widget",
   "chrome.palette.set.appearance.subtitle": "Switch 13 color themes, adjust font size, and configure desktop RSS widget",
   "chrome.palette.set.appearance.keywords": "appearance theme font widget tray",
-
   "chrome.shortcuts.subtitle": "Full keyboard navigation. Single-key shortcuts pause while typing in inputs.",
   "chrome.shortcuts.closeAria": "Close shortcuts overlay",
   "chrome.shortcuts.group.global": "Global Navigation",
@@ -190,7 +186,6 @@
   "chrome.shortcuts.item.nextArticle": "Next article",
   "chrome.shortcuts.item.prevArticle": "Previous article",
   "chrome.shortcuts.item.nextUnread": "Jump to next unread article",
-  "chrome.shortcuts.item.toggleUnread": "Toggle \"Unread Only\" filter",
   "chrome.shortcuts.item.toggleZen": "Toggle Zen reading mode (hide list)",
   "chrome.shortcuts.item.feedback": "Like / Low Quality / Less Like This / Disagree",
   "chrome.shortcuts.item.bookmark": "Bookmark / remove bookmark",
@@ -213,13 +208,10 @@
   "chrome.shortcuts.item.submitInline": "Submit inline keyword / PPTX tweak",
   "chrome.shortcuts.item.submitStance": "Submit stance edit / upload new writing",
   "chrome.shortcuts.item.cancelInline": "Cancel inline edit",
-
   "chrome.approval.title": "Pi Agent Tool Approval",
   "chrome.approval.requestTool": "Session requests to invoke tool {tool}.",
   "chrome.approval.deny": "Deny",
   "chrome.approval.allow": "Allow Once",
-
   "chrome.search.clear": "Clear search",
-
   "chrome.split.resizeAria": "Drag to resize split pane, double-click to reset"
 }

@@ -3,23 +3,19 @@
   "reader.age.justNow": "剛剛",
   "reader.age.hoursAgo": "{count, plural, other {#小時前}}",
   "reader.age.daysAgo": "{count, plural, other {#天前}}",
-
   "reader.rerank.feedback.like": "已按讚",
   "reader.rerank.feedback.dislike": "已倒讚",
   "reader.rerank.feedback.not_interested": "不感興趣",
   "reader.rerank.feedback.disagree": "已反對",
   "reader.rerank.feedback.read": "已讀",
-
   "reader.epistemic.fact": "客觀事實",
   "reader.epistemic.ext": "外部觀點",
   "reader.epistemic.stance": "個人立場",
   "reader.epistemic.infer": "AI 推論",
   "reader.epistemic.history": "觀點演化紀錄",
-
   "reader.markdown.proposeEvolution": "送出知識庫演化提案",
   "reader.markdown.jumpToWikiTitle": "跳轉到知識頁：{target}",
   "reader.markdown.viewSourceTitle": "查看出處 {sid}",
-
   "reader.detail.loading": "正在載入項目詳情…",
   "reader.detail.typesetting": "正在排版內文…",
   "reader.detail.score.quality": "品質",
@@ -107,7 +103,6 @@
   "reader.detail.bar.studio": "轉創作台",
   "reader.detail.bar.askAiTitle": "結合個人知識庫對本文做深度分析與立場對照 (A)",
   "reader.detail.bar.askAi": "AI 追問",
-
   "reader.pane.vote.like": "已按讚",
   "reader.pane.vote.dislike": "已倒讚",
   "reader.pane.vote.not_interested": "已標記不感興趣",
@@ -136,7 +131,6 @@
   "reader.pane.copySuccess": "已複製原文連結",
   "reader.pane.copyFailed": "複製連結失敗",
   "reader.pane.loadError": "無法讀取內文 · {error}",
-
   "reader.filterLog.menu.ariaLabel": "項目操作選單",
   "reader.filterLog.menu.openOriginal": "瀏覽器閱讀原文",
   "reader.filterLog.menu.askAi": "AI 追問拆解",
@@ -204,7 +198,6 @@
   "reader.filterLog.stepCountLabel": "階段紀錄：",
   "reader.filterLog.trackOverview.bookmarks": "收藏軌道（2 階段）：",
   "reader.filterLog.trackOverview.pipeline": "推薦管線（7 階段）：",
-
   "reader.profiles.doc.match": "路由規則",
   "reader.profiles.doc.analysis": "評分規則",
   "reader.profiles.doc.enrichment": "補充規則",
@@ -277,15 +270,16 @@
   "reader.profiles.confirm.processing": "處理中…",
   "reader.profiles.confirm.confirmRestore": "確認還原",
   "reader.profiles.confirm.confirmDelete": "確認刪除",
-
   "reader.tree.expandAll": "全部展開",
   "reader.tree.collapseAll": "全部收合",
   "reader.tree.unreadCount": "{count, plural, other {# 未讀}}",
-
   "reader.rss.loadFailed": "載入 RSS 日期目錄失敗：{error}",
   "reader.rss.treeAria": "{date} RSS 擷取目錄",
-  "reader.rss.openDirFailed": "無法開啟目錄：{error}",
-  "reader.rss.openDirTitle": "在 Finder 中開啟當日 RSS 本機目錄",
+  "reader.rss.sortBySource": "按來源聚類",
+  "reader.rss.sortByScore": "按推薦排序",
+  "reader.rss.switchToSortByScore": "點擊切換為按推薦排序",
+  "reader.rss.switchToSortBySource": "點擊切換為按來源聚類",
+  "reader.rss.rankScoreBadge": "推薦 {score}",
   "reader.rss.articleCount": "{count, plural, other {# 篇}}",
   "reader.rss.loading": "正在載入 {date} RSS 目錄…",
   "reader.rss.emptySearch": "在 {date} 未比對到對應 RSS 內容。",
@@ -293,7 +287,6 @@
   "reader.rss.unreadAria": "未讀",
   "reader.rss.recommendedBadge": "推薦",
   "reader.rss.readerEmpty": "在左側 RSS 日期目錄中選擇項目展開閱讀（快速鍵 J / K）",
-
   "reader.bookmarks.platform.weibo": "微博",
   "reader.bookmarks.platform.other": "其他",
   "reader.bookmarks.loadFailed": "載入外部收藏目錄失敗：{error}",
@@ -304,7 +297,6 @@
   "reader.bookmarks.emptySearch": "找不到符合的外部收藏。",
   "reader.bookmarks.empty": "暫無外部收藏。可在「擷取與設定」中連線 Chrome 擴充功能並擷取社群媒體收藏。",
   "reader.bookmarks.readerEmpty": "在左側平台目錄中選擇收藏項目以展開精讀（快速鍵 J / K）",
-
   "reader.graph.node.direction": "方向",
   "reader.graph.node.claim": "主張",
   "reader.graph.node.concept": "概念",

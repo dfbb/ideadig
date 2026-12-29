@@ -34,7 +34,6 @@ const GROUP_DEFS: Array<{ titleKey: TranslationKey; items: ShortcutRow[] }> = [
       { keys: ["J", "↓"], labelKey: "chrome.shortcuts.item.nextArticle" },
       { keys: ["K", "↑"], labelKey: "chrome.shortcuts.item.prevArticle" },
       { keys: ["N"], labelKey: "chrome.shortcuts.item.nextUnread" },
-      { keys: ["U"], labelKey: "chrome.shortcuts.item.toggleUnread" },
       { keys: ["Z"], labelKey: "chrome.shortcuts.item.toggleZen" },
       { keys: ["1", "2", "3", "4"], labelKey: "chrome.shortcuts.item.feedback" },
       { keys: ["S"], labelKey: "chrome.shortcuts.item.bookmark" },

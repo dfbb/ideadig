@@ -25,7 +25,6 @@
   "chrome.sidebar.shortcutsTooltip": "キーボードショートカット一覧 (?)",
   "chrome.sidebar.toggleThemeTooltip": "ライト / ダーク外観を切り替え",
   "chrome.sidebar.toggleThemeAria": "ライトまたはダークテーマを切り替え",
-
   "chrome.syncPill.stage.rss": "RSS 取得",
   "chrome.syncPill.stage.bookmarks": "外部ブックマーク",
   "chrome.syncPill.stage.dedupe": "重複排除",
@@ -76,7 +75,6 @@
   "chrome.syncPill.syncDisabledTooltip": "先に関心トピックを生成してから収集を開始してください",
   "chrome.syncPill.syncTooltip": "RSS、6 プラットフォームのアクティブ検索、SNS ブックマークの独立収集スレッドを並列起動します",
   "chrome.syncPill.syncingAll": "すべて同期中",
-
   "chrome.activity.regionAria": "リアルタイム収集とバックグラウンド活動",
   "chrome.activity.title": "バックグラウンド収集・タスクセンター",
   "chrome.activity.fullProgress": "詳細進捗",
@@ -97,7 +95,6 @@
   "chrome.activity.run": "実行",
   "chrome.activity.startTrackTooltip": "{label}を開始",
   "chrome.activity.recentLogs": "最近のアクティビティ",
-
   "chrome.palette.modalTitle": "グローバルコマンドパレット",
   "chrome.palette.inputPlaceholder": "ワークスペース移動、設定検索、同期実行、知識ベース・記事検索…",
   "chrome.palette.inputAria": "グローバルコマンドと検索",
@@ -112,7 +109,7 @@
   "chrome.palette.group.settings": "設定クイック移動",
   "chrome.palette.group.wiki": "知識ベース",
   "chrome.palette.group.feed": "フィード",
-  "chrome.palette.nav.feed.subtitle": "AI 厳選おすすめ、すべての RSS、アクティブ検索、外部ブックマークを表示",
+  "chrome.palette.nav.feed.subtitle": "AI 厳選おすすめ、すべて、アクティブ検索、SNS ブックマークを表示",
   "chrome.palette.nav.feed.keywords": "feed rss read フィード 購読 おすすめ 記事",
   "chrome.palette.nav.wiki.subtitle": "4 層認知 Wiki、概念グラフ、改訂履歴を閲覧",
   "chrome.palette.nav.wiki.keywords": "wiki knowledge 知識ベース グラフ 主張",
@@ -174,7 +171,6 @@
   "chrome.palette.set.appearance.title": "設定 · テーマ外観、フォント、デスクトップウィジェット",
   "chrome.palette.set.appearance.subtitle": "13 種類の配色テーマ切替、文字サイズ調整、デスクトップ RSS ウィジェット",
   "chrome.palette.set.appearance.keywords": "appearance theme font widget tray テーマ フォント ウィジェット トレイ",
-
   "chrome.shortcuts.subtitle": "フルキーボード操作対応。入力欄へのフォーカス中は単一キーショートカットが自動無効化されます",
   "chrome.shortcuts.closeAria": "ショートカット一覧を閉じる",
   "chrome.shortcuts.group.global": "グローバルナビゲーション",
@@ -190,7 +186,6 @@
   "chrome.shortcuts.item.nextArticle": "次の記事",
   "chrome.shortcuts.item.prevArticle": "前の記事",
   "chrome.shortcuts.item.nextUnread": "次の未読記事へジャンプ",
-  "chrome.shortcuts.item.toggleUnread": "「未読のみ」フィルタを切り替え",
   "chrome.shortcuts.item.toggleZen": "集中精読モードを切り替え（リスト非表示）",
   "chrome.shortcuts.item.feedback": "いいね / 低品質 / 興味なし / 異議あり",
   "chrome.shortcuts.item.bookmark": "ブックマーク追加 / 解除",
@@ -213,13 +208,10 @@
   "chrome.shortcuts.item.submitInline": "インラインキーワード / PPT 微調整指示を送信",
   "chrome.shortcuts.item.submitStance": "個人の立場編集 / 新規執筆アップロードを送信",
   "chrome.shortcuts.item.cancelInline": "現在のインライン編集をキャンセル",
-
   "chrome.approval.title": "Pi Agent ツール実行確認",
   "chrome.approval.requestTool": "セッションがツール {tool} の呼び出しを要求しています。",
   "chrome.approval.deny": "実行を拒否",
   "chrome.approval.allow": "今回のみ許可",
-
   "chrome.search.clear": "検索をクリア",
-
   "chrome.split.resizeAria": "ドラッグしてペイン幅を調整、ダブルクリックでリセット"
 }

@@ -284,8 +284,11 @@
 
   "reader.rss.loadFailed": "加载 RSS 日期目录失败：{error}",
   "reader.rss.treeAria": "{date} RSS 抓取目录",
-  "reader.rss.openDirFailed": "无法打开目录：{error}",
-  "reader.rss.openDirTitle": "在访达中打开当日 RSS 本地目录",
+  "reader.rss.sortBySource": "按来源聚类",
+  "reader.rss.sortByScore": "按推荐排序",
+  "reader.rss.switchToSortByScore": "点击切换为按推荐排序",
+  "reader.rss.switchToSortBySource": "点击切换为按来源聚类",
+  "reader.rss.rankScoreBadge": "推荐 {score}",
   "reader.rss.articleCount": "{count, plural, other {# 篇}}",
   "reader.rss.loading": "正在加载 {date} RSS 目录…",
   "reader.rss.emptySearch": "在 {date} 未匹配到对应 RSS 内容。",

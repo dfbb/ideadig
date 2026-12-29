@@ -5,7 +5,6 @@ import {
   CheckCheck,
   CheckCircle2,
   Circle,
-  Filter,
   RefreshCw,
   Rss,
   Search,
@@ -15,6 +14,19 @@ import {
 import type { NotifyFn } from "../App";
 import { FeedReader } from "../components/FeedReader";
 import { SplitHandle, useResizableWidth } from "../components/SplitHandle";
+import {
+  buildDailyListFeedFilter,
+  buildDailyListScopeKey,
+  isAllUnreadRecommendedScope,
+  MARK_ALL_READ_CONCURRENCY,
+  mergeFeedListOnRefresh,
+  resolveItemFeedDate,
+  resolveSelectedIdAfterRefresh,
+  runInChunks,
+  shouldAppendNewFromPoolOrder,
+  shouldProbeFallbackDates,
+  type RecommendedScope,
+} from "../components/feedListLogic";
 import {
   ExposureTracker,
   formatFeedbackLabel,
@@ -32,7 +44,7 @@ import { localizeBackendMessage, useI18n, type TranslateFn, type TranslationKey 
 import type { FeedItemDto_Serialize } from "../lib/bindings";
 import { useContentProfileNames } from "../lib/contentProfiles";
 import { formatWidgetItemSourceTitle } from "../lib/desktopShell";
-import { ignoreReaderKey, useListNavigation } from "../lib/useListNavigation";
+import { useListNavigation } from "../lib/useListNavigation";
 import {
   addBlockRule,
   getFeedItemDetail,
@@ -72,13 +84,13 @@ interface FeedViewProps {
 }
 
 const DAILY_FEED_TABS: Array<{
-  id: Exclude<FeedTabFilter, "bookmarks" | "unread">;
+  id: Exclude<FeedTabFilter, "unread" | "high_gain">;
   labelKey: TranslationKey;
 }> = [
   { id: "recommended", labelKey: "feed.tab.recommended" },
   { id: "all", labelKey: "feed.tab.allRss" },
-  { id: "high_gain", labelKey: "feed.tab.highGain" },
   { id: "active_search", labelKey: "shell.translationTier.active_search" },
+  { id: "bookmarks", labelKey: "feed.toolbar.bookmarks" },
 ];
 
 const FEEDBACK_LABEL_KEYS: Record<string, TranslationKey> = {
@@ -170,8 +182,8 @@ export const FeedView = memo(function FeedView({
 }: FeedViewProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<FeedTabFilter>("recommended");
+  const [recScope, setRecScope] = useState<RecommendedScope>("today");
   const [query, setQuery] = useState("");
-  const [unreadOnly, setUnreadOnly] = useState(false);
   const [searchResetKey, setSearchResetKey] = useState(0);
   const [autoFallbackNotice, setAutoFallbackNotice] = useState<{
     fromDate: string;
@@ -179,20 +191,15 @@ export const FeedView = memo(function FeedView({
   } | null>(null);
   const autoFallbackDoneRef = useRef(false);
   const appliedFocusSeqRef = useRef(0);
+  const prevFeedDateRef = useRef(feedDate);
+  const isAllUnreadScope = isAllUnreadRecommendedScope(tab, recScope);
 
-  // 'u' shortcut toggles unread-only filter on daily tabs
   useEffect(() => {
-    if (!isActive || tab === "bookmarks" || tab === "all") return;
-    const onKey = (e: KeyboardEvent) => {
-      if (ignoreReaderKey(e) || e.repeat) return;
-      if (e.key.toLowerCase() === "u") {
-        e.preventDefault();
-        setUnreadOnly((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [isActive, tab]);
+    if (prevFeedDateRef.current !== feedDate) {
+      prevFeedDateRef.current = feedDate;
+      setRecScope("today");
+    }
+  }, [feedDate]);
 
   useEffect(() => {
     if (autoFallbackNotice && feedDate !== autoFallbackNotice.toDate) {
@@ -206,6 +213,9 @@ export const FeedView = memo(function FeedView({
     const nextTab = resolveFocusTab(tab, focusRequest);
     if (nextTab !== tab) {
       setTab(nextTab);
+    }
+    if (focusRequest.feed_date) {
+      setRecScope("today");
     }
     if (query) {
       setQuery("");
@@ -257,49 +267,6 @@ export const FeedView = memo(function FeedView({
               </button>
             ))}
           </div>
-
-          <span
-            className="h-4 w-px"
-            style={{ backgroundColor: "var(--border-strong)" }}
-            aria-hidden="true"
-          />
-
-          <button
-            type="button"
-            aria-pressed={tab === "bookmarks"}
-            onClick={() => setTab("bookmarks")}
-            className={`btn-base text-[12px] ${tab === "bookmarks" ? "btn-primary" : "btn-secondary"}`}
-          >
-            <Bookmark size={12} />
-            <span>{t("feed.toolbar.bookmarks")}</span>
-          </button>
-
-          {tab !== "bookmarks" && tab !== "all" && (
-            <button
-              type="button"
-              aria-pressed={unreadOnly}
-              onClick={() => setUnreadOnly((prev) => !prev)}
-              title={t("feed.toolbar.unreadOnlyTitle")}
-              className={`btn-base btn-sm text-[12px] ${unreadOnly ? "btn-primary" : "btn-secondary"}`}
-            >
-              <Filter size={11} />
-              <span>{t("feed.toolbar.unreadOnly")}</span>
-              <kbd
-                className="kbd-hint"
-                style={
-                  unreadOnly
-                    ? {
-                        backgroundColor: "rgba(255,255,255,0.2)",
-                        borderColor: "transparent",
-                        color: "inherit",
-                      }
-                    : undefined
-                }
-              >
-                U
-              </kbd>
-            </button>
-          )}
         </div>
 
         <div className="w-[232px]">
@@ -319,7 +286,7 @@ export const FeedView = memo(function FeedView({
         </div>
       </div>
 
-      {autoFallbackNotice && tab === "recommended" && (() => {
+      {autoFallbackNotice && tab === "recommended" && !isAllUnreadScope && (() => {
         const parts = t("feed.autoFallback.notice", {
           fromDate: autoFallbackNotice.fromDate,
           toDate: AUTO_FALLBACK_DATE_TOKEN,
@@ -385,9 +352,9 @@ export const FeedView = memo(function FeedView({
             onChangeFeedDate={onChangeFeedDate}
             status={status}
             tab={tab}
+            recScope={recScope}
+            onChangeRecScope={setRecScope}
             query={query}
-            unreadOnly={unreadOnly}
-            onClearUnreadOnly={() => setUnreadOnly(false)}
             onSwitchTab={setTab}
             autoFallbackDoneRef={autoFallbackDoneRef}
             onAutoFallback={handleAutoFallback}
@@ -409,9 +376,9 @@ export const FeedView = memo(function FeedView({
 
 interface DailyListProps extends FeedViewProps {
   tab: FeedTabFilter;
+  recScope: RecommendedScope;
+  onChangeRecScope: (next: RecommendedScope) => void;
   query: string;
-  unreadOnly: boolean;
-  onClearUnreadOnly: () => void;
   onSwitchTab: (next: FeedTabFilter) => void;
   autoFallbackDoneRef: React.MutableRefObject<boolean>;
   onAutoFallback: (fromDate: string, toDate: string) => void;
@@ -423,9 +390,9 @@ function DailyList({
   onChangeFeedDate,
   status = null,
   tab,
+  recScope,
+  onChangeRecScope,
   query,
-  unreadOnly,
-  onClearUnreadOnly,
   onSwitchTab,
   autoFallbackDoneRef,
   onAutoFallback,
@@ -471,12 +438,15 @@ function DailyList({
   onConsumeFocusRequestRef.current = onConsumeFocusRequest;
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const exposureTrackerRef = useRef<ExposureTracker | null>(null);
+  const itemsRef = useRef<FeedItem[]>(items);
+  itemsRef.current = items;
+  const isAllUnreadScope = isAllUnreadRecommendedScope(tab, recScope);
 
   useEffect(() => {
     setLimit(FEED_PAGE_SIZE);
     setProfileFilter("all");
     adoptFreshOrderRef.current = true;
-  }, [feedDate, tab]);
+  }, [feedDate, tab, recScope]);
 
   if (!exposureTrackerRef.current) {
     exposureTrackerRef.current = new ExposureTracker((itemId, date, visibleSecs) =>
@@ -489,7 +459,7 @@ function DailyList({
     return () => {
       tracker?.dispose();
     };
-  }, [feedDate, tab]);
+  }, [feedDate, tab, recScope]);
 
   // Re-opening 推荐 (after leaving 今日阅读流 to another sidebar view) adopts the latest backend order.
   useEffect(() => {
@@ -510,36 +480,39 @@ function DailyList({
 
   useEffect(() => {
     let cancelled = false;
-    const scopeKey = `${feedDate}\0${tab}\0${query}`;
+    const scopeKey = buildDailyListScopeKey({ feedDate, tab, recScope, query });
     const blockingLoad = shouldShowBlockingListLoading(loadedScopeKeyRef.current, scopeKey);
     if (blockingLoad) {
       setLoading(true);
     }
     setError("");
-    listFeed({
-      tab,
-      date: feedDate,
-      query: query || null,
-      limit,
-    })
+    listFeed(
+      buildDailyListFeedFilter({
+        feedDate,
+        tab,
+        recScope,
+        query,
+        limit,
+      })
+    )
       .then((list) => {
         if (cancelled) return;
         loadedScopeKeyRef.current = scopeKey;
         const adoptFreshOrder = tab !== "recommended" || adoptFreshOrderRef.current;
+        const nextItems = mergeFeedListOnRefresh(itemsRef.current, list, {
+          adoptFreshOrder,
+          tab,
+          recScope,
+        });
         if (adoptFreshOrder) {
           adoptFreshOrderRef.current = false;
-          setItems(list);
-        } else {
-          setItems((prev) =>
-            mergeFeedListPreservingOrder(prev, list, { pruneMissing: true, appendNew: true })
-          );
         }
-        setSelectedId((prev) =>
-          prev && list.some((i) => i.id === prev) ? prev : list[0]?.id ?? null
-        );
+        itemsRef.current = nextItems;
+        setItems(nextItems);
+        setSelectedId((prev) => resolveSelectedIdAfterRefresh(prev, nextItems));
         // When today's recommended feed is empty (e.g. before scheduled sync), probe the last 7 days
         // so the user never hits a dead-end blank screen while unread articles exist.
-        if (list.length === 0 && tab === "recommended" && !query.trim()) {
+        if (shouldProbeFallbackDates({ listLength: list.length, tab, recScope, query })) {
           const candidates = [1, 2, 3, 4, 5, 6, 7].map((d) => shiftLocalDate(feedDate, -d));
           void Promise.all(
             candidates.map((d) =>
@@ -568,12 +541,12 @@ function DailyList({
       .catch((err) => { if (!cancelled) setError(String(err)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [feedDate, tab, query, limit, refreshToken, retry, reopenSeq]);
+  }, [feedDate, tab, recScope, query, limit, refreshToken, retry, reopenSeq]);
 
   // Keep existing items in their current reading order; update states in place and append any new items.
   const handlePoolOrder = useCallback(
     (poolOrder: FeedItemDto_Serialize[], _anchorItemId: string) => {
-      const appendNew = tab === "recommended" && query.trim().length === 0;
+      const appendNew = shouldAppendNewFromPoolOrder({ tab, recScope, query });
       setItems((prev) =>
         mergeFeedListPreservingOrder(prev, poolOrder as unknown as FeedItem[], {
           pruneMissing: false,
@@ -581,10 +554,11 @@ function DailyList({
         })
       );
     },
-    [tab, query]
+    [tab, recScope, query]
   );
 
   const handleBlocked = useCallback(() => {
+    adoptFreshOrderRef.current = true;
     setRetry((n) => n + 1);
   }, []);
 
@@ -617,14 +591,9 @@ function DailyList({
     };
   }, [focusRequest, loading, items]);
 
-  const unreadBaseItems = useMemo(() => {
-    if (!unreadOnly) return items;
-    return items.filter((item) => item.read_state === "unread" || item.id === selectedId);
-  }, [items, unreadOnly, selectedId]);
-
   const profileCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const item of unreadBaseItems) {
+    for (const item of items) {
       const key = item.profile_id || "__uncategorized__";
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
@@ -633,7 +602,7 @@ function DailyList({
       if (b[0] === "__uncategorized__") return -1;
       return b[1] - a[1];
     });
-  }, [unreadBaseItems]);
+  }, [items]);
 
   useEffect(() => {
     if (profileFilter !== "all" && !profileCounts.some(([id]) => id === profileFilter)) {
@@ -642,12 +611,12 @@ function DailyList({
   }, [profileFilter, profileCounts]);
 
   const displayItems = useMemo(() => {
-    if (profileFilter === "all") return unreadBaseItems;
+    if (tab === "recommended" || profileFilter === "all") return items;
     if (profileFilter === "__uncategorized__") {
-      return unreadBaseItems.filter((item) => !item.profile_id);
+      return items.filter((item) => !item.profile_id);
     }
-    return unreadBaseItems.filter((item) => item.profile_id === profileFilter);
-  }, [unreadBaseItems, profileFilter]);
+    return items.filter((item) => item.profile_id === profileFilter);
+  }, [tab, items, profileFilter]);
 
   const select = (id: string) => {
     setExplicitId(id);
@@ -668,8 +637,8 @@ function DailyList({
         unreadIds.includes(row.id) ? { ...row, read_state: "read" } : row
       )
     );
-    void Promise.all(
-      unreadIds.map((itemId) => submitFeedback({ item_id: itemId, action: "click" }).catch(() => null))
+    void runInChunks(unreadIds, MARK_ALL_READ_CONCURRENCY, (itemId) =>
+      submitFeedback({ item_id: itemId, action: "click" })
     ).finally(() => {
       onRefreshStatus?.();
     });
@@ -702,6 +671,7 @@ function DailyList({
             onAction: () => {
               void removeBlockRule(rule.id)
                 .then(() => {
+                  adoptFreshOrderRef.current = true;
                   setRetry((n) => n + 1);
                   onRefreshStatus?.();
                   onNotify(t("feed.notify.sourceRestored", { label }));
@@ -716,6 +686,7 @@ function DailyList({
                 );
             },
           });
+          adoptFreshOrderRef.current = true;
           setRetry((n) => n + 1);
           onRefreshStatus?.();
         })
@@ -741,9 +712,11 @@ function DailyList({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          const itemId = (entry.target as HTMLElement).dataset.itemId;
+          const itemEl = entry.target as HTMLElement;
+          const itemId = itemEl.dataset.itemId;
           if (!itemId) continue;
-          tracker.setVisible(feedDate, itemId, entry.isIntersecting && entry.intersectionRatio >= 0.5);
+          const itemDate = resolveItemFeedDate(itemEl.dataset.feedDate, feedDate);
+          tracker.setVisible(itemDate, itemId, entry.isIntersecting && entry.intersectionRatio >= 0.5);
         }
       },
       { root: listRef.current, threshold: [0.5] }
@@ -760,11 +733,13 @@ function DailyList({
 
   const selected = displayItems.find((item) => item.id === selectedId);
   const unreadInList = items.filter((i) => i.read_state === "unread").length;
+  const allUnreadCount = isAllUnreadScope
+    ? unreadInList
+    : (status?.unread_feed_count ?? 0);
   const isFirstRunEmpty = Boolean(status && !status.interests_ready && items.length === 0);
   const empty = query ? t("feed.empty.query")
-    : unreadOnly && items.length > 0 ? t("feed.empty.unreadAllDone")
+    : isAllUnreadScope ? t("feed.empty.allUnreadDone")
     : tab === "active_search" ? t("feed.empty.activeSearch")
-    : tab === "high_gain" ? t("feed.empty.highGain")
     : t("feed.empty.default");
 
   return (
@@ -783,60 +758,39 @@ function DailyList({
           backgroundColor: "var(--bg-canvas)",
         }}
       >
-        {(profileCounts.length >= 2 || unreadInList > 0) && (
+        {tab === "recommended" ? (
           <div
             className="sticky top-0 z-10 flex items-center justify-between gap-1 border-b px-2.5 py-1.5 text-[11px]"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
           >
-            <div
-              className="scroll-region-x no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 pr-3"
-              style={{
-                maskImage: "linear-gradient(to right, black 88%, transparent 100%)",
-                WebkitMaskImage: "linear-gradient(to right, black 88%, transparent 100%)",
-              }}
-            >
-              {profileCounts.length >= 2 ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setProfileFilter("all")}
-                    className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium transition-colors"
-                    style={{
-                      backgroundColor:
-                        profileFilter === "all" ? "var(--accent-soft)" : "transparent",
-                      color: profileFilter === "all" ? "var(--accent)" : "var(--ink-muted)",
-                    }}
-                  >
-                    {t("feed.profileFilter.all", { count: formatNumber(unreadBaseItems.length) })}
-                  </button>
-                  {profileCounts.map(([pid, count]) => {
-                    const active = profileFilter === pid;
-                    const label =
-                      pid === "__uncategorized__" ? t("feed.profileFilter.other") : (profileNames[pid] ?? pid);
-                    return (
-                      <button
-                        key={pid}
-                        type="button"
-                        onClick={() => setProfileFilter(active ? "all" : pid)}
-                        className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium transition-colors"
-                        style={{
-                          backgroundColor: active ? "var(--accent-soft)" : "transparent",
-                          color: active ? "var(--accent)" : "var(--ink-muted)",
-                        }}
-                      >
-                        {label} ({formatNumber(count)})
-                      </button>
-                    );
-                  })}
-                </>
-              ) : (
-                <span className="px-1 tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                  {t("feed.list.stats", {
-                    total: formatNumber(displayItems.length),
-                    unread: formatNumber(unreadInList),
-                  })}
-                </span>
-              )}
+            <div className="flex min-w-0 flex-1 items-center gap-1">
+              <button
+                type="button"
+                aria-pressed={recScope === "today"}
+                onClick={() => onChangeRecScope("today")}
+                className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium transition-colors"
+                style={{
+                  backgroundColor:
+                    recScope === "today" ? "var(--accent-soft)" : "transparent",
+                  color: recScope === "today" ? "var(--accent)" : "var(--ink-muted)",
+                }}
+              >
+                {t("feed.recScope.today")}
+              </button>
+              <button
+                type="button"
+                aria-pressed={recScope === "all_unread"}
+                onClick={() => onChangeRecScope("all_unread")}
+                className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium tabular-nums transition-colors"
+                style={{
+                  backgroundColor:
+                    recScope === "all_unread" ? "var(--accent-soft)" : "transparent",
+                  color: recScope === "all_unread" ? "var(--accent)" : "var(--ink-muted)",
+                }}
+              >
+                {t("feed.recScope.allUnread")}
+                {allUnreadCount > 0 ? ` (${formatNumber(allUnreadCount)})` : ""}
+              </button>
             </div>
             {unreadInList > 0 && (
               <button
@@ -850,6 +804,75 @@ function DailyList({
               </button>
             )}
           </div>
+        ) : (
+          (profileCounts.length >= 2 || unreadInList > 0) && (
+            <div
+              className="sticky top-0 z-10 flex items-center justify-between gap-1 border-b px-2.5 py-1.5 text-[11px]"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+            >
+              <div
+                className="scroll-region-x no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 pr-3"
+                style={{
+                  maskImage: "linear-gradient(to right, black 88%, transparent 100%)",
+                  WebkitMaskImage: "linear-gradient(to right, black 88%, transparent 100%)",
+                }}
+              >
+                {profileCounts.length >= 2 ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setProfileFilter("all")}
+                      className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium transition-colors"
+                      style={{
+                        backgroundColor:
+                          profileFilter === "all" ? "var(--accent-soft)" : "transparent",
+                        color: profileFilter === "all" ? "var(--accent)" : "var(--ink-muted)",
+                      }}
+                    >
+                      {t("feed.profileFilter.all", { count: formatNumber(items.length) })}
+                    </button>
+                    {profileCounts.map(([pid, count]) => {
+                      const active = profileFilter === pid;
+                      const label =
+                        pid === "__uncategorized__" ? t("feed.profileFilter.other") : (profileNames[pid] ?? pid);
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => setProfileFilter(active ? "all" : pid)}
+                          className="shrink-0 whitespace-nowrap rounded-[4px] px-2 py-0.5 font-medium transition-colors"
+                          style={{
+                            backgroundColor: active ? "var(--accent-soft)" : "transparent",
+                            color: active ? "var(--accent)" : "var(--ink-muted)",
+                          }}
+                        >
+                          {label} ({formatNumber(count)})
+                        </button>
+                      );
+                    })}
+                  </>
+                ) : (
+                  <span className="px-1 tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                    {t("feed.list.stats", {
+                      total: formatNumber(displayItems.length),
+                      unread: formatNumber(unreadInList),
+                    })}
+                  </span>
+                )}
+              </div>
+              {unreadInList > 0 && (
+                <button
+                  type="button"
+                  onClick={handleMarkAllVisibleRead}
+                  title={t("feed.list.markAllReadTitle")}
+                  className="btn-base btn-ghost btn-sm shrink-0 px-1.5 text-[11px]"
+                >
+                  <CheckCheck size={12} />
+                  <span>{t("feed.list.markAllRead")}</span>
+                </button>
+              )}
+            </div>
+          )
         )}
         {error && (
           <div role="alert" className="break-all p-3">
@@ -859,63 +882,81 @@ function DailyList({
         )}
         {loading && displayItems.length === 0 ? (
           <div className="p-4 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-            {t("feed.list.loadingDate", { date: feedDate })}
+            {isAllUnreadScope
+              ? t("feed.list.loadingAllUnread")
+              : t("feed.list.loadingDate", { date: feedDate })}
           </div>
         ) : displayItems.length === 0 ? (
-          <div className="space-y-2.5 p-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
-            <div>
-              {query
-                ? t("feed.empty.noMatch")
-                : unreadOnly && items.length > 0
-                  ? t("feed.empty.dateAllRead", { date: feedDate, count: items.length })
-                  : t("feed.empty.dateNoItems", { date: feedDate })}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {unreadOnly && items.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearUnreadOnly}
-                  className="btn-base btn-secondary btn-sm"
-                >
-                  {t("feed.empty.showAllRead", { count: items.length })}
-                </button>
-              )}
-              {latestAvailableDate && onChangeFeedDate && (
-                <button
-                  type="button"
-                  onClick={() => onChangeFeedDate(latestAvailableDate)}
-                  className="btn-base btn-primary btn-sm"
-                >
-                  <span>{t("feed.empty.viewDate", { date: latestAvailableDate })}</span>
-                  <ArrowRight size={11} />
-                </button>
-              )}
-              {!unreadOnly && tab !== "all" && (
-                <button
-                  type="button"
-                  onClick={() => onSwitchTab("all")}
-                  className="btn-base btn-secondary btn-sm"
-                >
-                  {t("feed.empty.viewAllRss")}
-                </button>
-              )}
-              {!unreadOnly && onTriggerSync && status?.interests_ready && (
-                <button
-                  type="button"
-                  onClick={onTriggerSync}
-                  className="btn-base btn-secondary btn-sm"
-                >
-                  <RefreshCw size={11} />
-                  <span>{t("feed.empty.syncNow")}</span>
-                </button>
-              )}
-            </div>
-            {unreadInList === 0 && !unreadOnly && !query && status && status.unread_feed_count > 0 && !latestAvailableDate && (
-              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                {t("feed.empty.olderUnreadHint", { count: status.unread_feed_count })}
+          isAllUnreadScope ? (
+            <div className="space-y-2.5 p-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+              <div>
+                {query ? t("feed.empty.noMatch") : t("feed.empty.allUnreadDone")}
               </div>
-            )}
-          </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onChangeRecScope("today")}
+                  className="btn-base btn-secondary btn-sm"
+                >
+                  {t("feed.recScope.today")}
+                </button>
+                {onTriggerSync && status?.interests_ready && (
+                  <button
+                    type="button"
+                    onClick={onTriggerSync}
+                    className="btn-base btn-secondary btn-sm"
+                  >
+                    <RefreshCw size={11} />
+                    <span>{t("feed.empty.syncNow")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2.5 p-4 text-[12px] leading-relaxed" style={{ color: "var(--ink-muted)" }}>
+              <div>
+                {query
+                  ? t("feed.empty.noMatch")
+                  : t("feed.empty.dateNoItems", { date: feedDate })}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {latestAvailableDate && onChangeFeedDate && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeFeedDate(latestAvailableDate)}
+                    className="btn-base btn-primary btn-sm"
+                  >
+                    <span>{t("feed.empty.viewDate", { date: latestAvailableDate })}</span>
+                    <ArrowRight size={11} />
+                  </button>
+                )}
+                {tab !== "all" && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchTab("all")}
+                    className="btn-base btn-secondary btn-sm"
+                  >
+                    {t("feed.empty.viewAllRss")}
+                  </button>
+                )}
+                {onTriggerSync && status?.interests_ready && (
+                  <button
+                    type="button"
+                    onClick={onTriggerSync}
+                    className="btn-base btn-secondary btn-sm"
+                  >
+                    <RefreshCw size={11} />
+                    <span>{t("feed.empty.syncNow")}</span>
+                  </button>
+                )}
+              </div>
+              {unreadInList === 0 && !query && status && status.unread_feed_count > 0 && !latestAvailableDate && (
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("feed.empty.olderUnreadHint", { count: status.unread_feed_count })}
+                </div>
+              )}
+            </div>
+          )
         ) : (
           displayItems.map((item) => {
             const selected = item.id === selectedId;
@@ -951,6 +992,7 @@ function DailyList({
                   else rowRefs.current.delete(item.id);
                 }}
                 data-item-id={item.id}
+                data-feed-date={resolveItemFeedDate(item.feed_date, feedDate)}
                 type="button"
                 role="option"
                 aria-selected={selected}
@@ -978,7 +1020,7 @@ function DailyList({
                         canonical_url: item.canonical_url,
                         platform: item.platform,
                         is_bookmark: item.is_bookmark,
-                        feed_date: feedDate,
+                        feed_date: resolveItemFeedDate(item.feed_date, feedDate),
                       },
                     },
                   });
@@ -1316,7 +1358,7 @@ function DailyList({
                 canonical_url: targetItem.canonical_url,
                 platform: targetItem.platform,
                 is_bookmark: targetItem.is_bookmark,
-                feed_date: feedDate,
+                feed_date: resolveItemFeedDate(targetItem.feed_date, feedDate),
               },
             })
           }
