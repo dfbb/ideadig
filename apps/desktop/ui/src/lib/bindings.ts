@@ -428,6 +428,7 @@ export type ContentProfileDto_Deserialize = {
 	id: string,
 	name: string,
 	display_name: string,
+	display_names?: { [key in string]: string },
 	origin: string,
 	definition_json: string,
 	match_md: string,
@@ -440,6 +441,7 @@ export type ContentProfileDto_Serialize = {
 	id: string,
 	name: string,
 	display_name: string,
+	display_names: { [key in string]: string },
 	origin: string,
 	definition_json: string,
 	match_md: string,
@@ -1121,6 +1123,9 @@ export type LoadCommentsRequest_Serialize = {
 	item_id: string,
 	limit: number | null,
 };
+
+/**  User-persisted locale preference stored in `ui_prefs.json`. */
+export type LocaleMode = "auto" | "zh-CN" | "zh-TW" | "ja" | "ko" | "en";
 
 export type MethodologyDoc = {
 	content_md: string,
@@ -2015,6 +2020,7 @@ export type UiAppearanceUpdateRequest = UiAppearanceUpdateRequest_Serialize | Ui
 
 export type UiAppearanceUpdateRequest_Deserialize = {
 	theme?: ThemeMode | null,
+	locale?: LocaleMode | null,
 	tray_enabled?: boolean | null,
 	desktop_widget_enabled?: boolean | null,
 	ui_font_family?: string | null,
@@ -2028,6 +2034,7 @@ export type UiAppearanceUpdateRequest_Deserialize = {
 
 export type UiAppearanceUpdateRequest_Serialize = {
 	theme: ThemeMode | null,
+	locale: LocaleMode | null,
 	tray_enabled: boolean | null,
 	desktop_widget_enabled: boolean | null,
 	ui_font_family: string | null,
@@ -2043,6 +2050,7 @@ export type UiPrefsDto = UiPrefsDto_Serialize | UiPrefsDto_Deserialize;
 
 export type UiPrefsDto_Deserialize = {
 	theme: ThemeMode,
+	locale: LocaleMode,
 	tray_enabled: boolean,
 	desktop_widget_enabled: boolean,
 	widget_x?: number | null,
@@ -2059,6 +2067,7 @@ export type UiPrefsDto_Deserialize = {
 
 export type UiPrefsDto_Serialize = {
 	theme: ThemeMode,
+	locale: LocaleMode,
 	tray_enabled: boolean,
 	desktop_widget_enabled: boolean,
 	widget_x: number | null,

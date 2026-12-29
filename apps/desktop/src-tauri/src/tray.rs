@@ -10,6 +10,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tracing::warn;
 
+use crate::i18n::{SupportedLocale, active_locale, tr};
 use crate::state::AppState;
 
 const TRAY_ID: &str = "ideadig-tray";
@@ -20,18 +21,42 @@ const MENU_QUIT: &str = "tray_quit";
 #[cfg(target_os = "macos")]
 const TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
 
-/// Builds and attaches the IdeaDig system tray icon and menu.
-pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItemBuilder::with_id(MENU_OPEN, "打开 IdeaDig").build(app)?;
-    let sync_item = MenuItemBuilder::with_id(MENU_SYNC_NOW, "立即同步").build(app)?;
-    let quit_item = MenuItemBuilder::with_id(MENU_QUIT, "退出").build(app)?;
+/// Builds the localized system tray menu using stable item IDs.
+pub fn build_tray_menu(
+    app: &AppHandle,
+    locale: SupportedLocale,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let open_item = MenuItemBuilder::with_id(MENU_OPEN, tr(locale, "shell.tray.open")).build(app)?;
+    let sync_item =
+        MenuItemBuilder::with_id(MENU_SYNC_NOW, tr(locale, "shell.tray.syncNow")).build(app)?;
+    let quit_item = MenuItemBuilder::with_id(MENU_QUIT, tr(locale, "shell.tray.quit")).build(app)?;
 
-    let menu = MenuBuilder::new(app)
+    MenuBuilder::new(app)
         .item(&open_item)
         .item(&sync_item)
         .separator()
         .item(&quit_item)
-        .build()?;
+        .build()
+}
+
+/// Rebuilds and replaces the live tray menu for `locale` when the tray icon is active.
+pub fn refresh_tray_menu(app: &AppHandle, locale: SupportedLocale) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    match build_tray_menu(app, locale) {
+        Ok(menu) => {
+            if let Err(err) = tray.set_menu(Some(menu)) {
+                warn!("failed to refresh tray menu: {err}");
+            }
+        }
+        Err(err) => warn!("failed to build refreshed tray menu: {err}"),
+    }
+}
+
+/// Builds and attaches the IdeaDig system tray icon and menu.
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, active_locale())?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("IdeaDig")
@@ -126,19 +151,24 @@ impl ExitGuard {
         if !self.confirming.swap(true, Ordering::Relaxed) {
             show_main_window(app);
             let handle = app.clone();
-            const DISCARD: &str = "放弃并退出";
+            let locale = active_locale();
+            let title = tr(locale, "shell.exitConfirm.title");
+            let message = tr(locale, "shell.exitConfirm.message");
+            let continue_label = tr(locale, "shell.exitConfirm.continueEditing");
+            let discard = tr(locale, "shell.exitConfirm.discardAndQuit");
+            let discard_expected = discard.clone();
             app.dialog()
-                .message("仍有未保存的输入或正在生成的内容。退出将丢失这些更改。")
+                .message(message)
                 .parent(&window)
-                .title("退出 IdeaDig？")
+                .title(title)
                 .buttons(MessageDialogButtons::OkCancelCustom(
-                    "继续编辑".into(),
-                    DISCARD.into(),
+                    continue_label,
+                    discard,
                 ))
                 .show_with_result(move |answer| {
                     let guard = handle.state::<ExitGuard>();
                     guard.confirming.store(false, Ordering::Relaxed);
-                    if matches!(answer, MessageDialogResult::Custom(label) if label == DISCARD) {
+                    if matches!(answer, MessageDialogResult::Custom(label) if label == discard_expected) {
                         guard.set_dirty(false);
                         handle.exit(0);
                     }

@@ -2580,6 +2580,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         RssDirectoryRequest, ThemeMode, UiAppearanceUpdateRequest, WidgetFeedMode,
         apply_ui_appearance, mark_item_read_quiet, query_rss_directory_tree, read_ui_appearance,
     };
+    use ideadig_desktop_lib::i18n::LocaleMode;
     use ideadig_desktop_lib::state::AppState;
     use ideadig_desktop_lib::widget::widget_min_size;
 
@@ -2602,6 +2603,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
 
     let initial = read_ui_appearance(&state);
     assert_eq!(initial.theme, ThemeMode::Dark);
+    assert_eq!(initial.locale, LocaleMode::Auto);
     assert!(!initial.desktop_widget_enabled);
     assert_eq!(initial.ui_font_size, 13.0);
     assert_eq!(initial.widget_font_size, 14.0);
@@ -2615,6 +2617,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         &state,
         UiAppearanceUpdateRequest {
             theme: Some(ThemeMode::Light),
+            locale: Some(LocaleMode::Ja),
             tray_enabled: Some(false),
             desktop_widget_enabled: Some(true),
             ui_font_family: Some("PingFang SC".to_owned()),
@@ -2627,6 +2630,7 @@ async fn test_ui_appearance_persistence_non_clobber_and_quiet_widget_read() {
         },
     )
     .expect("update clamped");
+    assert_eq!(clamped.locale, LocaleMode::Ja);
     assert_eq!(clamped.ui_font_size, 11.0);
     assert_eq!(clamped.widget_font_size, 24.0);
     assert_eq!(clamped.widget_feed_mode, WidgetFeedMode::Recommended);

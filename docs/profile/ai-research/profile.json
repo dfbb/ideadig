@@ -2,7 +2,12 @@
   "id": "ai-research",
   "name": "AI Frontier Research",
   "display_names": {
-    "zh": "AI 前沿研究"
+    "zh": "AI 前沿研究",
+    "zh-CN": "AI 前沿研究",
+    "zh-TW": "AI 前沿研究",
+    "ja": "AI先端研究",
+    "ko": "AI 최전선 연구",
+    "en": "AI Frontier Research"
   },
   "match": "match.md",
   "analysis": "analysis.md",

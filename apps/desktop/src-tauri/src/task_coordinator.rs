@@ -764,23 +764,29 @@ impl TaskCoordinator {
         }
         drop(st);
         if notify_skip && !unauth_norm.is_empty() {
+            let locale = crate::i18n::active_locale();
+            let platforms = unauth_norm.join(" / ");
             self.host_event.emit(HostEventMessage::AnomalyNotification {
                 dedup_key: "chrome_or_auth_skip".to_owned(),
-                title: "社媒登录态失效".to_owned(),
-                body: format!(
-                    "以下平台登录态失效，自动采集已跳过：{}",
-                    unauth_norm.join(" / ")
+                title: crate::i18n::tr(locale, "shell.anomaly.socialAuthExpired.title"),
+                body: crate::i18n::tr_args(
+                    locale,
+                    "shell.anomaly.socialAuthExpired.body",
+                    &[("platforms", &platforms)],
                 ),
             });
         }
     }
 
     pub fn record_chrome_bridge_offline_skip(&self, source_label: &str) {
+        let locale = crate::i18n::active_locale();
         self.host_event.emit(HostEventMessage::AnomalyNotification {
             dedup_key: "chrome_or_auth_skip".to_owned(),
-            title: "Chrome 扩展桥未连接".to_owned(),
-            body: format!(
-                "{source_label}已跳过需浏览器的社媒平台；请确认 Chrome 已打开并启用 OpenCLI Browser Bridge 扩展。"
+            title: crate::i18n::tr(locale, "shell.anomaly.chromeOffline.title"),
+            body: crate::i18n::tr_args(
+                locale,
+                "shell.anomaly.chromeOffline.body",
+                &[("source", source_label)],
             ),
         });
         let today = Local::now().format("%Y-%m-%d").to_string();
@@ -801,25 +807,40 @@ impl TaskCoordinator {
 
     /// Triggers cancellation on a currently running background task.
     pub fn cancel_task(&self, task: CoordinatorTaskKind) -> (bool, String) {
-        let (slot, label) = match task {
-            CoordinatorTaskKind::ColdStart => (&self.cold_start_cancel, "冷启动/关注点生成"),
-            CoordinatorTaskKind::RssSync => (&self.rss_sync_cancel, "RSS 采集"),
-            CoordinatorTaskKind::ActiveSearch => (&self.active_search_cancel, "6 平台主动搜索"),
-            CoordinatorTaskKind::BookmarkSync => (&self.bookmark_sync_cancel, "社媒收藏抓取"),
+        let locale = crate::i18n::active_locale();
+        let (slot, task_key) = match task {
+            CoordinatorTaskKind::ColdStart => {
+                (&self.cold_start_cancel, "shell.cancel.task.coldStart")
+            }
+            CoordinatorTaskKind::RssSync => (&self.rss_sync_cancel, "shell.cancel.task.rssSync"),
+            CoordinatorTaskKind::ActiveSearch => {
+                (&self.active_search_cancel, "shell.cancel.task.activeSearch")
+            }
+            CoordinatorTaskKind::BookmarkSync => {
+                (&self.bookmark_sync_cancel, "shell.cancel.task.bookmarkSync")
+            }
         };
+        let label = crate::i18n::tr(locale, task_key);
         let maybe_tx = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = maybe_tx {
             let _ = tx.send(true);
-            (true, format!("已发送中断信号，正在停止{label}"))
+            (
+                true,
+                crate::i18n::tr_args(locale, "shell.cancel.sent", &[("task", &label)]),
+            )
         } else {
-            (false, format!("当前没有正在运行的{label}任务"))
+            (
+                false,
+                crate::i18n::tr_args(locale, "shell.cancel.notRunning", &[("task", &label)]),
+            )
         }
     }
 
     /// Acquires exclusive guard for bookmark sync.
     pub fn try_acquire_bookmark_sync(&self) -> Result<SyncStatusResetGuard, String> {
+        let locale = crate::i18n::active_locale();
         if self.is_storage_migration_running() {
-            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+            return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
         }
         let guard = {
             let mut st = self
@@ -827,10 +848,10 @@ impl TaskCoordinator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if self.is_storage_migration_running() {
-                return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+                return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
             }
             if st.syncing {
-                return Err("社媒收藏抓取正在进行中，请等待完成后重试".to_owned());
+                return Err(crate::i18n::tr(locale, "shell.bookmarks.errRunning"));
             }
             st.syncing = true;
             st.sync_stage = Some("bookmarks".to_owned());
@@ -841,7 +862,7 @@ impl TaskCoordinator {
         };
         if self.is_storage_migration_running() {
             drop(guard);
-            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+            return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
         }
         Ok(guard)
     }
@@ -998,7 +1019,10 @@ impl TaskCoordinator {
                     let msg = err.to_string();
                     coord.host_event.emit(HostEventMessage::AnomalyNotification {
                         dedup_key: "track_failed:persona_evolve".to_owned(),
-                        title: "兴趣画像演化失败".to_owned(),
+                        title: crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.anomaly.personaEvolveFailed.title",
+                        ),
                         body: msg.clone(),
                     });
                     coord.host_event.emit(HostEventMessage::JobError {
@@ -1057,7 +1081,11 @@ impl TaskCoordinator {
             if connected {
                 self.mark_chrome_bridge_connected();
             } else {
-                self.record_chrome_bridge_offline_skip("首次关注点破冰（仅配置外部收藏）");
+                let src = crate::i18n::tr(
+                    crate::i18n::active_locale(),
+                    "shell.anomaly.chromeOffline.source.initialIcebreakLocal",
+                );
+                self.record_chrome_bridge_offline_skip(&src);
             }
             connected
         } else {
@@ -1853,7 +1881,10 @@ impl TaskCoordinator {
         if let Some(notice) = take_degraded_llm_notice() {
             self.host_event.emit(HostEventMessage::AnomalyNotification {
                 dedup_key: DEGRADED_LLM_NOTICE_KEY.to_owned(),
-                title: "主模型已降级至免费 LLM".to_owned(),
+                title: crate::i18n::tr(
+                    crate::i18n::active_locale(),
+                    "shell.anomaly.llmDegraded.title",
+                ),
                 body: notice,
             });
         }
@@ -1863,7 +1894,10 @@ impl TaskCoordinator {
         if let Some(err) = take_total_llm_failure() {
             self.host_event.emit(HostEventMessage::AnomalyNotification {
                 dedup_key: "model_all_down".to_owned(),
-                title: "模型服务不可用".to_owned(),
+                title: crate::i18n::tr(
+                    crate::i18n::active_locale(),
+                    "shell.anomaly.llmAllDown.title",
+                ),
                 body: err,
             });
         }
@@ -2026,7 +2060,10 @@ impl TaskCoordinator {
                         .fail_running_job_runs_by_kind("daily_sync", &msg);
                     coord.host_event.emit(HostEventMessage::AnomalyNotification {
                         dedup_key: "track_failed:daily_sync".to_owned(),
-                        title: "RSS 采集失败".to_owned(),
+                        title: crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.anomaly.rssSyncFailed.title",
+                        ),
                         body: msg.clone(),
                     });
                     drop(_cancel_guard);
@@ -2231,7 +2268,11 @@ impl TaskCoordinator {
                             });
                         }
                         if is_auto_trigger {
-                            coord.record_chrome_bridge_offline_skip("6 平台主动搜索");
+                            let src = crate::i18n::tr(
+                                crate::i18n::active_locale(),
+                                "shell.anomaly.chromeOffline.source.activeSearch",
+                            );
+                            coord.record_chrome_bridge_offline_skip(&src);
                         }
                     } else if stats.chrome_bridge_checked_connected {
                         coord.mark_chrome_bridge_connected();
@@ -2291,7 +2332,10 @@ impl TaskCoordinator {
                         .fail_running_job_runs_by_kind("active_search", &msg);
                     coord.host_event.emit(HostEventMessage::AnomalyNotification {
                         dedup_key: "track_failed:active_search".to_owned(),
-                        title: "主动搜索失败".to_owned(),
+                        title: crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.anomaly.activeSearchFailed.title",
+                        ),
                         body: msg.clone(),
                     });
                     drop(_cancel_guard);
@@ -2326,13 +2370,14 @@ impl TaskCoordinator {
         trigger: SyncTrigger,
         reset_existing: bool,
     ) -> Result<(String, String), String> {
+        let locale = crate::i18n::active_locale();
         if self.is_storage_migration_running() {
-            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+            return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
         }
         let settings = load_settings(&self.paths()).map_err(|e| e.to_string())?;
         let platforms = settings.enabled_bookmark_platforms.clone();
         if platforms.is_empty() {
-            return Err("未启用任何社媒收藏平台，请先在「4 平台外部收藏同步」勾选平台".to_owned());
+            return Err(crate::i18n::tr(locale, "shell.bookmarks.errNoPlatforms"));
         }
 
         let (guard, cleared_count) = if reset_existing {
@@ -2347,16 +2392,13 @@ impl TaskCoordinator {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if self.is_storage_migration_running() {
-                return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+                return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
             }
             if bm_st.syncing {
-                return Err("社媒收藏抓取正在进行中，请等待完成后重试".to_owned());
+                return Err(crate::i18n::tr(locale, "shell.bookmarks.errRunning"));
             }
             if rss_st.syncing || search_st.syncing || self.is_interest_gen_running() {
-                return Err(
-                    "RSS 采集、主动搜索或关注点生成/冷启动正在进行中，请等待完成后再清空并重新抓取社媒收藏"
-                        .to_owned(),
-                );
+                return Err(crate::i18n::tr(locale, "shell.bookmarks.errBusyOther"));
             }
             self.evict_translation_source(TranslationSource::Bookmarks);
             let cleared = self
@@ -2378,7 +2420,7 @@ impl TaskCoordinator {
         };
         if self.is_storage_migration_running() {
             drop(guard);
-            return Err("存储目录正在切换中，请稍后再抓取社媒收藏".to_owned());
+            return Err(crate::i18n::tr(locale, "shell.bookmarks.errMigrating"));
         }
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -2392,15 +2434,20 @@ impl TaskCoordinator {
             .max_bookmarks_per_platform
             .clamp(1, MAX_BOOKMARKS_HARD_CAP);
         let corpus_dirs = settings.corpus_dirs;
+        let platforms_joined = platforms.join(" / ");
         let start_detail = if let Some(cleared) = cleared_count {
-            format!(
-                "已清空本地 {cleared} 条已抓取社媒收藏，已在独立线程重新全量抓取（{}）…",
-                platforms.join(" / ")
+            let cleared_str = cleared.to_string();
+            crate::i18n::tr_args(
+                locale,
+                "shell.bookmarks.startedReset",
+                &[("cleared", &cleared_str), ("platforms", &platforms_joined)],
             )
         } else {
-            format!(
-                "已启动独立线程抓取社媒收藏（{}，上限 {cap} 条/平台）…",
-                platforms.join(" / ")
+            let cap_str = cap.to_string();
+            crate::i18n::tr_args(
+                locale,
+                "shell.bookmarks.started",
+                &[("platforms", &platforms_joined), ("cap", &cap_str)],
             )
         };
 
@@ -2492,7 +2539,10 @@ impl TaskCoordinator {
                         track: SyncTrack::Bookmarks,
                         job_id: task_job_id,
                         stage: "cancelled".to_owned(),
-                        detail: "已手动中断社媒收藏抓取".to_owned(),
+                        detail: crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.bookmarks.cancelled",
+                        ),
                         completed: 0,
                         total: 1,
                     });
@@ -2502,7 +2552,12 @@ impl TaskCoordinator {
                         .errors
                         .first()
                         .cloned()
-                        .unwrap_or_else(|| "Chrome OpenCLI 扩展桥未连接，无法抓取社媒收藏".to_owned());
+                        .unwrap_or_else(|| {
+                            crate::i18n::tr(
+                                crate::i18n::active_locale(),
+                                "shell.bookmarks.chromeOffline",
+                            )
+                        });
                     let _ = coord.db().upsert_job_run(&JobRunRow {
                         id: task_job_id.clone(),
                         job_kind: "bookmark_sync".to_owned(),
@@ -2514,7 +2569,11 @@ impl TaskCoordinator {
                         error_summary: Some(err_msg.clone()),
                     });
                     if is_auto_trigger {
-                        coord.record_chrome_bridge_offline_skip("4 平台外部收藏同步");
+                        let src = crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.anomaly.chromeOffline.source.bookmarkSync",
+                        );
+                        coord.record_chrome_bridge_offline_skip(&src);
                     }
                     drop(_cancel_guard);
                     drop(_guard);
@@ -2694,7 +2753,10 @@ impl TaskCoordinator {
                     });
                     coord.host_event.emit(HostEventMessage::AnomalyNotification {
                         dedup_key: "track_failed:bookmark_sync".to_owned(),
-                        title: "外部收藏抓取失败".to_owned(),
+                        title: crate::i18n::tr(
+                            crate::i18n::active_locale(),
+                            "shell.anomaly.bookmarkSyncFailed.title",
+                        ),
                         body: msg.clone(),
                     });
                     drop(_cancel_guard);
@@ -2920,7 +2982,11 @@ async fn run_interest_generation_loop(
                     notify_auto,
                 );
             } else if notify_auto {
-                coord.record_chrome_bridge_offline_skip("首次关注点破冰（社媒收藏）");
+                let src = crate::i18n::tr(
+                    crate::i18n::active_locale(),
+                    "shell.anomaly.chromeOffline.source.initialIcebreakBookmarks",
+                );
+                coord.record_chrome_bridge_offline_skip(&src);
             }
         }
         coord.emit_total_llm_failure_if_any();
@@ -2964,9 +3030,14 @@ async fn run_interest_generation_loop(
 
         if let Ok(ref res) = run_result {
             if res.wiki_commits > 0 {
+                let count_str = res.wiki_commits.to_string();
                 coord.host_event.emit(HostEventMessage::WikiEvolved {
                     commit_oid: res.job_id.clone(),
-                    summary: format!("冷启动/关注点更新演化 {} 篇 Wiki", res.wiki_commits),
+                    summary: crate::i18n::tr_args(
+                        crate::i18n::active_locale(),
+                        "shell.wiki.coldStartEvolved",
+                        &[("count", &count_str)],
+                    ),
                     touched_pages: Vec::new(),
                     trigger_kind: "cold_start".to_owned(),
                 });
@@ -3030,21 +3101,25 @@ async fn run_interest_generation_loop(
         match run_result {
             Ok(res) => {
                 let ready = coord.has_interests_ready();
+                let locale = crate::i18n::active_locale();
                 let detail = if ready {
+                    let directions = res.directions_count.to_string();
+                    let nodes = res.interest_nodes_count.to_string();
                     if pending_auto_chain {
-                        format!(
-                            "关注点已生成就绪（{} 个方向 / {} 个关注点），正在自动拉起首轮 RSS 与主动搜索采集",
-                            res.directions_count, res.interest_nodes_count
+                        crate::i18n::tr_args(
+                            locale,
+                            "shell.interests.readyAutoChain",
+                            &[("directions", &directions), ("nodes", &nodes)],
                         )
                     } else {
-                        format!(
-                            "关注点已生成就绪（{} 个方向 / {} 个关注点），可点击「立即同步」开始抓取或等待定时任务触发",
-                            res.directions_count, res.interest_nodes_count
+                        crate::i18n::tr_args(
+                            locale,
+                            "shell.interests.readyManual",
+                            &[("directions", &directions), ("nodes", &nodes)],
                         )
                     }
                 } else {
-                    "关注点生成已完成，但尚未产出有效关注点，请补充更多个人文档或社媒收藏后重试"
-                        .to_owned()
+                    crate::i18n::tr(locale, "shell.interests.emptyResult")
                 };
                 coord.emit_interest_event(InterestGenerationPayload {
                     kind: InterestGenEventKind::Completed,
@@ -3069,7 +3144,10 @@ async fn run_interest_generation_loop(
                 }
                 coord.host_event.emit(HostEventMessage::AnomalyNotification {
                     dedup_key: "track_failed:cold_start".to_owned(),
-                    title: "关注点生成失败".to_owned(),
+                    title: crate::i18n::tr(
+                        crate::i18n::active_locale(),
+                        "shell.anomaly.coldStartFailed.title",
+                    ),
                     body: msg.clone(),
                 });
                 coord.emit_interest_event(InterestGenerationPayload {

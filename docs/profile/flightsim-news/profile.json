@@ -4,6 +4,11 @@
   "display_names": {
     "fr": "Actualité simulation de vol",
     "zh": "飞行模拟新闻",
+    "zh-CN": "飞行模拟新闻",
+    "zh-TW": "飛行模擬新聞",
+    "ja": "フライトシミュレーションニュース",
+    "ko": "비행 시뮬레이션 뉴스",
+    "en": "Flight Simulation News",
     "ru": "Новости авиасимуляторов"
   },
   "match": "match.md",

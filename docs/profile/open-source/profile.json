@@ -2,7 +2,12 @@
   "id": "open-source",
   "name": "Open Source Projects",
   "display_names": {
-    "zh": "开源项目"
+    "zh": "开源项目",
+    "zh-CN": "开源项目",
+    "zh-TW": "開源專案",
+    "ja": "オープンソースプロジェクト",
+    "ko": "오픈소스 프로젝트",
+    "en": "Open Source Projects"
   },
   "match": "match.md",
   "analysis": "analysis.md",

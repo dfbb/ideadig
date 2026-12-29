@@ -3,6 +3,11 @@
   "name": "Financial News",
   "display_names": {
     "zh": "财经新闻",
+    "zh-CN": "财经新闻",
+    "zh-TW": "財經新聞",
+    "ja": "金融・経済ニュース",
+    "ko": "금융 뉴스",
+    "en": "Financial News",
     "ru": "Финансовые новости"
   },
   "match": "match.md",

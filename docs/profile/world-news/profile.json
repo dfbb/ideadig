@@ -2,7 +2,12 @@
   "id": "world-news",
   "name": "World News",
   "display_names": {
-    "zh": "国际新闻"
+    "zh": "国际新闻",
+    "zh-CN": "国际新闻",
+    "zh-TW": "國際新聞",
+    "ja": "国際ニュース",
+    "ko": "국제 뉴스",
+    "en": "World News"
   },
   "match": "match.md",
   "analysis": "analysis.md",

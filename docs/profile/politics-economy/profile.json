@@ -2,7 +2,12 @@
   "id": "politics-economy",
   "name": "Politics & Economy",
   "display_names": {
-    "zh": "政治与经济"
+    "zh": "政治与经济",
+    "zh-CN": "政治与经济",
+    "zh-TW": "政治與經濟",
+    "ja": "政治・経済",
+    "ko": "정치 및 경제",
+    "en": "Politics & Economy"
   },
   "match": "match.md",
   "analysis": "analysis.md",

@@ -2,7 +2,12 @@
   "id": "biomed-life-sciences",
   "name": "Biomedicine & Life Sciences",
   "display_names": {
-    "zh": "医药与生命科学"
+    "zh": "医药与生命科学",
+    "zh-CN": "医药与生命科学",
+    "zh-TW": "醫藥與生命科學",
+    "ja": "医薬・ライフサイエンス",
+    "ko": "의약 및 생명과학",
+    "en": "Biomedicine & Life Sciences"
   },
   "match": "match.md",
   "analysis": "analysis.md",

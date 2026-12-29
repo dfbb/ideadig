@@ -3,6 +3,11 @@
   "name": "AI Creator",
   "display_names": {
     "zh": "AI创作者",
+    "zh-CN": "AI创作者",
+    "zh-TW": "AI 創作者",
+    "ja": "AIクリエイター",
+    "ko": "AI 크리에이터",
+    "en": "AI Creator",
     "ru": "ИИ для авторов"
   },
   "match": "match.md",

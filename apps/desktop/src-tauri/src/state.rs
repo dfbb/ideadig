@@ -93,6 +93,8 @@ pub struct UiPrefs {
     pub catch_up_on_start: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_locale_pref")]
+    pub locale: String,
     #[serde(default = "default_schedule_label")]
     pub schedule_time_label: String,
     #[serde(default)]
@@ -129,6 +131,10 @@ fn default_theme() -> String {
     "light".to_owned()
 }
 
+fn default_locale_pref() -> String {
+    "auto".to_owned()
+}
+
 fn default_schedule_label() -> String {
     "每日 07:00".to_owned()
 }
@@ -161,6 +167,7 @@ impl UiPrefs {
     /// Clamps typography and widget geometry values to valid ranges.
     pub fn normalize(&mut self) {
         self.theme = crate::commands::ThemeMode::from_preference(&self.theme).preference();
+        self.locale = crate::i18n::LocaleMode::from_preference(&self.locale).preference();
         self.ui_font_family = self.ui_font_family.trim().to_owned();
         self.widget_font_family = self.widget_font_family.trim().to_owned();
         self.ui_font_size = if self.ui_font_size.is_finite() {
@@ -209,6 +216,7 @@ impl Default for UiPrefs {
             tray_enabled: true,
             catch_up_on_start: true,
             theme: default_theme(),
+            locale: default_locale_pref(),
             schedule_time_label: default_schedule_label(),
             desktop_widget_enabled: false,
             widget_x: None,
@@ -427,7 +435,11 @@ impl AppState {
             })));
         }
 
-        let ui_prefs = Arc::new(Mutex::new(load_ui_prefs(&paths)));
+        let loaded_ui_prefs = load_ui_prefs(&paths);
+        crate::i18n::apply_locale_mode(crate::i18n::LocaleMode::from_preference(
+            &loaded_ui_prefs.locale,
+        ));
+        let ui_prefs = Arc::new(Mutex::new(loaded_ui_prefs));
         let pi_sessions = load_pi_sessions(&paths);
         let studio_pptx_meta = load_all_studio_pptx_meta(&paths);
 
@@ -851,6 +863,9 @@ impl AppState {
         );
 
         let new_ui_prefs = load_ui_prefs(&new_paths);
+        crate::i18n::apply_locale_mode(crate::i18n::LocaleMode::from_preference(
+            &new_ui_prefs.locale,
+        ));
         {
             let mut ui_prefs_guard = self
                 .ui_prefs

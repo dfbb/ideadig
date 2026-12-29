@@ -70,6 +70,26 @@ impl ContentProfileDefinition {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.name)
     }
+
+    /// Returns localized display name for `locale`, falling back through script/legacy `zh`
+    /// tags and finally to `self.name`.
+    pub fn display_name_for_locale(&self, locale: &str) -> String {
+        let pick = |key: &str| {
+            self.display_names
+                .get(key)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(exact) = pick(locale) {
+            return exact.to_owned();
+        }
+        let fallback = match locale {
+            "zh-TW" => pick("zh-Hant").or_else(|| pick("zh")),
+            "zh-CN" => pick("zh-Hans").or_else(|| pick("zh")),
+            _ => None,
+        };
+        fallback.unwrap_or(&self.name).to_owned()
+    }
 }
 
 /// Content truncation and sampling settings inside `profile.json`.
@@ -1522,6 +1542,60 @@ mod tests {
         }
         assert_eq!(registry.profiles["ai-creator"].definition.display_name(), "AI创作者");
         assert_eq!(registry.profiles.len(), 12);
+    }
+
+    #[test]
+    fn display_name_for_locale_resolves_all_five_locales_with_fallbacks() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path());
+        let (registry, errors) = ContentProfileRegistry::load(&paths, None).unwrap();
+        assert!(errors.is_empty(), "unexpected load errors: {errors:?}");
+        for (id, profile) in &registry.profiles {
+            for locale in ["zh", "zh-CN", "zh-TW", "ja", "ko", "en"] {
+                let val = profile
+                    .definition
+                    .display_names
+                    .get(locale)
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                assert!(
+                    !val.is_empty(),
+                    "profile {id} missing non-empty display_names[{locale}]"
+                );
+            }
+            assert_eq!(
+                profile.definition.display_name_for_locale("en"),
+                profile.definition.display_names["en"]
+            );
+            assert_eq!(
+                profile.definition.display_name_for_locale("ja"),
+                profile.definition.display_names["ja"]
+            );
+            assert_eq!(
+                profile.definition.display_name_for_locale("ko"),
+                profile.definition.display_names["ko"]
+            );
+        }
+        assert_eq!(
+            registry.profiles["hardware"]
+                .definition
+                .display_name_for_locale("zh-TW"),
+            "硬體"
+        );
+        assert_eq!(
+            registry.profiles["tech-blog"]
+                .definition
+                .display_name_for_locale("zh-TW"),
+            "科技部落格"
+        );
+        // Fallback check for custom profile containing only legacy `zh`.
+        let mut custom = registry.profiles["tech-news"].definition.clone();
+        custom.display_names.clear();
+        custom.display_names.insert("zh".to_owned(), "科技新闻".to_owned());
+        assert_eq!(custom.display_name_for_locale("zh-CN"), "科技新闻");
+        assert_eq!(custom.display_name_for_locale("zh-TW"), "科技新闻");
+        assert_eq!(custom.display_name_for_locale("en"), "Technology News");
+        assert_eq!(custom.display_name_for_locale("fr"), "Technology News");
     }
 
     #[test]

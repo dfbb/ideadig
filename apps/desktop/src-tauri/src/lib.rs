@@ -3,6 +3,7 @@
 pub mod backend_impl;
 pub mod commands;
 pub mod host_event;
+pub mod i18n;
 pub mod notify_os;
 pub mod state;
 pub mod task_coordinator;
@@ -209,7 +210,10 @@ pub fn run(paths: AppPaths) {
             });
 
             #[cfg(target_os = "macos")]
-            setup_macos_menu(app)?;
+            {
+                register_macos_menu_handler(app);
+                apply_macos_menu(app.handle(), i18n::active_locale())?;
+            }
 
             if let Err(err) = tray::setup_tray(app.handle()) {
                 warn!("system tray initialization skipped: {err}");
@@ -241,24 +245,7 @@ pub fn run(paths: AppPaths) {
 }
 
 #[cfg(target_os = "macos")]
-fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{AboutMetadata, MenuBuilder, SubmenuBuilder};
-
-    let settings = tauri::menu::MenuItemBuilder::with_id("open-settings", "设置…")
-        .accelerator("Cmd+,")
-        .build(app)?;
-    // macOS 预定义 quit 直接调用 terminate:，绕过 Tauri 的 ExitRequested。
-    let quit = tauri::menu::MenuItemBuilder::with_id("quit-ideadig", "退出 IdeaDig")
-        .accelerator("Cmd+Q")
-        .build(app)?;
-    let nav_feed = tauri::menu::MenuItemBuilder::with_id("nav-feed", "今日阅读流").build(app)?;
-    let nav_wiki = tauri::menu::MenuItemBuilder::with_id("nav-wiki", "个人知识库").build(app)?;
-    let nav_chat = tauri::menu::MenuItemBuilder::with_id("nav-chat", "知识对话").build(app)?;
-    let nav_studio = tauri::menu::MenuItemBuilder::with_id("nav-studio", "创作台").build(app)?;
-    let nav_profile = tauri::menu::MenuItemBuilder::with_id("nav-profile", "认知与兴趣").build(app)?;
-    let toggle_sidebar = tauri::menu::MenuItemBuilder::with_id("toggle-sidebar", "展开 / 收起侧边栏").build(app)?;
-    let open_shortcuts = tauri::menu::MenuItemBuilder::with_id("open-shortcuts", "键盘快捷键一览").build(app)?;
-
+fn register_macos_menu_handler(app: &tauri::App) {
     app.on_menu_event(|app, event| match event.id().as_ref() {
         "open-settings" => {
             tray::show_main_window(app);
@@ -295,6 +282,48 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         }
         _ => {}
     });
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_macos_menu(app: &tauri::AppHandle, locale: i18n::SupportedLocale) -> tauri::Result<()> {
+    use tauri::menu::{AboutMetadata, MenuBuilder, SubmenuBuilder};
+
+    let settings =
+        tauri::menu::MenuItemBuilder::with_id("open-settings", i18n::tr(locale, "shell.menu.settings"))
+            .accelerator("Cmd+,")
+            .build(app)?;
+    // macOS 预定义 quit 直接调用 terminate:，绕过 Tauri 的 ExitRequested。
+    let quit =
+        tauri::menu::MenuItemBuilder::with_id("quit-ideadig", i18n::tr(locale, "shell.menu.quit"))
+            .accelerator("Cmd+Q")
+            .build(app)?;
+    let nav_feed =
+        tauri::menu::MenuItemBuilder::with_id("nav-feed", i18n::tr(locale, "shell.menu.navFeed"))
+            .build(app)?;
+    let nav_wiki =
+        tauri::menu::MenuItemBuilder::with_id("nav-wiki", i18n::tr(locale, "shell.menu.navWiki"))
+            .build(app)?;
+    let nav_chat =
+        tauri::menu::MenuItemBuilder::with_id("nav-chat", i18n::tr(locale, "shell.menu.navChat"))
+            .build(app)?;
+    let nav_studio =
+        tauri::menu::MenuItemBuilder::with_id("nav-studio", i18n::tr(locale, "shell.menu.navStudio"))
+            .build(app)?;
+    let nav_profile = tauri::menu::MenuItemBuilder::with_id(
+        "nav-profile",
+        i18n::tr(locale, "shell.menu.navProfile"),
+    )
+    .build(app)?;
+    let toggle_sidebar = tauri::menu::MenuItemBuilder::with_id(
+        "toggle-sidebar",
+        i18n::tr(locale, "shell.menu.toggleSidebar"),
+    )
+    .build(app)?;
+    let open_shortcuts = tauri::menu::MenuItemBuilder::with_id(
+        "open-shortcuts",
+        i18n::tr(locale, "shell.menu.openShortcuts"),
+    )
+    .build(app)?;
 
     let app_menu = SubmenuBuilder::new(app, "IdeaDig")
         .about(Some(AboutMetadata::default()))
@@ -310,7 +339,7 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .item(&quit)
         .build()?;
 
-    let edit_menu = SubmenuBuilder::new(app, "编辑")
+    let edit_menu = SubmenuBuilder::new(app, i18n::tr(locale, "shell.menu.edit"))
         .undo()
         .redo()
         .separator()
@@ -320,7 +349,7 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .select_all()
         .build()?;
 
-    let view_menu = SubmenuBuilder::new(app, "视图")
+    let view_menu = SubmenuBuilder::new(app, i18n::tr(locale, "shell.menu.view"))
         .item(&nav_feed)
         .item(&nav_wiki)
         .item(&nav_chat)
@@ -330,14 +359,14 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .item(&toggle_sidebar)
         .build()?;
 
-    let window_menu = SubmenuBuilder::new(app, "窗口")
+    let window_menu = SubmenuBuilder::new(app, i18n::tr(locale, "shell.menu.window"))
         .minimize()
         .maximize()
         .separator()
         .close_window()
         .build()?;
 
-    let help_menu = SubmenuBuilder::new(app, "帮助")
+    let help_menu = SubmenuBuilder::new(app, i18n::tr(locale, "shell.menu.help"))
         .item(&open_shortcuts)
         .build()?;
 

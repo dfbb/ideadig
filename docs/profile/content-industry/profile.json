@@ -2,7 +2,12 @@
   "id": "content-industry",
   "name": "Content Industry",
   "display_names": {
-    "zh": "内容产业"
+    "zh": "内容产业",
+    "zh-CN": "内容产业",
+    "zh-TW": "內容產業",
+    "ja": "コンテンツ産業",
+    "ko": "콘텐츠 산업",
+    "en": "Content Industry"
   },
   "match": "match.md",
   "analysis": "analysis.md",

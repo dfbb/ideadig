@@ -2,7 +2,12 @@
   "id": "hardware",
   "name": "Hardware",
   "display_names": {
-    "zh": "硬件"
+    "zh": "硬件",
+    "zh-CN": "硬件",
+    "zh-TW": "硬體",
+    "ja": "ハードウェア",
+    "ko": "하드웨어",
+    "en": "Hardware"
   },
   "match": "match.md",
   "analysis": "analysis.md",

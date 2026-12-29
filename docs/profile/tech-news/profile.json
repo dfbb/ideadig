@@ -3,6 +3,11 @@
   "name": "Technology News",
   "display_names": {
     "zh": "科技新闻",
+    "zh-CN": "科技新闻",
+    "zh-TW": "科技新聞",
+    "ja": "テクノロジーニュース",
+    "ko": "기술 뉴스",
+    "en": "Technology News",
     "ru": "Новости технологий"
   },
   "match": "match.md",

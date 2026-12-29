@@ -49,6 +49,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::host_event::HostEventMessage;
+use crate::i18n::LocaleMode;
 use crate::state::{AppState, InterestGenTrigger, PiSessionRecord, StudioPptxMeta};
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1422,8 @@ pub struct ContentProfileDto {
     pub id: String,
     pub name: String,
     pub display_name: String,
+    #[serde(default)]
+    pub display_names: BTreeMap<String, String>,
     pub origin: String,
     pub definition_json: String,
     pub match_md: String,
@@ -1513,6 +1516,7 @@ fn default_active_search_schedule_mins_u32() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct UiPrefsDto {
     pub theme: ThemeMode,
+    pub locale: LocaleMode,
     pub tray_enabled: bool,
     pub desktop_widget_enabled: bool,
     pub widget_x: Option<f64>,
@@ -1531,6 +1535,8 @@ pub struct UiPrefsDto {
 pub struct UiAppearanceUpdateRequest {
     #[serde(default)]
     pub theme: Option<ThemeMode>,
+    #[serde(default)]
+    pub locale: Option<LocaleMode>,
     #[serde(default)]
     pub tray_enabled: Option<bool>,
     #[serde(default)]
@@ -2425,7 +2431,7 @@ pub async fn trigger_active_search(
     Ok(BackgroundTaskStartResult {
         job_id,
         started: true,
-        message: "已启动独立线程执行 6 平台主动搜索，可在「采集进度」查看实时日志".to_owned(),
+        message: crate::i18n::tr(crate::i18n::active_locale(), "shell.activeSearch.started"),
     })
 }
 
@@ -5239,6 +5245,7 @@ impl WidgetFeedMode {
 fn ui_prefs_to_dto(prefs: &crate::state::UiPrefs) -> UiPrefsDto {
     UiPrefsDto {
         theme: ThemeMode::from_preference(&prefs.theme),
+        locale: LocaleMode::from_preference(&prefs.locale),
         tray_enabled: prefs.tray_enabled,
         desktop_widget_enabled: prefs.desktop_widget_enabled,
         widget_x: prefs.widget_x,
@@ -5303,10 +5310,15 @@ pub fn apply_ui_appearance(
         crate::widget::cancel_pending_move_persist();
     }
     let restore_position = req.reset_widget_bounds;
+    let locale_requested = req.locale.is_some();
+    let prev_locale = crate::i18n::active_locale();
     let updated = state
         .update_ui_prefs(|prefs| {
             if let Some(theme) = req.theme {
                 prefs.theme = theme.preference();
+            }
+            if let Some(locale) = req.locale {
+                prefs.locale = locale.preference();
             }
             if let Some(tray_enabled) = req.tray_enabled {
                 prefs.tray_enabled = tray_enabled;
@@ -5340,7 +5352,16 @@ pub fn apply_ui_appearance(
             }
         })
         .map_err(|e| e.to_string())?;
+    let next_locale =
+        crate::i18n::apply_locale_mode(LocaleMode::from_preference(&updated.locale));
     if let Some(app) = state.app_handle() {
+        if locale_requested || next_locale != prev_locale {
+            #[cfg(target_os = "macos")]
+            if let Err(err) = crate::apply_macos_menu(&app, next_locale) {
+                warn!("failed to refresh macOS menu after locale switch: {err}");
+            }
+            crate::tray::refresh_tray_menu(&app, next_locale);
+        }
         crate::widget::sync_desktop_widget_window_with_opts(&app, restore_position);
         let latest = read_ui_appearance(state);
         let _ = app.emit("ui_prefs_updated", latest.clone());
@@ -6601,7 +6622,11 @@ pub async fn trigger_platform_login(
                 started: true,
                 logged_in: res.logged_in,
                 message: if res.logged_in {
-                    format!("{} 已登录 ({})", req.platform, res.identity)
+                    crate::i18n::tr_args(
+                        crate::i18n::active_locale(),
+                        "shell.platformLogin.loggedIn",
+                        &[("platform", &req.platform), ("identity", &res.identity)],
+                    )
                 } else {
                     res.status
                 },
@@ -6837,62 +6862,23 @@ pub fn build_storage_directories_status(
     paths: &AppPaths,
     bootstrap_dir: &Path,
 ) -> StorageDirectoriesStatus {
+    let locale = crate::i18n::active_locale();
+    let entry = |name: &str, path: PathBuf| StorageSubdirectoryEntry {
+        label: crate::i18n::tr(locale, &format!("shell.storage.subdir.{name}.label")),
+        description: crate::i18n::tr(locale, &format!("shell.storage.subdir.{name}.desc")),
+        name: name.to_owned(),
+        path: path.display().to_string(),
+    };
     let subdirectories = vec![
-        StorageSubdirectoryEntry {
-            name: "config".to_owned(),
-            label: "配置与画像".to_owned(),
-            description: "settings / profile / interests / methodology / 加密密钥".to_owned(),
-            path: paths.config_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "db".to_owned(),
-            label: "数据库（SQLite）".to_owned(),
-            description: "ideadig.db（信息流、个人语料索引、反馈记录、任务历史与向量缓存）"
-                .to_owned(),
-            path: paths.db_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "wiki".to_owned(),
-            label: "LLM Wiki 知识库".to_owned(),
-            description: "Git 管理的 Markdown Wiki 页面与 Schema 定义".to_owned(),
-            path: paths.wiki_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "cache".to_owned(),
-            label: "缓存与索引".to_owned(),
-            description: "Wiki 全文检索索引、arXiv PDF 缓存与社媒 WebCLI 状态".to_owned(),
-            path: paths.cache_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "media".to_owned(),
-            label: "社媒图片媒体".to_owned(),
-            description: "微博、知乎、Twitter/X 本地化缓存的 MD5 命名图片资源".to_owned(),
-            path: paths.media_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "uploads".to_owned(),
-            label: "个人上传文档".to_owned(),
-            description: "手动上传的 Markdown / PDF / DOCX / TXT 等个人写作文档".to_owned(),
-            path: paths.uploads_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "exports".to_owned(),
-            label: "创作导出".to_owned(),
-            description: "文稿工作室导出的 Markdown / DOCX / PPTX 成果与项目元数据".to_owned(),
-            path: paths.exports_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "sessions".to_owned(),
-            label: "Pi Agent 会话".to_owned(),
-            description: "对话与文稿工作室的 Pi Agent 会话索引与运行记录".to_owned(),
-            path: paths.sessions_dir().display().to_string(),
-        },
-        StorageSubdirectoryEntry {
-            name: "filter-logs".to_owned(),
-            label: "推荐筛选日志".to_owned(),
-            description: "调试推荐系统时记录的逐篇去重、评分、模型提示词与原始输出".to_owned(),
-            path: paths.filter_logs_dir().display().to_string(),
-        },
+        entry("config", paths.config_dir()),
+        entry("db", paths.db_dir()),
+        entry("wiki", paths.wiki_dir()),
+        entry("cache", paths.cache_dir()),
+        entry("media", paths.media_dir()),
+        entry("uploads", paths.uploads_dir()),
+        entry("exports", paths.exports_dir()),
+        entry("sessions", paths.sessions_dir()),
+        entry("filter-logs", paths.filter_logs_dir()),
     ];
 
     StorageDirectoriesStatus {
@@ -7424,21 +7410,32 @@ pub async fn apply_storage_directory_update(
         .map_err(|e| e.to_string())??;
 
     if let Some(app) = state.app_handle() {
+        let next_locale = crate::i18n::active_locale();
+        #[cfg(target_os = "macos")]
+        if let Err(err) = crate::apply_macos_menu(&app, next_locale) {
+            warn!("failed to refresh macOS menu after storage switch: {err}");
+        }
+        crate::tray::refresh_tray_menu(&app, next_locale);
         crate::widget::sync_desktop_widget_window_with_opts(&app, true);
         let latest = read_ui_appearance(state);
         let _ = app.emit("ui_prefs_updated", latest);
         let _ = app.emit("rss_feed_cleared", ());
     }
 
+    let locale = crate::i18n::active_locale();
+    let dir_str = new_dir.display().to_string();
     let message = if req.move_existing_contents {
-        format!(
-            "已将数据主目录切换至 {} 并迁移 {moved_items_count} 项内容，所有子目录已自动跟随（建议重启应用以刷新进程级运行环境）",
-            new_dir.display()
+        let count_str = moved_items_count.to_string();
+        crate::i18n::tr_args(
+            locale,
+            "shell.storage.switched.moved",
+            &[("path", &dir_str), ("count", &count_str)],
         )
     } else {
-        format!(
-            "已将数据主目录切换至 {}（未移动原内容），所有子目录已自动跟随（建议重启应用以刷新进程级运行环境）",
-            new_dir.display()
+        crate::i18n::tr_args(
+            locale,
+            "shell.storage.switched.unmoved",
+            &[("path", &dir_str)],
         )
     };
 
@@ -7998,7 +7995,10 @@ fn snapshot_to_content_profiles_dto(
         .map(|loaded| {
             let id = loaded.definition.id.clone();
             let name = loaded.definition.name.clone();
-            let display_name = loaded.definition.display_name().to_owned();
+            let display_name = loaded
+                .definition
+                .display_name_for_locale(crate::i18n::active_locale().as_code());
+            let display_names = loaded.definition.display_names.clone();
             let origin_enum = loaded.origin;
             let definition_json = fs::read_to_string(loaded.dir.join("profile.json"))
                 .unwrap_or_else(|_| {
@@ -8012,6 +8012,7 @@ fn snapshot_to_content_profiles_dto(
                     id,
                     name,
                     display_name,
+                    display_names,
                     origin: origin_enum.as_str().to_owned(),
                     definition_json,
                     match_md: loaded.match_md,
@@ -8162,10 +8163,12 @@ pub async fn run_trigger_content_translation(
     let res = state
         .submit_translation(crate::task_coordinator::TranslationTrigger::Manual)
         .await?;
+    let locale = crate::i18n::active_locale();
     let message = if res.pending > 0 {
-        format!("已开始翻译 {} 篇待译内容", res.pending)
+        let count = res.pending.to_string();
+        crate::i18n::tr_args(locale, "shell.translation.started", &[("count", &count)])
     } else {
-        "已全部翻译".to_owned()
+        crate::i18n::tr(locale, "shell.translation.allDone")
     };
     Ok(ContentTranslationActionResult {
         accepted: true,
@@ -8187,7 +8190,7 @@ pub fn run_pause_content_translation(state: &Arc<AppState>) -> ContentTranslatio
     ContentTranslationActionResult {
         accepted: true,
         pending,
-        message: "已中断内容翻译".to_owned(),
+        message: crate::i18n::tr(crate::i18n::active_locale(), "shell.translation.paused"),
     }
 }
 
