@@ -1,9 +1,8 @@
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { commands } from "./bindings";
 import { isTauriRuntime } from "./desktopShell";
+import { emitPreviewHostEvent, subscribeHostEvent } from "./hostEvents";
 import {
   createPreviewAdapter,
-  type PreviewEventMap,
   type TransportAdapter,
 } from "./previewAdapter";
 import type {
@@ -59,6 +58,7 @@ import type {
   MethodologyDoc,
   MoveDesktopWidgetRequest,
   OpenExternalPathRequest,
+  PersonaEvolvedEvent,
   PersonaEvolutionResultDto,
   PiAbortSessionRequest,
   PiApprovalRequestEvent,
@@ -126,20 +126,8 @@ import type {
 // Transport seam: Tauri production bindings vs standalone preview adapter
 // ---------------------------------------------------------------------------
 
-type EventName = keyof PreviewEventMap;
-
-const localListeners = new Map<EventName, Set<(payload: unknown) => void>>();
-
-function emitLocalEvent<K extends EventName>(event: K, payload: PreviewEventMap[K]): void {
-  const set = localListeners.get(event);
-  if (!set) return;
-  for (const handler of set) {
-    handler(payload);
-  }
-}
-
 const tauriTransport: TransportAdapter = commands;
-const previewTransport: TransportAdapter = createPreviewAdapter(emitLocalEvent);
+const previewTransport: TransportAdapter = createPreviewAdapter(emitPreviewHostEvent);
 
 function transport(): TransportAdapter {
   return isTauriRuntime() ? tauriTransport : previewTransport;
@@ -365,67 +353,44 @@ export const pauseContentTranslation = (): Promise<ContentTranslationActionResul
 export { formatLocalDate, getTodayLocalDate, shiftLocalDate } from "./desktopShell";
 
 // ---------------------------------------------------------------------------
-// Host events (Tauri runtime vs local preview emitter)
+// Host events (delegated to per-window deduplicated hostEvents seam)
 // ---------------------------------------------------------------------------
 
-async function subscribeEvent<K extends EventName>(
-  event: K,
-  handler: (payload: PreviewEventMap[K]) => void
-): Promise<UnlistenFn> {
-  if (isTauriRuntime()) {
-    return listen<PreviewEventMap[K]>(event, (ev) => handler(ev.payload));
-  }
-  const wrapped = (payload: unknown) => handler(payload as PreviewEventMap[K]);
-  let set = localListeners.get(event);
-  if (!set) {
-    set = new Set();
-    localListeners.set(event, set);
-  }
-  set.add(wrapped);
-  return () => {
-    set?.delete(wrapped);
-  };
-}
-
 export const onSyncProgress = (h: (e: SyncProgressEvent) => void) =>
-  subscribeEvent("sync_progress", h);
+  subscribeHostEvent("sync_progress", h);
 export const onActiveSearchProgress = (h: (e: SyncProgressEvent) => void) =>
-  subscribeEvent("active_search_progress", h);
+  subscribeHostEvent("active_search_progress", h);
 export const onBookmarkSyncProgress = (h: (e: SyncProgressEvent) => void) =>
-  subscribeEvent("bookmark_sync_progress", h);
+  subscribeHostEvent("bookmark_sync_progress", h);
 export const onWikiEvolved = (h: (e: WikiEvolvedEvent) => void) =>
-  subscribeEvent("wiki_evolved", h);
-export const onPiChatEvent = (h: (e: PiChatEvent) => void) => subscribeEvent("pi_chat_event", h);
+  subscribeHostEvent("wiki_evolved", h);
+export const onPersonaEvolved = (h: (e: PersonaEvolvedEvent) => void) =>
+  subscribeHostEvent("persona_evolved", h);
+export const onPiChatEvent = (h: (e: PiChatEvent) => void) =>
+  subscribeHostEvent("pi_chat_event", h);
 export const onPiApprovalRequest = (h: (e: PiApprovalRequestEvent) => void) =>
-  subscribeEvent("pi_approval_request", h);
-export const onStudioEvent = (h: (e: StudioEvent) => void) => subscribeEvent("studio_event", h);
-export const onJobError = (h: (e: JobErrorEvent) => void) => subscribeEvent("job_error", h);
+  subscribeHostEvent("pi_approval_request", h);
+export const onStudioEvent = (h: (e: StudioEvent) => void) =>
+  subscribeHostEvent("studio_event", h);
+export const onJobError = (h: (e: JobErrorEvent) => void) =>
+  subscribeHostEvent("job_error", h);
 export const onInterestGeneration = (h: (e: InterestGenerationEvent) => void) =>
-  subscribeEvent("interest_generation_event", h);
+  subscribeHostEvent("interest_generation_event", h);
 export const onUiPrefsUpdated = (h: (e: UiPrefsConfig) => void) =>
-  subscribeEvent("ui_prefs_updated", h);
-export const onRssFeedCleared = (h: () => void) => subscribeEvent("rss_feed_cleared", () => h());
+  subscribeHostEvent("ui_prefs_updated", h);
+export const onRssFeedCleared = (h: () => void) =>
+  subscribeHostEvent("rss_feed_cleared", () => h());
 export const onGuiFeedReadState = (h: (ev: GuiFeedReadStateEvent) => void) =>
-  subscribeEvent("gui_feed_read_state", h);
+  subscribeHostEvent("gui_feed_read_state", h);
 export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>
-  subscribeEvent("widget_open_feed_item", h);
+  subscribeHostEvent("widget_open_feed_item", h);
 export const onFeedTitlesTranslated = (h: () => void) =>
-  subscribeEvent("feed_titles_translated", () => h());
+  subscribeHostEvent("feed_titles_translated", () => h());
 export const onContentTranslationProgress = (h: (ev: ContentTranslationEvent) => void) =>
-  subscribeEvent("content_translation_progress", h);
+  subscribeHostEvent("content_translation_progress", h);
 export const onAnomalyNotification = (h: (ev: AnomalyNotificationEvent) => void) =>
-  subscribeEvent("anomaly_notification", h);
-
-export function onChromeDisconnectPrompt(handler: () => void): Promise<UnlistenFn> {
-  if (isTauriRuntime()) {
-    return listen("chrome_disconnect_prompt", () => handler());
-  }
-  return Promise.resolve(() => {});
-}
-
-export async function onLocalModelHealthChanged(cb: () => void): Promise<() => void> {
-  if (isTauriRuntime()) {
-    return listen("local_model_health_changed", () => cb());
-  }
-  return () => {};
-}
+  subscribeHostEvent("anomaly_notification", h);
+export const onChromeDisconnectPrompt = (handler: () => void) =>
+  subscribeHostEvent("chrome_disconnect_prompt", () => handler());
+export const onLocalModelHealthChanged = (cb: () => void) =>
+  subscribeHostEvent("local_model_health_changed", () => cb());

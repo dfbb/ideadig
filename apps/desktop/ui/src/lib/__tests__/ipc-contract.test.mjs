@@ -586,3 +586,47 @@ test("Slice 8: previewAdapter unread tab uses pool order invariants and listRssD
     0.74
   );
 });
+
+test("Slice 9: ipc routes all host event subscriptions including persona/chrome/local-model through hostEvents preview registry", async () => {
+  const events = [
+    ["onSyncProgress", "sync_progress", { job_id: "j1", stage: "done", detail: "ok", completed: 1, total: 1 }],
+    ["onActiveSearchProgress", "active_search_progress", { job_id: "j2", stage: "done", detail: "ok", completed: 1, total: 1 }],
+    ["onBookmarkSyncProgress", "bookmark_sync_progress", { job_id: "j3", stage: "cancelled", detail: "stop", completed: 0, total: 1 }],
+    ["onWikiEvolved", "wiki_evolved", { commit_oid: "abc1234", touched_pages: [], summary: "s", trigger_kind: "manual" }],
+    ["onPersonaEvolved", "persona_evolved", { version: 2, trigger_reason: "auto", effective_n_baseline: 10 }],
+    ["onChromeDisconnectPrompt", "chrome_disconnect_prompt", null],
+    ["onLocalModelHealthChanged", "local_model_health_changed", null],
+  ];
+
+  const { emitPreviewHostEvent } = await import(
+    pathToFileURL(path.join(libDir, "hostEvents.ts")).href
+  );
+
+  for (const [fnName, eventName, payload] of events) {
+    assert.equal(typeof ipc[fnName], "function", `ipc.${fnName} must be exported`);
+    let seen = 0;
+    const stop = await ipc[fnName](() => {
+      seen += 1;
+    });
+    emitPreviewHostEvent(eventName, payload);
+    assert.equal(seen, 1, `expected ${fnName} to receive ${eventName} via preview emitter`);
+    stop();
+    emitPreviewHostEvent(eventName, payload);
+    assert.equal(seen, 1, `expected ${fnName} to unsubscribe cleanly`);
+  }
+
+  // Zero raw @tauri-apps/api/event imports outside hostEvents.ts (excluding generated bindings.ts)
+  const uiSrcRoot = path.resolve(libDir, "..");
+  const walk = (dir) =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return walk(full);
+      if (!/\.(ts|tsx)$/.test(entry.name)) return [];
+      return [full];
+    });
+  const offending = walk(uiSrcRoot)
+    .map((full) => path.relative(uiSrcRoot, full).replace(/\\/g, "/"))
+    .filter((rel) => rel !== "lib/hostEvents.ts" && rel !== "lib/bindings.ts")
+    .filter((rel) => fs.readFileSync(path.join(uiSrcRoot, rel), "utf8").includes("@tauri-apps/api/event"));
+  assert.deepEqual(offending, []);
+});

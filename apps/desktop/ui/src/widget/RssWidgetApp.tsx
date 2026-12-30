@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { emit } from "@tauri-apps/api/event";
 import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
@@ -7,7 +6,6 @@ import {
   computeWidgetItemsPerPage,
   computeWidgetMinSize,
   formatWidgetItemSourceTitle,
-  isTauriRuntime,
   isWidgetActiveSearchOnDate,
   isWidgetRssPublishedOnDate,
   normalizeThemePreference,
@@ -17,6 +15,8 @@ import {
   type ThemePreference,
   type WidgetPageAdvanceResolution,
 } from "../lib/desktopShell";
+import { emitWidgetShowMain } from "../lib/hostEvents";
+import { isTrackRefreshStage } from "../lib/runtimeEventStore";
 import {
   getSettings,
   getTodayLocalDate,
@@ -593,30 +593,14 @@ export default function RssWidgetApp() {
     }).then(register);
 
     void onSyncProgress((ev) => {
-      if (
-        active &&
-        (ev.stage === "同步完成" ||
-          ev.stage === "done" ||
-          ev.stage === "rss_fetched" ||
-          ((ev.stage === "select_pool" || ev.stage === "rerank" || ev.stage === "translate") &&
-            ev.total > 0 &&
-            ev.completed >= ev.total))
-      ) {
+      if (active && isTrackRefreshStage("rss", ev)) {
         rssSourceTitlesRef.current = null;
         void fetchWidgetItems();
       }
     }).then(register);
 
     void onActiveSearchProgress((ev) => {
-      if (
-        active &&
-        (ev.stage === "同步完成" ||
-          ev.stage === "done" ||
-          ev.stage === "completed" ||
-          ((ev.stage === "select_pool" || ev.stage === "rerank" || ev.stage === "translate") &&
-            ev.total > 0 &&
-            ev.completed >= ev.total))
-      ) {
+      if (active && isTrackRefreshStage("active_search", ev)) {
         void fetchWidgetItems();
       }
     }).then(register);
@@ -892,7 +876,7 @@ export default function RssWidgetApp() {
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (isTauriRuntime()) void emit("widget-show-main");
+                    void emitWidgetShowMain();
                   }}
                   className="inline-flex items-center gap-1 rounded-[6px] border px-2.5 py-1 text-[11.5px] transition-opacity hover:opacity-85"
                   style={{
@@ -985,7 +969,7 @@ export default function RssWidgetApp() {
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
-              if (isTauriRuntime()) void emit("widget-show-main");
+              void emitWidgetShowMain();
             }}
             title={t("widget.openMainTooltip")}
             className="shrink-0 font-semibold tracking-tight transition-opacity hover:opacity-80"
