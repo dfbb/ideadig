@@ -12,18 +12,20 @@ use free_translate::{Tier1Config, Tier1Mode, Tier2Config, Tier3Config, Waterfall
 use ideadig_connectors::{RssConnector, SocialConnector};
 use ideadig_core::{
     AppPaths, ColdStartService, ContentProfileCatalog, DailySyncService, Database, Direction,
-    FeedPoolAndFeedback, INTEREST_EMBED_DIM, InterestDomain, InterestNode, InterestsConfig,
-    LlmClient, LocalInterestModel, RecommenderPipeline, Settings, SyncProgress, SyncTrigger,
-    TextEncoder, TranslationSource, WikiStore, save_interests, save_settings,
+    DocStudioService, FeedPoolAndFeedback, FeedbackService, INTEREST_EMBED_DIM, InterestDomain,
+    InterestNode, InterestsConfig, LlmClient, LlmRoutingPlan, LocalInterestModel,
+    LocalModelHealthRegistry, RecommenderPipeline, SecretStore, Settings, SyncProgress,
+    SyncTrigger, TextEncoder, TranslationSource, WikiStore, save_interests, save_settings,
 };
 use ideadig_desktop_lib::commands::ContentTranslationPhase;
 use ideadig_desktop_lib::host_event::{
     HostEvent, HostEventMessage, HostJobKind, InterestGenEventKind, InterestGenerationPayload,
     MemoryHostEventAdapter, SyncTrack,
 };
+use ideadig_desktop_lib::state::{RuntimeEnv, RuntimeEnvHandle};
 use ideadig_desktop_lib::task_coordinator::{
-    CoordinatorServices, CoordinatorTaskKind, InterestGenTrigger, TaskCoordinator,
-    TranslationSubmitResult, TranslationTrigger,
+    CoordinatorTaskKind, InterestGenTrigger, TaskCoordinator, TranslationSubmitResult,
+    TranslationTrigger,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -560,25 +562,46 @@ async fn setup_harness(block_rss: bool, with_interests: bool) -> TestHarness {
     );
 
     let events = MemoryHostEventAdapter::new();
+    let secrets = SecretStore::in_memory();
+    let routing = LlmRoutingPlan::resolve(
+        &settings,
+        &secrets,
+        LocalModelHealthRegistry::new().llm,
+    );
+    let feedback = FeedbackService::new(paths.clone(), Arc::clone(&db), Some(wiki_updater.clone()));
+    let doc_studio = DocStudioService::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm.clone(),
+        Some(Arc::clone(&wiki_store)),
+    );
+    let env = RuntimeEnvHandle::new(Arc::new(RuntimeEnv {
+        generation: 1,
+        paths: paths.clone(),
+        secrets,
+        settings,
+        routing,
+        db: Arc::clone(&db),
+        wiki_store,
+        social,
+        llm: llm.clone(),
+        primary_only_llm: llm,
+        free_translator: Arc::clone(&free_translator),
+        wiki_updater,
+        feedback,
+        doc_studio,
+        interest_model: model,
+        profile_catalog: catalog,
+        interest_domain: domain,
+        feed_pool,
+        recommender_pipeline: pipeline,
+        daily_sync,
+        cold_start,
+    }));
     let coordinator = Arc::new(TaskCoordinator::new(
-        CoordinatorServices {
-            paths: paths.clone(),
-            resource_dir: None,
-            db: Arc::clone(&db),
-            wiki_store,
-            social,
-            rss,
-            llm,
-            free_translator: Arc::clone(&free_translator),
-            wiki_updater,
-            interest_model: model,
-            profile_catalog: catalog,
-            interest_domain: domain,
-            feed_pool,
-            recommender_pipeline: pipeline,
-            daily_sync,
-            cold_start,
-        },
+        env,
+        None,
+        rss,
         Arc::new(events.clone()),
     ));
 

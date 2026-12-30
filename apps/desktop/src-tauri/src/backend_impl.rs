@@ -2,7 +2,7 @@
 //! directly to IdeaDig's local `WikiStore`, `Database`, `SocialConnector`, `WikiUpdater`,
 //! and `DocStudioService`.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -15,12 +15,14 @@ use ideadig_agent::{
 use ideadig_connectors::SocialConnector;
 use ideadig_core::feedback::{FeedPoolAndFeedback, FeedView, FeedViewQuery};
 use ideadig_core::{
-    AppPaths, BlueprintRequest, Database, DocStudioService, StudioProjectRow,
-    WikiStore, WikiUpdater, load_interests, load_methodology, load_profile, load_settings,
+    AppPaths, BlueprintRequest, Database, StudioProjectRow, WikiStore, WikiUpdater,
+    load_interests, load_methodology, load_profile, load_settings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+use crate::state::RuntimeEnvHandle;
 
 /// Structured Wiki evolution proposal captured when Pi calls `wiki_propose_evolution`.
 /// Proposals are NEVER written directly to `wiki/`; they await explicit UI confirmation
@@ -46,113 +48,36 @@ pub struct PendingEvolutionProposal {
 /// Direct in-process domain tool backend for `PiAgentHost`.
 #[derive(Clone)]
 pub struct CoreToolBackend {
-    paths: Arc<RwLock<AppPaths>>,
-    db: Arc<RwLock<Arc<Database>>>,
-    wiki_store: Arc<RwLock<Arc<WikiStore>>>,
-    social: Arc<RwLock<Arc<SocialConnector>>>,
-    wiki_updater: Arc<RwLock<WikiUpdater>>,
-    doc_studio: Arc<RwLock<DocStudioService>>,
+    env: RuntimeEnvHandle,
     pending_proposals: Arc<Mutex<Vec<PendingEvolutionProposal>>>,
 }
 
 impl CoreToolBackend {
-    pub fn new(
-        paths: AppPaths,
-        db: Arc<Database>,
-        wiki_store: Arc<WikiStore>,
-        social: Arc<SocialConnector>,
-        wiki_updater: WikiUpdater,
-        doc_studio: DocStudioService,
-    ) -> Self {
+    pub fn new(env: RuntimeEnvHandle) -> Self {
         Self {
-            paths: Arc::new(RwLock::new(paths)),
-            db: Arc::new(RwLock::new(db)),
-            wiki_store: Arc::new(RwLock::new(wiki_store)),
-            social: Arc::new(RwLock::new(social)),
-            wiki_updater: Arc::new(RwLock::new(wiki_updater)),
-            doc_studio: Arc::new(RwLock::new(doc_studio)),
+            env,
             pending_proposals: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn paths(&self) -> AppPaths {
-        self.paths
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().paths.clone()
     }
 
     fn db(&self) -> Arc<Database> {
-        Arc::clone(
-            &self
-                .db
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().db)
     }
 
     fn wiki_store(&self) -> Arc<WikiStore> {
-        Arc::clone(
-            &self
-                .wiki_store
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().wiki_store)
     }
 
     fn social(&self) -> Arc<SocialConnector> {
-        Arc::clone(
-            &self
-                .social
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-
-    pub fn update_services(&self, wiki_updater: WikiUpdater, doc_studio: DocStudioService) {
-        *self
-            .wiki_updater
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = wiki_updater;
-        *self
-            .doc_studio
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = doc_studio;
-    }
-
-    pub fn update_storage_and_services(
-        &self,
-        paths: AppPaths,
-        db: Arc<Database>,
-        wiki_store: Arc<WikiStore>,
-        social: Arc<SocialConnector>,
-        wiki_updater: WikiUpdater,
-        doc_studio: DocStudioService,
-    ) {
-        *self
-            .paths
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = paths;
-        *self
-            .db
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = db;
-        *self
-            .wiki_store
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = wiki_store;
-        *self
-            .social
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = social;
-        self.update_services(wiki_updater, doc_studio);
+        Arc::clone(&self.env.snapshot().social)
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
-        self.wiki_updater
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().wiki_updater.clone()
     }
 
     /// Associates the latest unbound proposal with the originating `(session_id, turn_id)`
@@ -754,11 +679,7 @@ impl IdeaDigToolBackend for CoreToolBackend {
             ))
         };
 
-        let doc_studio = self
-            .doc_studio
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let doc_studio = self.env.snapshot().doc_studio.clone();
 
         match ideadig_core::with_llm_priority(
             ideadig_core::LlmPriority::Foreground,

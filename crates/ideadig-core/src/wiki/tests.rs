@@ -446,3 +446,167 @@ links:
     assert!(op.body_md.contains("- 2026-12-25: 初始建立"));
     assert!(op.body_md.contains("- 2026-12-28: 追问沉淀，置信度 0.78 -> 0.85"));
 }
+
+#[tokio::test]
+async fn test_wiki_updater_set_llm_hot_swaps_without_aborting_inflight_job() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_patch_server(
+        slug: &'static str,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let plan = json!({
+                        "commit_summary": format!("wiki: {slug}"),
+                        "methodologies_used": [],
+                        "operations": [{
+                            "action": "upsert",
+                            "slug": slug,
+                            "frontmatter": {
+                                "id": slug,
+                                "type": "claim",
+                                "title": slug,
+                                "directions": [],
+                                "confidence": 0.7,
+                                "updated_at": "2026-12-30T00:00:00Z",
+                                "methodologies_applied": [],
+                                "sources": [],
+                                "links": []
+                            },
+                            "body_md": "## 客观事实 [FACT]\n- fact\n\n## 外部观点 [EXT_VIEW]\n- view\n\n## 个人立场 [MY_STANCE]\n- stance\n\n## AI 方法论推论 [AI_INFERENCE]\n- inf\n\n## 观点演化记录\n- 2026-12-30: init\n"
+                        }],
+                        "profile_suggestions": []
+                    });
+                    let body = json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": plan.to_string() }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (addr1, srv1) = spawn_patch_server(
+        "claims/old-server",
+        Some((Arc::clone(&entered), Arc::clone(&release))),
+    )
+    .await;
+    let (addr2, srv2) = spawn_patch_server("claims/new-server", None).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("dirs");
+    let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+    let db = Arc::new(Database::open_in_memory().expect("db"));
+    let llm1 = LlmClient::new(format!("http://{addr1}/v1"), "", "m1").expect("llm1");
+    let llm2 = LlmClient::new(format!("http://{addr2}/v1"), "", "m2").expect("llm2");
+
+    let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm1);
+    let make_job = |id: &str| WikiEvolveJob {
+        trigger_kind: WikiTriggerKind::PiChatConfirmed,
+        source: WikiSourcePayload {
+            source_id: id.to_owned(),
+            kind: "pi_chat".to_owned(),
+            title: id.to_owned(),
+            locator: format!("session://{id}"),
+            author: None,
+            content: "content".to_owned(),
+            user_note: None,
+        },
+        hint_query: None,
+    };
+
+    let u1 = updater.clone();
+    let inflight = tokio::spawn(async move { u1.enqueue(make_job("j1")).await });
+    entered.notified().await;
+
+    // Hot-swap LLM while j1 is in flight on server 1.
+    updater.set_llm(llm2);
+    release.notify_one();
+
+    let r1 = tokio::time::timeout(Duration::from_secs(5), inflight)
+        .await
+        .expect("inflight timeout")
+        .expect("join")
+        .expect("inflight job must complete without abort");
+    assert_eq!(r1.touched_slugs, vec!["claims/old-server"]);
+
+    // Subsequent job uses server 2 via the exact same worker.
+    let r2 = tokio::time::timeout(Duration::from_secs(5), updater.enqueue(make_job("j2")))
+        .await
+        .expect("second timeout")
+        .expect("second job must hit swapped llm");
+    assert_eq!(r2.touched_slugs, vec!["claims/new-server"]);
+
+    updater.abort_and_shutdown().await;
+    srv1.abort();
+    srv2.abort();
+}
+
+#[tokio::test]
+async fn test_wiki_updater_dropping_last_clone_aborts_worker_and_releases_store() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("dirs");
+    let store = Arc::new(WikiStore::open(&paths).expect("open wiki"));
+    let db = Arc::new(Database::open_in_memory().expect("db"));
+    let llm = LlmClient::new(format!("http://{addr}/v1"), "", "m").expect("llm");
+
+    let updater = WikiUpdater::spawn(Arc::clone(&store), db, paths, llm);
+    assert_eq!(Arc::strong_count(&store), 2);
+    let updater_clone = updater.clone();
+    drop(updater);
+    // Worker must stay alive while one clone remains.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(Arc::strong_count(&store), 2);
+
+    drop(updater_clone);
+    for _ in 0..50 {
+        if Arc::strong_count(&store) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "dropping last WikiUpdater clone must abort worker and release Arc<WikiStore>"
+    );
+    srv.abort();
+}

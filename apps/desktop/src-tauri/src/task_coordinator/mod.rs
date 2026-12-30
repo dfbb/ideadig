@@ -13,10 +13,10 @@ mod translation_queue;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex, RwLock};
+use std::sync::{Arc, Barrier, Mutex};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use free_translate::FreeTranslator;
+use free_llm::FreeLlmClient;
 use ideadig_connectors::{RssConnector, SocialConnector};
 use ideadig_core::{
     AppPaths, ColdStartResult, ColdStartService, ContentProfileCatalog, DEGRADED_LLM_NOTICE_KEY,
@@ -27,31 +27,12 @@ use ideadig_core::{
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::host_event::{HostEvent, HostEventMessage, InterestGenerationPayload};
+use crate::state::RuntimeEnvHandle;
 use translation_queue::{TranslationScanGate, TranslationTrack};
 
 pub use translation_queue::{
     QUEUE_UNAVAILABLE_BACKOFF_SECS, TranslationSubmitResult, TranslationTrigger,
 };
-
-/// Shared core dependencies owned in-process by [`TaskCoordinator`].
-pub struct CoordinatorServices {
-    pub paths: AppPaths,
-    pub resource_dir: Option<PathBuf>,
-    pub db: Arc<Database>,
-    pub wiki_store: Arc<WikiStore>,
-    pub social: Arc<SocialConnector>,
-    pub rss: RssConnector,
-    pub llm: LlmClient,
-    pub free_translator: Arc<FreeTranslator>,
-    pub wiki_updater: WikiUpdater,
-    pub interest_model: Arc<LocalInterestModel>,
-    pub profile_catalog: Arc<ContentProfileCatalog>,
-    pub interest_domain: Arc<InterestDomain>,
-    pub feed_pool: Arc<FeedPoolAndFeedback>,
-    pub recommender_pipeline: Arc<RecommenderPipeline>,
-    pub daily_sync: DailySyncService,
-    pub cold_start: ColdStartService,
-}
 
 /// Collection / background task kind supported by [`TaskCoordinator::cancel_task`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,29 +168,14 @@ impl Drop for CancelSlotGuard {
 pub type ChromeDisconnectGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Callback returning live main LLM usability when host secrets/health change dynamically.
-pub type LlmUsableCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-
 /// Deep coordinator managing multi-track concurrent execution without any Tauri window dependency.
 pub struct TaskCoordinator {
-    paths: RwLock<AppPaths>,
+    env: RuntimeEnvHandle,
     resource_dir: Option<PathBuf>,
-    db: RwLock<Arc<Database>>,
-    wiki_store: RwLock<Arc<WikiStore>>,
-    social: RwLock<Arc<SocialConnector>>,
     rss: RssConnector,
-    llm: RwLock<LlmClient>,
-    free_translator: RwLock<Arc<FreeTranslator>>,
-    wiki_updater: RwLock<WikiUpdater>,
-    interest_model: RwLock<Arc<LocalInterestModel>>,
-    profile_catalog: RwLock<Arc<ContentProfileCatalog>>,
-    interest_domain: RwLock<Arc<InterestDomain>>,
-    feed_pool: RwLock<Arc<FeedPoolAndFeedback>>,
-    recommender_pipeline: RwLock<Arc<RecommenderPipeline>>,
-    daily_sync: RwLock<DailySyncService>,
-    cold_start: RwLock<ColdStartService>,
+    free_llm: Option<Arc<FreeLlmClient>>,
     host_event: Arc<dyn HostEvent>,
     chrome_disconnect_gate: Option<ChromeDisconnectGate>,
-    llm_usable_check: Option<LlmUsableCheck>,
 
     // Canonical lock order: rss_status -> active_search_status -> bookmark_sync_status -> interest_queue -> translation.
     // `translation` is a strict leaf lock: never acquire another lock while holding it, never hold across `.await`,
@@ -233,35 +199,28 @@ pub struct TaskCoordinator {
 }
 
 impl TaskCoordinator {
-    pub fn new(services: CoordinatorServices, host_event: Arc<dyn HostEvent>) -> Self {
-        let last_sync_at = services
+    pub fn new(
+        env: RuntimeEnvHandle,
+        resource_dir: Option<PathBuf>,
+        rss: RssConnector,
+        host_event: Arc<dyn HostEvent>,
+    ) -> Self {
+        let initial = env.snapshot();
+        let last_sync_at = initial
             .db
             .get_latest_job_run("daily_sync")
             .ok()
             .flatten()
             .and_then(|r| r.finished_at.or(Some(r.started_at)));
 
-        let persona_evolve_running = services.daily_sync.persona_evolve_flag();
+        let persona_evolve_running = initial.daily_sync.persona_evolve_flag();
         Self {
-            paths: RwLock::new(services.paths),
-            resource_dir: services.resource_dir,
-            db: RwLock::new(services.db),
-            wiki_store: RwLock::new(services.wiki_store),
-            social: RwLock::new(services.social),
-            rss: services.rss,
-            llm: RwLock::new(services.llm),
-            free_translator: RwLock::new(services.free_translator),
-            wiki_updater: RwLock::new(services.wiki_updater),
-            interest_model: RwLock::new(services.interest_model),
-            profile_catalog: RwLock::new(services.profile_catalog),
-            interest_domain: RwLock::new(services.interest_domain),
-            feed_pool: RwLock::new(services.feed_pool),
-            recommender_pipeline: RwLock::new(services.recommender_pipeline),
-            daily_sync: RwLock::new(services.daily_sync),
-            cold_start: RwLock::new(services.cold_start),
+            env,
+            resource_dir,
+            rss,
+            free_llm: None,
             host_event,
             chrome_disconnect_gate: None,
-            llm_usable_check: None,
             rss_status: Arc::new(Mutex::new(SyncRuntimeState {
                 last_sync_at,
                 ..Default::default()
@@ -290,9 +249,13 @@ impl TaskCoordinator {
         self
     }
 
-    pub fn with_llm_usable_check(mut self, check: LlmUsableCheck) -> Self {
-        self.llm_usable_check = Some(check);
+    pub fn with_free_llm(mut self, free_llm: Arc<FreeLlmClient>) -> Self {
+        self.free_llm = Some(free_llm);
         self
+    }
+
+    pub fn persona_evolve_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.persona_evolve_running)
     }
 
     #[doc(hidden)]
@@ -301,43 +264,6 @@ impl TaskCoordinator {
             .translation_scan_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some((entered, release));
-    }
-
-    pub fn replace_services(&self, services: CoordinatorServices) {
-        *self.paths.write().unwrap_or_else(|p| p.into_inner()) = services.paths;
-        *self.db.write().unwrap_or_else(|p| p.into_inner()) = services.db;
-        *self.wiki_store.write().unwrap_or_else(|p| p.into_inner()) = services.wiki_store;
-        *self.social.write().unwrap_or_else(|p| p.into_inner()) = services.social;
-        *self.llm.write().unwrap_or_else(|p| p.into_inner()) = services.llm;
-        *self
-            .free_translator
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.free_translator;
-        *self
-            .wiki_updater
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.wiki_updater;
-        *self
-            .interest_model
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.interest_model;
-        *self
-            .profile_catalog
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.profile_catalog;
-        *self
-            .interest_domain
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.interest_domain;
-        *self.feed_pool.write().unwrap_or_else(|p| p.into_inner()) = services.feed_pool;
-        *self
-            .recommender_pipeline
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = services.recommender_pipeline;
-        *self.daily_sync.write().unwrap_or_else(|p| p.into_inner()) = services
-            .daily_sync
-            .with_persona_evolve_flag(Arc::clone(&self.persona_evolve_running));
-        *self.cold_start.write().unwrap_or_else(|p| p.into_inner()) = services.cold_start;
     }
 
     pub fn reset_status_after_storage_reload(&self, last_sync_at: Option<String>) {
@@ -408,19 +334,19 @@ impl TaskCoordinator {
     }
 
     pub fn paths(&self) -> AppPaths {
-        self.paths.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.env.snapshot().paths.clone()
     }
 
     pub fn db(&self) -> Arc<Database> {
-        Arc::clone(&self.db.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.env.snapshot().db)
     }
 
     pub fn wiki_store(&self) -> Arc<WikiStore> {
-        Arc::clone(&self.wiki_store.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.env.snapshot().wiki_store)
     }
 
     pub fn social(&self) -> Arc<SocialConnector> {
-        Arc::clone(&self.social.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.env.snapshot().social)
     }
 
     pub fn rss(&self) -> &RssConnector {
@@ -428,68 +354,39 @@ impl TaskCoordinator {
     }
 
     pub fn llm(&self) -> LlmClient {
-        self.llm.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.env.snapshot().llm.clone()
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
-        self.wiki_updater
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.env.snapshot().wiki_updater.clone()
     }
 
     pub fn interest_model(&self) -> Arc<LocalInterestModel> {
-        Arc::clone(
-            &self
-                .interest_model
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().interest_model)
     }
 
     pub fn profile_catalog(&self) -> Arc<ContentProfileCatalog> {
-        Arc::clone(
-            &self
-                .profile_catalog
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().profile_catalog)
     }
 
     pub fn interest_domain(&self) -> Arc<InterestDomain> {
-        Arc::clone(
-            &self
-                .interest_domain
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().interest_domain)
     }
 
     pub fn feed_pool(&self) -> Arc<FeedPoolAndFeedback> {
-        Arc::clone(&self.feed_pool.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.env.snapshot().feed_pool)
     }
 
     pub fn recommender_pipeline(&self) -> Arc<RecommenderPipeline> {
-        Arc::clone(
-            &self
-                .recommender_pipeline
-                .read()
-                .unwrap_or_else(|p| p.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().recommender_pipeline)
     }
 
     pub fn daily_sync_service(&self) -> DailySyncService {
-        self.daily_sync
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.env.snapshot().daily_sync.clone()
     }
 
     pub fn cold_start_service(&self) -> ColdStartService {
-        self.cold_start
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.env.snapshot().cold_start.clone()
     }
 
     pub fn host_event(&self) -> Arc<dyn HostEvent> {
@@ -540,10 +437,32 @@ impl TaskCoordinator {
     }
 
     pub fn main_llm_usable(&self) -> bool {
-        if let Some(check) = &self.llm_usable_check {
-            return check();
+        let free_enabled = self.free_llm.as_ref().is_some_and(|f| f.is_enabled());
+        self.env.snapshot().routing.is_usable(free_enabled)
+    }
+
+    /// Unified idle check covering all 6 active workloads (including the translation queue)
+    /// without self-rejecting when called under `storage_migration_running`.
+    pub fn assert_idle_for_storage_reload(&self) -> Result<(), String> {
+        if self.is_rss_sync_running() {
+            return Err("RSS 每日采集正在进行中，请等待完成后再切换存储目录".to_owned());
         }
-        self.llm().is_usable()
+        if self.is_active_search_running() {
+            return Err("6 平台主动搜索正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        if self.is_bookmark_sync_running() {
+            return Err("社媒收藏抓取正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        if self.is_interest_gen_running() {
+            return Err("关注点生成/冷启动正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        if self.is_persona_evolve_running() {
+            return Err("兴趣画像演化正在进行中，请等待完成后再切换存储目录".to_owned());
+        }
+        if self.is_translation_running() {
+            return Err("内容翻译队列正在进行中，请等待完成或暂停后再切换存储目录".to_owned());
+        }
+        Ok(())
     }
 
 

@@ -18,14 +18,16 @@ use ideadig_connectors::{RssConnector, SocialConnector, parse_opml};
 use ideadig_core::prompts::p06_daily_item_summarize_analyze;
 use ideadig_core::{
     AppPaths, BlueprintRequest, ColdStartOptions, ColdStartService, ContentProfileCatalog,
-    DEFAULT_LLM_MODEL, Database, DocStudioService, FeedEnrichmentUpdate, FeedbackAction,
-    FeedbackService, LlmClient, LocalInterestModel, NewCorpusDoc, NewFeedItem,
+    DEFAULT_LLM_MODEL, DailySyncService, Database, DocStudioService, FeedEnrichmentUpdate,
+    FeedPoolAndFeedback, FeedbackAction, FeedbackService, InterestDomain, LlmClient,
+    LlmRoutingPlan, LocalInterestModel, LocalModelHealthRegistry, NewCorpusDoc, NewFeedItem,
     PipelineCandidate, PipelineInput, RecommenderPipeline, SECTION_AI_INFERENCE,
-    SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE, Settings, StudioExportFormat, WikiStore,
-    WikiUpdater, dedupe_and_cluster, default_openrouter_base_url, ensure_default_configs,
-    load_interests, load_methodology, load_profile, save_settings,
+    SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE, SecretStore, Settings, StudioExportFormat,
+    WikiStore, WikiUpdater, dedupe_and_cluster, default_openrouter_base_url,
+    ensure_default_configs, load_interests, load_methodology, load_profile, save_settings,
 };
 use ideadig_desktop_lib::backend_impl::CoreToolBackend;
+use ideadig_desktop_lib::state::{RuntimeEnv, RuntimeEnvHandle};
 use ideadig_ingest::{DocFormat, scan_directory};
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -494,14 +496,91 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
         SocialConnector::new(paths.cache_dir().join("webcli"), paths.adapters_dir())
             .expect("SocialConnector"),
     );
-    let backend = Arc::new(CoreToolBackend::new(
+    let e2e_secrets = SecretStore::in_memory();
+    let e2e_routing = LlmRoutingPlan::resolve(
+        &settings,
+        &e2e_secrets,
+        LocalModelHealthRegistry::new().llm,
+    );
+    let e2e_free_translator = Arc::new(
+        free_translate::FreeTranslator::builder()
+            .build()
+            .expect("FreeTranslator"),
+    );
+    let e2e_feedback =
+        FeedbackService::new(paths.clone(), Arc::clone(&db), Some(wiki_updater.clone()));
+    let e2e_domain = Arc::new(InterestDomain::new(
         paths.clone(),
         Arc::clone(&db),
-        Arc::clone(&wiki_store),
-        social,
-        wiki_updater,
-        doc_studio,
+        llm.clone(),
+        Arc::clone(&interest_model),
+        Arc::clone(&profile_catalog),
     ));
+    let e2e_feed_pool = Arc::new(
+        FeedPoolAndFeedback::new(
+            Arc::clone(&db),
+            Arc::clone(&interest_model),
+            Some(wiki_updater.clone()),
+        )
+        .with_catalog(Arc::clone(&profile_catalog))
+        .with_recommendation(settings.recommendation.clone()),
+    );
+    let e2e_pipeline = Arc::new(
+        RecommenderPipeline::new(
+            paths.clone(),
+            Arc::clone(&db),
+            llm.clone(),
+            Arc::clone(&interest_model),
+            Arc::clone(&profile_catalog),
+            Some((*social).clone()),
+            Some(Arc::clone(&wiki_store)),
+        )
+        .with_recommendation(settings.recommendation.clone()),
+    );
+    let e2e_daily_sync = DailySyncService::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm.clone(),
+        rss.clone(),
+        Some((*social).clone()),
+        Some(Arc::clone(&wiki_store)),
+        Some(e2e_feedback.clone()),
+    )
+    .with_interest_model(Arc::clone(&interest_model))
+    .with_content_profile_catalog(Arc::clone(&profile_catalog));
+    let e2e_cold_start = ColdStartService::new(
+        paths.clone(),
+        Arc::clone(&db),
+        llm.clone(),
+        Some(wiki_updater.clone()),
+        Some((*social).clone()),
+    )
+    .with_interest_model(Arc::clone(&interest_model))
+    .with_content_profile_catalog(Arc::clone(&profile_catalog));
+    let e2e_env = RuntimeEnvHandle::new(Arc::new(RuntimeEnv {
+        generation: 1,
+        paths: paths.clone(),
+        secrets: e2e_secrets,
+        settings: settings.clone(),
+        routing: e2e_routing,
+        db: Arc::clone(&db),
+        wiki_store: Arc::clone(&wiki_store),
+        social,
+        llm: llm.clone(),
+        primary_only_llm: llm,
+        free_translator: e2e_free_translator,
+        wiki_updater,
+        feedback: e2e_feedback,
+        doc_studio,
+        interest_model: Arc::clone(&interest_model),
+        profile_catalog: Arc::clone(&profile_catalog),
+        interest_domain: e2e_domain,
+        feed_pool: e2e_feed_pool,
+        recommender_pipeline: e2e_pipeline,
+        daily_sync: e2e_daily_sync,
+        cold_start: e2e_cold_start,
+    }));
+    let backend = Arc::new(CoreToolBackend::new(e2e_env));
     let pi_host = PiAgentHost::spawn(
         paths.root.clone(),
         Vec::new(),

@@ -196,6 +196,12 @@ impl TaskCoordinator {
             .snapshot()
     }
 
+    /// Returns `true` when the background translation queue worker is alive or running.
+    pub fn is_translation_running(&self) -> bool {
+        let t = self.translation.lock().unwrap_or_else(|p| p.into_inner());
+        t.worker_alive || matches!(t.phase, TranslationPhase::Running)
+    }
+
     pub fn pause_translation(&self) -> u32 {
         let (cleared, cancels, flush_feed, snap) = {
             let mut t = self.translation.lock().unwrap_or_else(|p| p.into_inner());
@@ -592,12 +598,7 @@ async fn run_translation_worker(
     my_gen: u64,
     run_cancel: CancellationToken,
 ) {
-    let initial_ft = Arc::clone(
-        &coord
-            .free_translator
-            .read()
-            .unwrap_or_else(|p| p.into_inner()),
-    );
+    let initial_ft = Arc::clone(&coord.env.snapshot().free_translator);
     match probe_free_translator(&initial_ft, Some(run_cancel.clone())).await {
         Ok(()) => {
             let snap = {
@@ -731,12 +732,7 @@ async fn run_translation_worker(
 
         let mut cancelled_in_unit = unit_cancel.is_cancelled();
         if !cancelled_in_unit && (!title_only_rows.is_empty() || !body_rows.is_empty()) {
-            let ft = Arc::clone(
-                &coord
-                    .free_translator
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner()),
-            );
+            let ft = Arc::clone(&coord.env.snapshot().free_translator);
             let translator = ContentTranslator::free_only(ft);
             if !title_only_rows.is_empty() {
                 for (id, out) in translator
@@ -902,12 +898,7 @@ async fn run_translation_worker(
         if unit_failed > 0 && unit_translated == 0 {
             consecutive_failed_units += 1;
             if consecutive_failed_units >= QUEUE_CONSECUTIVE_FAILURE_LIMIT {
-                let ft = Arc::clone(
-                    &coord
-                        .free_translator
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner()),
-                );
+                let ft = Arc::clone(&coord.env.snapshot().free_translator);
                 match probe_free_translator(&ft, Some(run_cancel.clone())).await {
                     Ok(()) => {
                         let probe_snap = {

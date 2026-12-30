@@ -3,12 +3,13 @@
 
 mod local_probe;
 mod prefs;
+mod runtime_env;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -30,14 +31,13 @@ use ideadig_core::config::{
     resolve_local_asr_api_key,
 };
 use ideadig_core::{
-    AgentFreeRoute, AgentTierEndpoint, AppPaths, ColdStartService, ContentProfileCatalog,
-    ContentTranslator, CorpusDocRow, DailySyncService, Database, DocStudioService,
-    FeedPoolAndFeedback, FeedbackService, InterestDomain, InterestsConfig, LlmClient,
-    LlmPriority, LlmRoutingPlan, LocalHealthSlot, LocalInterestModel, LocalModelHealthRegistry,
-    NO_INTERESTS_ERROR, OrchestratorSnapshot, ProfileConfig, RecommenderPipeline, SecretStore,
-    Settings, SyncProgress, SyncTrigger, WikiEvolveJob, WikiSourcePayload, WikiStore,
-    WikiTriggerKind, WikiUpdater, ensure_default_configs, load_interests, load_settings,
-    same_url_origin, save_interests, save_profile, with_llm_priority,
+    AgentFreeRoute, AgentTierEndpoint, AppPaths, ContentTranslator, CorpusDocRow, Database,
+    DocStudioService, FeedbackService, InterestsConfig, LlmClient, LlmPriority, LlmRoutingPlan,
+    LocalHealthSlot, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
+    ProfileConfig, SecretStore, Settings, SyncProgress, SyncTrigger, WikiEvolveJob,
+    WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater, ensure_default_configs,
+    load_interests, load_settings, same_url_origin, save_interests, save_profile,
+    with_llm_priority,
 };
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
@@ -52,14 +52,12 @@ use crate::host_event::{
     HostEvent, HostEventMessage, HostJobKind, InterestGenerationPayload, SyncTrack,
     TauriHostEventAdapter,
 };
-use crate::task_coordinator::{
-    ChromeDisconnectGate, CoordinatorServices, CoordinatorTaskKind, LlmUsableCheck,
-    TaskCoordinator,
-};
+use crate::task_coordinator::{ChromeDisconnectGate, CoordinatorTaskKind, TaskCoordinator};
 use crate::watcher::{CorpusWatcherHandle, start_corpus_watcher};
 
 pub use self::local_probe::LOCAL_MODEL_PROBE_INTERVAL;
 pub use self::prefs::{PiSessionRecord, StudioPptxMeta, UiPrefs};
+pub use self::runtime_env::{BuildMode, RuntimeEnv, RuntimeEnvBuildContext, RuntimeEnvHandle};
 pub use crate::task_coordinator::{
     AtomicFlagGuard, ChromeAlertState, InterestGenRuntimeState, InterestGenTrigger,
     SyncRuntimeState, SyncStatusResetGuard,
@@ -92,20 +90,13 @@ pub enum StateError {
 /// Shared Tauri managed state owning all IdeaDig services and delegating background
 /// multi-track orchestration to [`TaskCoordinator`].
 pub struct AppState {
-    paths: Arc<RwLock<AppPaths>>,
+    env: RuntimeEnvHandle,
     pub resource_dir: Option<PathBuf>,
-    secrets: Arc<RwLock<SecretStore>>,
-    db: RwLock<Arc<Database>>,
-    wiki_store: RwLock<Arc<WikiStore>>,
-    social: RwLock<Arc<SocialConnector>>,
     pub rss: RssConnector,
     free_llm: Arc<FreeLlmClient>,
     free_translator: Arc<FreeTranslator>,
     synced_free_models: Mutex<HashMap<String, Vec<String>>>,
     free_service_health_cache: Mutex<crate::commands::FreeServiceHealthSummary>,
-    wiki_updater: RwLock<WikiUpdater>,
-    feedback: RwLock<FeedbackService>,
-    doc_studio: RwLock<DocStudioService>,
     pub local_model_health: LocalModelHealthRegistry,
     local_probe_stop: Arc<AtomicBool>,
     local_probe_stop_notify: Arc<Notify>,
@@ -145,15 +136,7 @@ impl AppState {
     ) -> Result<Self, StateError> {
         ensure_default_configs(&paths)?;
 
-        let db = Arc::new(Database::open(&paths.db_path())?);
-        let wiki_store = Arc::new(WikiStore::open(&paths)?);
-        let social = Arc::new(
-            SocialConnector::new(paths.cache_dir().join("webcli"), paths.adapters_dir())?
-                .with_vidcli_temp_dir(paths.cache_dir().join("vidcli_tmp")),
-        );
-        social.set_media_dir(paths.media_dir());
         let rss = RssConnector::new()?;
-
         let local_model_health = LocalModelHealthRegistry::new();
         let host_event = Arc::new(TauriHostEventAdapter::default());
         {
@@ -164,11 +147,7 @@ impl AppState {
         }
 
         let settings = load_settings(&paths)?;
-        social.set_diting_auto_update(settings.diting_auto_update);
-        let routing = LlmRoutingPlan::resolve(&settings, &secrets, local_model_health.llm.clone());
         let synced_free_models = Mutex::new(HashMap::new());
-        sync_active_pi_models_manifest(&paths, &routing, &synced_free_models)?;
-
         let free_llm = Arc::new(
             FreeLlmClient::builder()
                 .config(build_free_llm_config(&paths, &settings))
@@ -185,68 +164,31 @@ impl AppState {
                 .build()?,
         );
 
-        let llm = routing.build_general_client(Arc::clone(&free_llm))?;
-        social.set_asr_config(build_asr_config(&settings, &secrets)?);
-        social.set_local_asr_config(build_local_asr_config(
-            &settings,
-            &secrets,
-            &local_model_health.asr,
-            &(Arc::clone(&host_event) as Arc<dyn HostEvent>),
+        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&host_event) as Arc<dyn HostEvent>;
+        let initial_env = Arc::new(RuntimeEnv::build(
+            BuildMode::Fresh {
+                paths: paths.clone(),
+                secrets,
+            },
+            RuntimeEnvBuildContext {
+                generation: 1,
+                settings: settings.clone(),
+                resource_dir: resource_dir.as_ref(),
+                rss: &rss,
+                free_llm: &free_llm,
+                free_translator: &free_translator,
+                local_model_health: &local_model_health,
+                host_event: &host_event_dyn,
+                synced_free_models: &synced_free_models,
+                persona_evolve_running: None,
+                tokio_handle: Some(&tokio_handle),
+            },
         )?);
+        let env = RuntimeEnvHandle::new(initial_env);
 
-        let wiki_updater = {
-            let _enter = tokio_handle.enter();
-            WikiUpdater::spawn(
-                Arc::clone(&wiki_store),
-                Arc::clone(&db),
-                paths.clone(),
-                llm.clone(),
-            )
-        };
-        let feedback = FeedbackService::new(paths.clone(), Arc::clone(&db), Some(wiki_updater.clone()));
-        let interest_model = Arc::new(LocalInterestModel::load_bundled(
-            &db,
-            resource_dir.as_deref(),
-            Some(&paths.root),
-        )?);
-        let profile_catalog = Arc::new(ContentProfileCatalog::load(
-            paths.clone(),
-            resource_dir.clone(),
-        )?);
-        let coord_services = build_coordinator_services(
-            paths.clone(),
-            resource_dir.clone(),
-            Arc::clone(&db),
-            Arc::clone(&wiki_store),
-            Arc::clone(&social),
-            rss.clone(),
-            llm.clone(),
-            Arc::clone(&free_translator),
-            wiki_updater.clone(),
-            feedback.clone(),
-            interest_model,
-            profile_catalog,
-            &settings,
-        )?;
-        let doc_studio = DocStudioService::new(
-            paths.clone(),
-            Arc::clone(&db),
-            llm,
-            Some(Arc::clone(&wiki_store)),
-        );
-
-        let tool_backend = Arc::new(CoreToolBackend::new(
-            paths.clone(),
-            Arc::clone(&db),
-            Arc::clone(&wiki_store),
-            Arc::clone(&social),
-            wiki_updater.clone(),
-            doc_studio.clone(),
-        ));
-
+        let tool_backend = Arc::new(CoreToolBackend::new(env.clone()));
         let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-
         let approval_cb = build_approval_callback(
             Arc::clone(&pending_approvals),
             host_event.handle_slot(),
@@ -274,9 +216,6 @@ impl AppState {
         let pi_sessions = load_pi_sessions(&paths);
         let studio_pptx_meta = load_all_studio_pptx_meta(&paths);
 
-        let paths_arc = Arc::new(RwLock::new(paths));
-        let secrets_arc = Arc::new(RwLock::new(secrets));
-
         let ui_prefs_for_gate = Arc::clone(&ui_prefs);
         let chrome_gate: ChromeDisconnectGate = Arc::new(move |today| {
             ui_prefs_for_gate
@@ -286,29 +225,16 @@ impl AppState {
                 .as_deref()
                 != Some(today)
         });
-        let paths_for_llm = Arc::clone(&paths_arc);
-        let secrets_for_llm = Arc::clone(&secrets_arc);
-        let health_for_llm = local_model_health.clone();
-        let free_llm_for_check = Arc::clone(&free_llm);
-        let llm_usable_check: LlmUsableCheck = Arc::new(move || {
-            let p = paths_for_llm.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let s = secrets_for_llm.read().unwrap_or_else(|e| e.into_inner()).clone();
-            load_settings(&p)
-                .ok()
-                .map(|cfg| {
-                    LlmRoutingPlan::resolve(&cfg, &s, health_for_llm.llm.clone())
-                        .is_usable(free_llm_for_check.is_enabled())
-                })
-                .unwrap_or(false)
-        });
 
         let coordinator = Arc::new(
             TaskCoordinator::new(
-                coord_services,
-                Arc::clone(&host_event) as Arc<dyn HostEvent>,
+                env.clone(),
+                resource_dir.clone(),
+                rss.clone(),
+                host_event_dyn,
             )
             .with_chrome_disconnect_gate(chrome_gate)
-            .with_llm_usable_check(llm_usable_check),
+            .with_free_llm(Arc::clone(&free_llm)),
         );
         let sync_status = coordinator.rss_status_handle();
         let active_search_status = coordinator.active_search_status_handle();
@@ -317,28 +243,20 @@ impl AppState {
         let local_probe_stop = Arc::new(AtomicBool::new(false));
         let local_probe_stop_notify = Arc::new(Notify::new());
         spawn_local_model_probe_thread(
-            Arc::clone(&paths_arc),
-            Arc::clone(&secrets_arc),
+            env.clone(),
             local_model_health.clone(),
             Arc::clone(&local_probe_stop),
             Arc::clone(&local_probe_stop_notify),
         );
 
         Ok(Self {
-            paths: paths_arc,
+            env,
             resource_dir,
-            secrets: secrets_arc,
-            db: RwLock::new(db),
-            wiki_store: RwLock::new(wiki_store),
-            social: RwLock::new(social),
             rss,
             free_llm,
             free_translator,
             synced_free_models,
             free_service_health_cache: Mutex::new(crate::commands::FreeServiceHealthSummary::default()),
-            wiki_updater: RwLock::new(wiki_updater),
-            feedback: RwLock::new(feedback),
-            doc_studio: RwLock::new(doc_studio),
             local_model_health,
             local_probe_stop,
             local_probe_stop_notify,
@@ -357,45 +275,28 @@ impl AppState {
         })
     }
 
+    pub fn env_snapshot(&self) -> Arc<RuntimeEnv> {
+        self.env.snapshot()
+    }
+
     pub fn paths(&self) -> AppPaths {
-        self.paths
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().paths.clone()
     }
 
     pub fn secrets(&self) -> SecretStore {
-        self.secrets
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().secrets.clone()
     }
 
     pub fn db(&self) -> Arc<Database> {
-        Arc::clone(
-            &self
-                .db
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().db)
     }
 
     pub fn wiki_store(&self) -> Arc<WikiStore> {
-        Arc::clone(
-            &self
-                .wiki_store
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().wiki_store)
     }
 
     pub fn social(&self) -> Arc<SocialConnector> {
-        Arc::clone(
-            &self
-                .social
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        Arc::clone(&self.env.snapshot().social)
     }
 
     pub fn free_llm(&self) -> Arc<FreeLlmClient> {
@@ -407,15 +308,10 @@ impl AppState {
     }
 
     pub fn content_translator(&self) -> Result<ContentTranslator, StateError> {
-        let paths = self.paths();
-        let secrets = self.secrets();
-        let settings = load_settings(&paths)?;
-        let primary_only =
-            LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone())
-                .build_primary_only_client()?;
+        let env = self.env.snapshot();
         Ok(ContentTranslator::with_free_translator(
             Arc::clone(&self.free_translator),
-            primary_only,
+            env.primary_only_llm.clone(),
         ))
     }
 
@@ -483,61 +379,21 @@ impl AppState {
         self: &Arc<Self>,
         new_paths: AppPaths,
     ) -> Result<(), StateError> {
-        {
-            let st = self
-                .sync_status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if st.syncing {
-                return Err(StateError::Busy(
-                    "RSS 每日采集正在进行中，请等待完成后再切换存储目录".to_owned(),
-                ));
-            }
-        }
-        if self.coordinator.is_active_search_running() {
-            return Err(StateError::Busy(
-                "6 平台主动搜索正在进行中，请等待完成后再切换存储目录".to_owned(),
-            ));
-        }
-        if self.coordinator.is_bookmark_sync_running() {
-            return Err(StateError::Busy(
-                "社媒收藏抓取正在进行中，请等待完成后再切换存储目录".to_owned(),
-            ));
-        }
-        if self.coordinator.interest_gen_runtime().running {
-            return Err(StateError::Busy(
-                "关注点生成/冷启动正在进行中，请等待完成后再切换存储目录".to_owned(),
-            ));
-        }
-        if self.task_coordinator().is_persona_evolve_running() {
-            return Err(StateError::Busy(
-                "兴趣画像演化正在进行中，请等待完成后再切换存储目录".to_owned(),
-            ));
-        }
+        self.coordinator
+            .assert_idle_for_storage_reload()
+            .map_err(StateError::Busy)?;
 
         self.stop_scheduler_and_watcher();
-        self.wiki_updater().abort_and_shutdown().await;
-        if let Err(err) = self.db().checkpoint_wal() {
+        let prev_env = self.env.snapshot();
+        prev_env.wiki_updater.abort_and_shutdown().await;
+        if let Err(err) = prev_env.db.checkpoint_wal() {
             warn!("failed to checkpoint SQLite WAL before storage reload: {err}");
         }
 
         ensure_default_configs(&new_paths)?;
 
         let new_secrets = SecretStore::encrypted_file(new_paths.secrets_path());
-        let new_db = Arc::new(Database::open(&new_paths.db_path())?);
-        let new_wiki_store = Arc::new(WikiStore::open(&new_paths)?);
-        let old_social = self.social();
-        let new_social = Arc::new(
-            SocialConnector::new(
-                new_paths.cache_dir().join("webcli"),
-                new_paths.adapters_dir(),
-            )?
-            .with_vidcli_temp_dir(new_paths.cache_dir().join("vidcli_tmp")),
-        );
-        new_social.set_media_dir(new_paths.media_dir());
-
         let settings = load_settings(&new_paths)?;
-        new_social.set_diting_auto_update(settings.diting_auto_update);
         self.free_llm
             .rebind_cache_dir(new_paths.cache_dir())
             .await;
@@ -545,125 +401,44 @@ impl AppState {
             .rebind_cache_dir(new_paths.cache_dir())
             .await;
         self.reconfigure_free_services(&new_paths, &settings, &new_secrets);
-        let routing = LlmRoutingPlan::resolve(
-            &settings,
-            &new_secrets,
-            self.local_model_health.llm.clone(),
-        );
-        sync_active_pi_models_manifest(&new_paths, &routing, &self.synced_free_models)?;
 
-        let llm = routing.build_general_client(Arc::clone(&self.free_llm))?;
-        new_social.set_asr_config(build_asr_config(&settings, &new_secrets)?);
-        new_social.set_local_asr_config(build_local_asr_config(
-            &settings,
-            &new_secrets,
-            &self.local_model_health.asr,
-            &(Arc::clone(&self.host_event) as Arc<dyn HostEvent>),
+        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
+        let next_env = Arc::new(RuntimeEnv::build(
+            BuildMode::Fresh {
+                paths: new_paths.clone(),
+                secrets: new_secrets,
+            },
+            RuntimeEnvBuildContext {
+                generation: self.env.next_generation(),
+                settings: settings.clone(),
+                resource_dir: self.resource_dir.as_ref(),
+                rss: &self.rss,
+                free_llm: &self.free_llm,
+                free_translator: &self.free_translator,
+                local_model_health: &self.local_model_health,
+                host_event: &host_event_dyn,
+                synced_free_models: &self.synced_free_models,
+                persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
+                tokio_handle: None,
+            },
         )?);
-
-        let new_updater = WikiUpdater::spawn(
-            Arc::clone(&new_wiki_store),
-            Arc::clone(&new_db),
-            new_paths.clone(),
-            llm.clone(),
-        );
-        let new_feedback = FeedbackService::new(
-            new_paths.clone(),
-            Arc::clone(&new_db),
-            Some(new_updater.clone()),
-        );
-        let new_interest_model = Arc::new(LocalInterestModel::load_bundled(
-            &new_db,
-            self.resource_dir.as_deref(),
-            Some(&new_paths.root),
-        )?);
-        let new_profile_catalog = Arc::new(ContentProfileCatalog::load(
-            new_paths.clone(),
-            self.resource_dir.clone(),
-        )?);
-        let coord_services = build_coordinator_services(
-            new_paths.clone(),
-            self.resource_dir.clone(),
-            Arc::clone(&new_db),
-            Arc::clone(&new_wiki_store),
-            Arc::clone(&new_social),
-            self.rss.clone(),
-            llm.clone(),
-            Arc::clone(&self.free_translator),
-            new_updater.clone(),
-            new_feedback.clone(),
-            new_interest_model,
-            new_profile_catalog,
-            &settings,
-        )?;
-        let new_doc_studio = DocStudioService::new(
-            new_paths.clone(),
-            Arc::clone(&new_db),
-            llm,
-            Some(Arc::clone(&new_wiki_store)),
-        );
-
-        self.tool_backend.update_storage_and_services(
-            new_paths.clone(),
-            Arc::clone(&new_db),
-            Arc::clone(&new_wiki_store),
-            Arc::clone(&new_social),
-            new_updater.clone(),
-            new_doc_studio.clone(),
-        );
+        let new_db = Arc::clone(&next_env.db);
 
         let new_ui_prefs = load_ui_prefs(&new_paths);
         crate::i18n::apply_locale_mode(crate::i18n::LocaleMode::from_preference(
             &new_ui_prefs.locale,
         ));
-        {
-            let mut ui_prefs_guard = self
-                .ui_prefs
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let old_env = {
+            let mut ui_prefs_guard = self.ui_prefs.lock().unwrap_or_else(|p| p.into_inner());
             crate::widget::cancel_pending_move_persist();
-            *self
-                .paths
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_paths.clone();
+            let old = self.env.swap(next_env);
             *ui_prefs_guard = new_ui_prefs;
-        }
-        *self
-            .secrets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_secrets;
-        *self
-            .db
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&new_db);
-        *self
-            .wiki_store
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_wiki_store;
-        *self
-            .social
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_social;
-        old_social.webcli().shutdown_nonblocking();
-        *self
-            .wiki_updater
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_updater;
-        *self
-            .feedback
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_feedback;
-        *self
-            .doc_studio
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_doc_studio;
-        self.coordinator.replace_services(coord_services);
+            old
+        };
+        old_env.social.webcli().shutdown_nonblocking();
 
         let new_pi_sessions = load_pi_sessions(&new_paths);
-        *self
-            .pi_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = new_pi_sessions;
+        *self.pi_sessions.lock().unwrap_or_else(|p| p.into_inner()) = new_pi_sessions;
 
         let new_studio_meta = load_all_studio_pptx_meta(&new_paths);
         *self
@@ -676,7 +451,8 @@ impl AppState {
             .ok()
             .flatten()
             .and_then(|r| r.finished_at.or(Some(r.started_at)));
-        self.coordinator.reset_status_after_storage_reload(last_sync_at);
+        self.coordinator
+            .reset_status_after_storage_reload(last_sync_at);
 
         if let Err(err) = self
             .pi_host
@@ -701,97 +477,42 @@ impl AppState {
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
-        self.wiki_updater
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().wiki_updater.clone()
     }
 
     pub fn feedback_service(&self) -> FeedbackService {
-        self.feedback
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().feedback.clone()
     }
 
     pub fn doc_studio_service(&self) -> DocStudioService {
-        self.doc_studio
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.env.snapshot().doc_studio.clone()
     }
 
-    /// Rebuilds LLM-dependent core services while reusing the resident `LocalInterestModel`
-    /// and reloading `ContentProfileCatalog` in place.
+    /// Rebuilds LLM-dependent core services while reusing the resident `LocalInterestModel`,
+    /// reloading `ContentProfileCatalog` in place, and hot-swapping `WikiUpdater`'s LLM.
     pub async fn refresh_clients(&self) -> Result<(), StateError> {
-        let paths = self.paths();
-        let secrets = self.secrets();
-        let db = self.db();
-        let wiki_store = self.wiki_store();
-        let social = self.social();
+        let prev = self.env.snapshot();
+        let settings = load_settings(&prev.paths)?;
+        self.reconfigure_free_services(&prev.paths, &settings, &prev.secrets);
 
-        let settings = load_settings(&paths)?;
-        self.reconfigure_free_services(&paths, &settings, &secrets);
-        let routing =
-            LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone());
-        sync_active_pi_models_manifest(&paths, &routing, &self.synced_free_models)?;
-
-        let llm = routing.build_general_client(Arc::clone(&self.free_llm))?;
-        social.set_asr_config(build_asr_config(&settings, &secrets)?);
-        social.set_local_asr_config(build_local_asr_config(
-            &settings,
-            &secrets,
-            &self.local_model_health.asr,
-            &(Arc::clone(&self.host_event) as Arc<dyn HostEvent>),
+        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
+        let next_env = Arc::new(RuntimeEnv::build(
+            BuildMode::RefreshClients { prev: &prev },
+            RuntimeEnvBuildContext {
+                generation: self.env.next_generation(),
+                settings: settings.clone(),
+                resource_dir: self.resource_dir.as_ref(),
+                rss: &self.rss,
+                free_llm: &self.free_llm,
+                free_translator: &self.free_translator,
+                local_model_health: &self.local_model_health,
+                host_event: &host_event_dyn,
+                synced_free_models: &self.synced_free_models,
+                persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
+                tokio_handle: None,
+            },
         )?);
-
-        let new_updater = WikiUpdater::spawn(
-            Arc::clone(&wiki_store),
-            Arc::clone(&db),
-            paths.clone(),
-            llm.clone(),
-        );
-        let new_feedback = FeedbackService::new(
-            paths.clone(),
-            Arc::clone(&db),
-            Some(new_updater.clone()),
-        );
-        let resident_model = self.coordinator.interest_model();
-        let resident_catalog = self.coordinator.profile_catalog();
-        let _ = resident_catalog.reload();
-        let coord_services = build_coordinator_services(
-            paths.clone(),
-            self.resource_dir.clone(),
-            Arc::clone(&db),
-            Arc::clone(&wiki_store),
-            social,
-            self.rss.clone(),
-            llm.clone(),
-            Arc::clone(&self.free_translator),
-            new_updater.clone(),
-            new_feedback.clone(),
-            resident_model,
-            resident_catalog,
-            &settings,
-        )?;
-        let new_doc_studio = DocStudioService::new(paths, db, llm, Some(wiki_store));
-
-        self.tool_backend
-            .update_services(new_updater.clone(), new_doc_studio.clone());
-
-        *self
-            .wiki_updater
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_updater;
-        *self
-            .feedback
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_feedback;
-        *self
-            .doc_studio
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_doc_studio;
-        self.coordinator.replace_services(coord_services);
+        self.env.swap(next_env);
 
         self.pi_host
             .reload_skills(settings.extra_skill_dirs.clone())
@@ -931,11 +652,11 @@ impl AppState {
             ));
         }
 
-        let paths = self.paths();
-        let existing_interests = load_interests(&paths)?;
+        let prev = self.env.snapshot();
+        let paths = &prev.paths;
+        let existing_interests = load_interests(paths)?;
 
-        let old_updater = self.wiki_updater();
-        old_updater.abort_and_shutdown().await;
+        prev.wiki_updater.abort_and_shutdown().await;
 
         let preserved_custom_keywords = existing_interests.custom_keywords.len();
         let reset_interests = InterestsConfig {
@@ -943,8 +664,8 @@ impl AppState {
             custom_keywords: existing_interests.custom_keywords,
             pending_candidates: Vec::new(),
         };
-        save_interests(&paths, &reset_interests)?;
-        save_profile(&paths, &ProfileConfig::default())?;
+        save_interests(paths, &reset_interests)?;
+        save_profile(paths, &ProfileConfig::default())?;
 
         let wiki_dir = paths.wiki_dir();
         if wiki_dir.exists() {
@@ -956,76 +677,29 @@ impl AppState {
         }
         paths.ensure_dirs()?;
 
-        let secrets = self.secrets();
-        let db = self.db();
-        let social = self.social();
-        let settings = load_settings(&paths)?;
-        let llm = LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone())
-            .build_general_client(Arc::clone(&self.free_llm))?;
-
-        let new_wiki_store = Arc::new(WikiStore::open(&paths)?);
-        let new_updater = WikiUpdater::spawn(
-            Arc::clone(&new_wiki_store),
-            Arc::clone(&db),
-            paths.clone(),
-            llm.clone(),
-        );
-        let new_feedback = FeedbackService::new(
-            paths.clone(),
-            Arc::clone(&db),
-            Some(new_updater.clone()),
-        );
-        let resident_model = self.coordinator.interest_model();
-        let resident_catalog = self.coordinator.profile_catalog();
-        let _ = resident_catalog.reload();
-        let coord_services = build_coordinator_services(
-            paths.clone(),
-            self.resource_dir.clone(),
-            Arc::clone(&db),
-            Arc::clone(&new_wiki_store),
-            Arc::clone(&social),
-            self.rss.clone(),
-            llm.clone(),
-            Arc::clone(&self.free_translator),
-            new_updater.clone(),
-            new_feedback.clone(),
-            resident_model,
-            resident_catalog,
-            &settings,
-        )?;
-        let new_doc_studio = DocStudioService::new(
-            paths.clone(),
-            Arc::clone(&db),
-            llm,
-            Some(Arc::clone(&new_wiki_store)),
-        );
-
-        self.tool_backend.update_storage_and_services(
-            paths,
-            db,
-            Arc::clone(&new_wiki_store),
-            social,
-            new_updater.clone(),
-            new_doc_studio.clone(),
-        );
-
-        *self
-            .wiki_store
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_wiki_store;
-        *self
-            .wiki_updater
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_updater;
-        *self
-            .feedback
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_feedback;
-        *self
-            .doc_studio
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_doc_studio;
-        self.coordinator.replace_services(coord_services);
+        let settings = load_settings(paths)?;
+        let new_wiki_store = Arc::new(WikiStore::open(paths)?);
+        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
+        let next_env = Arc::new(RuntimeEnv::build(
+            BuildMode::ReinitWiki {
+                prev: &prev,
+                new_wiki_store,
+            },
+            RuntimeEnvBuildContext {
+                generation: self.env.next_generation(),
+                settings,
+                resource_dir: self.resource_dir.as_ref(),
+                rss: &self.rss,
+                free_llm: &self.free_llm,
+                free_translator: &self.free_translator,
+                local_model_health: &self.local_model_health,
+                host_event: &host_event_dyn,
+                synced_free_models: &self.synced_free_models,
+                persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
+                tokio_handle: None,
+            },
+        )?);
+        self.env.swap(next_env);
 
         self.host_event.emit(HostEventMessage::WikiEvolved {
             commit_oid: String::new(),
@@ -1401,92 +1075,6 @@ impl Drop for AppState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_coordinator_services(
-    paths: AppPaths,
-    resource_dir: Option<PathBuf>,
-    db: Arc<Database>,
-    wiki_store: Arc<WikiStore>,
-    social: Arc<SocialConnector>,
-    rss: RssConnector,
-    llm: LlmClient,
-    free_translator: Arc<FreeTranslator>,
-    wiki_updater: WikiUpdater,
-    feedback: FeedbackService,
-    interest_model: Arc<LocalInterestModel>,
-    profile_catalog: Arc<ContentProfileCatalog>,
-    settings: &Settings,
-) -> Result<CoordinatorServices, StateError> {
-    let interest_domain = Arc::new(InterestDomain::new(
-        paths.clone(),
-        Arc::clone(&db),
-        llm.clone(),
-        Arc::clone(&interest_model),
-        Arc::clone(&profile_catalog),
-    ));
-    let feed_pool = Arc::new(
-        FeedPoolAndFeedback::new(
-            Arc::clone(&db),
-            Arc::clone(&interest_model),
-            Some(wiki_updater.clone()),
-        )
-        .with_catalog(Arc::clone(&profile_catalog))
-        .with_recommendation(settings.recommendation.clone()),
-    );
-    let recommender_pipeline = Arc::new(
-        RecommenderPipeline::new(
-            paths.clone(),
-            Arc::clone(&db),
-            llm.clone(),
-            Arc::clone(&interest_model),
-            Arc::clone(&profile_catalog),
-            Some((*social).clone()),
-            Some(Arc::clone(&wiki_store)),
-        )
-        .with_recommendation(settings.recommendation.clone()),
-    );
-    let cold_start = ColdStartService::new(
-        paths.clone(),
-        Arc::clone(&db),
-        llm.clone(),
-        Some(wiki_updater.clone()),
-        Some((*social).clone()),
-    )
-    .with_interest_model(Arc::clone(&interest_model))
-    .with_content_profile_catalog(Arc::clone(&profile_catalog));
-    let daily_sync = DailySyncService::new(
-        paths.clone(),
-        Arc::clone(&db),
-        llm.clone(),
-        rss.clone(),
-        Some((*social).clone()),
-        Some(Arc::clone(&wiki_store)),
-        Some(feedback),
-    )
-    .with_resource_dir(resource_dir.clone())
-    .with_interest_model(Arc::clone(&interest_model))
-    .with_content_profile_catalog(Arc::clone(&profile_catalog));
-
-    Ok(CoordinatorServices {
-        paths,
-        resource_dir,
-        db,
-        wiki_store,
-        social,
-        rss,
-        llm,
-        free_translator,
-        wiki_updater,
-        interest_model,
-        profile_catalog,
-        interest_domain,
-        feed_pool,
-        recommender_pipeline,
-        daily_sync,
-        cold_start,
-    })
-}
-
 fn build_free_llm_config(paths: &AppPaths, settings: &Settings) -> FreeLlmConfig {
     FreeLlmConfig {
         enabled: settings.free_llm_fallback_enabled,
@@ -1519,7 +1107,7 @@ fn build_waterfall_config(
     }
 }
 
-fn sync_active_pi_models_manifest(
+pub(super) fn sync_active_pi_models_manifest(
     paths: &AppPaths,
     routing: &LlmRoutingPlan,
     synced_free_models: &Mutex<HashMap<String, Vec<String>>>,
@@ -1567,7 +1155,7 @@ fn sync_active_pi_models_manifest(
     Ok(())
 }
 
-fn build_asr_config(
+pub(super) fn build_asr_config(
     settings: &Settings,
     secrets: &SecretStore,
 ) -> Result<Option<OpenRouterAsrConfig>, StateError> {
@@ -1579,7 +1167,7 @@ fn build_asr_config(
     }))
 }
 
-fn build_local_asr_config(
+pub(super) fn build_local_asr_config(
     settings: &Settings,
     secrets: &SecretStore,
     slot: &LocalHealthSlot,

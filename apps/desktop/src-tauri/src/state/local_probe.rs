@@ -1,17 +1,16 @@
 //! Background recovery probing for unhealthy configured local LLM/ASR endpoints.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ideadig_core::config::resolve_local_asr_api_key;
-use ideadig_core::{
-    AppPaths, LlmClient, LocalModelHealthRegistry, SecretStore, is_loopback_url, load_settings,
-};
+use ideadig_core::{LlmClient, LocalModelHealthRegistry, is_loopback_url};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use super::AppState;
+use super::runtime_env::RuntimeEnvHandle;
 
 pub const LOCAL_MODEL_PROBE_INTERVAL: Duration = Duration::from_secs(300);
 const LOCAL_MODEL_PROBE_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
@@ -19,30 +18,22 @@ const LOCAL_MODEL_PROBE_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 impl AppState {
     /// Probes every configured local model slot currently marked unavailable once.
     pub async fn probe_unhealthy_local_models_once(&self) -> usize {
-        probe_unhealthy_local_models_once_with(
-            &self.paths,
-            &self.secrets,
-            &self.local_model_health,
-        )
-        .await
+        probe_unhealthy_local_models_once_with(&self.env, &self.local_model_health).await
     }
 }
 
 fn has_unhealthy_configured_local_models(
-    paths: &Arc<RwLock<AppPaths>>,
+    env_handle: &RuntimeEnvHandle,
     health: &LocalModelHealthRegistry,
 ) -> bool {
-    let current_paths = paths.read().unwrap_or_else(|p| p.into_inner()).clone();
-    let Ok(settings) = load_settings(&current_paths) else {
-        return false;
-    };
+    let env = env_handle.snapshot();
+    let settings = &env.settings;
     (settings.has_local_llm() && !health.llm.is_available())
         || (settings.has_local_asr() && !health.asr.is_available())
 }
 
 pub(super) fn spawn_local_model_probe_thread(
-    paths: Arc<RwLock<AppPaths>>,
-    secrets: Arc<RwLock<SecretStore>>,
+    env_handle: RuntimeEnvHandle,
     health: LocalModelHealthRegistry,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
@@ -67,7 +58,7 @@ pub(super) fn spawn_local_model_probe_thread(
                     let notified = unhealthy_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if !has_unhealthy_configured_local_models(&paths, &health) {
+                    if !has_unhealthy_configured_local_models(&env_handle, &health) {
                         backoff_idx = 0;
                         tokio::select! {
                             _ = &mut notified => {}
@@ -88,7 +79,7 @@ pub(super) fn spawn_local_model_probe_thread(
                         break;
                     }
                     let recovered =
-                        probe_unhealthy_local_models_once_with(&paths, &secrets, &health).await;
+                        probe_unhealthy_local_models_once_with(&env_handle, &health).await;
                     if recovered > 0 {
                         backoff_idx = 0;
                     } else {
@@ -104,21 +95,12 @@ pub(super) fn spawn_local_model_probe_thread(
 }
 
 async fn probe_unhealthy_local_models_once_with(
-    paths: &Arc<RwLock<AppPaths>>,
-    secrets: &Arc<RwLock<SecretStore>>,
+    env_handle: &RuntimeEnvHandle,
     health: &LocalModelHealthRegistry,
 ) -> usize {
-    let current_paths = paths
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let current_secrets = secrets
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let Ok(settings) = load_settings(&current_paths) else {
-        return 0;
-    };
+    let env = env_handle.snapshot();
+    let settings = &env.settings;
+    let current_secrets = &env.secrets;
 
     let mut recovered = 0usize;
 

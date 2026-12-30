@@ -192,8 +192,17 @@ enum WriterCommand {
 pub struct WikiUpdater {
     interactive_tx: mpsc::Sender<WriterCommand>,
     bg_tx: mpsc::Sender<WriterCommand>,
-    abort_tx: tokio::sync::watch::Sender<bool>,
+    llm: Arc<std::sync::RwLock<LlmClient>>,
+    abort_guard: Arc<WikiUpdaterAbortGuard>,
     done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+struct WikiUpdaterAbortGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for WikiUpdaterAbortGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
 }
 
 struct WikiWorkerDoneGuard(tokio::sync::watch::Sender<bool>);
@@ -225,7 +234,10 @@ impl WikiUpdater {
     ) -> Self {
         let (interactive_tx, mut interactive_rx) = mpsc::channel::<WriterCommand>(16);
         let (bg_tx, mut bg_rx) = mpsc::channel::<WriterCommand>(64);
+        let llm_slot = Arc::new(std::sync::RwLock::new(llm));
+        let worker_llm = Arc::clone(&llm_slot);
         let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(false);
+        let abort_guard = Arc::new(WikiUpdaterAbortGuard(abort_tx));
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let _done_guard = WikiWorkerDoneGuard(done_tx);
@@ -264,6 +276,10 @@ impl WikiUpdater {
                         } else {
                             crate::llm::LlmPriority::WikiUpdater
                         };
+                        let current_llm = worker_llm
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
 
                         if is_interactive {
                             let planned = tokio::select! {
@@ -272,7 +288,7 @@ impl WikiUpdater {
                                 _ = reply.closed() => continue,
                                 res = crate::llm::with_llm_priority(
                                     llm_priority,
-                                    plan_evolve(&store, &paths, &llm, &job),
+                                    plan_evolve(&store, &paths, &current_llm, &job),
                                 ) => res,
                             };
                             let final_res = match planned {
@@ -298,7 +314,7 @@ impl WikiUpdater {
                                 Some(urgent) = interactive_rx.recv() => BgPlanOutcome::Preempted(urgent),
                                 res = crate::llm::with_llm_priority(
                                     llm_priority,
-                                    plan_evolve(&store, &paths, &llm, &job),
+                                    plan_evolve(&store, &paths, &current_llm, &job),
                                 ) => BgPlanOutcome::Done(res),
                             };
                             match outcome {
@@ -329,13 +345,17 @@ impl WikiUpdater {
                         if reply.is_closed() {
                             continue;
                         }
+                        let current_llm = worker_llm
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
                         let res = tokio::select! {
                             biased;
                             _ = wait_wiki_aborted(&mut abort_rx) => break,
                             _ = reply.closed() => continue,
                             res = crate::llm::with_llm_priority(
                                 crate::llm::LlmPriority::WikiUpdater,
-                                process_reconcile(&store, &llm, &before, &after),
+                                process_reconcile(&store, &current_llm, &before, &after),
                             ) => res,
                         };
                         let _ = reply.send(res);
@@ -355,9 +375,16 @@ impl WikiUpdater {
         Self {
             interactive_tx,
             bg_tx,
-            abort_tx,
+            llm: llm_slot,
+            abort_guard,
             done_rx,
         }
+    }
+
+    /// Hot-swaps the `LlmClient` used for subsequent evolve/reconcile jobs without
+    /// spawning a second writer task or aborting any in-flight commit.
+    pub fn set_llm(&self, llm: LlmClient) {
+        *self.llm.write().unwrap_or_else(|p| p.into_inner()) = llm;
     }
 
     /// Drains queued commands and exits the background worker task so its `Arc<WikiStore>` drops.
@@ -376,7 +403,7 @@ impl WikiUpdater {
     /// Immediately cancels any in-flight LLM evolution/reconcile call, drops all queued
     /// commands without draining them, and waits for the worker task to release `Arc<WikiStore>`.
     pub async fn abort_and_shutdown(&self) {
-        let _ = self.abort_tx.send(true);
+        let _ = self.abort_guard.0.send(true);
         let mut done_rx = self.done_rx.clone();
         while !*done_rx.borrow_and_update() {
             if done_rx.changed().await.is_err() {

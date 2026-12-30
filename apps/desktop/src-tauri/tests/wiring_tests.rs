@@ -5982,3 +5982,250 @@ async fn pi_confirm_evolution_proposal_isolation_and_followup_context() {
 
     state.shutdown_background_tasks();
 }
+
+#[tokio::test]
+async fn runtime_env_refresh_clients_reuses_wiki_updater_and_keeps_hot_paths_zero_disk() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ideadig_core::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, load_settings, save_settings};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_patch_server(
+        slug: &'static str,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let plan = serde_json::json!({
+                        "commit_summary": format!("wiki: {slug}"),
+                        "methodologies_used": [],
+                        "operations": [{
+                            "action": "upsert",
+                            "slug": slug,
+                            "frontmatter": {
+                                "id": slug,
+                                "type": "claim",
+                                "title": slug,
+                                "directions": [],
+                                "confidence": 0.7,
+                                "updated_at": "2026-12-30T00:00:00Z",
+                                "methodologies_applied": [],
+                                "sources": [],
+                                "links": []
+                            },
+                            "body_md": "## 客观事实 [FACT]\n- fact\n\n## 外部观点 [EXT_VIEW]\n- view\n\n## 个人立场 [MY_STANCE]\n- stance\n\n## AI 方法论推论 [AI_INFERENCE]\n- inf\n\n## 观点演化记录\n- 2026-12-30: init\n"
+                        }],
+                        "profile_suggestions": []
+                    });
+                    let body = serde_json::json!({
+                        "choices": [{ "message": { "role": "assistant", "content": plan.to_string() } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (addr1, srv1) = spawn_patch_server(
+        "claims/env-server-one",
+        Some((Arc::clone(&entered), Arc::clone(&release))),
+    )
+    .await;
+    let (addr2, srv2) = spawn_patch_server("claims/env-server-two", None).await;
+
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    ideadig_core::ensure_default_configs(&paths).expect("defaults");
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.llm_base_url = format!("http://{addr1}/v1");
+    cfg.llm_model = "m1".to_owned();
+    cfg.local_llm_base_url.clear();
+    cfg.local_llm_model.clear();
+    cfg.free_llm_fallback_enabled = false;
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), SecretStore::in_memory(), tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+    let env1 = state.env_snapshot();
+    assert!(state.task_coordinator().main_llm_usable());
+
+    let make_job = |id: &str| WikiEvolveJob {
+        trigger_kind: WikiTriggerKind::PiChatConfirmed,
+        source: WikiSourcePayload {
+            source_id: id.to_owned(),
+            kind: "pi_chat".to_owned(),
+            title: id.to_owned(),
+            locator: format!("session://{id}"),
+            author: None,
+            content: "content".to_owned(),
+            user_note: None,
+        },
+        hint_query: None,
+    };
+
+    let updater1 = env1.wiki_updater.clone();
+    let inflight = tokio::spawn(async move { updater1.enqueue(make_job("env-j1")).await });
+    entered.notified().await;
+
+    cfg.llm_base_url = format!("http://{addr2}/v1");
+    cfg.llm_model = "m2".to_owned();
+    save_settings(&paths, &cfg).expect("save_settings 2");
+    state.refresh_clients().await.expect("refresh_clients");
+    let env2 = state.env_snapshot();
+    assert_eq!(env2.generation, env1.generation + 1);
+    assert!(Arc::ptr_eq(&env1.db, &env2.db));
+    assert!(Arc::ptr_eq(&env1.wiki_store, &env2.wiki_store));
+    assert!(Arc::ptr_eq(&env1.social, &env2.social));
+    assert!(Arc::ptr_eq(&env1.interest_model, &env2.interest_model));
+    assert!(Arc::ptr_eq(&env1.profile_catalog, &env2.profile_catalog));
+
+    release.notify_one();
+    let r1 = tokio::time::timeout(Duration::from_secs(5), inflight)
+        .await
+        .expect("inflight timeout")
+        .expect("join")
+        .expect("refresh_clients must not abort in-flight wiki job");
+    assert_eq!(r1.touched_slugs, vec!["claims/env-server-one"]);
+
+    let r2 = tokio::time::timeout(Duration::from_secs(5), env2.wiki_updater.enqueue(make_job("env-j2")))
+        .await
+        .expect("j2 timeout")
+        .expect("j2 must use hot-swapped llm");
+    assert_eq!(r2.touched_slugs, vec!["claims/env-server-two"]);
+
+    // Hot paths must perform zero disk reads even after settings.toml is deleted.
+    fs::remove_file(paths.settings_path()).expect("remove settings.toml");
+    assert!(state.content_translator().is_ok());
+    assert!(state.task_coordinator().main_llm_usable());
+
+    state.shutdown_background_tasks();
+    srv1.abort();
+    srv2.abort();
+}
+
+#[tokio::test]
+async fn runtime_env_reinit_wiki_and_reload_storage_rejects_active_translation_queue() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ideadig_core::{load_settings, save_settings};
+
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_release = Arc::new(tokio::sync::Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let entered_srv = Arc::clone(&gate_entered);
+    let release_srv = Arc::clone(&gate_release);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let entered_srv = Arc::clone(&entered_srv);
+            let release_srv = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                entered_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"code":200,"data":"你好"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::new(dir.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    ideadig_core::ensure_default_configs(&paths).expect("defaults");
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.deeplx_urls = vec![format!("http://{addr}/translate")];
+    cfg.free_llm_fallback_enabled = false;
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let state = Arc::new(
+        AppState::bootstrap(paths.clone(), SecretStore::in_memory(), tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    // 1. ReinitWiki bumps generation, swaps WikiStore, and reuses DB/social/models.
+    let env1 = state.env_snapshot();
+    state
+        .clear_generated_profile_and_wiki()
+        .await
+        .expect("clear_generated_profile_and_wiki");
+    let env2 = state.env_snapshot();
+    assert!(env2.generation > env1.generation);
+    assert!(!Arc::ptr_eq(&env1.wiki_store, &env2.wiki_store));
+    assert!(Arc::ptr_eq(&env1.db, &env2.db));
+    assert!(Arc::ptr_eq(&env1.social, &env2.social));
+    assert!(Arc::ptr_eq(&env1.interest_model, &env2.interest_model));
+    assert!(Arc::ptr_eq(&env1.profile_catalog, &env2.profile_catalog));
+
+    // 2. Direct reload_storage_paths rejects while the translation queue is running.
+    state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            external_id: "tq-block-1".to_owned(),
+            canonical_url: "https://example.com/tq-block-1".to_owned(),
+            title: "English article requiring translation".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "This is an English article body long enough to require translation into Chinese for the reader.".to_owned(),
+            full_text_fetched: true,
+            is_recommended: Some(true),
+            rank_score: 0.9,
+            ..Default::default()
+        })
+        .expect("insert item");
+
+    let submit = state
+        .task_coordinator()
+        .submit_translation(ideadig_desktop_lib::task_coordinator::TranslationTrigger::Manual)
+        .await
+        .expect("submit_translation");
+    assert!(submit.started);
+    tokio::time::timeout(Duration::from_secs(5), gate_entered.notified())
+        .await
+        .expect("translation worker hits deeplx");
+    assert!(state.task_coordinator().is_translation_running());
+
+    let new_dir = tempdir().expect("new_dir");
+    let err = state
+        .reload_storage_paths(AppPaths::new(new_dir.path()))
+        .await
+        .expect_err("reload_storage_paths must reject while translation queue is running");
+    assert!(err.to_string().contains("翻译队列"), "unexpected error: {err}");
+
+    state.task_coordinator().pause_translation();
+    gate_release.notify_waiters();
+    state.shutdown_background_tasks();
+    srv.abort();
+}
