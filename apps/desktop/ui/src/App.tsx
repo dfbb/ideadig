@@ -62,6 +62,7 @@ import type {
   PiApprovalRequestEvent,
   PiReferenceContext,
   SettingsConfig,
+  UiPrefsConfig,
   ViewId,
   WikiPageDetail,
 } from "./lib/types";
@@ -180,6 +181,7 @@ export function App() {
 
   const [feedDate, setFeedDate] = useState<string>(() => getTodayLocalDate());
   const [theme, setTheme] = useState<ThemePreference>("light");
+  const [remoteUiPrefs, setRemoteUiPrefs] = useState<UiPrefsConfig | null>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [runtimeState, dispatchRuntime] = useReducer(
     (state: RuntimeEventState, action: { event: RuntimeDomainEvent; ctx: RuntimeEventContext }) =>
@@ -360,6 +362,7 @@ export function App() {
       });
     onUiPrefsUpdated((prefs) => {
       if (disposed) return;
+      setRemoteUiPrefs(prefs);
       setTheme(prefs.theme);
       applyTheme(prefs.theme);
       applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
@@ -1040,6 +1043,7 @@ export function App() {
                   liveTranslation={liveTranslation}
                   syncLogs={syncLogs}
                   refreshToken={versions.settings}
+                  remoteUiPrefs={remoteUiPrefs}
                   onClearSyncLogs={() => dispatchDomainEvent({ type: "clear_sync_logs" })}
                   onTriggerRssSync={() => void handleTriggerRssSync()}
                   onTriggerActiveSearch={() => void handleTriggerActiveSearch()}
