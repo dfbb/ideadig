@@ -11,7 +11,8 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
-import { localizeBackendMessage, useI18n, type TranslationKey } from "../i18n";
+import { localizeBackendMessage, resolveStageLabel as resolveCoreStageLabel, useI18n, type TranslationKey } from "../i18n";
+import { hasStageLabel } from "../i18n/core";
 import { formatShortcut } from "../lib/desktopShell";
 import { getTodayLocalDate, shiftLocalDate } from "../lib/ipc";
 import type {
@@ -59,34 +60,6 @@ const VIEW_TITLE_KEYS: Record<ViewId, TranslationKey> = {
   studio: "shell.menu.navStudio",
   profile: "shell.menu.navProfile",
   settings: "chrome.sidebar.navSettings",
-};
-
-const STAGE_LABEL_KEYS: Record<string, TranslationKey> = {
-  rss: "chrome.syncPill.stage.rss",
-  active_search: "shell.translationTier.active_search",
-  bookmarks: "chrome.syncPill.stage.bookmarks",
-  dedupe: "chrome.syncPill.stage.dedupe",
-  prefilter: "chrome.syncPill.stage.prefilter",
-  understand: "shell.pipeline.stage.understand_score",
-  coarse_rank: "shell.pipeline.stage.coarse_rank",
-  rerank: "shell.pipeline.stage.llm_rerank",
-  select_pool: "chrome.syncPill.stage.select_pool",
-  enrich: "shell.pipeline.stage.deep_analysis",
-  persona_evolve: "chrome.syncPill.stage.persona_evolve",
-  hydrate: "chrome.syncPill.stage.hydrate",
-  translate: "chrome.syncPill.stage.translate",
-  summarize: "chrome.syncPill.stage.summarize",
-  rank: "chrome.syncPill.stage.rank",
-  wiki: "chrome.syncPill.stage.wiki",
-  completed: "chrome.syncPill.stage.completed",
-  cancelled: "chrome.syncPill.stage.cancelled",
-  同步完成: "chrome.syncPill.stage.syncCompleted",
-  corpus_scan: "chrome.syncPill.stage.corpus_scan",
-  bookmark_cluster: "chrome.syncPill.stage.bookmark_cluster",
-  doc_map: "chrome.syncPill.stage.doc_map",
-  profile_reduce: "chrome.syncPill.stage.profile_reduce",
-  wiki_seed: "chrome.syncPill.stage.wiki_seed",
-  finalize: "chrome.syncPill.stage.finalize",
 };
 
 export function SyncStatusPill({
@@ -148,7 +121,7 @@ export function SyncStatusPill({
   const viewTitle = t(VIEW_TITLE_KEYS[activeView]);
   const resolveStageLabel = (step: string | null | undefined) => {
     if (!step) return "";
-    return STAGE_LABEL_KEYS[step] ? t(STAGE_LABEL_KEYS[step]) : localizeBackendMessage(step, t);
+    return hasStageLabel(step) ? resolveCoreStageLabel(step, t) : localizeBackendMessage(step, t);
   };
   const trackTooltip = tracks
     .map(({ name, progress, stage }) => {
@@ -169,8 +142,8 @@ export function SyncStatusPill({
     })
     .join(" · ");
   const interestStageLabel =
-    liveInterestProgress?.stage && STAGE_LABEL_KEYS[liveInterestProgress.stage]
-      ? ` · ${t(STAGE_LABEL_KEYS[liveInterestProgress.stage])}`
+    liveInterestProgress?.stage && hasStageLabel(liveInterestProgress.stage)
+      ? ` · ${resolveCoreStageLabel(liveInterestProgress.stage, t)}`
       : "";
   const interestLabel =
     t("chrome.syncPill.generatingInterests") +

@@ -4,8 +4,8 @@ import { getLocalizedLogStageLabels } from "../settingsState";
 export const OPENCLI_EXTENSION_STORE_URL =
   "https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk";
 
-// Backend protocol constant for terminal sync completion events (matches App.tsx).
-export const BACKEND_SYNC_DONE_STAGE = "同步完成";
+// Re-export backend protocol constant from canonical runtime event reducer.
+export { BACKEND_SYNC_DONE_STAGE } from "../../../lib/runtimeEventStore";
 
 export type PendingResetAction =
   | "bookmarks"

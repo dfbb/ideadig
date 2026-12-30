@@ -1,9 +1,10 @@
 import { defaultZhTranslator, type TranslateFn } from "../../i18n/core";
+import { BACKEND_SYNC_DONE_STAGE } from "../../lib/runtimeEventStore";
+export { selectLatestTranslationStatus } from "../../lib/runtimeEventStore";
 import type {
   AddBlockRuleRequest,
   BlockRuleKindDto,
   ContentProfilesStateDto,
-  ContentTranslationStatus,
   DailyMetricsDto,
   EffectivenessSummaryDto,
   FeedbackSignalWeightsDto,
@@ -506,7 +507,7 @@ export function getLocalizedLogStageLabels(
     rank: t("settingsSub.collection.stage.selectPool"),
     persona_evolve: t("settingsSub.collection.logStage.personaEvolve"),
     // Backend protocol stage key emitted by state.rs & task_coordinator.rs
-    同步完成: t("settingsSub.collection.logStage.syncDone"),
+    [BACKEND_SYNC_DONE_STAGE]: t("settingsSub.collection.logStage.syncDone"),
     cancelled: t("settingsSub.collection.logStage.cancelled"),
     failed: t("settingsSub.collection.logStage.failed"),
     corpus_scan: t("settingsSub.collection.stage.corpusScan"),
@@ -562,15 +563,6 @@ export function formatBackoffUntilTime(iso: string | null | undefined): string |
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
-}
-
-export function selectLatestTranslationStatus(
-  current: ContentTranslationStatus | null | undefined,
-  incoming: ContentTranslationStatus | null | undefined
-): ContentTranslationStatus | null {
-  if (!current) return incoming ?? null;
-  if (!incoming) return current;
-  return incoming.seq >= current.seq ? incoming : current;
 }
 
 export function resolveSyncLogCategory(

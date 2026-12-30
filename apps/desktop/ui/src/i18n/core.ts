@@ -369,6 +369,10 @@ const STAGE_LABEL_KEYS: Record<string, TranslationKey> = {
   finalize: "shell.stage.finalize",
 };
 
+export function hasStageLabel(stage: string): boolean {
+  return Object.prototype.hasOwnProperty.call(STAGE_LABEL_KEYS, stage.trim());
+}
+
 export function resolveStageLabel(stage: string, t: TranslateFn = defaultZhTranslator): string {
   const key = STAGE_LABEL_KEYS[stage.trim()];
   return key ? t(key) : stage;
