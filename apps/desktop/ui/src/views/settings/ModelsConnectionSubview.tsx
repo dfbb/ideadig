@@ -3,15 +3,10 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
-  Cpu,
   KeyRound,
-  Languages,
   Pencil,
-  RefreshCw,
-  RotateCcw,
 } from "lucide-react";
 import { localizeBackendMessage, type TranslateFn, useI18n } from "../../i18n";
-import { Modal } from "../../components/Modal";
 import {
   discoverFreeLlmEndpoints,
   resetFreeServiceCooldowns,
@@ -25,7 +20,6 @@ import type {
 } from "../../lib/types";
 import {
   buildTestFreeServicesDraft,
-  hasUrlOriginChanged,
   parseDeeplxUrlsText,
 } from "./settingsState";
 
@@ -33,81 +27,15 @@ const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const DEFAULT_OPENROUTER_LLM_MODEL = "qwen/qwen4-35b-a3b:floor";
 const DEFAULT_OPENROUTER_ASR_MODEL = "cohere/transcribe-2-nano:floor";
 
-type EndpointSlot = "external_llm" | "external_asr" | "local_llm" | "local_asr";
-
-interface EndpointEditDraft {
-  slot: EndpointSlot;
-  baseUrl: string;
-  model: string;
-  apiKeyInput: string;
-}
-
-interface DeeplxEditDraft {
-  urlsText: string;
-  tokenInput: string;
-}
-
-function getEndpointMeta(t: TranslateFn): Record<
-  EndpointSlot,
-  {
-    title: string;
-    urlLabel: string;
-    modelLabel: string;
-    keyLabel: string;
-    urlPlaceholder: string;
-    modelPlaceholder: string;
-    keyPlaceholder: string;
-    unconfiguredKeyHint: string;
-    savedMessage: string;
-  }
-> {
-  return {
-    external_llm: {
-      title: t("settingsSub.models.endpoint.externalLlm.title"),
-      urlLabel: "Base URL",
-      modelLabel: t("settingsSub.models.endpoint.modelLabel"),
-      keyLabel: "LLM API Key",
-      urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
-      modelPlaceholder: DEFAULT_OPENROUTER_LLM_MODEL,
-      keyPlaceholder: t("settingsSub.models.endpoint.externalLlm.keyPlaceholder"),
-      unconfiguredKeyHint: t("settingsSub.models.card.unconfigured"),
-      savedMessage: t("settingsSub.models.endpoint.externalLlm.savedMessage"),
-    },
-    external_asr: {
-      title: t("settingsSub.models.endpoint.externalAsr.title"),
-      urlLabel: "ASR Base URL",
-      modelLabel: t("settingsSub.models.endpoint.asrModelLabel"),
-      keyLabel: "OpenRouter ASR API Key",
-      urlPlaceholder: DEFAULT_OPENROUTER_BASE_URL,
-      modelPlaceholder: DEFAULT_OPENROUTER_ASR_MODEL,
-      keyPlaceholder: t("settingsSub.models.endpoint.externalAsr.keyPlaceholder"),
-      unconfiguredKeyHint: t("settingsSub.models.endpoint.externalAsr.unconfiguredKeyHint"),
-      savedMessage: t("settingsSub.models.endpoint.externalAsr.savedMessage"),
-    },
-    local_llm: {
-      title: t("settingsSub.models.endpoint.localLlm.title"),
-      urlLabel: "Base URL",
-      modelLabel: t("settingsSub.models.endpoint.modelLabel"),
-      keyLabel: t("settingsSub.models.endpoint.localLlmKeyLabel"),
-      urlPlaceholder: t("settingsSub.models.endpoint.localLlm.urlPlaceholder"),
-      modelPlaceholder: t("settingsSub.models.endpoint.localLlm.modelPlaceholder"),
-      keyPlaceholder: t("settingsSub.models.endpoint.localLlm.keyPlaceholder"),
-      unconfiguredKeyHint: t("settingsSub.models.endpoint.localLlm.unconfiguredKeyHint"),
-      savedMessage: t("settingsSub.models.endpoint.localLlm.savedMessage"),
-    },
-    local_asr: {
-      title: t("settingsSub.models.endpoint.localAsr.title"),
-      urlLabel: "ASR Base URL",
-      modelLabel: t("settingsSub.models.endpoint.asrModelLabel"),
-      keyLabel: t("settingsSub.models.endpoint.localAsrKeyLabel"),
-      urlPlaceholder: t("settingsSub.models.endpoint.localAsr.urlPlaceholder"),
-      modelPlaceholder: t("settingsSub.models.endpoint.localAsr.modelPlaceholder"),
-      keyPlaceholder: t("settingsSub.models.endpoint.localAsr.keyPlaceholder"),
-      unconfiguredKeyHint: t("settingsSub.models.endpoint.localAsr.unconfiguredKeyHint"),
-      savedMessage: t("settingsSub.models.endpoint.localAsr.savedMessage"),
-    },
-  };
-}
+import {
+  EndpointEditModals,
+  getEndpointMeta,
+  type DeeplxEditDraft,
+  type EndpointEditDraft,
+  type EndpointSlot,
+} from "./models/EndpointEditModals";
+import { FreeServicesCard } from "./models/FreeServicesCard";
+import { LocalEncoderCard } from "./models/LocalEncoderCard";
 
 interface ModelsConnectionSubviewProps {
   settings: SettingsConfig | null;
@@ -815,531 +743,43 @@ export function ModelsConnectionSubview({
         </>
       )}
 
-      {/* Built-in local blink vector encoder health card */}
-      <section
-        className="space-y-2 rounded-[6px] border p-4"
-        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Cpu size={14} style={{ color: "var(--accent)" }} />
-            <h3 className="text-[13px] font-semibold">
-              {t("settingsSub.models.embedder.title")}
-            </h3>
-          </div>
-          {connectivity && (
-            <span
-              className="inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11px] font-medium tabular-nums"
-              style={{
-                borderColor: connectivity.embedder_ok ? "var(--success)" : "var(--danger)",
-                backgroundColor: connectivity.embedder_ok
-                  ? "var(--success-soft)"
-                  : "var(--danger-soft)",
-                color: connectivity.embedder_ok ? "var(--success)" : "var(--danger)",
-              }}
-            >
-              {connectivity.embedder_ok ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
-              <span>
-                {connectivity.embedder_ok
-                  ? t("settingsSub.models.embedder.ready")
-                  : t("settingsSub.models.embedder.error")}
-                {connectivity.embedder_latency_ms !== null
-                  ? ` · ${connectivity.embedder_latency_ms}ms`
-                  : ""}
-              </span>
-            </span>
-          )}
-        </div>
-        <p className="text-[12px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-          {t("settingsSub.models.embedder.descPrefix")}
-          <code className="font-mono text-[11.5px]">blink-multilingual-64M-int8</code>
-          {t("settingsSub.models.embedder.descMid")}
-          <strong>{t("shell.pipeline.stage.vector_prefilter")}</strong>
-          {t("settingsSub.models.embedder.descSuffix")}
-        </p>
-        {connectivity && (
-          <div
-            className="selectable rounded-[4px] border px-2.5 py-1.5 font-mono text-[11.5px]"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--ink-secondary)",
-            }}
-          >
-            {localizeBackendMessage(connectivity.embedder_message, t)}
-          </div>
-        )}
-      </section>
 
-      {/* Built-in free translation & free LLM fallback card */}
-      <section
-        className="space-y-2.5 rounded-[6px] border p-3.5"
-        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Languages size={14} style={{ color: "var(--accent)" }} />
-            <h3 className="text-[13px] font-semibold">{t("settingsSub.models.free.title")}</h3>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium tabular-nums">
-            <span
-              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {freeHealth.free_translate_cooling_count > 0
-                ? t("settingsSub.models.free.badge.translateWithCooling", {
-                    available: formatNumber(freeHealth.free_translate_available_count),
-                    cooling: formatNumber(freeHealth.free_translate_cooling_count),
-                  })
-                : t("settingsSub.models.free.badge.translate", {
-                    available: formatNumber(freeHealth.free_translate_available_count),
-                  })}
-            </span>
-            <span
-              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {freeHealth.free_llm_cooling_count > 0
-                ? t("settingsSub.models.free.badge.llmWithCooling", {
-                    available: formatNumber(freeHealth.free_llm_available_count),
-                    cooling: formatNumber(freeHealth.free_llm_cooling_count),
-                  })
-                : t("settingsSub.models.free.badge.llm", {
-                    available: formatNumber(freeHealth.free_llm_available_count),
-                  })}
-            </span>
-            <span
-              className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              {t("settingsSub.models.free.badge.discovered", {
-                count: formatNumber(freeHealth.free_llm_discovered_count),
-              })}
-            </span>
-            {freeHealth.deeplx_active && (
-              <span
-                className="inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.5"
-                style={{
-                  borderColor: "var(--success)",
-                  backgroundColor: "var(--success-soft)",
-                  color: "var(--success)",
-                }}
-              >
-                {t("settingsSub.models.free.badge.deeplxActive")}
-              </span>
-            )}
-          </div>
-        </div>
+      <LocalEncoderCard connectivity={connectivity} />
 
-        <p className="text-[12px] leading-snug" style={{ color: "var(--ink-secondary)" }}>
-          {t("settingsSub.models.free.desc")}
-        </p>
+      <FreeServicesCard
+        settings={settings}
+        deeplxUrls={settings.deeplx_urls}
+        deeplxTokenConfigured={settings.deeplx_token_configured}
+        freeHealth={freeHealth}
+        freeBusy={freeBusy}
+        testingFree={testingFree}
+        discoveringFree={discoveringFree}
+        resettingFree={resettingFree}
+        freeActionMessage={freeActionMessage}
+        freeTestResult={freeTestResult}
+        onCommitSettings={onCommitSettings}
+        onEditDeeplx={() =>
+          setEditingDeeplx({
+            urlsText: settings.deeplx_urls.join("\n"),
+            tokenInput: "",
+          })
+        }
+        onDiscoverFreeLlm={() => void handleDiscoverFreeLlm()}
+        onTestFreeServices={() => void handleTestFreeServices()}
+        onResetFreeCooldowns={() => void handleResetFreeCooldowns()}
+      />
 
-        <div className="space-y-1.5 text-[12px]">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.free_llm_fallback_enabled}
-              onChange={(e) =>
-                void onCommitSettings({
-                  ...settings,
-                  free_llm_fallback_enabled: e.target.checked,
-                })
-              }
-            />
-            <span>{t("settingsSub.models.free.toggle.fallback")}</span>
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.free_llm_auto_discover}
-              onChange={(e) =>
-                void onCommitSettings({
-                  ...settings,
-                  free_llm_auto_discover: e.target.checked,
-                })
-              }
-            />
-            <span>{t("settingsSub.models.free.toggle.autoDiscover")}</span>
-          </label>
-        </div>
-
-        <div
-          className="rounded-[5px] border px-3 py-2.5 text-[12px]"
-          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium">{t("settingsSub.models.free.deeplx.title")}</span>
-            <button
-              type="button"
-              onClick={() =>
-                setEditingDeeplx({
-                  urlsText: settings.deeplx_urls.join("\n"),
-                  tokenInput: "",
-                })
-              }
-              className="btn-base btn-secondary btn-sm"
-            >
-              <Pencil size={11} />
-              <span>{t("settingsSub.models.free.deeplx.configure")}</span>
-            </button>
-          </div>
-          <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <div className="min-w-0">
-              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                {t("settingsSub.models.free.deeplx.urlsLabel")}
-              </div>
-              <div className="selectable mt-0.5 truncate font-mono" title={settings.deeplx_urls.join(", ")}>
-                {settings.deeplx_urls.length > 0
-                  ? settings.deeplx_urls.join(" , ")
-                  : t("settingsSub.models.free.deeplx.unconfigured")}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>DeepLX Token</div>
-              <div
-                className="mt-0.5 inline-flex items-center gap-1"
-                style={{ color: settings.deeplx_token_configured ? "var(--success)" : "var(--ink-muted)" }}
-              >
-                <KeyRound size={11} />
-                <span>
-                  {settings.deeplx_token_configured
-                    ? t("settingsSub.models.card.encryptedSaved")
-                    : t("settingsSub.models.card.unconfigured")}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <button
-            type="button"
-            disabled={freeBusy}
-            onClick={() => void handleTestFreeServices()}
-            className="btn-base btn-secondary btn-sm"
-          >
-            <Activity size={12} />
-            <span>
-              {testingFree
-                ? t("settingsSub.models.action.testing")
-                : t("settingsSub.models.free.action.test")}
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled={freeBusy}
-            onClick={() => void handleDiscoverFreeLlm()}
-            className="btn-base btn-secondary btn-sm"
-          >
-            <RefreshCw size={12} className={discoveringFree ? "animate-spin" : ""} />
-            <span>
-              {discoveringFree
-                ? t("settingsSub.models.free.action.discovering")
-                : t("settingsSub.models.free.action.discover")}
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled={freeBusy}
-            onClick={() => void handleResetFreeCooldowns()}
-            className="btn-base btn-secondary btn-sm"
-          >
-            <RotateCcw size={12} />
-            <span>
-              {resettingFree
-                ? t("settingsSub.models.free.action.resetting")
-                : t("settingsSub.models.free.action.resetCooldowns")}
-            </span>
-          </button>
-          {freeActionMessage && (
-            <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-              {freeActionMessage}
-            </span>
-          )}
-        </div>
-
-        {freeTestResult && (
-          <div
-            className="selectable grid grid-cols-1 gap-2 rounded-[4px] border px-2.5 py-2 text-[12px] sm:grid-cols-2"
-            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-          >
-            <div>
-              <span
-                className="font-semibold"
-                style={{ color: freeTestResult.translate_ok ? "var(--success)" : "var(--danger)" }}
-              >
-                {freeTestResult.translate_ok
-                  ? t("settingsSub.models.free.result.translateOk")
-                  : t("settingsSub.models.free.result.translateFail")}
-              </span>
-              {(freeTestResult.translate_tier || freeTestResult.translate_provider) && (
-                <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  {[freeTestResult.translate_tier, freeTestResult.translate_provider]
-                    .filter(Boolean)
-                    .join("/")}
-                </span>
-              )}
-              {freeTestResult.translate_latency_ms !== null && (
-                <span className="ml-1.5 tabular-nums">
-                  ({freeTestResult.translate_latency_ms}ms)
-                </span>
-              )}
-              <div style={{ color: "var(--ink-secondary)" }}>
-                {localizeBackendMessage(freeTestResult.translate_message, t)}
-              </div>
-            </div>
-            <div>
-              <span
-                className="font-semibold"
-                style={{ color: freeTestResult.llm_ok ? "var(--success)" : "var(--warning)" }}
-              >
-                {freeTestResult.llm_ok
-                  ? t("settingsSub.models.free.result.llmOk")
-                  : t("settingsSub.models.free.result.llmNotReady")}
-              </span>
-              {(freeTestResult.llm_tier || freeTestResult.llm_provider) && (
-                <span className="ml-1.5 font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  {[freeTestResult.llm_tier, freeTestResult.llm_provider]
-                    .filter(Boolean)
-                    .join("/")}
-                </span>
-              )}
-              {freeTestResult.llm_latency_ms !== null && (
-                <span className="ml-1.5 tabular-nums">({freeTestResult.llm_latency_ms}ms)</span>
-              )}
-              <div style={{ color: "var(--ink-secondary)" }}>
-                {localizeBackendMessage(freeTestResult.llm_message, t)}
-              </div>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Model Endpoint Edit Confirmation Modal */}
-      {editingEndpoint && (() => {
-        const meta = endpointMeta[editingEndpoint.slot];
-        const savedSlot = getSlotSavedState(editingEndpoint.slot);
-        const willDropKey =
-          savedSlot.keyConfigured &&
-          !editingEndpoint.apiKeyInput.trim() &&
-          hasUrlOriginChanged(savedSlot.baseUrl, editingEndpoint.baseUrl);
-        return (
-          <Modal
-            labelledBy="endpoint-config-modal-title"
-            dismissOnBackdrop
-            onDismiss={() => {
-              if (!savingModal) setEditingEndpoint(null);
-            }}
-          >
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitEndpointModal();
-              }}
-              className="w-full max-w-[500px] rounded-[8px] border p-4 shadow-lg"
-              style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
-            >
-              <h2 id="endpoint-config-modal-title" className="mb-3 text-[14px] font-semibold">
-                {t("settingsSub.models.modal.editTitle", { title: meta.title })}
-              </h2>
-              <div className="space-y-3 text-[12px]">
-                <label className="block">
-                  {meta.urlLabel}
-                  <input
-                    type="text"
-                    autoFocus
-                    disabled={savingModal}
-                    value={editingEndpoint.baseUrl}
-                    onChange={(e) =>
-                      setEditingEndpoint((prev) =>
-                        prev ? { ...prev, baseUrl: e.target.value } : prev
-                      )
-                    }
-                    spellCheck={false}
-                    placeholder={meta.urlPlaceholder}
-                    className="input-desktop mt-1 w-full font-mono text-[12px]"
-                  />
-                </label>
-                <label className="block">
-                  {meta.modelLabel}
-                  <input
-                    type="text"
-                    disabled={savingModal}
-                    value={editingEndpoint.model}
-                    onChange={(e) =>
-                      setEditingEndpoint((prev) =>
-                        prev ? { ...prev, model: e.target.value } : prev
-                      )
-                    }
-                    spellCheck={false}
-                    placeholder={meta.modelPlaceholder}
-                    className="input-desktop mt-1 w-full font-mono text-[12px]"
-                  />
-                </label>
-                <label className="block">
-                  <span className="flex items-center gap-1.5">
-                    <KeyRound size={12} />
-                    <span>
-                      {t("settingsSub.models.modal.keyLabelWithHint", {
-                        label: meta.keyLabel,
-                        hint: savedSlot.keyConfigured
-                          ? t("settingsSub.models.modal.keySavedHint")
-                          : meta.unconfiguredKeyHint,
-                      })}
-                    </span>
-                  </span>
-                  <input
-                    type="password"
-                    disabled={savingModal}
-                    value={editingEndpoint.apiKeyInput}
-                    onChange={(e) =>
-                      setEditingEndpoint((prev) =>
-                        prev ? { ...prev, apiKeyInput: e.target.value } : prev
-                      )
-                    }
-                    autoComplete="off"
-                    placeholder={meta.keyPlaceholder}
-                    className="input-desktop mt-1 w-full font-mono text-[12px]"
-                  />
-                </label>
-                {willDropKey && (
-                  <div
-                    className="flex items-start gap-2 rounded-[5px] border px-2.5 py-2 text-[11.5px]"
-                    style={{
-                      borderColor: "var(--warning)",
-                      backgroundColor: "var(--warning-soft)",
-                      color: "var(--warning)",
-                    }}
-                  >
-                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                    <span>{t("settingsSub.models.modal.originChangedWarning")}</span>
-                  </div>
-                )}
-              </div>
-              <div className="mt-4 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={savingModal}
-                  onClick={() => setEditingEndpoint(null)}
-                  className="btn-base btn-secondary btn-sm"
-                >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingModal}
-                  className="btn-base btn-primary btn-sm"
-                >
-                  {savingModal
-                    ? t("settingsSub.models.modal.saving")
-                    : t("settingsSub.models.modal.confirmSave")}
-                </button>
-              </div>
-            </form>
-          </Modal>
-        );
-      })()}
-
-      {/* DeepLX Edit Confirmation Modal */}
-      {editingDeeplx && (
-        <Modal
-          labelledBy="deeplx-config-modal-title"
-          dismissOnBackdrop
-          onDismiss={() => {
-            if (!savingModal) setEditingDeeplx(null);
-          }}
-        >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitDeeplxModal();
-            }}
-            className="w-full max-w-[500px] rounded-[8px] border p-4 shadow-lg"
-            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
-          >
-            <h2 id="deeplx-config-modal-title" className="mb-3 text-[14px] font-semibold">
-              {t("settingsSub.models.deeplxModal.title")}
-            </h2>
-            <div className="space-y-3 text-[12px]">
-              <label className="block">
-                {t("settingsSub.models.deeplxModal.urlsLabel")}
-                <textarea
-                  rows={3}
-                  autoFocus
-                  disabled={savingModal}
-                  value={editingDeeplx.urlsText}
-                  onChange={(e) =>
-                    setEditingDeeplx((prev) =>
-                      prev ? { ...prev, urlsText: e.target.value } : prev
-                    )
-                  }
-                  spellCheck={false}
-                  placeholder="https://deeplx.example.com/translate"
-                  className="textarea-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-              <label className="block">
-                <span className="flex items-center gap-1.5">
-                  <KeyRound size={12} />
-                  <span>
-                    {t("settingsSub.models.modal.keyLabelWithHint", {
-                      label: "DeepLX Token",
-                      hint: settings.deeplx_token_configured
-                        ? t("settingsSub.models.modal.keySavedHint")
-                        : t("settingsSub.models.deeplxModal.tokenHintUnconfigured"),
-                    })}
-                  </span>
-                </span>
-                <input
-                  type="password"
-                  disabled={savingModal}
-                  value={editingDeeplx.tokenInput}
-                  onChange={(e) =>
-                    setEditingDeeplx((prev) =>
-                      prev ? { ...prev, tokenInput: e.target.value } : prev
-                    )
-                  }
-                  autoComplete="off"
-                  placeholder={t("settingsSub.models.deeplxModal.tokenPlaceholder")}
-                  className="input-desktop mt-1 w-full font-mono text-[12px]"
-                />
-              </label>
-            </div>
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={savingModal}
-                onClick={() => setEditingDeeplx(null)}
-                className="btn-base btn-secondary btn-sm"
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="submit"
-                disabled={savingModal}
-                className="btn-base btn-primary btn-sm"
-              >
-                {savingModal
-                  ? t("settingsSub.models.modal.saving")
-                  : t("settingsSub.models.modal.confirmSave")}
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
+      <EndpointEditModals
+        editingEndpoint={editingEndpoint}
+        editingDeeplx={editingDeeplx}
+        deeplxTokenConfigured={settings.deeplx_token_configured}
+        savingModal={savingModal}
+        getSlotSavedState={getSlotSavedState}
+        onChangeEndpoint={setEditingEndpoint}
+        onChangeDeeplx={setEditingDeeplx}
+        onSubmitEndpoint={() => void submitEndpointModal()}
+        onSubmitDeeplx={() => void submitDeeplxModal()}
+      />
     </div>
   );
 }

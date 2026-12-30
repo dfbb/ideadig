@@ -605,7 +605,7 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
       [/^\s*同步完成:\s*t\("settingsSub\.collection\.logStage\.syncDone"\),/],
     ],
     [
-      "views/settings/CollectionScheduleSubview.tsx",
+      "views/settings/collection/shared.ts",
       [/const BACKEND_SYNC_DONE_STAGE = "同步完成";/],
     ],
     [
