@@ -922,7 +922,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
         },
     )
     .expect("recommended");
-    let rec_ids: Vec<&str> = rec.iter().map(|r| r.id.as_str()).collect();
+    let rec_ids: Vec<&str> = rec.iter().map(|r| r.article.id.as_str()).collect();
     assert_eq!(rec_ids, vec!["v_1", "v_2", "v_3"]);
 
     let all_rss = FeedPoolAndFeedback::query_view(
@@ -934,7 +934,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
         },
     )
     .expect("all rss");
-    let rss_ids: Vec<&str> = all_rss.iter().map(|r| r.id.as_str()).collect();
+    let rss_ids: Vec<&str> = all_rss.iter().map(|r| r.article.id.as_str()).collect();
     assert!(rss_ids.contains(&"v_rss_nonpool"));
     assert!(rss_ids.contains(&"v_1"));
     assert!(!rss_ids.contains(&"v_3"));
@@ -950,7 +950,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
     )
     .expect("active search");
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].id, "v_3");
+    assert_eq!(active[0].article.id, "v_3");
 
     let high_gain = FeedPoolAndFeedback::query_view(
         &db,
@@ -961,7 +961,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
         },
     )
     .expect("high gain");
-    let hg_ids: Vec<&str> = high_gain.iter().map(|r| r.id.as_str()).collect();
+    let hg_ids: Vec<&str> = high_gain.iter().map(|r| r.article.id.as_str()).collect();
     assert_eq!(hg_ids, vec!["v_1", "v_2"]);
 
     let bms = FeedPoolAndFeedback::query_view(
@@ -973,7 +973,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
     )
     .expect("bookmarks");
     assert_eq!(bms.len(), 1);
-    assert_eq!(bms[0].id, "v_bm");
+    assert_eq!(bms[0].article.id, "v_bm");
 
     // Record exposures + feedback across two dates, then verify standalone Bookmark feedback filter.
     svc.record_feedback(
@@ -1048,7 +1048,7 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
     )
     .unwrap();
     assert_eq!(fav_only.len(), 1);
-    assert_eq!(fav_only[0].id, "v_1");
+    assert_eq!(fav_only[0].article.id, "v_1");
     assert!(fav_only[0].bookmarked_in_app);
 
     let day_metrics = svc.refresh_daily_metrics(day_curr).expect("daily metrics");
@@ -1203,22 +1203,25 @@ fn query_view_all_dates_unread_returns_more_than_1000_pool_items_sorted_by_rank(
     .expect("query_view all-dates unread");
 
     assert_eq!(results.len(), 1050);
-    assert!(results.iter().all(|r| r.in_pool && !r.is_bookmark && r.read_state == "unread"));
     assert!(
         results
             .iter()
-            .all(|r| !["excl_read", "excl_non_pool", "excl_bookmark", "excl_blocked"].contains(&r.id.as_str()))
+            .all(|r| r.article.in_pool && !r.article.is_bookmark && r.article.read_state == "unread")
     );
-    assert!((results[0].rank_score - 1.0).abs() < 1e-9);
-    assert!((results[1049].rank_score - (1.0 - 1049.0 * 0.0005)).abs() < 1e-9);
+    assert!(results.iter().all(|r| {
+        !["excl_read", "excl_non_pool", "excl_bookmark", "excl_blocked"]
+            .contains(&r.article.id.as_str())
+    }));
+    assert!((results[0].article.rank_score - 1.0).abs() < 1e-9);
+    assert!((results[1049].article.rank_score - (1.0 - 1049.0 * 0.0005)).abs() < 1e-9);
     for pair in results.windows(2) {
         assert!(
-            pair[0].rank_score >= pair[1].rank_score,
+            pair[0].article.rank_score >= pair[1].article.rank_score,
             "expected descending rank_score: {} ({}) before {} ({})",
-            pair[0].id,
-            pair[0].rank_score,
-            pair[1].id,
-            pair[1].rank_score
+            pair[0].article.id,
+            pair[0].article.rank_score,
+            pair[1].article.id,
+            pair[1].article.rank_score
         );
     }
 }
@@ -1282,7 +1285,7 @@ fn click_persists_read_state_across_multiple_clicks_and_clear_vote_without_break
     .expect("query recommended pool");
     let states: std::collections::HashMap<String, String> = pool_after_clicks
         .into_iter()
-        .map(|row| (row.id, row.read_state))
+        .map(|row| (row.article.id, row.article.read_state))
         .collect();
     assert_eq!(states.get("a1").map(String::as_str), Some("read"));
     assert_eq!(states.get("a2").map(String::as_str), Some("read"));
@@ -1311,4 +1314,259 @@ fn click_persists_read_state_across_multiple_clicks_and_clear_vote_without_break
         .expect("widget click");
     assert_eq!(wclick.read_state, "unread");
     assert_eq!(db.get_article("a_widget").unwrap().unwrap().read_state, "unread");
+}
+
+#[test]
+fn feed_article_projection_hydrates_clusters_rss_titles_tags_fallback_and_o1_query_count() {
+    use ideadig_core::{RssSourceConfig, SourceRow, encode_rss_source_config};
+
+    let (db, _model, svc) = new_service();
+    let date = "2026-12-25";
+
+    db.upsert_source(&SourceRow {
+        id: "rss_a".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: encode_rss_source_config(&RssSourceConfig {
+            title: "Feed Alpha".to_owned(),
+            xml_url: "https://alpha.example/rss.xml".to_owned(),
+            category: None,
+            profile_route: None,
+        }),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("seed rss_a");
+    db.upsert_source(&SourceRow {
+        id: "rss_b".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: encode_rss_source_config(&RssSourceConfig {
+            title: "Feed Beta".to_owned(),
+            xml_url: "https://beta.example/rss.xml".to_owned(),
+            category: None,
+            profile_route: None,
+        }),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("seed rss_b");
+
+    // Seed 50 RSS pool articles so limit=5 vs limit=50 verifies O(1) batched SQL queries.
+    for i in 0..50 {
+        let id = format!("p_{i:02}");
+        db.upsert_article(&NewArticle {
+            id: Some(id.clone()),
+            source_id: Some("rss_a".to_owned()),
+            external_id: id.clone(),
+            canonical_url: format!("https://alpha.example/{id}"),
+            title: format!("Deep Systems Essay {i}"),
+            platform: "rss".to_owned(),
+            raw_text: "A sufficiently long English article body explaining database batching and projection design in detail for reader translation eligibility.".to_owned(),
+            full_text_fetched: true,
+            feed_date: Some(date.to_owned()),
+            in_pool: true,
+            ..Default::default()
+        })
+        .expect("seed pool article");
+        db.update_article_understanding(
+            &id,
+            &ArticleUnderstandingUpdate {
+                tags_json: Some(r#"["TagFallback","Rust"]"#.to_owned()),
+                features_json: if i == 0 {
+                    Some(r#"{"topics":[],"keywords":["batch"],"claims":["O(1)"],"innovation":"SQL join"}"#.to_owned())
+                } else {
+                    Some(r#"{"topics":["Systems"]}"#.to_owned())
+                },
+                ..Default::default()
+            },
+        )
+        .expect("understand");
+        db.update_article_rerank(
+            &id,
+            &ArticleRerankUpdate {
+                rank_score: 1.0 - (i as f64) * 0.01,
+                ..Default::default()
+            },
+        )
+        .expect("rerank");
+    }
+
+    // Add cluster sibling from rss_b attached to p_00.
+    db.upsert_article(&NewArticle {
+        id: Some("p_00_sib".to_owned()),
+        source_id: Some("rss_b".to_owned()),
+        external_id: "p_00_sib".to_owned(),
+        canonical_url: "https://beta.example/p_00_sib".to_owned(),
+        cluster_primary_id: Some("p_00".to_owned()),
+        title: "Companion Coverage".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "Companion article body".to_owned(),
+        full_text_fetched: true,
+        feed_date: Some(date.to_owned()),
+        in_pool: false,
+        ..Default::default()
+    })
+    .expect("seed sibling");
+
+    let (page_5, count_5) = db
+        .count_sql_statements(|| {
+            FeedPoolAndFeedback::query_view(
+                &db,
+                &FeedViewQuery {
+                    view: FeedView::Recommended,
+                    feed_date: Some(date.to_owned()),
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .expect("query 5")
+        })
+        .expect("count 5");
+    let (page_50, count_50) = db
+        .count_sql_statements(|| {
+            FeedPoolAndFeedback::query_view(
+                &db,
+                &FeedViewQuery {
+                    view: FeedView::Recommended,
+                    feed_date: Some(date.to_owned()),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .expect("query 50")
+        })
+        .expect("count 50");
+
+    assert_eq!(page_5.len(), 5);
+    assert_eq!(page_50.len(), 50);
+    assert_eq!(
+        count_5, count_50,
+        "query count must be O(1) independent of limit (limit=5: {count_5}, limit=50: {count_50})"
+    );
+    assert!(
+        count_50 <= 4,
+        "expected <= 4 queries (1 block_rules + 3 batched read queries), got {count_50}"
+    );
+
+    let first = &page_50[0];
+    assert_eq!(first.article.id, "p_00");
+    assert_eq!(first.source_title.as_deref(), Some("Feed Alpha"));
+    assert_eq!(first.topics, vec!["TagFallback", "Rust"]);
+    assert_eq!(first.keywords, vec!["batch"]);
+    assert_eq!(first.claims, vec!["O(1)"]);
+    assert_eq!(first.innovation.as_deref(), Some("SQL join"));
+    assert!(first.can_translate);
+    assert_eq!(first.cluster_related.len(), 1);
+    assert_eq!(first.cluster_related[0].id, "p_00_sib");
+    assert_eq!(first.cluster_related[0].source_title.as_deref(), Some("Feed Beta"));
+    assert_eq!(first.cluster_sources, vec!["Feed Alpha", "Feed Beta"]);
+
+    let detail = svc
+        .get_article_projection("p_00")
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(detail.article.id, "p_00");
+    assert_eq!(detail.cluster_sources, vec!["Feed Alpha", "Feed Beta"]);
+    assert!(svc.get_article_projection("missing").expect("missing").is_none());
+}
+
+#[test]
+fn record_feedback_with_pool_falls_back_to_article_feed_date_for_historical_reorder() {
+    let (db, _model, svc) = new_service();
+    let hist_date = "2026-12-20";
+    let today_date = "2026-12-25";
+    let now: DateTime<Utc> = "2026-12-25T10:00:00Z".parse().expect("now");
+
+    seed_pool_article(
+        &db,
+        "h_1",
+        "src_1",
+        "rss",
+        "Rust DB",
+        "rust db notes",
+        hist_date,
+        &["rust", "db"],
+        0.5,
+        8.0,
+        0.5,
+        0.9,
+        None,
+        0.0,
+    );
+    seed_pool_article(
+        &db,
+        "h_2",
+        "src_2",
+        "rss",
+        "AI LLM",
+        "ai llm notes",
+        hist_date,
+        &["ai", "llm"],
+        0.5,
+        8.0,
+        0.5,
+        0.8,
+        None,
+        0.0,
+    );
+    seed_pool_article(
+        &db,
+        "t_1",
+        "src_3",
+        "rss",
+        "Today AI",
+        "ai llm today",
+        today_date,
+        &["ai", "llm"],
+        0.5,
+        8.0,
+        0.5,
+        0.9,
+        None,
+        0.0,
+    );
+    seed_pool_article(
+        &db,
+        "t_2",
+        "src_4",
+        "rss",
+        "Today Rust",
+        "rust db today",
+        today_date,
+        &["rust", "db"],
+        0.5,
+        8.0,
+        0.5,
+        0.8,
+        None,
+        0.0,
+    );
+
+    let (outcome, pool_opt) = svc
+        .record_feedback_with_pool(
+            "h_2",
+            PoolFeedbackEvent::NotInterested { note: None },
+            now,
+            None,
+        )
+        .expect("record feedback with pool");
+
+    assert!(outcome.recorded);
+    assert!(outcome.reordered);
+    assert_eq!(outcome.feed_date.as_deref(), Some(hist_date));
+    let pool = pool_opt.expect("reordered historical pool must be returned");
+    assert!(
+        pool.iter().all(|p| p.article.feed_date.as_deref() == Some(hist_date)),
+        "pool_date=None must reorder article.feed_date ({hist_date}), not today ({today_date})"
+    );
+    assert!(pool.iter().any(|p| p.article.id == "h_1"));
 }

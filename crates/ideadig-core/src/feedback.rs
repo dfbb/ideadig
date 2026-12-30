@@ -2,9 +2,10 @@
 
 pub mod pool;
 pub use pool::{
-    BlockRuleKind, EFFECTIVE_READ_DURATION_RATIO, EFFECTIVE_READ_SCROLL_THRESHOLD,
-    FeedArticleView, FeedPoolAndFeedback, FeedView, FeedViewQuery, MIN_EFFECTIVE_READ_SECS,
-    MIN_EXPOSURE_VISIBLE_SECS, PoolFeedbackApplied, PoolFeedbackEvent, PoolFeedbackOutcome,
+    BlockRuleKind, ClusterRelatedProjection, EFFECTIVE_READ_DURATION_RATIO,
+    EFFECTIVE_READ_SCROLL_THRESHOLD, FeedArticleProjection, FeedPoolAndFeedback, FeedView,
+    FeedViewQuery, MIN_EFFECTIVE_READ_SECS, MIN_EXPOSURE_VISIBLE_SECS, PoolFeedbackApplied,
+    PoolFeedbackEvent, PoolFeedbackOutcome,
 };
 
 use std::sync::Arc;

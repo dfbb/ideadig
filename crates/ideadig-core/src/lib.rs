@@ -87,11 +87,11 @@ pub use dedupe::{
 };
 pub use error::{CoreError, Result};
 pub use feedback::{
-    BlockRuleKind, EFFECTIVE_READ_DURATION_RATIO, EFFECTIVE_READ_SCROLL_THRESHOLD,
-    FeedArticleView, FeedPoolAndFeedback, FeedView, FeedViewQuery, FeedbackAction, FeedbackResult,
-    FeedbackService, HIGH_GAIN_READ_WIKI_THRESHOLD, MIN_EFFECTIVE_READ_SECS,
-    MIN_EXPOSURE_VISIBLE_SECS, PendingWikiFeedback, PoolFeedbackApplied, PoolFeedbackEvent,
-    PoolFeedbackOutcome, PreparedFeedback,
+    BlockRuleKind, ClusterRelatedProjection, EFFECTIVE_READ_DURATION_RATIO,
+    EFFECTIVE_READ_SCROLL_THRESHOLD, FeedArticleProjection, FeedPoolAndFeedback, FeedView,
+    FeedViewQuery, FeedbackAction, FeedbackResult, FeedbackService, HIGH_GAIN_READ_WIKI_THRESHOLD,
+    MIN_EFFECTIVE_READ_SECS, MIN_EXPOSURE_VISIBLE_SECS, PendingWikiFeedback, PoolFeedbackApplied,
+    PoolFeedbackEvent, PoolFeedbackOutcome, PreparedFeedback,
 };
 pub use filter_log::{
     BOOKMARK_FILTER_STAGES, FILTER_LOG_SCHEMA_VERSION, FilterBatchArtifact, FilterLogSession,

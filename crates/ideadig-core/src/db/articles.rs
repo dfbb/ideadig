@@ -1,12 +1,17 @@
 //! Domain storage operations for articles, **入选池** (`in_pool`), clusters, and external bookmarks.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Database, QuotaRow, UpsertOutcome, local_date_from_iso, normalize_db_platform};
+use super::corpus::escape_like;
+use super::{Database, FeedFilter, QuotaRow, UpsertOutcome, local_date_from_iso, normalize_db_platform};
 use crate::error::Result;
+
+const SQLITE_IN_CHUNK_SIZE: usize = 500;
 
 const ARTICLE_SELECT_COLS: &str = "id, source_id, external_id, canonical_url, cluster_id,
     cluster_primary_id, simhash, title, author, platform, published_at, fetched_at, raw_text,
@@ -17,6 +22,16 @@ const ARTICLE_SELECT_COLS: &str = "id, source_id, external_id, canonical_url, cl
     score_info_gain, score_explore, score_freshness, score_penalty, rank_score,
     recommend_reason, summary_md, methodology_notes_json, enrichment_blocks_json,
     read_state, vote_state, dwell_secs, scroll_progress, exposed_at, clicked_at, effective_read";
+
+const ARTICLE_SELECT_COLS_FI: &str = "fi.id, fi.source_id, fi.external_id, fi.canonical_url, fi.cluster_id,
+    fi.cluster_primary_id, fi.simhash, fi.title, fi.author, fi.platform, fi.published_at, fi.fetched_at, fi.raw_text,
+    fi.full_text_fetched, fi.translated_title, fi.translated_text, fi.feed_date, fi.is_bookmark, fi.in_pool,
+    fi.widget_clicked, fi.profile_id, fi.profile_score, fi.profile_reason, fi.tags_json, fi.features_json,
+    fi.summary_one_liner, fi.quality_score_10, fi.importance_score_10, fi.originality_score_10,
+    fi.info_gain_score_10, fi.quality_10, fi.score_quality, fi.score_local_interest, fi.score_llm_semantic,
+    fi.score_info_gain, fi.score_explore, fi.score_freshness, fi.score_penalty, fi.rank_score,
+    fi.recommend_reason, fi.summary_md, fi.methodology_notes_json, fi.enrichment_blocks_json,
+    fi.read_state, fi.vote_state, fi.dwell_secs, fi.scroll_progress, fi.exposed_at, fi.clicked_at, fi.effective_read";
 
 /// Input payload for inserting or merging a v2 article or external bookmark.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,6 +210,19 @@ fn map_article_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArticleRow> {
         clicked_at: row.get(48)?,
         effective_read: row.get::<_, i64>(49)? != 0,
     })
+}
+
+fn map_article_with_bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ArticleRow, bool)> {
+    let article = map_article_row(row)?;
+    let bookmarked_in_app = row.get::<_, i64>(50)? != 0;
+    Ok((article, bookmarked_in_app))
+}
+
+fn is_iso_date_prefix(s: Option<&str>) -> bool {
+    let Some(bytes) = s.map(str::as_bytes) else {
+        return false;
+    };
+    bytes.len() >= 10 && bytes[0..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'-'
 }
 
 fn upsert_article_in_tx(tx: &Connection, article: &NewArticle) -> Result<UpsertOutcome> {
@@ -390,6 +418,224 @@ impl Database {
         conn.query_row(&sql, params![id], map_article_row)
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Loads a single full [`ArticleRow`] paired with `feedback_item_state.bookmarked_in_app`.
+    pub fn get_article_with_bookmark_state(&self, id: &str) -> Result<Option<(ArticleRow, bool)>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {ARTICLE_SELECT_COLS_FI}, COALESCE(fs.bookmarked_in_app, 0)
+             FROM feed_items fi
+             LEFT JOIN feedback_item_state fs ON fs.item_id = fi.id
+             WHERE fi.id = ?1"
+        );
+        conn.query_row(&sql, params![id], map_article_with_bookmark_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Lists all pool members (`in_pool = 1 AND is_bookmark = 0`) for `feed_date`
+    /// paired with `bookmarked_in_app` in a single `LEFT JOIN` query.
+    pub fn list_pool_articles_with_bookmark_state(
+        &self,
+        feed_date: &str,
+    ) -> Result<Vec<(ArticleRow, bool)>> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {ARTICLE_SELECT_COLS_FI}, COALESCE(fs.bookmarked_in_app, 0)
+             FROM feed_items fi
+             LEFT JOIN feedback_item_state fs ON fs.item_id = fi.id
+             WHERE fi.feed_date = ?1 AND fi.in_pool = 1 AND fi.is_bookmark = 0
+             ORDER BY CASE WHEN fi.read_state = 'unread' THEN 0 ELSE 1 END ASC,
+                      fi.rank_score DESC,
+                      fi.fetched_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![feed_date], map_article_with_bookmark_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Queries full [`ArticleRow`] records paired with `bookmarked_in_app` in a single
+    /// `LEFT JOIN` SQL statement, sorted with the same semantics as `query_feed`.
+    pub fn query_articles_with_bookmark_state(
+        &self,
+        filter: &FeedFilter,
+    ) -> Result<Vec<(ArticleRow, bool)>> {
+        let conn = self.lock_conn()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut sql_params: Vec<Value> = Vec::new();
+
+        if let Some(read_state) = &filter.read_state {
+            clauses.push("fi.read_state = ?".to_owned());
+            sql_params.push(Value::Text(read_state.clone()));
+        }
+        if filter.exclude_useless {
+            clauses.push("fi.read_state != 'useless'".to_owned());
+        }
+        if let Some(is_bookmark) = filter.is_bookmark {
+            clauses.push("fi.is_bookmark = ?".to_owned());
+            sql_params.push(Value::Integer(i64::from(is_bookmark)));
+        }
+        if let Some(is_recommended) = filter.is_recommended {
+            if is_recommended && filter.include_non_recommended_active_search {
+                clauses.push("(fi.in_pool = 1 OR fi.platform != 'rss')".to_owned());
+            } else {
+                clauses.push("fi.in_pool = ?".to_owned());
+                sql_params.push(Value::Integer(i64::from(is_recommended)));
+            }
+        }
+        if let Some(feed_date) = &filter.feed_date {
+            if filter.merge_retained_active_search {
+                clauses.push(
+                    "((fi.platform = 'rss' AND fi.feed_date = ?) OR (fi.platform != 'rss' AND fi.feed_date <= ?))"
+                        .to_owned(),
+                );
+                sql_params.push(Value::Text(feed_date.clone()));
+                sql_params.push(Value::Text(feed_date.clone()));
+            } else {
+                clauses.push("fi.feed_date = ?".to_owned());
+                sql_params.push(Value::Text(feed_date.clone()));
+            }
+        }
+        if let Some(platform) = &filter.platform {
+            clauses.push("fi.platform = ?".to_owned());
+            sql_params.push(Value::Text(platform.clone()));
+        }
+        if let Some(excl) = &filter.exclude_platform {
+            clauses.push("fi.platform != ?".to_owned());
+            sql_params.push(Value::Text(excl.clone()));
+        }
+        if let Some(node_id) = &filter.matched_node {
+            clauses.push("fi.matched_node = ?".to_owned());
+            sql_params.push(Value::Text(node_id.clone()));
+        }
+        if let Some(nodes) = &filter.matched_nodes {
+            if nodes.is_empty() {
+                clauses.push("1 = 0".to_owned());
+            } else {
+                let placeholders = vec!["?"; nodes.len()].join(", ");
+                clauses.push(format!("fi.matched_node IN ({placeholders})"));
+                for node in nodes {
+                    sql_params.push(Value::Text(node.clone()));
+                }
+            }
+        }
+        if let Some(min_gain) = filter.min_info_gain {
+            clauses.push("fi.score_info_gain >= ?".to_owned());
+            sql_params.push(Value::Real(min_gain));
+        }
+        if let Some(search) = &filter.search_query {
+            let trimmed = search.trim();
+            if !trimmed.is_empty() {
+                let pat = format!("%{}%", escape_like(trimmed));
+                clauses.push(
+                    "(fi.title LIKE ? ESCAPE '\\' OR COALESCE(fi.translated_title, '') LIKE ? ESCAPE '\\' OR COALESCE(fi.summary_md, '') LIKE ? ESCAPE '\\' OR fi.raw_text LIKE ? ESCAPE '\\' OR COALESCE(fi.translated_text, '') LIKE ? ESCAPE '\\')"
+                        .to_owned(),
+                );
+                for _ in 0..5 {
+                    sql_params.push(Value::Text(pat.clone()));
+                }
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {ARTICLE_SELECT_COLS_FI}, COALESCE(fs.bookmarked_in_app, 0)
+             FROM feed_items fi
+             LEFT JOIN feedback_item_state fs ON fs.item_id = fi.id
+             {where_sql}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(sql_params),
+            map_article_with_bookmark_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.sort_by(|(a, _), (b, _)| {
+            if filter.is_bookmark == Some(true) {
+                b.rank_score
+                    .total_cmp(&a.rank_score)
+                    .then_with(|| {
+                        (!is_iso_date_prefix(a.published_at.as_deref()))
+                            .cmp(&(!is_iso_date_prefix(b.published_at.as_deref())))
+                    })
+                    .then_with(|| {
+                        let ka = if is_iso_date_prefix(a.published_at.as_deref()) {
+                            a.published_at.as_deref().unwrap_or(&a.fetched_at)
+                        } else {
+                            a.fetched_at.as_str()
+                        };
+                        let kb = if is_iso_date_prefix(b.published_at.as_deref()) {
+                            b.published_at.as_deref().unwrap_or(&b.fetched_at)
+                        } else {
+                            b.fetched_at.as_str()
+                        };
+                        kb.cmp(ka)
+                    })
+                    .then_with(|| b.fetched_at.cmp(&a.fetched_at))
+            } else if filter.unread_first {
+                (a.read_state != "unread")
+                    .cmp(&(b.read_state != "unread"))
+                    .then_with(|| b.rank_score.total_cmp(&a.rank_score))
+                    .then_with(|| b.fetched_at.cmp(&a.fetched_at))
+            } else {
+                b.rank_score
+                    .total_cmp(&a.rank_score)
+                    .then_with(|| b.fetched_at.cmp(&a.fetched_at))
+            }
+        });
+        let limit = filter.limit.unwrap_or(50);
+        let offset = filter.offset.unwrap_or(0);
+        Ok(out.into_iter().skip(offset).take(limit).collect())
+    }
+
+    /// Lists secondary coverage rows attached to a batch of cluster primary IDs, chunked
+    /// safely under SQLite's bind-parameter limit.
+    pub fn list_cluster_related_articles_batch(
+        &self,
+        primary_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ArticleRow>>> {
+        let mut seen = HashSet::with_capacity(primary_ids.len());
+        let unique: Vec<&str> = primary_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(*s))
+            .collect();
+        let mut out: HashMap<String, Vec<ArticleRow>> = HashMap::new();
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_conn()?;
+        for chunk in unique.chunks(SQLITE_IN_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {ARTICLE_SELECT_COLS}
+                 FROM feed_items
+                 WHERE cluster_primary_id IN ({placeholders})
+                 ORDER BY fetched_at DESC"
+            );
+            let sql_params: Vec<Value> = chunk.iter().map(|s| Value::Text((*s).to_owned())).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), map_article_row)?;
+            for row in rows {
+                let article = row?;
+                if let Some(pid) = article.cluster_primary_id.clone() {
+                    out.entry(pid).or_default().push(article);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Lists all pool members (`in_pool = 1 AND is_bookmark = 0`) for `feed_date`,

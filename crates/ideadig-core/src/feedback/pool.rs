@@ -158,43 +158,33 @@ impl Default for FeedViewQuery {
     }
 }
 
-/// Authoritative article view emitted by [`FeedPoolAndFeedback::query_view`].
+/// Secondary coverage article attached to a cluster primary article.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FeedArticleView {
+pub struct ClusterRelatedProjection {
     pub id: String,
     pub title: String,
     pub translated_title: Option<String>,
     pub platform: String,
-    pub source_id: Option<String>,
-    pub author: Option<String>,
+    pub source_title: Option<String>,
     pub canonical_url: String,
     pub published_at: Option<String>,
-    pub fetched_at: String,
-    pub feed_date: Option<String>,
-    pub cluster_id: Option<String>,
-    pub cluster_primary_id: Option<String>,
-    pub profile_id: Option<String>,
-    pub topics: Vec<String>,
-    pub summary_md: Option<String>,
-    pub summary_one_liner: Option<String>,
-    pub recommend_reason: Option<String>,
-    pub quality_10: Option<f64>,
-    pub info_gain: Option<f64>,
-    pub local_interest: Option<f64>,
-    pub llm_semantic: Option<f64>,
-    pub explore: Option<f64>,
-    pub freshness: Option<f64>,
-    pub penalty: Option<f64>,
-    pub rank_score: f64,
-    pub in_pool: bool,
-    pub is_bookmark: bool,
+}
+
+/// Complete read model emitted by [`FeedPoolAndFeedback::query_view`] and
+/// [`FeedPoolAndFeedback::get_projection`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedArticleProjection {
+    pub article: ArticleRow,
     pub bookmarked_in_app: bool,
-    pub read_state: String,
-    pub vote_state: Option<String>,
-    pub widget_clicked: bool,
-    pub effective_read: bool,
-    pub dwell_secs: f64,
-    pub scroll_progress: f64,
+    pub source_title: Option<String>,
+    pub topics: Vec<String>,
+    pub keywords: Vec<String>,
+    pub claims: Vec<String>,
+    pub innovation: Option<String>,
+    pub tags: Vec<String>,
+    pub cluster_related: Vec<ClusterRelatedProjection>,
+    pub cluster_sources: Vec<String>,
+    pub can_translate: bool,
 }
 
 /// Immediate outcome returned by [`FeedPoolAndFeedback::record_feedback`].
@@ -204,6 +194,10 @@ pub struct PoolFeedbackOutcome {
     pub item_id: String,
     pub recorded: bool,
     pub effective_read: bool,
+    pub bookmarked_in_app: bool,
+    pub dwell_secs: f64,
+    pub scroll_progress: f64,
+    pub feed_date: Option<String>,
     pub model_updated: bool,
     pub reordered: bool,
     pub read_state: String,
@@ -302,14 +296,14 @@ impl FeedPoolAndFeedback {
         now: DateTime<Utc>,
         pool_date: Option<&str>,
     ) -> Result<PoolFeedbackOutcome> {
-        let article = self
+        let (article, prev_bookmarked_in_app) = self
             .db
-            .get_article(item_id)?
+            .get_article_with_bookmark_state(item_id)?
             .ok_or_else(|| CoreError::NotFound(format!("feed_item {item_id}")))?;
         let at_rfc3339 = now.to_rfc3339();
         let topics = extract_normalized_topics(&article);
         if is_article_blocked(&self.db, &article, &topics)? {
-            return Ok(unchanged_outcome(&article));
+            return Ok(unchanged_outcome(&article, prev_bookmarked_in_app));
         }
         let topics_json = (!topics.is_empty())
             .then(|| serde_json::to_string(&topics).ok())
@@ -318,7 +312,7 @@ impl FeedPoolAndFeedback {
         let signal = match &event {
             PoolFeedbackEvent::Exposure { date, visible_secs } => {
                 if !visible_secs.is_finite() || *visible_secs < MIN_EXPOSURE_VISIBLE_SECS {
-                    return Ok(unchanged_outcome(&article));
+                    return Ok(unchanged_outcome(&article, prev_bookmarked_in_app));
                 }
                 let day = date
                     .clone()
@@ -336,7 +330,7 @@ impl FeedPoolAndFeedback {
                 page_visible,
             } => {
                 if !*window_focused || !*page_visible {
-                    return Ok(unchanged_outcome(&article));
+                    return Ok(unchanged_outcome(&article, prev_bookmarked_in_app));
                 }
                 let est = estimated_read_secs
                     .unwrap_or_else(|| estimate_reading_secs(&article.raw_text))
@@ -386,7 +380,10 @@ impl FeedPoolAndFeedback {
                     .unwrap_or(&at_rfc3339[..10]);
                 self.db.recompute_daily_metrics(metric_date, None, None)?;
             }
-            let refreshed = self.db.get_article(item_id)?.unwrap_or(article);
+            let (refreshed, bookmarked_in_app) = self
+                .db
+                .get_article_with_bookmark_state(item_id)?
+                .unwrap_or((article, prev_bookmarked_in_app));
             return Ok(PoolFeedbackOutcome {
                 event_id: transition
                     .inserted_exposure_today
@@ -394,6 +391,10 @@ impl FeedPoolAndFeedback {
                 item_id: item_id.to_owned(),
                 recorded: transition.inserted_exposure_today,
                 effective_read: transition.current.effective_read,
+                bookmarked_in_app,
+                dwell_secs: refreshed.dwell_secs,
+                scroll_progress: refreshed.scroll_progress,
+                feed_date: refreshed.feed_date,
                 model_updated: false,
                 reordered: false,
                 read_state: refreshed.read_state,
@@ -456,11 +457,7 @@ impl FeedPoolAndFeedback {
             model_updated = state_changed || penalties_changed;
 
             if model_updated {
-                let target_pool_date = pool_date
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| local_date_from_utc(now));
+                let target_pool_date = resolve_target_pool_date(pool_date, &article, now);
                 let ordered = self.reorder_unread_pool_with_penalties(
                     &target_pool_date,
                     now,
@@ -503,12 +500,19 @@ impl FeedPoolAndFeedback {
             self.db.recompute_daily_metrics(metric_date, None, None)?;
         }
 
-        let refreshed = self.db.get_article(item_id)?.unwrap_or(article);
+        let (refreshed, bookmarked_in_app) = self
+            .db
+            .get_article_with_bookmark_state(item_id)?
+            .unwrap_or((article, transition.current.bookmarked_in_app));
         Ok(PoolFeedbackOutcome {
             event_id: Some(transition.event_id),
             item_id: item_id.to_owned(),
             recorded: true,
             effective_read: transition.current.effective_read,
+            bookmarked_in_app,
+            dwell_secs: refreshed.dwell_secs,
+            scroll_progress: refreshed.scroll_progress,
+            feed_date: refreshed.feed_date,
             model_updated,
             reordered,
             read_state: refreshed.read_state,
@@ -518,6 +522,44 @@ impl FeedPoolAndFeedback {
         })
     }
 
+    /// Records feedback and, when unread **入选池** order changed, returns the authoritative
+    /// reordered pool snapshot using the 3-step `pool_date -> article.feed_date -> today` fallback.
+    pub fn record_feedback_with_pool(
+        &self,
+        item_id: &str,
+        event: PoolFeedbackEvent,
+        now: DateTime<Utc>,
+        pool_date: Option<&str>,
+    ) -> Result<(PoolFeedbackOutcome, Option<Vec<FeedArticleProjection>>)> {
+        let outcome = self.record_feedback(item_id, event, now, pool_date)?;
+        let pool_order = if outcome.reordered {
+            let target_pool_date = pool_date
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    outcome
+                        .feed_date
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| local_date_from_utc(now));
+            Some(Self::query_view(
+                &self.db,
+                &FeedViewQuery {
+                    view: FeedView::Recommended,
+                    feed_date: Some(target_pool_date),
+                    limit: 200,
+                    ..Default::default()
+                },
+            )?)
+        } else {
+            None
+        };
+        Ok((outcome, pool_order))
+    }
+
     /// Injects an external bookmark (`is_bookmark = 1`) as a strong positive sample strictly once
     /// without incrementing `effective_n`, emitting `WikiTriggerKind::ExternalBookmark` once.
     pub fn record_external_bookmark(
@@ -525,12 +567,12 @@ impl FeedPoolAndFeedback {
         item_id: &str,
         now: DateTime<Utc>,
     ) -> Result<PoolFeedbackOutcome> {
-        let article = self
+        let (article, prev_bookmarked_in_app) = self
             .db
-            .get_article(item_id)?
+            .get_article_with_bookmark_state(item_id)?
             .ok_or_else(|| CoreError::NotFound(format!("feed_item {item_id}")))?;
         if self.db.has_feedback_event(item_id, "external_bookmark")? {
-            return Ok(unchanged_outcome(&article));
+            return Ok(unchanged_outcome(&article, prev_bookmarked_in_app));
         }
 
         let penalties = load_topic_penalty_map(&self.db)?;
@@ -562,12 +604,19 @@ impl FeedPoolAndFeedback {
             .wiki_updater
             .as_ref()
             .map(|_| build_pending_wiki(&transition.event_id, &article, WikiTriggerKind::ExternalBookmark, None));
-        let refreshed = self.db.get_article(item_id)?.unwrap_or(article);
+        let (refreshed, bookmarked_in_app) = self
+            .db
+            .get_article_with_bookmark_state(item_id)?
+            .unwrap_or((article, prev_bookmarked_in_app));
         Ok(PoolFeedbackOutcome {
             event_id: Some(transition.event_id),
             item_id: item_id.to_owned(),
             recorded: true,
             effective_read: refreshed.effective_read,
+            bookmarked_in_app,
+            dwell_secs: refreshed.dwell_secs,
+            scroll_progress: refreshed.scroll_progress,
+            feed_date: refreshed.feed_date,
             model_updated: true,
             reordered: false,
             read_state: refreshed.read_state,
@@ -685,8 +734,9 @@ impl FeedPoolAndFeedback {
         Ok(ordered)
     }
 
-    /// Executes an authoritative view query over SQLite without relying on legacy command flags.
-    pub fn query_view(db: &Database, query: &FeedViewQuery) -> Result<Vec<FeedArticleView>> {
+    /// Executes an authoritative view query in O(1) batched SQLite queries
+    /// (plus 1 constant `block_rules` query on non-bookmark views).
+    pub fn query_view(db: &Database, query: &FeedViewQuery) -> Result<Vec<FeedArticleProjection>> {
         let limit = (if query.limit == 0 {
             default_view_limit()
         } else {
@@ -722,10 +772,10 @@ impl FeedPoolAndFeedback {
             (HashSet::new(), HashSet::new())
         };
 
-        let candidates: Vec<ArticleRow> = if query.view == FeedView::Recommended
+        let candidates: Vec<(ArticleRow, bool)> = if query.view == FeedView::Recommended
             && let Some(date) = feed_date
         {
-            db.list_pool_articles(date)?
+            db.list_pool_articles_with_bookmark_state(date)?
         } else {
             let candidate_cap = offset.saturating_add(limit).saturating_mul(2).max(1000);
             let db_filter = FeedFilter {
@@ -763,23 +813,16 @@ impl FeedPoolAndFeedback {
                 offset: Some(0),
                 ..Default::default()
             };
-            let rows = db.query_feed(&db_filter)?;
-            let mut full = Vec::with_capacity(rows.len());
-            for row in rows {
-                if let Some(article) = db.get_article(&row.id)? {
-                    full.push(article);
-                }
-            }
-            full
+            db.query_articles_with_bookmark_state(&db_filter)?
         };
 
-        let mut results = Vec::new();
-        for row in candidates {
-            let topics = extract_normalized_topics(&row);
+        let mut filtered: Vec<(ArticleRow, bool)> = Vec::new();
+        for (row, bookmarked_in_app) in candidates {
+            let norm_topics = extract_normalized_topics(&row);
             if apply_blocks
                 && matches_block_sets(
                     row.source_id.as_deref(),
-                    &topics,
+                    &norm_topics,
                     &blocked_sources,
                     &blocked_topics,
                 )
@@ -799,55 +842,31 @@ impl FeedPoolAndFeedback {
             {
                 continue;
             }
-            let bookmarked_in_app = db
-                .get_feedback_item_state(&row.id)?
-                .is_some_and(|s| s.bookmarked_in_app);
             if !matches_feedback_filter(&row, bookmarked_in_app, feedback_filter) {
                 continue;
             }
-            results.push(FeedArticleView {
-                id: row.id,
-                title: row.title,
-                translated_title: row.translated_title,
-                platform: row.platform,
-                source_id: row.source_id,
-                author: row.author,
-                canonical_url: row.canonical_url,
-                published_at: row.published_at,
-                fetched_at: row.fetched_at,
-                feed_date: row.feed_date,
-                cluster_id: row.cluster_id,
-                cluster_primary_id: row.cluster_primary_id,
-                profile_id: row.profile_id,
-                topics,
-                summary_md: row.summary_md,
-                summary_one_liner: row.summary_one_liner,
-                recommend_reason: row.recommend_reason,
-                quality_10: row.quality_10,
-                info_gain: row.score_info_gain,
-                local_interest: row.score_local_interest,
-                llm_semantic: row.score_llm_semantic,
-                explore: row.score_explore,
-                freshness: row.score_freshness,
-                penalty: row.score_penalty,
-                rank_score: row.rank_score,
-                in_pool: row.in_pool,
-                is_bookmark: row.is_bookmark,
-                bookmarked_in_app,
-                read_state: row.read_state,
-                vote_state: row.vote_state,
-                widget_clicked: row.widget_clicked,
-                effective_read: row.effective_read,
-                dwell_secs: row.dwell_secs,
-                scroll_progress: row.scroll_progress,
-            });
+            filtered.push((row, bookmarked_in_app));
         }
 
-        Ok(results.into_iter().skip(offset).take(limit).collect())
+        let page: Vec<(ArticleRow, bool)> = filtered.into_iter().skip(offset).take(limit).collect();
+        hydrate_projections(db, page)
     }
 
-    pub fn query(&self, query: &FeedViewQuery) -> Result<Vec<FeedArticleView>> {
+    pub fn query(&self, query: &FeedViewQuery) -> Result<Vec<FeedArticleProjection>> {
         Self::query_view(&self.db, query)
+    }
+
+    /// Loads a single full [`FeedArticleProjection`] for detail display.
+    pub fn get_projection(db: &Database, item_id: &str) -> Result<Option<FeedArticleProjection>> {
+        let Some(pair) = db.get_article_with_bookmark_state(item_id)? else {
+            return Ok(None);
+        };
+        let mut list = hydrate_projections(db, vec![pair])?;
+        Ok(list.pop())
+    }
+
+    pub fn get_article_projection(&self, item_id: &str) -> Result<Option<FeedArticleProjection>> {
+        Self::get_projection(&self.db, item_id)
     }
 
     /// Recomputes daily engagement counters plus **入选池** diversity (`topic_dedup_ratio` and
@@ -962,12 +981,16 @@ impl FeedPoolAndFeedback {
     }
 }
 
-fn unchanged_outcome(article: &ArticleRow) -> PoolFeedbackOutcome {
+fn unchanged_outcome(article: &ArticleRow, bookmarked_in_app: bool) -> PoolFeedbackOutcome {
     PoolFeedbackOutcome {
         event_id: None,
         item_id: article.id.clone(),
         recorded: false,
         effective_read: article.effective_read,
+        bookmarked_in_app,
+        dwell_secs: article.dwell_secs,
+        scroll_progress: article.scroll_progress,
+        feed_date: article.feed_date.clone(),
         model_updated: false,
         reordered: false,
         read_state: article.read_state.clone(),
@@ -975,6 +998,208 @@ fn unchanged_outcome(article: &ArticleRow) -> PoolFeedbackOutcome {
         wiki_trigger: None,
         pending_wiki: None,
     }
+}
+
+fn resolve_target_pool_date(
+    pool_date: Option<&str>,
+    article: &ArticleRow,
+    now: DateTime<Utc>,
+) -> String {
+    pool_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            article
+                .feed_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| local_date_from_utc(now))
+}
+
+#[derive(Default)]
+struct ParsedFeatures {
+    topics: Vec<String>,
+    keywords: Vec<String>,
+    claims: Vec<String>,
+    innovation: Option<String>,
+}
+
+fn parse_features_json(raw: Option<&str>) -> ParsedFeatures {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return ParsedFeatures::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(text) else {
+        return ParsedFeatures::default();
+    };
+    let extract_vec = |key: &str| -> Vec<String> {
+        val.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let innovation = val
+        .get("innovation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    ParsedFeatures {
+        topics: extract_vec("topics"),
+        keywords: extract_vec("keywords"),
+        claims: extract_vec("claims"),
+        innovation,
+    }
+}
+
+fn parse_tags_json(raw: Option<&str>) -> Vec<String> {
+    raw.filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .map(|arr| {
+            arr.into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn hydrate_projections(
+    db: &Database,
+    items: Vec<(ArticleRow, bool)>,
+) -> Result<Vec<FeedArticleProjection>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let primary_ids: Vec<String> = items
+        .iter()
+        .map(|(row, _)| {
+            row.cluster_primary_id
+                .as_deref()
+                .unwrap_or(row.id.as_str())
+                .to_owned()
+        })
+        .collect();
+    let related_by_primary = db.list_cluster_related_articles_batch(&primary_ids)?;
+
+    let mut rss_source_ids: Vec<String> = Vec::new();
+    for (row, _) in &items {
+        if row.platform.eq_ignore_ascii_case("rss")
+            && let Some(ref sid) = row.source_id
+        {
+            rss_source_ids.push(sid.clone());
+        }
+    }
+    for row in related_by_primary.values().flatten() {
+        if row.platform.eq_ignore_ascii_case("rss")
+            && let Some(ref sid) = row.source_id
+        {
+            rss_source_ids.push(sid.clone());
+        }
+    }
+    let rss_source_titles = db.list_rss_source_titles_batch(&rss_source_ids)?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for (article, bookmarked_in_app) in items {
+        let tags = parse_tags_json(article.tags_json.as_deref());
+        let features = parse_features_json(article.features_json.as_deref());
+        let topics = if !features.topics.is_empty() {
+            features.topics
+        } else {
+            tags.clone()
+        };
+        let can_translate = crate::translation::can_offer_item_translation(
+            &article.platform,
+            &article.canonical_url,
+            &article.title,
+            &article.raw_text,
+            article.full_text_fetched,
+        );
+        let source_title = if article.platform.eq_ignore_ascii_case("rss") {
+            article
+                .source_id
+                .as_deref()
+                .and_then(|id| rss_source_titles.get(id).cloned())
+        } else {
+            None
+        };
+        let primary_id = article
+            .cluster_primary_id
+            .as_deref()
+            .unwrap_or(article.id.as_str());
+        let cluster_related: Vec<ClusterRelatedProjection> = related_by_primary
+            .get(primary_id)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.id != article.id)
+                    .map(|r| {
+                        let rel_source_title = if r.platform.eq_ignore_ascii_case("rss") {
+                            r.source_id
+                                .as_deref()
+                                .and_then(|id| rss_source_titles.get(id).cloned())
+                        } else {
+                            None
+                        };
+                        ClusterRelatedProjection {
+                            id: r.id.clone(),
+                            title: r.title.clone(),
+                            translated_title: r.translated_title.clone(),
+                            platform: r.platform.clone(),
+                            source_title: rel_source_title,
+                            canonical_url: r.canonical_url.clone(),
+                            published_at: r.published_at.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut cluster_sources = Vec::new();
+        let mut seen_sources = HashSet::new();
+        let primary_label = source_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(article.platform.as_str());
+        if !primary_label.is_empty() && seen_sources.insert(primary_label.to_ascii_lowercase()) {
+            cluster_sources.push(primary_label.to_owned());
+        }
+        for rel in &cluster_related {
+            let label = rel
+                .source_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(rel.platform.as_str());
+            if !label.is_empty() && seen_sources.insert(label.to_ascii_lowercase()) {
+                cluster_sources.push(label.to_owned());
+            }
+        }
+
+        out.push(FeedArticleProjection {
+            article,
+            bookmarked_in_app,
+            source_title,
+            topics,
+            keywords: features.keywords,
+            claims: features.claims,
+            innovation: features.innovation,
+            tags,
+            cluster_related,
+            cluster_sources,
+            can_translate,
+        });
+    }
+    Ok(out)
 }
 
 fn terminal_signal_changed(

@@ -1,14 +1,13 @@
 //! App status, cold start, sync triggers, feed listing, feedback, block rules, hydration, and directory trees.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
 use ideadig_core::{
-    ArticleRow, BlockRuleKind, BlockRuleRow, FeedArticleView, FeedView, FeedViewQuery,
-    MAX_BOOKMARKS_HARD_CAP, PoolFeedbackEvent, SyncTrigger, TranslatableKind,
+    BlockRuleKind, BlockRuleRow, FeedArticleProjection, FeedView, FeedViewQuery,
+    MAX_BOOKMARKS_HARD_CAP, PoolFeedbackEvent, PoolFeedbackOutcome, SyncTrigger, TranslatableKind,
     can_offer_item_translation, compute_next_scheduled_run, is_translatable_source, load_settings,
     needs_zh_translation, save_settings as core_save_settings,
 };
@@ -292,120 +291,26 @@ fn parse_vote_state(raw: Option<&str>) -> Option<VoteStateDto> {
     }
 }
 
-#[derive(Default)]
-struct ParsedArticleFeatures {
-    topics: Vec<String>,
-    keywords: Vec<String>,
-    claims: Vec<String>,
-    innovation: Option<String>,
-}
-
-fn parse_article_features(raw: Option<&str>) -> ParsedArticleFeatures {
-    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
-        return ParsedArticleFeatures::default();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return ParsedArticleFeatures::default();
-    };
-    let extract_vec = |key: &str| -> Vec<String> {
-        val.get(key)
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let innovation = val
-        .get("innovation")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    ParsedArticleFeatures {
-        topics: extract_vec("topics"),
-        keywords: extract_vec("keywords"),
-        claims: extract_vec("claims"),
-        innovation,
-    }
-}
-
-fn build_rss_source_title_map(db: &ideadig_core::Database) -> HashMap<String, String> {
-    db.list_sources(Some("rss"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| {
-            let title = serde_json::from_str::<Value>(&s.config_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                        .map(str::to_owned)
-                })?;
-            Some((s.id, title))
-        })
-        .collect()
-}
-
-fn map_article_to_dto(
-    row: ArticleRow,
-    bookmarked_in_app: bool,
-    cluster_related: Vec<ClusterRelatedArticleDto>,
-    rss_source_titles: &HashMap<String, String>,
-) -> FeedItemDto {
+fn map_projection_to_dto(proj: FeedArticleProjection) -> FeedItemDto {
+    let row = proj.article;
     let methodology_notes = parse_methodology_notes(row.methodology_notes_json.as_deref());
-    let tags = parse_tags_json(row.tags_json.as_deref());
     let enrichment = parse_enrichment_json(row.enrichment_blocks_json.as_deref());
-    let features = parse_article_features(row.features_json.as_deref());
-    let topics = if !features.topics.is_empty() {
-        features.topics
-    } else {
-        tags.clone()
-    };
     let is_arxiv =
         row.platform.eq_ignore_ascii_case("arxiv") || row.canonical_url.contains("arxiv.org");
-    let can_translate = can_offer_item_translation(
-        &row.platform,
-        &row.canonical_url,
-        &row.title,
-        &row.raw_text,
-        row.full_text_fetched,
-    );
-    let source_title = if row.platform.eq_ignore_ascii_case("rss") {
-        row.source_id
-            .as_deref()
-            .and_then(|id| rss_source_titles.get(id).cloned())
-    } else {
-        None
-    };
-    let mut cluster_sources = Vec::new();
-    let mut seen_sources = HashSet::new();
-    let primary_label = source_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(row.platform.as_str());
-    if !primary_label.is_empty() && seen_sources.insert(primary_label.to_ascii_lowercase()) {
-        cluster_sources.push(primary_label.to_owned());
-    }
-    for rel in &cluster_related {
-        let label = rel
-            .source_title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(rel.platform.as_str());
-        if !label.is_empty() && seen_sources.insert(label.to_ascii_lowercase()) {
-            cluster_sources.push(label.to_owned());
-        }
-    }
     let vote_state = parse_vote_state(row.vote_state.as_deref());
+    let cluster_related = proj
+        .cluster_related
+        .into_iter()
+        .map(|rel| ClusterRelatedArticleDto {
+            id: rel.id,
+            title: rel.title,
+            translated_title: rel.translated_title,
+            platform: rel.platform,
+            source_title: rel.source_title,
+            canonical_url: rel.canonical_url,
+            published_at: rel.published_at,
+        })
+        .collect();
 
     FeedItemDto {
         id: row.id,
@@ -415,27 +320,27 @@ fn map_article_to_dto(
         cluster_id: row.cluster_id,
         cluster_primary_id: row.cluster_primary_id,
         cluster_related,
-        cluster_sources,
+        cluster_sources: proj.cluster_sources,
         simhash_hex: row.simhash.map(|s| format!("{s:016x}")),
         title: row.title,
         translated_title: row.translated_title,
         author: row.author,
-        source_title,
+        source_title: proj.source_title,
         platform: row.platform,
         published_at: row.published_at,
         fetched_at: row.fetched_at,
         raw_text: row.raw_text,
         translated_text: row.translated_text,
         full_text_fetched: row.full_text_fetched,
-        can_translate,
+        can_translate: proj.can_translate,
         summary_md: row.summary_md.unwrap_or_default(),
         summary_one_liner: row.summary_one_liner,
         recommend_reason: row.recommend_reason.unwrap_or_default(),
         methodology_notes,
-        topics,
-        keywords: features.keywords,
-        claims: features.claims,
-        innovation: features.innovation,
+        topics: proj.topics,
+        keywords: proj.keywords,
+        claims: proj.claims,
+        innovation: proj.innovation,
         quality_score_10: row.quality_score_10,
         importance_score_10: row.importance_score_10,
         originality_score_10: row.originality_score_10,
@@ -450,7 +355,7 @@ fn map_article_to_dto(
         score_penalty: row.score_penalty,
         rank_score: row.rank_score,
         is_bookmark: row.is_bookmark,
-        bookmarked_in_app,
+        bookmarked_in_app: proj.bookmarked_in_app,
         in_pool: row.in_pool,
         read_state: parse_read_state(&row.read_state),
         vote_state,
@@ -465,98 +370,9 @@ fn map_article_to_dto(
         profile_id: row.profile_id,
         profile_score: row.profile_score,
         profile_reason: row.profile_reason.unwrap_or_default(),
-        tags,
+        tags: proj.tags,
         enrichment,
     }
-}
-
-fn build_cluster_related_dtos(
-    related_rows: &[ArticleRow],
-    exclude_id: &str,
-    rss_source_titles: &HashMap<String, String>,
-) -> Vec<ClusterRelatedArticleDto> {
-    related_rows
-        .iter()
-        .filter(|r| r.id != exclude_id)
-        .map(|r| {
-            let source_title = if r.platform.eq_ignore_ascii_case("rss") {
-                r.source_id
-                    .as_deref()
-                    .and_then(|id| rss_source_titles.get(id).cloned())
-            } else {
-                None
-            };
-            ClusterRelatedArticleDto {
-                id: r.id.clone(),
-                title: r.title.clone(),
-                translated_title: r.translated_title.clone(),
-                platform: r.platform.clone(),
-                source_title,
-                canonical_url: r.canonical_url.clone(),
-                published_at: r.published_at.clone(),
-            }
-        })
-        .collect()
-}
-
-fn map_view_list_to_dtos(
-    db: &ideadig_core::Database,
-    views: Vec<FeedArticleView>,
-) -> Vec<FeedItemDto> {
-    let resolved: Vec<(ArticleRow, bool)> = views
-        .into_iter()
-        .filter_map(|v| {
-            let row = db.get_article(&v.id).ok().flatten()?;
-            Some((row, v.bookmarked_in_app))
-        })
-        .collect();
-    let mut related_by_primary: HashMap<String, Vec<ArticleRow>> = HashMap::new();
-    for (row, _) in &resolved {
-        let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
-        if !related_by_primary.contains_key(primary_id) {
-            let rels = db
-                .list_cluster_related_articles(primary_id)
-                .unwrap_or_default();
-            related_by_primary.insert(primary_id.to_owned(), rels);
-        }
-    }
-    let need_rss_titles = resolved
-        .iter()
-        .any(|(r, _)| r.platform.eq_ignore_ascii_case("rss"))
-        || related_by_primary
-            .values()
-            .flatten()
-            .any(|r| r.platform.eq_ignore_ascii_case("rss"));
-    let rss_source_titles = if need_rss_titles {
-        build_rss_source_title_map(db)
-    } else {
-        HashMap::new()
-    };
-    resolved
-        .into_iter()
-        .map(|(row, bookmarked_in_app)| {
-            let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
-            let cluster_related = related_by_primary
-                .get(primary_id)
-                .map(|rows| build_cluster_related_dtos(rows, &row.id, &rss_source_titles))
-                .unwrap_or_default();
-            map_article_to_dto(row, bookmarked_in_app, cluster_related, &rss_source_titles)
-        })
-        .collect()
-}
-
-fn query_pool_dtos_for_date(state: &AppState, feed_date: Option<&str>) -> Result<Vec<FeedItemDto>, String> {
-    let query = FeedViewQuery {
-        view: FeedView::Recommended,
-        feed_date: feed_date
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(str::to_owned),
-        limit: 200,
-        ..Default::default()
-    };
-    let views = state.task_coordinator().feed_pool().query(&query).map_err(|e| e.to_string())?;
-    Ok(map_view_list_to_dtos(&state.db(), views))
 }
 
 /// Queries authoritative feed views strictly through `FeedPoolAndFeedback::query_view`.
@@ -595,8 +411,12 @@ pub async fn query_feed_items(
             limit: filter.limit.unwrap_or(100) as usize,
             offset: filter.offset.unwrap_or(0) as usize,
         };
-        let views = state.task_coordinator().feed_pool().query(&query).map_err(|e| e.to_string())?;
-        Ok(map_view_list_to_dtos(&state.db(), views))
+        let projections = state
+            .task_coordinator()
+            .feed_pool()
+            .query(&query)
+            .map_err(|e| e.to_string())?;
+        Ok(projections.into_iter().map(map_projection_to_dto).collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -611,37 +431,23 @@ pub async fn list_feed(
 }
 
 fn build_submit_feedback_result(
-    state: &AppState,
-    outcome: ideadig_core::PoolFeedbackOutcome,
-) -> Result<SubmitFeedbackResult, String> {
-    let fb_state = state
-        .db()
-        .get_feedback_item_state(&outcome.item_id)
-        .map_err(|e| e.to_string())?;
-    let article = state
-        .db()
-        .get_article(&outcome.item_id)
-        .map_err(|e| e.to_string())?;
-    let pool_order = if outcome.reordered {
-        let feed_date = article.as_ref().and_then(|a| a.feed_date.as_deref());
-        Some(query_pool_dtos_for_date(state, feed_date)?)
-    } else {
-        None
-    };
-    Ok(SubmitFeedbackResult {
+    outcome: PoolFeedbackOutcome,
+    pool_order: Option<Vec<FeedArticleProjection>>,
+) -> SubmitFeedbackResult {
+    SubmitFeedbackResult {
         item_id: outcome.item_id,
         recorded: outcome.recorded,
         read_state: parse_read_state(&outcome.read_state),
         vote_state: parse_vote_state(outcome.vote_state.as_deref()),
-        bookmarked_in_app: fb_state.as_ref().is_some_and(|s| s.bookmarked_in_app),
+        bookmarked_in_app: outcome.bookmarked_in_app,
         effective_read: outcome.effective_read,
-        dwell_secs: fb_state.as_ref().map_or(0.0, |s| s.dwell_secs),
-        scroll_progress: fb_state.as_ref().map_or(0.0, |s| s.scroll_progress),
+        dwell_secs: outcome.dwell_secs,
+        scroll_progress: outcome.scroll_progress,
         model_updated: outcome.model_updated,
         reordered: outcome.reordered,
         wiki_enqueued: outcome.pending_wiki.is_some(),
-        pool_order,
-    })
+        pool_order: pool_order.map(|list| list.into_iter().map(map_projection_to_dto).collect()),
+    }
 }
 
 /// Applies a single `PoolFeedbackEvent`, spawns any async Wiki update, and returns the
@@ -655,17 +461,12 @@ pub async fn apply_pool_feedback(
     let item_for_record = item_id.clone();
     let (outcome, result) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let now = Utc::now();
-        let pool_date = st_record
-            .db()
-            .get_article(&item_for_record)
-            .ok()
-            .flatten()
-            .and_then(|a| a.feed_date);
-        let outcome = st_record.task_coordinator()
+        let (outcome, pool_order) = st_record
+            .task_coordinator()
             .feed_pool()
-            .record_feedback(&item_for_record, event, now, pool_date.as_deref())
+            .record_feedback_with_pool(&item_for_record, event, now, None)
             .map_err(|e| e.to_string())?;
-        let res = build_submit_feedback_result(&st_record, outcome.clone())?;
+        let res = build_submit_feedback_result(outcome.clone(), pool_order);
         Ok((outcome, res))
     })
     .await
@@ -1030,35 +831,13 @@ pub async fn load_feed_item_detail(
 ) -> Result<FeedItemDto, String> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let db = state.db();
-        let row = db
-            .get_article(&req.item_id)
+        let projection = state
+            .task_coordinator()
+            .feed_pool()
+            .get_article_projection(&req.item_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "未找到对应条目".to_owned())?;
-        let bookmarked_in_app = db
-            .get_feedback_item_state(&row.id)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|s| s.bookmarked_in_app);
-        let primary_id = row.cluster_primary_id.as_deref().unwrap_or(row.id.as_str());
-        let related_rows = db
-            .list_cluster_related_articles(primary_id)
-            .unwrap_or_default();
-        let need_rss_titles = row.platform.eq_ignore_ascii_case("rss")
-            || related_rows
-                .iter()
-                .any(|r| r.platform.eq_ignore_ascii_case("rss"));
-        let rss_source_titles = if need_rss_titles {
-            build_rss_source_title_map(&db)
-        } else {
-            HashMap::new()
-        };
-        let cluster_related = build_cluster_related_dtos(&related_rows, &row.id, &rss_source_titles);
-        Ok(map_article_to_dto(
-            row,
-            bookmarked_in_app,
-            cluster_related,
-            &rss_source_titles,
-        ))
+        Ok(map_projection_to_dto(projection))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1361,13 +1140,6 @@ async fn fetch_and_parse_arxiv_pdf(cache_dir: &Path, url: &str) -> Result<String
     let parsed = parse_file(&tmp_pdf).map_err(|e| format!("arXiv PDF parse failed: {e}"));
     let _ = fs::remove_file(&tmp_pdf);
     parsed.map(|doc| doc.extracted_text)
-}
-
-fn parse_tags_json(raw: Option<&str>) -> Vec<String> {
-    let Some(json_str) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<String>>(json_str).unwrap_or_default()
 }
 
 fn parse_enrichment_json(raw: Option<&str>) -> Option<EnrichmentDto> {

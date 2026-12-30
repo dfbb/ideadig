@@ -118,6 +118,52 @@ impl Database {
         Ok(())
     }
 
+    /// Executes `f` while counting SQLite statements executed on this connection
+    /// (for O(1) batched query-count verification in tests).
+    #[doc(hidden)]
+    pub fn count_sql_statements<R>(&self, f: impl FnOnce() -> R) -> Result<(R, usize)> {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use rusqlite::ffi;
+
+        unsafe extern "C" fn on_trace(
+            mask: u32,
+            ctx: *mut c_void,
+            _p: *mut c_void,
+            _x: *mut c_void,
+        ) -> i32 {
+            if mask == ffi::SQLITE_TRACE_STMT && !ctx.is_null() {
+                unsafe { &*(ctx as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
+            }
+            0
+        }
+
+        let counter = Box::new(AtomicUsize::new(0));
+        let counter_ptr = &*counter as *const AtomicUsize as *mut c_void;
+        {
+            let conn = self.lock_conn()?;
+            unsafe {
+                ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    ffi::SQLITE_TRACE_STMT,
+                    Some(on_trace),
+                    counter_ptr,
+                );
+            }
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        if let Ok(conn) = self.lock_conn() {
+            unsafe {
+                ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
+        }
+        let count = counter.load(Ordering::Relaxed);
+        match result {
+            Ok(val) => Ok((val, count)),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // profile_suggestions
     // -----------------------------------------------------------------------

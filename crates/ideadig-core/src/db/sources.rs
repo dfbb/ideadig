@@ -113,6 +113,45 @@ impl Database {
         Ok(deleted)
     }
 
+    /// Loads RSS source display titles for a batch of source IDs using the authoritative
+    /// `parse_rss_source_config` codec (chunked safely under SQLite's bind limit).
+    pub fn list_rss_source_titles_batch(
+        &self,
+        source_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let mut seen = HashSet::with_capacity(source_ids.len());
+        let unique: Vec<&str> = source_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(*s))
+            .collect();
+        let mut out = HashMap::new();
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_conn()?;
+        for chunk in unique.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, config_json FROM sources WHERE kind = 'rss' AND id IN ({placeholders})"
+            );
+            let sql_params: Vec<Value> = chunk.iter().map(|s| Value::Text((*s).to_owned())).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, config_json) = row?;
+                let parsed = crate::config::parse_rss_source_config(&config_json);
+                let title = parsed.title.trim();
+                if !title.is_empty() {
+                    out.insert(id, title.to_owned());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn set_source_skip_until(&self, id: &str, skip_until: Option<&str>) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
