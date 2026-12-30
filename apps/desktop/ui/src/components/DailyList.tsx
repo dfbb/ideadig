@@ -14,16 +14,7 @@ import type { NotifyFn } from "../App";
 import { formatBackendError, localizeBackendMessage, useI18n, type TranslationKey } from "../i18n";
 import { useContentProfileNames } from "../lib/contentProfiles";
 import { formatWidgetItemSourceTitle } from "../lib/desktopShell";
-import {
-  addBlockRule,
-  getFeedItemDetail,
-  getTodayLocalDate,
-  listFeed,
-  recordFeedExposure,
-  removeBlockRule,
-  shiftLocalDate,
-  submitFeedback,
-} from "../lib/ipc";
+import type { ReadingFlowSession, ReadingFlowSnapshot } from "../lib/readingFlowSession";
 import type { AppStatus, FeedFocusRequest, FeedItem, FeedTabFilter } from "../lib/types";
 import { useListNavigation } from "../lib/useListNavigation";
 import type { SettingsSection } from "../views/settings/settingsState";
@@ -31,24 +22,13 @@ import { formatAge } from "./feedMarkdownFormat";
 import { FeedReader } from "./FeedReader";
 import { SplitHandle, useResizableWidth } from "./SplitHandle";
 import {
-  buildDailyListFeedFilter,
-  buildDailyListScopeKey,
   isAllUnreadRecommendedScope,
-  MARK_ALL_READ_CONCURRENCY,
-  mergeFeedListOnRefresh,
   resolveItemFeedDate,
-  resolveSelectedIdAfterRefresh,
-  runInChunks,
-  shouldAppendNewFromPoolOrder,
-  shouldProbeFallbackDates,
   type RecommendedScope,
 } from "./feedListLogic";
 import {
-  ExposureTracker,
   feedbackToneColor,
   formatFeedbackLabel,
-  mergeFeedListPreservingOrder,
-  shouldShowBlockingListLoading,
 } from "./feedRerankLogic";
 import {
   FilterLogModal,
@@ -64,8 +44,6 @@ const FEEDBACK_LABEL_KEYS: Record<string, TranslationKey> = {
   disagree: "feed.feedback.disagree",
   read: "feed.feedback.read",
 };
-
-const FEED_PAGE_SIZE = 300;
 
 function itemInfoGainPercent(item: FeedItem): number {
   const raw =
@@ -90,29 +68,29 @@ function SourceKindIcon({ kind }: { kind: "rss" | "search" }) {
 }
 
 export interface DailyListProps {
+  session: ReadingFlowSession;
+  snapshot: ReadingFlowSnapshot;
   isActive?: boolean;
   feedDate: string;
   onChangeFeedDate?: (nextDate: string) => void;
   status?: AppStatus | null;
   focusRequest?: FeedFocusRequest | null;
-  onConsumeFocusRequest?: (seq: number) => void;
   onAskPiWithFeed: (item: FeedItem) => void;
   onTransferFeedToStudio?: (item: FeedItem) => void;
   onTriggerSync?: () => void;
   onJumpSettings?: (section: SettingsSection) => void;
   onNotify: NotifyFn;
-  onRefreshStatus?: () => void;
   refreshToken: number;
   tab: FeedTabFilter;
   recScope: RecommendedScope;
   onChangeRecScope: (next: RecommendedScope) => void;
   query: string;
   onSwitchTab: (next: FeedTabFilter) => void;
-  autoFallbackDoneRef: React.MutableRefObject<boolean>;
-  onAutoFallback: (fromDate: string, toDate: string) => void;
 }
 
 export function DailyList({
+  session,
+  snapshot,
   isActive = true,
   feedDate,
   onChangeFeedDate,
@@ -122,17 +100,13 @@ export function DailyList({
   onChangeRecScope,
   query,
   onSwitchTab,
-  autoFallbackDoneRef,
-  onAutoFallback,
   focusRequest = null,
-  onConsumeFocusRequest,
   refreshToken,
   onAskPiWithFeed,
   onTransferFeedToStudio,
   onTriggerSync,
   onJumpSettings,
   onNotify,
-  onRefreshStatus,
 }: DailyListProps) {
   const { locale, t, formatNumber } = useI18n();
   const profileNames = useContentProfileNames(locale);
@@ -143,51 +117,29 @@ export function DailyList({
     540
   );
   const [zenMode, setZenMode] = useState(false);
-  const [limit, setLimit] = useState(FEED_PAGE_SIZE);
-  const [items, setItems] = useState<FeedItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  const [reopenSeq, setReopenSeq] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [explicitId, setExplicitId] = useState<string | null>(null);
   const [profileFilter, setProfileFilter] = useState<string>("all");
-  const [latestAvailableDate, setLatestAvailableDate] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [logTarget, setLogTarget] = useState<FilterLogTarget | null>(null);
-  const adoptFreshOrderRef = useRef(true);
   const wasActiveRef = useRef(isActive);
-  const loadedScopeKeyRef = useRef<string | null>(null);
-  const onAutoFallbackRef = useRef(onAutoFallback);
-  const onChangeFeedDateRef = useRef(onChangeFeedDate);
-  const onConsumeFocusRequestRef = useRef(onConsumeFocusRequest);
-  onAutoFallbackRef.current = onAutoFallback;
-  onChangeFeedDateRef.current = onChangeFeedDate;
-  onConsumeFocusRequestRef.current = onConsumeFocusRequest;
+  const prevRefreshTokenRef = useRef(refreshToken);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
-  const exposureTrackerRef = useRef<ExposureTracker | null>(null);
-  const itemsRef = useRef<FeedItem[]>(items);
-  itemsRef.current = items;
   const isAllUnreadScope = isAllUnreadRecommendedScope(tab, recScope);
+  const { items, loading, error, selectedId, explicitSelectedId, latestAvailableDate, limit } =
+    snapshot;
 
   useEffect(() => {
-    setLimit(FEED_PAGE_SIZE);
     setProfileFilter("all");
-    adoptFreshOrderRef.current = true;
   }, [feedDate, tab, recScope]);
-
-  if (!exposureTrackerRef.current) {
-    exposureTrackerRef.current = new ExposureTracker((itemId, date, visibleSecs) =>
-      recordFeedExposure({ item_id: itemId, date, visible_secs: visibleSecs })
-    );
-  }
 
   useEffect(() => {
-    const tracker = exposureTrackerRef.current;
-    return () => {
-      tracker?.dispose();
-    };
-  }, [feedDate, tab, recScope]);
+    void session.switchScope({ feedDate, tab, recScope, query });
+  }, [session, feedDate, tab, recScope, query]);
+
+  useEffect(() => {
+    if (prevRefreshTokenRef.current === refreshToken) return;
+    prevRefreshTokenRef.current = refreshToken;
+    void session.refresh({ silent: true, adoptFreshOrder: false, reloadDetail: true });
+  }, [session, refreshToken]);
 
   // Re-opening recommended tab (after leaving feed view to another sidebar view) adopts latest backend order.
   useEffect(() => {
@@ -197,127 +149,17 @@ export function DailyList({
     }
     if (!wasActiveRef.current) {
       wasActiveRef.current = true;
-      adoptFreshOrderRef.current = true;
-      setReopenSeq((n) => n + 1);
+      void session.refresh({ silent: true, adoptFreshOrder: true });
     }
     return () => {
       wasActiveRef.current = false;
-      adoptFreshOrderRef.current = true;
     };
-  }, [isActive, tab]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const scopeKey = buildDailyListScopeKey({ feedDate, tab, recScope, query });
-    const blockingLoad = shouldShowBlockingListLoading(loadedScopeKeyRef.current, scopeKey);
-    if (blockingLoad) {
-      setLoading(true);
-    }
-    setError("");
-    listFeed(
-      buildDailyListFeedFilter({
-        feedDate,
-        tab,
-        recScope,
-        query,
-        limit,
-      })
-    )
-      .then((list) => {
-        if (cancelled) return;
-        loadedScopeKeyRef.current = scopeKey;
-        const adoptFreshOrder = tab !== "recommended" || adoptFreshOrderRef.current;
-        const nextItems = mergeFeedListOnRefresh(itemsRef.current, list, {
-          adoptFreshOrder,
-          tab,
-          recScope,
-        });
-        if (adoptFreshOrder) {
-          adoptFreshOrderRef.current = false;
-        }
-        itemsRef.current = nextItems;
-        setItems(nextItems);
-        setSelectedId((prev) => resolveSelectedIdAfterRefresh(prev, nextItems));
-        // When today's recommended feed is empty (e.g. before scheduled sync), probe the last 7 days
-        // so the user never hits a dead-end blank screen while unread articles exist.
-        if (shouldProbeFallbackDates({ listLength: list.length, tab, recScope, query })) {
-          const candidates = [1, 2, 3, 4, 5, 6, 7].map((d) => shiftLocalDate(feedDate, -d));
-          void Promise.all(
-            candidates.map((d) =>
-              listFeed({ tab: "recommended", date: d, query: null, limit: 1 })
-                .then((rows) => (rows.length > 0 ? d : null))
-                .catch(() => null)
-            )
-          ).then((found) => {
-            if (cancelled) return;
-            const latest = found.find((d): d is string => d !== null) ?? null;
-            setLatestAvailableDate(latest);
-            if (
-              latest &&
-              !autoFallbackDoneRef.current &&
-              feedDate === getTodayLocalDate() &&
-              onChangeFeedDateRef.current
-            ) {
-              autoFallbackDoneRef.current = true;
-              onAutoFallbackRef.current(feedDate, latest);
-            }
-          });
-        } else {
-          setLatestAvailableDate(null);
-        }
-      })
-      .catch((err) => { if (!cancelled) setError(String(err)); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [feedDate, tab, recScope, query, limit, refreshToken, retry, reopenSeq]);
-
-  // Keep existing items in their current reading order; update states in place and append any new items.
-  const handlePoolOrder = useCallback(
-    (poolOrder: FeedItem[], _anchorItemId: string) => {
-      const appendNew = shouldAppendNewFromPoolOrder({ tab, recScope, query });
-      setItems((prev) =>
-        mergeFeedListPreservingOrder(prev, poolOrder as unknown as FeedItem[], {
-          pruneMissing: false,
-          appendNew,
-        })
-      );
-    },
-    [tab, recScope, query]
-  );
-
-  const handleBlocked = useCallback(() => {
-    adoptFreshOrderRef.current = true;
-    setRetry((n) => n + 1);
-  }, []);
+  }, [session, isActive, tab]);
 
   useEffect(() => {
     if (!focusRequest || loading) return;
-    const targetId = focusRequest.item_id;
-    const reqSeq = focusRequest.seq;
-    if (items.some((i) => i.id === targetId)) {
-      setExplicitId(targetId);
-      setSelectedId(targetId);
-      onConsumeFocusRequestRef.current?.(reqSeq);
-      return;
-    }
-    let cancelled = false;
-    getFeedItemDetail({ item_id: targetId })
-      .then((detail) => {
-        if (cancelled) return;
-        setItems((prev) =>
-          prev.some((i) => i.id === detail.id) ? prev : [detail, ...prev]
-        );
-        setExplicitId(detail.id);
-        setSelectedId(detail.id);
-        onConsumeFocusRequestRef.current?.(reqSeq);
-      })
-      .catch(() => {
-        if (!cancelled) onConsumeFocusRequestRef.current?.(reqSeq);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [focusRequest, loading, items]);
+    void session.consumeFocusRequest(focusRequest);
+  }, [session, focusRequest, loading]);
 
   const profileCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -346,32 +188,20 @@ export function DailyList({
     return items.filter((item) => item.profile_id === profileFilter);
   }, [tab, items, profileFilter]);
 
-  const select = (id: string) => {
-    setExplicitId(id);
-    setSelectedId(id);
-    setItems((prev) =>
-      prev.map((row) =>
-        row.id === id && row.read_state === "unread" ? { ...row, read_state: "read" } : row
-      )
-    );
-  };
+  const select = useCallback(
+    (id: string) => {
+      void session.selectItem(id, { markRead: true });
+    },
+    [session]
+  );
   const listRef = useListNavigation(displayItems, selectedId, select);
 
   const handleMarkAllVisibleRead = useCallback(() => {
     const unreadIds = displayItems.filter((i) => i.read_state === "unread").map((i) => i.id);
     if (unreadIds.length === 0) return;
-    setItems((prev) =>
-      prev.map((row) =>
-        unreadIds.includes(row.id) ? { ...row, read_state: "read" } : row
-      )
-    );
-    void runInChunks(unreadIds, MARK_ALL_READ_CONCURRENCY, (itemId) =>
-      submitFeedback({ item_id: itemId, action: "click" })
-    ).finally(() => {
-      onRefreshStatus?.();
-    });
+    void session.markAllRead(unreadIds);
     onNotify(t("feed.notify.markedRead", { count: unreadIds.length }));
-  }, [displayItems, onNotify, onRefreshStatus, t]);
+  }, [session, displayItems, onNotify, t]);
 
   const handleNextUnread = useCallback(() => {
     if (displayItems.length === 0) return;
@@ -379,62 +209,47 @@ export function DailyList({
     for (let offset = 1; offset <= displayItems.length; offset += 1) {
       const candidate = displayItems[(Math.max(0, currentIdx) + offset) % displayItems.length];
       if (candidate && candidate.read_state === "unread") {
-        setExplicitId(candidate.id);
-        setSelectedId(candidate.id);
-        setItems((prev) =>
-          prev.map((row) =>
-            row.id === candidate.id && row.read_state === "unread"
-              ? { ...row, read_state: "read" }
-              : row
-          )
-        );
+        void session.selectItem(candidate.id, { markRead: true });
         return;
       }
     }
     onNotify(t("feed.notify.allRead"));
-  }, [displayItems, selectedId, onNotify, t]);
+  }, [session, displayItems, selectedId, onNotify, t]);
 
   const handleQuickBlockSource = useCallback(
     (item: FeedItem) => {
-      const sourceId = item.source_id.trim();
-      if (!sourceId) return;
-      const label = item.source_title || item.author || sourceId;
-      void addBlockRule({ kind: "source", value: sourceId, label })
-        .then((rule) => {
+      void session.blockSource(item.id).then((result) => {
+        if (!result) return;
+        if (result.ok) {
+          const { label, undo } = result.value;
           onNotify(t("feed.notify.sourceBlocked", { label }), {
             actionLabel: t("feed.notify.undo"),
             onAction: () => {
-              void removeBlockRule(rule.id)
-                .then(() => {
-                  adoptFreshOrderRef.current = true;
-                  setRetry((n) => n + 1);
-                  onRefreshStatus?.();
+              void undo().then((undoRes) => {
+                if (undoRes.ok) {
                   onNotify(t("feed.notify.sourceRestored", { label }));
-                })
-                .catch((e) =>
+                } else {
                   onNotify(
                     t("feed.notify.unblockFailed", {
-                      error: formatBackendError(e, t),
+                      error: formatBackendError(undoRes.error, t),
                     }),
                     true
-                  )
-                );
+                  );
+                }
+              });
             },
           });
-          adoptFreshOrderRef.current = true;
-          setRetry((n) => n + 1);
-          onRefreshStatus?.();
-        })
-        .catch((err) =>
+        } else {
           onNotify(
             t("feed.notify.blockFailed", {
-              error: formatBackendError(err, t),
+              error: formatBackendError(result.error, t),
             }),
             true
-          )
-        );
+          );
+        }
+      });
     },
-    [onNotify, onRefreshStatus, t]
+    [session, onNotify, t]
   );
 
   // Monitor recommended list rows for continuous >=1s viewport exposure (deduped daily per item).
@@ -442,8 +257,6 @@ export function DailyList({
     if (tab !== "recommended" || !listRef.current || typeof IntersectionObserver === "undefined") {
       return;
     }
-    const tracker = exposureTrackerRef.current;
-    if (!tracker) return;
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -451,7 +264,7 @@ export function DailyList({
           const itemId = itemEl.dataset.itemId;
           if (!itemId) continue;
           const itemDate = resolveItemFeedDate(itemEl.dataset.feedDate, feedDate);
-          tracker.setVisible(itemDate, itemId, entry.isIntersecting && entry.intersectionRatio >= 0.5);
+          session.setRowVisible(itemDate, itemId, entry.isIntersecting && entry.intersectionRatio >= 0.5);
         }
       },
       { root: listRef.current, threshold: [0.5] }
@@ -462,9 +275,9 @@ export function DailyList({
     }
     return () => {
       observer.disconnect();
-      tracker.dispose();
+      session.clearExposure();
     };
-  }, [tab, feedDate, displayItems, listRef]);
+  }, [session, tab, feedDate, displayItems, listRef]);
 
   const selected = displayItems.find((item) => item.id === selectedId);
   const unreadInList = items.filter((i) => i.read_state === "unread").length;
@@ -612,7 +425,12 @@ export function DailyList({
         {error && (
           <div role="alert" className="break-all p-3">
             {localizeBackendMessage(error, t)}
-            <button className="btn-base btn-secondary" onClick={() => setRetry((n) => n + 1)}>{t("common.retry")}</button>
+            <button
+              className="btn-base btn-secondary"
+              onClick={() => void session.refresh({ silent: false, adoptFreshOrder: false })}
+            >
+              {t("common.retry")}
+            </button>
           </div>
         )}
         {loading && displayItems.length === 0 ? (
@@ -962,7 +780,7 @@ export function DailyList({
           <div className="p-3 text-center">
             <button
               type="button"
-              onClick={() => setLimit((prev) => prev + FEED_PAGE_SIZE)}
+              onClick={() => void session.loadMore()}
               className="btn-base btn-secondary btn-sm"
             >
               {t("feed.list.loadMore", { count: displayItems.length })}
@@ -1072,15 +890,12 @@ export function DailyList({
       ) : (
         <FeedReader
           selection={selected}
-          setRows={setItems}
+          session={session}
+          snapshot={snapshot}
           loading={loading}
-          refreshToken={refreshToken}
-          markRead={explicitId === selectedId}
+          markRead={explicitSelectedId === selectedId}
           zenMode={zenMode}
           onToggleZenMode={() => setZenMode((prev) => !prev)}
-          onPoolOrder={handlePoolOrder}
-          onBlocked={handleBlocked}
-          onRefreshStatus={onRefreshStatus}
           onNotify={onNotify}
           onAskPiWithFeed={onAskPiWithFeed}
           onTransferToStudio={onTransferFeedToStudio}

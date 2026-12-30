@@ -16,6 +16,7 @@ import {
   type WidgetPageAdvanceResolution,
 } from "../lib/desktopShell";
 import { emitWidgetShowMain } from "../lib/hostEvents";
+import { findLatestAvailableDate } from "../lib/readingFlowSession";
 import { isTrackRefreshStage } from "../lib/runtimeEventStore";
 import {
   getSettings,
@@ -32,7 +33,6 @@ import {
   openExternalPath,
   openWidgetItemInMain,
   recordWidgetClick,
-  shiftLocalDate,
   triggerDailySync,
 } from "../lib/ipc";
 import type { ReadState, UiPrefsConfig, WidgetFeedMode } from "../lib/types";
@@ -488,17 +488,24 @@ export default function RssWidgetApp() {
 
       // Mirror main window smart fallback: if today has no unread items yet, look back up to 7 days
       if (nextEntries.length === 0) {
-        for (let d = 1; d <= 7; d++) {
-          const probeDate = shiftLocalDate(today, -d);
-          const probeMapped = await loadForDate(probeDate);
-          const probeResult = filterActive(probeMapped);
-          if (probeResult.filtered.length > 0) {
-            resolvedDate = probeDate;
-            mapped = probeMapped;
-            nextEntries = probeResult.filtered;
-            stillHasPending = probeResult.stillHasPending;
-            break;
-          }
+        const foundDate = await findLatestAvailableDate(
+          today,
+          async (probeDate) => {
+            const probeMapped = await loadForDate(probeDate);
+            const probeResult = filterActive(probeMapped);
+            if (probeResult.filtered.length > 0) {
+              resolvedDate = probeDate;
+              mapped = probeMapped;
+              nextEntries = probeResult.filtered;
+              stillHasPending = probeResult.stillHasPending;
+              return true;
+            }
+            return false;
+          },
+          7
+        );
+        if (foundDate) {
+          resolvedDate = foundDate;
         }
       }
 

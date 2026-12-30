@@ -66,20 +66,6 @@ export function mergeFeedListPreservingOrder<T extends { id: string }>(
 }
 
 /**
- * Replaces the displayed list directly with the backend's authoritative `pool_order`
- * without locking the previous order. Leaves `current` untouched when `poolOrder` is empty.
- */
-export function applyAuthoritativePoolOrder<T extends { id: string }>(
-  current: readonly T[],
-  poolOrder: readonly T[] | null | undefined,
-): T[] {
-  if (!poolOrder || poolOrder.length === 0) {
-    return current.slice();
-  }
-  return poolOrder.slice();
-}
-
-/**
  * Adjusts scrollTop so a focused article row stays at the same visual offset after rerank.
  */
 export function computeAnchorScrollTop(
