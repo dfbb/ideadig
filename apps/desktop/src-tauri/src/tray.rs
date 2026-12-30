@@ -7,9 +7,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use ideadig_core::SyncTrigger;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
+use tauri::{AppHandle, Manager, Window, WindowEvent};
 use tracing::warn;
 
+use crate::host_event::{HostEventMessage, HostJobKind};
 use crate::i18n::{SupportedLocale, active_locale, tr};
 use crate::state::AppState;
 
@@ -241,19 +242,15 @@ fn trigger_tray_sync(app: &AppHandle) {
         return;
     };
     let state = Arc::clone(state.inner());
-    let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Err(err) = state.task_coordinator().start_all_collection_tracks_background(SyncTrigger::Manual, false, None) {
             warn!("tray manual sync failed: {err}");
-            let _ = app_handle.emit(
-                "job_error",
-                crate::commands::JobErrorEvent {
-                    job_id: format!("tray_{}", uuid::Uuid::new_v4().simple()),
-                    job_kind: crate::commands::JobKind::DailySync,
-                    message: err,
-                    recoverable: true,
-                },
-            );
+            state.host_event().emit(HostEventMessage::JobError {
+                job_id: format!("tray_{}", uuid::Uuid::new_v4().simple()),
+                job_kind: HostJobKind::DailySync,
+                message: err,
+                recoverable: true,
+            });
         }
     });
 }

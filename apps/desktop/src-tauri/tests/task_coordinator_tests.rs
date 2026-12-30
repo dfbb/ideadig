@@ -2590,3 +2590,79 @@ async fn reread_upgrades_title_only_to_body_backoff_recovery_emits_running_and_m
         ContentTranslationPhase::Idle
     );
 }
+
+#[tokio::test]
+async fn clear_rss_and_active_search_tracks_enforce_guards_clear_logs_and_emit_host_event() {
+    use ideadig_core::NewFeedItem;
+
+    let h = setup_harness(false, true).await;
+    h.db.upsert_feed_item(&NewFeedItem {
+        external_id: "rss_clear_1".to_owned(),
+        canonical_url: "https://example.com/rss-clear-1".to_owned(),
+        title: "RSS item".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "body".to_owned(),
+        full_text_fetched: true,
+        is_recommended: Some(true),
+        rank_score: 0.5,
+        ..Default::default()
+    })
+    .expect("seed rss");
+    h.db.upsert_feed_item(&NewFeedItem {
+        external_id: "as_clear_1".to_owned(),
+        canonical_url: "https://example.com/as-clear-1".to_owned(),
+        title: "Active search item".to_owned(),
+        platform: "hn".to_owned(),
+        raw_text: "body".to_owned(),
+        full_text_fetched: true,
+        is_recommended: Some(true),
+        rank_score: 0.5,
+        ..Default::default()
+    })
+    .expect("seed active search");
+
+    let rss_dir = h.paths.rss_dir();
+    std::fs::create_dir_all(&rss_dir).expect("create rss dir");
+    std::fs::write(rss_dir.join("stale.xml"), "<rss/>").expect("write stale xml");
+
+    // Busy rejection via RAII track guard (no leaked status Mutex handles).
+    {
+        let _guard = h
+            .coordinator
+            .try_acquire_track_for_test(SyncTrack::Rss)
+            .expect("acquire rss track guard");
+        assert!(h.coordinator.clear_rss_track().is_err());
+    }
+    {
+        let _guard = h
+            .coordinator
+            .try_acquire_track_for_test(SyncTrack::ActiveSearch)
+            .expect("acquire active search track guard");
+        assert!(h.coordinator.clear_active_search_track().is_err());
+    }
+
+    // Storage migration rejection.
+    {
+        let _mig = h
+            .coordinator
+            .try_acquire_storage_migration()
+            .expect("acquire migration guard");
+        assert!(h.coordinator.clear_rss_track().is_err());
+        assert!(h.coordinator.clear_active_search_track().is_err());
+    }
+
+    // Successful clear emits HostEventMessage::RssFeedCleared and clears dir/logs.
+    h.events.clear();
+    let rss_res = h.coordinator.clear_rss_track().expect("clear_rss_track");
+    assert_eq!(rss_res.deleted_items, 1);
+    assert!(!rss_dir.join("stale.xml").exists());
+    assert!(h.events.events().contains(&HostEventMessage::RssFeedCleared));
+
+    h.events.clear();
+    let as_deleted = h
+        .coordinator
+        .clear_active_search_track()
+        .expect("clear_active_search_track");
+    assert_eq!(as_deleted, 1);
+    assert!(h.events.events().contains(&HostEventMessage::RssFeedCleared));
+}

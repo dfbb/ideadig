@@ -13,7 +13,7 @@ use ideadig_core::{
 };
 use ideadig_ingest::parse_file;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -57,21 +57,9 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         let interests_ready = st.task_coordinator().has_interests_ready();
         let (corpus_count, unread_feed_count) = db.sidebar_counts().map_err(|e| e.to_string())?;
         let wiki_page_count = wiki_store.page_count().map_err(|e| e.to_string())?;
-        let runtime = st
-            .sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let active_search_runtime = st
-            .active_search_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let bookmark_sync_runtime = st
-            .bookmark_sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let runtime = st.task_coordinator().rss_status_snapshot();
+        let active_search_runtime = st.task_coordinator().active_search_status_snapshot();
+        let bookmark_sync_runtime = st.task_coordinator().bookmark_sync_status_snapshot();
         let interest_runtime = st.task_coordinator().interest_gen_runtime();
         let persona_evolve_running = st.task_coordinator().is_persona_evolve_running();
         let active_persona_version = st.task_coordinator()
@@ -170,11 +158,7 @@ pub async fn run_cold_start(
         return Err("存储目录正在切换中，请稍后再执行冷启动".to_owned());
     }
     if req.reset_existing {
-        let daily_syncing = state
-            .sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .syncing;
+        let daily_syncing = state.task_coordinator().is_rss_sync_running();
         if daily_syncing
             || state.task_coordinator().is_active_search_running()
             || state.task_coordinator().interest_gen_runtime().running
@@ -547,7 +531,6 @@ pub async fn record_reading_progress(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn submit_feedback(
     req: SubmitFeedbackRequest,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SubmitFeedbackResult, String> {
     let note = req.note;
@@ -562,14 +545,12 @@ pub async fn submit_feedback(
         FeedbackActionDto::Click => PoolFeedbackEvent::Click,
     };
     let result = apply_pool_feedback(state.inner(), req.item_id, event).await?;
-    let _ = app.emit_to(
-        crate::widget::WIDGET_WINDOW_LABEL,
-        "gui_feed_read_state",
-        GuiFeedReadStateEvent {
+    state
+        .host_event()
+        .emit(HostEventMessage::GuiFeedReadState(GuiFeedReadStateEvent {
             item_id: result.item_id.clone(),
             read_state: result.read_state,
-        },
-    );
+        }));
     Ok(result)
 }
 
@@ -981,31 +962,7 @@ pub async fn clear_rss_feed(
 ) -> Result<ClearFetchedFeedResult, String> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let rss_st = state
-            .sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if state.task_coordinator().is_storage_migration_running() {
-            return Err("存储目录正在切换中，请稍后再清除抓取".to_owned());
-        }
-        if rss_st.syncing {
-            return Err("RSS 采集正在进行中，请等待完成后再清除 RSS 抓取".to_owned());
-        }
-        state.task_coordinator().evict_translation_source(ideadig_core::TranslationSource::Rss);
-        let res = state
-            .db()
-            .clear_fetched_rss_items()
-            .map_err(|e| e.to_string())?;
-        let rss_dir = state.paths().rss_dir();
-        if rss_dir.exists() {
-            let _ = fs::remove_dir_all(&rss_dir);
-        }
-        let _ = fs::create_dir_all(&rss_dir);
-        ideadig_core::clear_track_filter_logs(&state.paths(), ideadig_core::FilterTrack::Rss);
-        drop(rss_st);
-        if let Some(app) = state.app_handle() {
-            let _ = app.emit("rss_feed_cleared", ());
-        }
+        let res = state.task_coordinator().clear_rss_track()?;
         Ok(ClearFetchedFeedResult {
             deleted_items: res.deleted_items as u32,
             reset_rss_sources: res.reset_rss_sources as u32,
@@ -1028,29 +985,7 @@ pub async fn clear_active_search_feed(
 ) -> Result<ClearFetchedActiveSearchResult, String> {
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
-        let search_st = state
-            .active_search_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if state.task_coordinator().is_storage_migration_running() {
-            return Err("存储目录正在切换中，请稍后再清除主动搜索内容".to_owned());
-        }
-        if search_st.syncing {
-            return Err("6 平台主动搜索正在进行中，请等待完成后再清除主动搜索内容".to_owned());
-        }
-        state.task_coordinator().evict_translation_source(ideadig_core::TranslationSource::ActiveSearch);
-        let deleted = state
-            .db()
-            .clear_fetched_active_search_items()
-            .map_err(|e| e.to_string())?;
-        ideadig_core::clear_track_filter_logs(
-            &state.paths(),
-            ideadig_core::FilterTrack::ActiveSearch,
-        );
-        drop(search_st);
-        if let Some(app) = state.app_handle() {
-            let _ = app.emit("rss_feed_cleared", ());
-        }
+        let deleted = state.task_coordinator().clear_active_search_track()?;
         Ok(ClearFetchedActiveSearchResult {
             deleted_items: deleted as u32,
         })

@@ -521,7 +521,7 @@ pub struct FeedItemDto {
     pub enrichment: Option<EnrichmentDto>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GuiFeedReadStateEvent {
     pub item_id: String,
     pub read_state: ReadState,
@@ -1146,7 +1146,7 @@ pub struct DocumentBlueprintDto {
     pub references: Vec<BlueprintRefDto>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct SlideOutlineItemDto {
     pub index: u32,
     pub title: String,
@@ -1476,7 +1476,7 @@ fn default_active_search_schedule_mins_u32() -> u32 {
     DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct UiPrefsDto {
     pub theme: ThemeMode,
     pub locale: LocaleMode,
@@ -2115,7 +2115,7 @@ pub struct PiChatEvent {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct PiApprovalRequestEvent {
     pub request_id: String,
     pub session_id: String,
@@ -2124,7 +2124,7 @@ pub struct PiApprovalRequestEvent {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct StudioEvent {
     pub project_id: String,
     pub kind: StudioEventKind,

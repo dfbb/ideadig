@@ -582,8 +582,8 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
     // 1. Before interests exist, daily sync MUST be gated and rejected cleanly.
     assert!(!state.task_coordinator().has_interests_ready());
     let gate_err = state
-        .run_daily_sync_with_events(SyncTrigger::Manual)
-        .await
+        .task_coordinator()
+        .start_rss_sync_background(SyncTrigger::Manual, false)
         .expect_err("daily sync must fail before interests are generated");
     assert!(
         gate_err.contains("尚未生成关注点"),
@@ -1911,80 +1911,56 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     assert_eq!(as_items[0].id, active_search_id);
 
     {
-        let mut st = state
-            .sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = true;
-    }
-    let syncing_err = clear_rss_feed(&state).await;
-    assert!(
-        syncing_err.is_err(),
-        "clear_rss_feed must reject while syncing == true"
-    );
-    {
-        let mut st = state
-            .sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = false;
+        let _rss_guard = state
+            .task_coordinator()
+            .try_acquire_track_for_test(ideadig_desktop_lib::host_event::SyncTrack::Rss)
+            .expect("acquire rss guard");
+        let syncing_err = clear_rss_feed(&state).await;
+        assert!(
+            syncing_err.is_err(),
+            "clear_rss_feed must reject while syncing == true"
+        );
     }
 
     {
-        let mut st = state
-            .active_search_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = true;
-    }
-    let search_err = clear_active_search_feed(&state).await;
-    assert!(
-        search_err.is_err(),
-        "clear_active_search_feed must reject while active_search_running == true"
-    );
-    let search_mig_err = state.task_coordinator().try_acquire_storage_migration();
-    assert!(
-        search_mig_err.is_err(),
-        "storage migration must reject while active_search_running == true"
-    );
-    let st_during_search = build_app_status(&state)
-        .await
-        .expect("build_app_status while active search running");
-    assert!(st_during_search.active_search_running);
-    assert!(!st_during_search.syncing);
-    assert!(!st_during_search.bookmark_sync_running);
-    {
-        let mut st = state
-            .active_search_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = false;
+        let _search_guard = state
+            .task_coordinator()
+            .try_acquire_track_for_test(ideadig_desktop_lib::host_event::SyncTrack::ActiveSearch)
+            .expect("acquire active search guard");
+        let search_err = clear_active_search_feed(&state).await;
+        assert!(
+            search_err.is_err(),
+            "clear_active_search_feed must reject while active_search_running == true"
+        );
+        let search_mig_err = state.task_coordinator().try_acquire_storage_migration();
+        assert!(
+            search_mig_err.is_err(),
+            "storage migration must reject while active_search_running == true"
+        );
+        let st_during_search = build_app_status(&state)
+            .await
+            .expect("build_app_status while active search running");
+        assert!(st_during_search.active_search_running);
+        assert!(!st_during_search.syncing);
+        assert!(!st_during_search.bookmark_sync_running);
     }
 
     // Bookmark sync status is exposed independently and blocks storage migration.
     {
-        let mut st = state
-            .bookmark_sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = true;
-    }
-    let st_during_bm = build_app_status(&state)
-        .await
-        .expect("build_app_status while bookmark sync running");
-    assert!(st_during_bm.bookmark_sync_running);
-    assert!(!st_during_bm.syncing);
-    assert!(!st_during_bm.active_search_running);
-    assert!(
-        state.task_coordinator().try_acquire_storage_migration().is_err(),
-        "storage migration must reject while bookmark_sync_running == true"
-    );
-    {
-        let mut st = state
-            .bookmark_sync_status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        st.syncing = false;
+        let _bm_guard = state
+            .task_coordinator()
+            .try_acquire_track_for_test(ideadig_desktop_lib::host_event::SyncTrack::Bookmarks)
+            .expect("acquire bookmark guard");
+        let st_during_bm = build_app_status(&state)
+            .await
+            .expect("build_app_status while bookmark sync running");
+        assert!(st_during_bm.bookmark_sync_running);
+        assert!(!st_during_bm.syncing);
+        assert!(!st_during_bm.active_search_running);
+        assert!(
+            state.task_coordinator().try_acquire_storage_migration().is_err(),
+            "storage migration must reject while bookmark_sync_running == true"
+        );
     }
 
     // 4b. clear_rss_feed & clear_active_search_feed reject while storage migration is active.
@@ -2234,16 +2210,14 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
 
     // Must reject while syncing is running.
     {
-        let mut st = state.sync_status.lock().unwrap_or_else(|p| p.into_inner());
-        st.syncing = true;
-    }
-    assert!(
-        state.clear_generated_profile_and_wiki().await.is_err(),
-        "clear_generated_profile_and_wiki must reject when syncing"
-    );
-    {
-        let mut st = state.sync_status.lock().unwrap_or_else(|p| p.into_inner());
-        st.syncing = false;
+        let _rss_guard = state
+            .task_coordinator()
+            .try_acquire_track_for_test(ideadig_desktop_lib::host_event::SyncTrack::Rss)
+            .expect("acquire rss guard");
+        assert!(
+            state.clear_generated_profile_and_wiki().await.is_err(),
+            "clear_generated_profile_and_wiki must reject when syncing"
+        );
     }
 
     // Enqueue stalled background `daily_high_gain_read` Wiki evolutions and verify
@@ -6481,5 +6455,88 @@ async fn apply_settings_propagates_key_rotation_asr_and_recommendation_to_runtim
     assert_eq!(env_after.settings.asr_model, "custom/asr-model:floor");
     assert_eq!(env_after.settings.recommendation.rerank_budget_m, 42);
     assert_eq!(env_after.routing.cloud_endpoint().api_key, "rotated-or-key");
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn domain_events_route_through_host_event_and_headless_approval_fails_closed() {
+    use std::sync::Arc;
+    use ideadig_desktop_lib::commands::{
+        UiAppearanceUpdateRequest, apply_ui_appearance, clear_rss_feed, mark_item_read_quiet,
+    };
+    use ideadig_desktop_lib::host_event::{HostEvent, HostEventMessage, MemoryHostEventAdapter};
+    use ideadig_desktop_lib::state::build_approval_callback;
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let events = Arc::new(MemoryHostEventAdapter::new());
+    let state = Arc::new(
+        AppState::bootstrap_with_host_event(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&events) as Arc<dyn HostEvent>,
+        )
+        .expect("bootstrap_with_host_event"),
+    );
+
+    // Headless approval must return false immediately (<100ms), never waiting 300s.
+    let cb = build_approval_callback(
+        Arc::clone(&state.pending_approvals),
+        state.host_event(),
+    );
+    assert!(!state.host_event().can_prompt_approval());
+    let start = std::time::Instant::now();
+    let approved = cb(ideadig_agent::ApprovalPrompt {
+        tool_name: "shell_exec".to_owned(),
+        args_preview: "echo hi".to_owned(),
+    })
+    .await;
+    assert!(!approved);
+    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+
+    // UiPrefsUpdated routes through HostEvent even with no attached Tauri window.
+    events.clear();
+    let prefs = apply_ui_appearance(
+        &state,
+        UiAppearanceUpdateRequest {
+            tray_enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("apply_ui_appearance");
+    assert!(
+        events
+            .events()
+            .contains(&HostEventMessage::UiPrefsUpdated(prefs))
+    );
+
+    // WidgetItemRead routes through HostEvent.
+    state
+        .db()
+        .upsert_feed_item(&NewFeedItem {
+            id: Some("w_item_1".to_owned()),
+            external_id: "w_item_1".to_owned(),
+            canonical_url: "https://example.com/w-item-1".to_owned(),
+            title: "Widget item".to_owned(),
+            platform: "rss".to_owned(),
+            raw_text: "body".to_owned(),
+            full_text_fetched: true,
+            is_recommended: Some(true),
+            rank_score: 0.5,
+            ..Default::default()
+        })
+        .expect("seed item");
+    events.clear();
+    assert!(mark_item_read_quiet(&state, "w_item_1".to_owned()).expect("mark read"));
+    assert!(events.events().contains(&HostEventMessage::WidgetItemRead {
+        item_id: "w_item_1".to_owned(),
+    }));
+
+    // RssFeedCleared routes through HostEvent via TaskCoordinator::clear_rss_track.
+    events.clear();
+    clear_rss_feed(&state).await.expect("clear_rss_feed");
+    assert!(events.events().contains(&HostEventMessage::RssFeedCleared));
     state.shutdown_background_tasks();
 }

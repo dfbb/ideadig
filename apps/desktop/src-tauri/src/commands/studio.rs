@@ -12,7 +12,7 @@ use ideadig_core::{
     DocumentBlueprint, StudioExportFormat, StudioProjectRow, load_settings,
 };
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 use uuid::Uuid;
 
 use super::dto::{
@@ -22,6 +22,7 @@ use super::dto::{
     StudioEvent, StudioEventKind, StudioPptxPhaseDto, StudioProject,
 };
 use super::wiki::extract_string_list;
+use crate::host_event::{HostEvent, HostEventMessage};
 use crate::state::{AppState, StudioPptxMeta};
 
 // 21. studio_list_projects
@@ -117,7 +118,6 @@ pub async fn studio_create_doc_blueprint(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn studio_generate_doc_draft(
     req: GenerateDocDraftRequest,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     if let Some(existing) = state
@@ -145,6 +145,7 @@ pub async fn studio_generate_doc_draft(
 
     let project_id = req.project_id;
     let state_arc = Arc::clone(state.inner());
+    let host_event = state_arc.host_event();
     tokio::spawn(async move {
         let mut failed = false;
         let mut accumulated = String::new();
@@ -152,34 +153,28 @@ pub async fn studio_generate_doc_draft(
             match chunk_res {
                 Ok(chunk) => {
                     accumulated.push_str(&chunk);
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id: project_id.clone(),
-                            kind: StudioEventKind::DocDelta,
-                            text: Some(chunk),
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: None,
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id: project_id.clone(),
+                        kind: StudioEventKind::DocDelta,
+                        text: Some(chunk),
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: None,
+                    }));
                 }
                 Err(err) => {
                     failed = true;
                     state_arc.task_coordinator().emit_degraded_llm_notice_if_any();
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id: project_id.clone(),
-                            kind: StudioEventKind::Error,
-                            text: None,
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: Some(err.to_string()),
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id: project_id.clone(),
+                        kind: StudioEventKind::Error,
+                        text: None,
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: Some(err.to_string()),
+                    }));
                     break;
                 }
             }
@@ -187,18 +182,15 @@ pub async fn studio_generate_doc_draft(
         state_arc.task_coordinator().emit_degraded_llm_notice_if_any();
         if !failed {
             if accumulated.trim().is_empty() {
-                let _ = app.emit(
-                    "studio_event",
-                    StudioEvent {
-                        project_id,
-                        kind: StudioEventKind::Error,
-                        text: None,
-                        outline: None,
-                        pptx_path: None,
-                        slide_summaries: None,
-                        error: Some("Document draft generation returned empty output".to_owned()),
-                    },
-                );
+                host_event.emit(HostEventMessage::Studio(StudioEvent {
+                    project_id,
+                    kind: StudioEventKind::Error,
+                    text: None,
+                    outline: None,
+                    pptx_path: None,
+                    slide_summaries: None,
+                    error: Some("Document draft generation returned empty output".to_owned()),
+                }));
                 return;
             }
             match state_arc.db().get_studio_project(&project_id) {
@@ -208,48 +200,39 @@ pub async fn studio_generate_doc_draft(
                         .as_deref()
                         .is_some_and(|d| !d.trim().is_empty()) =>
                 {
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id,
-                            kind: StudioEventKind::DocDone,
-                            text: None,
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: None,
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id,
+                        kind: StudioEventKind::DocDone,
+                        text: None,
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: None,
+                    }));
                 }
                 Ok(_) => {
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id,
-                            kind: StudioEventKind::Error,
-                            text: None,
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: Some(
-                                "Document draft was not persisted to studio_projects".to_owned(),
-                            ),
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id,
+                        kind: StudioEventKind::Error,
+                        text: None,
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: Some(
+                            "Document draft was not persisted to studio_projects".to_owned(),
+                        ),
+                    }));
                 }
                 Err(err) => {
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id,
-                            kind: StudioEventKind::Error,
-                            text: None,
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: Some(format!("Failed to verify saved draft: {err}")),
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id,
+                        kind: StudioEventKind::Error,
+                        text: None,
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: Some(format!("Failed to verify saved draft: {err}")),
+                    }));
                 }
             }
         }
@@ -305,7 +288,6 @@ pub async fn studio_export_doc(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn studio_start_pptx(
     req: StartPptxRequest,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<StartPptxResult, String> {
     let project_id = req
@@ -414,7 +396,7 @@ pub async fn studio_start_pptx(
                 resolved_session_id = session_id;
             }
             other => {
-                emit_studio_pptx_log(&app, &project_id, &other);
+                emit_studio_pptx_log(state.host_event().as_ref(), &project_id, &other);
             }
         }
     }
@@ -450,16 +432,17 @@ pub async fn studio_start_pptx(
     let bg_export_dir = export_dir;
     let state_arc = Arc::clone(state.inner());
 
+    let host_event = state_arc.host_event();
     tokio::spawn(async move {
         let mut full_text = String::new();
         while let Some(ev) = rx.recv().await {
             match &ev {
                 PiStreamEvent::TextDelta { delta, .. } => {
                     full_text.push_str(delta);
-                    emit_studio_pptx_log(&app, &bg_project_id, &ev);
+                    emit_studio_pptx_log(host_event.as_ref(), &bg_project_id, &ev);
                 }
                 PiStreamEvent::ToolStart { .. } | PiStreamEvent::ToolEnd { .. } => {
-                    emit_studio_pptx_log(&app, &bg_project_id, &ev);
+                    emit_studio_pptx_log(host_event.as_ref(), &bg_project_id, &ev);
                 }
                 PiStreamEvent::TurnComplete { full_text: final_txt, .. } => {
                     let combined = if final_txt.trim().is_empty() {
@@ -479,18 +462,15 @@ pub async fn studio_start_pptx(
                         cur_meta.pptx_phase = Some("outline".to_owned());
                         cur_meta.pptx_outline = outline.clone();
                         state_arc.save_studio_pptx_meta(&bg_project_id, cur_meta);
-                        let _ = app.emit(
-                            "studio_event",
-                            StudioEvent {
-                                project_id: bg_project_id.clone(),
-                                kind: StudioEventKind::PptxOutline,
-                                text: Some(combined),
-                                outline: Some(outline),
-                                pptx_path: None,
-                                slide_summaries: None,
-                                error: None,
-                            },
-                        );
+                        host_event.emit(HostEventMessage::Studio(StudioEvent {
+                            project_id: bg_project_id.clone(),
+                            kind: StudioEventKind::PptxOutline,
+                            text: Some(combined),
+                            outline: Some(outline),
+                            pptx_path: None,
+                            slide_summaries: None,
+                            error: None,
+                        }));
                     } else {
                         let after_pptx = pptx_artifact_signature(&bg_export_dir);
                         let produced_fresh = match (&before_pptx, &after_pptx) {
@@ -502,21 +482,18 @@ pub async fn studio_start_pptx(
                             }
                         };
                         if !produced_fresh {
-                            let _ = app.emit(
-                                "studio_event",
-                                StudioEvent {
-                                    project_id: bg_project_id.clone(),
-                                    kind: StudioEventKind::Error,
-                                    text: None,
-                                    outline: None,
-                                    pptx_path: None,
-                                    slide_summaries: None,
-                                    error: Some(
-                                        "PPTX generation did not produce an updated .pptx artifact"
-                                            .to_owned(),
-                                    ),
-                                },
-                            );
+                            host_event.emit(HostEventMessage::Studio(StudioEvent {
+                                project_id: bg_project_id.clone(),
+                                kind: StudioEventKind::Error,
+                                text: None,
+                                outline: None,
+                                pptx_path: None,
+                                slide_summaries: None,
+                                error: Some(
+                                    "PPTX generation did not produce an updated .pptx artifact"
+                                        .to_owned(),
+                                ),
+                            }));
                             continue;
                         }
                         let pptx_path_str = after_pptx
@@ -560,33 +537,27 @@ pub async fn studio_start_pptx(
                             let _ = state_arc.db().upsert_studio_project(&row);
                         }
 
-                        let _ = app.emit(
-                            "studio_event",
-                            StudioEvent {
-                                project_id: bg_project_id.clone(),
-                                kind: StudioEventKind::PptxDone,
-                                text: Some(combined),
-                                outline: None,
-                                pptx_path: pptx_path_str,
-                                slide_summaries: Some(summaries),
-                                error: None,
-                            },
-                        );
+                        host_event.emit(HostEventMessage::Studio(StudioEvent {
+                            project_id: bg_project_id.clone(),
+                            kind: StudioEventKind::PptxDone,
+                            text: Some(combined),
+                            outline: None,
+                            pptx_path: pptx_path_str,
+                            slide_summaries: Some(summaries),
+                            error: None,
+                        }));
                     }
                 }
                 PiStreamEvent::Error { message, .. } => {
-                    let _ = app.emit(
-                        "studio_event",
-                        StudioEvent {
-                            project_id: bg_project_id.clone(),
-                            kind: StudioEventKind::Error,
-                            text: None,
-                            outline: None,
-                            pptx_path: None,
-                            slide_summaries: None,
-                            error: Some(message.clone()),
-                        },
-                    );
+                    host_event.emit(HostEventMessage::Studio(StudioEvent {
+                        project_id: bg_project_id.clone(),
+                        kind: StudioEventKind::Error,
+                        text: None,
+                        outline: None,
+                        pptx_path: None,
+                        slide_summaries: None,
+                        error: Some(message.clone()),
+                    }));
                 }
                 _ => {}
             }
@@ -600,7 +571,7 @@ pub async fn studio_start_pptx(
     })
 }
 
-fn emit_studio_pptx_log(app: &AppHandle, project_id: &str, ev: &PiStreamEvent) {
+fn emit_studio_pptx_log(host_event: &dyn HostEvent, project_id: &str, ev: &PiStreamEvent) {
     let text = match ev {
         PiStreamEvent::TextDelta { delta, .. } => Some(delta.clone()),
         PiStreamEvent::ToolStart { tool_name, .. } => Some(format!("[tool] {tool_name}...\n")),
@@ -615,18 +586,15 @@ fn emit_studio_pptx_log(app: &AppHandle, project_id: &str, ev: &PiStreamEvent) {
         _ => None,
     };
     if let Some(t) = text {
-        let _ = app.emit(
-            "studio_event",
-            StudioEvent {
-                project_id: project_id.to_owned(),
-                kind: StudioEventKind::PptxLog,
-                text: Some(t),
-                outline: None,
-                pptx_path: None,
-                slide_summaries: None,
-                error: None,
-            },
-        );
+        host_event.emit(HostEventMessage::Studio(StudioEvent {
+            project_id: project_id.to_owned(),
+            kind: StudioEventKind::PptxLog,
+            text: Some(t),
+            outline: None,
+            pptx_path: None,
+            slide_summaries: None,
+            error: None,
+        }));
     }
 }
 

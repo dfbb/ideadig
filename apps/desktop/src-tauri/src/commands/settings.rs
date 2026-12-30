@@ -20,7 +20,7 @@ pub(super) use ideadig_core::dedup_dir_paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
 use uuid::Uuid;
@@ -38,6 +38,7 @@ use super::dto::{
     UiPrefsDto, UpdateStorageDirectoryRequest, UpdateStorageDirectoryResult, WidgetFeedMode,
 };
 use crate::connectivity::{run_api_connectivity_test, run_free_services_test};
+use crate::host_event::HostEventMessage;
 use crate::i18n::LocaleMode;
 use crate::state::AppState;
 use crate::storage_migration::{apply_storage_directory_update, build_storage_directories_status};
@@ -139,10 +140,10 @@ pub async fn theme_preference(
         let updated = state
             .update_ui_prefs(|p| p.theme = theme.preference())
             .map_err(|e| e.to_string())?;
-        if let Some(app) = state.app_handle() {
-            let latest = read_ui_appearance(state.inner());
-            let _ = app.emit("ui_prefs_updated", latest);
-        }
+        let latest = read_ui_appearance(state.inner());
+        state
+            .host_event()
+            .emit(HostEventMessage::UiPrefsUpdated(latest));
         updated
     } else {
         state
@@ -232,10 +233,16 @@ pub fn apply_ui_appearance(
         }
         crate::widget::sync_desktop_widget_window_with_opts(&app, restore_position);
         let latest = read_ui_appearance(state);
-        let _ = app.emit("ui_prefs_updated", latest.clone());
+        state
+            .host_event()
+            .emit(HostEventMessage::UiPrefsUpdated(latest.clone()));
         return Ok(latest);
     }
-    Ok(ui_prefs_to_dto(&updated))
+    let dto = ui_prefs_to_dto(&updated);
+    state
+        .host_event()
+        .emit(HostEventMessage::UiPrefsUpdated(dto.clone()));
+    Ok(dto)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -289,15 +296,15 @@ pub fn mark_item_read_quiet(
         .db()
         .mark_feed_item_read_if_unread(&item_id)
         .map_err(|e| e.to_string())?;
-    if changed
-        && let Some(app) = state.app_handle()
-    {
-        let _ = app.emit("widget_item_read", item_id);
+    if changed {
+        state
+            .host_event()
+            .emit(HostEventMessage::WidgetItemRead { item_id });
     }
     Ok(changed)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct WidgetOpenItemEvent {
     pub item_id: String,
     pub feed_date: String,
@@ -353,13 +360,15 @@ pub async fn open_widget_item_in_main(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<WidgetOpenItemEvent, String> {
-    let state = Arc::clone(state.inner());
-    let ev = tokio::task::spawn_blocking(move || resolve_widget_open_item(&state, item_id))
+    let state_for_blocking = Arc::clone(state.inner());
+    let ev = tokio::task::spawn_blocking(move || resolve_widget_open_item(&state_for_blocking, item_id))
     .await
     .map_err(|e| e.to_string())??;
 
     crate::tray::show_main_window(&app);
-    let _ = app.emit_to("main", "widget_open_feed_item", ev.clone());
+    state
+        .host_event()
+        .emit(HostEventMessage::WidgetOpenFeedItem(ev.clone()));
     Ok(ev)
 }
 

@@ -33,15 +33,15 @@ use ideadig_core::config::{
 use ideadig_core::{
     AgentFreeRoute, AgentTierEndpoint, AppPaths, ContentTranslator, CorpusDocRow, Database,
     DocStudioService, FeedbackService, InterestsConfig, LlmClient, LlmPriority, LlmRoutingPlan,
-    LocalHealthSlot, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
-    ProfileConfig, SecretStore, Settings, SyncProgress, SyncTrigger, WikiEvolveJob,
+    LocalHealthSlot, LocalModelHealthRegistry, OrchestratorSnapshot,
+    ProfileConfig, SecretStore, Settings, WikiEvolveJob,
     WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater, ensure_default_configs,
     load_interests, load_settings, same_url_origin, save_interests, save_profile,
     with_llm_priority,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use thiserror::Error;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -49,8 +49,7 @@ use self::local_probe::spawn_local_model_probe_thread;
 use self::prefs::{load_all_studio_pptx_meta, load_pi_sessions, load_ui_prefs};
 use crate::backend_impl::CoreToolBackend;
 use crate::host_event::{
-    HostEvent, HostEventMessage, HostJobKind, InterestGenerationPayload, SyncTrack,
-    TauriHostEventAdapter,
+    HostEvent, HostEventMessage, InterestGenerationPayload, TauriHostEventAdapter,
 };
 use crate::task_coordinator::{ChromeDisconnectGate, CoordinatorTaskKind, TaskCoordinator};
 use crate::watcher::{CorpusWatcherHandle, start_corpus_watcher};
@@ -106,10 +105,6 @@ pub struct AppState {
     host_event: Arc<dyn HostEvent>,
     tauri_host_event: Option<Arc<TauriHostEventAdapter>>,
     coordinator: Arc<TaskCoordinator>,
-    // Compat aliases pointing directly to TaskCoordinator status handles until Wave 6 Ticket 10.
-    pub sync_status: Arc<Mutex<SyncRuntimeState>>,
-    pub active_search_status: Arc<Mutex<SyncRuntimeState>>,
-    pub bookmark_sync_status: Arc<Mutex<SyncRuntimeState>>,
     pub pi_sessions: Arc<Mutex<HashMap<String, PiSessionRecord>>>,
     pub studio_pptx_meta: Arc<Mutex<HashMap<String, StudioPptxMeta>>>,
     pub ui_prefs: Arc<Mutex<UiPrefs>>,
@@ -216,11 +211,8 @@ impl AppState {
         let tool_backend = Arc::new(CoreToolBackend::new(env.clone()));
         let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let handle_slot = tauri_host_event
-            .as_ref()
-            .map(|a| a.handle_slot())
-            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
-        let approval_cb = build_approval_callback(Arc::clone(&pending_approvals), handle_slot);
+        let approval_cb =
+            build_approval_callback(Arc::clone(&pending_approvals), Arc::clone(&host_event));
 
         let pi_host = Arc::new(PiAgentHost::spawn(
             paths.root.clone(),
@@ -264,10 +256,6 @@ impl AppState {
             .with_chrome_disconnect_gate(chrome_gate)
             .with_free_llm(Arc::clone(&free_llm)),
         );
-        let sync_status = coordinator.rss_status_handle();
-        let active_search_status = coordinator.active_search_status_handle();
-        let bookmark_sync_status = coordinator.bookmark_sync_status_handle();
-
         let local_probe_stop = Arc::new(AtomicBool::new(false));
         let local_probe_stop_notify = Arc::new(Notify::new());
         spawn_local_model_probe_thread(
@@ -294,9 +282,6 @@ impl AppState {
             host_event,
             tauri_host_event,
             coordinator,
-            sync_status,
-            active_search_status,
-            bookmark_sync_status,
             pi_sessions: Arc::new(Mutex::new(pi_sessions)),
             studio_pptx_meta: Arc::new(Mutex::new(studio_pptx_meta)),
             ui_prefs,
@@ -990,111 +975,6 @@ impl AppState {
         self.stop_scheduler_and_watcher();
         self.social().webcli().shutdown_nonblocking();
     }
-
-    #[allow(dead_code)]
-    pub async fn run_daily_sync_with_events(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-    ) -> Result<ideadig_core::DailySyncStats, String> {
-        self.run_daily_sync_with_options_and_events(
-            trigger,
-            ideadig_core::daily_sync::SyncOptions {
-                force: false,
-                platforms: None,
-            },
-        )
-        .await
-    }
-
-    pub async fn run_daily_sync_with_options_and_events(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-        options: ideadig_core::daily_sync::SyncOptions,
-    ) -> Result<ideadig_core::DailySyncStats, String> {
-        if self.coordinator.is_storage_migration_running() {
-            return Err("存储目录正在切换中，请等待切换完成后再开始同步".to_owned());
-        }
-        if !self.coordinator.has_interests_ready() {
-            let msg = if self.coordinator.is_interest_gen_running() {
-                "正在生成关注点，请等待关注点生成就绪后再开始抓取。".to_owned()
-            } else {
-                NO_INTERESTS_ERROR.to_owned()
-            };
-            return Err(msg);
-        }
-
-        let _guard = {
-            let mut st = self.sync_status.lock().unwrap_or_else(|p| p.into_inner());
-            if st.syncing {
-                return Err("Daily sync is already running".to_owned());
-            }
-            st.syncing = true;
-            st.sync_stage = Some("正在启动同步".to_owned());
-            st.sync_progress_pct = Some(0);
-            SyncStatusResetGuard::new(Arc::clone(&self.sync_status))
-        };
-
-        let (tx, mut rx) = mpsc::channel::<SyncProgress>(256);
-        let sync_status_clone = Arc::clone(&self.sync_status);
-        let host_event = self.host_event();
-        let temp_job_id = format!("sync_{}", Uuid::new_v4().simple());
-        let progress_job_id = temp_job_id.clone();
-
-        let forwarder = tokio::spawn(async move {
-            while let Some(prog) = rx.recv().await {
-                let total = prog.total.max(1);
-                let pct = ((prog.current.min(total) * 100) / total) as u32;
-                {
-                    let mut st = sync_status_clone.lock().unwrap_or_else(|p| p.into_inner());
-                    st.sync_stage = Some(prog.stage.clone());
-                    st.sync_progress_pct = Some(pct);
-                }
-                host_event.emit(HostEventMessage::SyncProgress {
-                    track: SyncTrack::Rss,
-                    job_id: progress_job_id.clone(),
-                    stage: prog.stage,
-                    detail: prog.message,
-                    completed: prog.current as u32,
-                    total: prog.total as u32,
-                });
-            }
-        });
-
-        let result = self.coordinator
-            .daily_sync_service()
-            .run_daily_sync_with_options(trigger, options, Some(tx))
-            .await;
-        let _ = forwarder.await;
-
-        match result {
-            Ok(stats) => {
-                let now = Utc::now().to_rfc3339();
-                {
-                    let mut st = self.sync_status.lock().unwrap_or_else(|p| p.into_inner());
-                    st.last_sync_at = Some(now);
-                }
-                self.host_event.emit(HostEventMessage::SyncProgress {
-                    track: SyncTrack::Rss,
-                    job_id: stats.job_id.clone(),
-                    stage: "同步完成".to_owned(),
-                    detail: format!("入池 {} 条内容", stats.recommended),
-                    completed: 1,
-                    total: 1,
-                });
-                Ok(stats)
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                self.host_event.emit(HostEventMessage::JobError {
-                    job_id: temp_job_id,
-                    job_kind: HostJobKind::DailySync,
-                    message: msg.clone(),
-                    recoverable: true,
-                });
-                Err(msg)
-            }
-        }
-    }
 }
 
 impl Drop for AppState {
@@ -1224,22 +1104,18 @@ pub(super) fn build_local_asr_config(
 }
 
 
-fn build_approval_callback(
+pub fn build_approval_callback(
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
-    app_handle: Arc<Mutex<Option<AppHandle>>>,
+    host_event: Arc<dyn HostEvent>,
 ) -> ApprovalCallback {
     Arc::new(move |prompt: ApprovalPrompt| {
         let pending = Arc::clone(&pending);
-        let app_handle = Arc::clone(&app_handle);
+        let host_event = Arc::clone(&host_event);
         Box::pin(async move {
-            let maybe_app = app_handle
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let Some(app) = maybe_app else {
-                // Headless / test mode with no UI attached: fail-closed.
+            if !host_event.can_prompt_approval() {
+                // Headless / test mode with no UI attached: fail-closed in 0ms.
                 return false;
-            };
+            }
 
             let request_id = format!("appr_{}", Uuid::new_v4().simple());
             let (tx, rx) = oneshot::channel();
@@ -1248,8 +1124,7 @@ fn build_approval_callback(
                 guard.insert(request_id.clone(), tx);
             }
 
-            let _ = app.emit(
-                "pi_approval_request",
+            host_event.emit(HostEventMessage::PiApprovalRequest(
                 crate::commands::PiApprovalRequestEvent {
                     request_id: request_id.clone(),
                     session_id: String::new(),
@@ -1257,7 +1132,7 @@ fn build_approval_callback(
                     args_preview: prompt.args_preview,
                     reason: "非白名单工具请求执行权限，请确认是否放行。".to_owned(),
                 },
-            );
+            ));
 
             match tokio::time::timeout(APPROVAL_TIMEOUT, rx).await {
                 Ok(Ok(approved)) => approved,

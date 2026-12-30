@@ -1,23 +1,190 @@
 //! Independent background execution tracks for RSS sync, active search, and social bookmarks.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::fs;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use ideadig_core::{
-    FilterTrack, JobRunRow, LlmPriority, MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, SyncProgress,
-    SyncTrigger, TranslationSource, clear_track_filter_logs, load_settings, with_llm_priority,
+    ClearFetchedResult, FilterTrack, JobRunRow, LlmPriority, MAX_BOOKMARKS_HARD_CAP,
+    NO_INTERESTS_ERROR, SyncProgress, SyncTrigger, TranslationSource, clear_track_filter_logs,
+    load_settings, with_llm_priority,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    CancelSlotGuard, InterestGenTrigger, SyncStatusResetGuard, TaskCoordinator, TranslationTrigger,
+    CancelSlotGuard, InterestGenTrigger, SyncRuntimeState, SyncStatusResetGuard, TaskCoordinator,
+    TranslationTrigger,
 };
 use crate::host_event::{HostEventMessage, HostJobKind, SyncTrack};
 
 impl TaskCoordinator {
+    fn track_status_slot(&self, track: SyncTrack) -> &Arc<Mutex<SyncRuntimeState>> {
+        match track {
+            SyncTrack::Rss => &self.rss_status,
+            SyncTrack::ActiveSearch => &self.active_search_status,
+            SyncTrack::Bookmarks => &self.bookmark_sync_status,
+        }
+    }
+
+    fn try_acquire_track_guard(
+        &self,
+        track: SyncTrack,
+        initial_stage: &str,
+        migrating_err: &str,
+        busy_err: &str,
+    ) -> Result<SyncStatusResetGuard, String> {
+        let slot = self.track_status_slot(track);
+        let guard = {
+            let mut st = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_storage_migration_running() {
+                return Err(migrating_err.to_owned());
+            }
+            if st.syncing {
+                return Err(busy_err.to_owned());
+            }
+            st.syncing = true;
+            st.sync_stage = Some(initial_stage.to_owned());
+            st.sync_progress_pct = Some(0);
+            SyncStatusResetGuard {
+                status: Arc::clone(slot),
+            }
+        };
+        if self.is_storage_migration_running() {
+            drop(guard);
+            return Err(migrating_err.to_owned());
+        }
+        Ok(guard)
+    }
+
+    /// Acquires an RAII busy guard on `track` using the same lock discipline as production runs.
+    #[doc(hidden)]
+    pub fn try_acquire_track_for_test(
+        &self,
+        track: SyncTrack,
+    ) -> Result<SyncStatusResetGuard, String> {
+        let (stage, mig_err, busy_err) = match track {
+            SyncTrack::Rss => (
+                "rss",
+                "存储目录正在切换中，请等待切换完成后再开始 RSS 采集",
+                "RSS 每日采集正在进行中",
+            ),
+            SyncTrack::ActiveSearch => (
+                "active_search",
+                "存储目录正在切换中，请等待切换完成后再开始主动搜索",
+                "6 平台主动搜索正在进行中",
+            ),
+            SyncTrack::Bookmarks => (
+                "bookmarks",
+                "存储目录正在切换中，请等待切换完成后再抓取社媒收藏",
+                "社媒收藏抓取正在进行中",
+            ),
+        };
+        self.try_acquire_track_guard(track, stage, mig_err, busy_err)
+    }
+
+    fn spawn_track_progress_forwarder(
+        &self,
+        track: SyncTrack,
+        job_id: String,
+        mut rx: mpsc::Receiver<SyncProgress>,
+    ) -> tokio::task::JoinHandle<()> {
+        let status_clone = Arc::clone(self.track_status_slot(track));
+        let host_event = Arc::clone(&self.host_event);
+        tokio::spawn(async move {
+            while let Some(prog) = rx.recv().await {
+                let total = prog.total.max(1);
+                let pct = ((prog.current.min(total) * 100) / total) as u32;
+                let stage = if track == SyncTrack::Bookmarks && prog.stage == "bookmark_cluster" {
+                    "bookmarks".to_owned()
+                } else {
+                    prog.stage
+                };
+                {
+                    let mut st = status_clone.lock().unwrap_or_else(|p| p.into_inner());
+                    st.sync_stage = Some(stage.clone());
+                    st.sync_progress_pct = Some(pct);
+                }
+                host_event.emit(HostEventMessage::SyncProgress {
+                    track,
+                    job_id: job_id.clone(),
+                    stage,
+                    detail: prog.message,
+                    completed: prog.current as u32,
+                    total: prog.total as u32,
+                });
+            }
+        })
+    }
+
+    fn clear_track_with_guard<T>(
+        &self,
+        track: SyncTrack,
+        migrating_err: &str,
+        busy_err: &str,
+        clear_fn: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let guard = self
+            .track_status_slot(track)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.is_storage_migration_running() {
+            return Err(migrating_err.to_owned());
+        }
+        if guard.syncing {
+            return Err(busy_err.to_owned());
+        }
+        let result = clear_fn()?;
+        drop(guard);
+        self.host_event.emit(HostEventMessage::RssFeedCleared);
+        Ok(result)
+    }
+
+    /// Clears fetched RSS items, RSS cache directory, and RSS filter logs under the track lock,
+    /// then emits [`HostEventMessage::RssFeedCleared`] after releasing the lock.
+    pub fn clear_rss_track(&self) -> Result<ClearFetchedResult, String> {
+        self.clear_track_with_guard(
+            SyncTrack::Rss,
+            "存储目录正在切换中，请稍后再清除抓取",
+            "RSS 采集正在进行中，请等待完成后再清除 RSS 抓取",
+            || {
+                self.evict_translation_source(TranslationSource::Rss);
+                let res = self
+                    .db()
+                    .clear_fetched_rss_items()
+                    .map_err(|e| e.to_string())?;
+                let rss_dir = self.paths().rss_dir();
+                if rss_dir.exists() {
+                    let _ = fs::remove_dir_all(&rss_dir);
+                }
+                let _ = fs::create_dir_all(&rss_dir);
+                clear_track_filter_logs(&self.paths(), FilterTrack::Rss);
+                Ok(res)
+            },
+        )
+    }
+
+    /// Clears fetched active-search items and filter logs under the track lock,
+    /// then emits [`HostEventMessage::RssFeedCleared`] after releasing the lock.
+    pub fn clear_active_search_track(&self) -> Result<usize, String> {
+        self.clear_track_with_guard(
+            SyncTrack::ActiveSearch,
+            "存储目录正在切换中，请稍后再清除主动搜索内容",
+            "6 平台主动搜索正在进行中，请等待完成后再清除主动搜索内容",
+            || {
+                self.evict_translation_source(TranslationSource::ActiveSearch);
+                let deleted = self
+                    .db()
+                    .clear_fetched_active_search_items()
+                    .map_err(|e| e.to_string())?;
+                clear_track_filter_logs(&self.paths(), FilterTrack::ActiveSearch);
+                Ok(deleted)
+            },
+        )
+    }
+
     /// Starts RSS collection and recommendation pipeline execution on an independent task.
     pub fn start_rss_sync_background(
         self: &Arc<Self>,
@@ -36,25 +203,12 @@ impl TaskCoordinator {
             return Err(msg);
         }
 
-        let guard = {
-            let mut st = self.rss_status.lock().unwrap_or_else(|p| p.into_inner());
-            if self.is_storage_migration_running() {
-                return Err("存储目录正在切换中，请等待切换完成后再开始 RSS 采集".to_owned());
-            }
-            if st.syncing {
-                return Err("RSS 每日采集正在进行中".to_owned());
-            }
-            st.syncing = true;
-            st.sync_stage = Some("rss".to_owned());
-            st.sync_progress_pct = Some(0);
-            SyncStatusResetGuard {
-                status: Arc::clone(&self.rss_status),
-            }
-        };
-        if self.is_storage_migration_running() {
-            drop(guard);
-            return Err("存储目录正在切换中，请等待切换完成后再开始 RSS 采集".to_owned());
-        }
+        let guard = self.try_acquire_track_guard(
+            SyncTrack::Rss,
+            "rss",
+            "存储目录正在切换中，请等待切换完成后再开始 RSS 采集",
+            "RSS 每日采集正在进行中",
+        )?;
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         *self
@@ -79,30 +233,9 @@ impl TaskCoordinator {
             let _cancel_guard = CancelSlotGuard {
                 slot: Arc::clone(&coord.rss_sync_cancel),
             };
-            let (tx, mut rx) = mpsc::channel::<SyncProgress>(256);
-            let status_clone = Arc::clone(&coord.rss_status);
-            let host_event = Arc::clone(&coord.host_event);
-            let progress_job_id = task_job_id.clone();
-
-            let forwarder = tokio::spawn(async move {
-                while let Some(prog) = rx.recv().await {
-                    let total = prog.total.max(1);
-                    let pct = ((prog.current.min(total) * 100) / total) as u32;
-                    {
-                        let mut st = status_clone.lock().unwrap_or_else(|p| p.into_inner());
-                        st.sync_stage = Some(prog.stage.clone());
-                        st.sync_progress_pct = Some(pct);
-                    }
-                    host_event.emit(HostEventMessage::SyncProgress {
-                        track: SyncTrack::Rss,
-                        job_id: progress_job_id.clone(),
-                        stage: prog.stage,
-                        detail: prog.message,
-                        completed: prog.current as u32,
-                        total: prog.total as u32,
-                    });
-                }
-            });
+            let (tx, rx) = mpsc::channel::<SyncProgress>(256);
+            let forwarder =
+                coord.spawn_track_progress_forwarder(SyncTrack::Rss, task_job_id.clone(), rx);
 
             let persona_before = coord
                 .db()
@@ -241,28 +374,12 @@ impl TaskCoordinator {
             return Err("未启用任何主动搜索平台，请先在「6 平台主动搜索开关」勾选平台".to_owned());
         }
 
-        let guard = {
-            let mut st = self
-                .active_search_status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if self.is_storage_migration_running() {
-                return Err("存储目录正在切换中，请等待切换完成后再开始主动搜索".to_owned());
-            }
-            if st.syncing {
-                return Err("6 平台主动搜索正在进行中".to_owned());
-            }
-            st.syncing = true;
-            st.sync_stage = Some("active_search".to_owned());
-            st.sync_progress_pct = Some(0);
-            SyncStatusResetGuard {
-                status: Arc::clone(&self.active_search_status),
-            }
-        };
-        if self.is_storage_migration_running() {
-            drop(guard);
-            return Err("存储目录正在切换中，请等待切换完成后再开始主动搜索".to_owned());
-        }
+        let guard = self.try_acquire_track_guard(
+            SyncTrack::ActiveSearch,
+            "active_search",
+            "存储目录正在切换中，请等待切换完成后再开始主动搜索",
+            "6 平台主动搜索正在进行中",
+        )?;
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         *self
@@ -290,30 +407,12 @@ impl TaskCoordinator {
             let _cancel_guard = CancelSlotGuard {
                 slot: Arc::clone(&coord.active_search_cancel),
             };
-            let (tx, mut rx) = mpsc::channel::<SyncProgress>(256);
-            let status_clone = Arc::clone(&coord.active_search_status);
-            let host_event = Arc::clone(&coord.host_event);
-            let progress_job_id = task_job_id.clone();
-
-            let forwarder = tokio::spawn(async move {
-                while let Some(prog) = rx.recv().await {
-                    let total = prog.total.max(1);
-                    let pct = ((prog.current.min(total) * 100) / total) as u32;
-                    {
-                        let mut st = status_clone.lock().unwrap_or_else(|p| p.into_inner());
-                        st.sync_stage = Some(prog.stage.clone());
-                        st.sync_progress_pct = Some(pct);
-                    }
-                    host_event.emit(HostEventMessage::SyncProgress {
-                        track: SyncTrack::ActiveSearch,
-                        job_id: progress_job_id.clone(),
-                        stage: prog.stage,
-                        detail: prog.message,
-                        completed: prog.current as u32,
-                        total: prog.total as u32,
-                    });
-                }
-            });
+            let (tx, rx) = mpsc::channel::<SyncProgress>(256);
+            let forwarder = coord.spawn_track_progress_forwarder(
+                SyncTrack::ActiveSearch,
+                task_job_id.clone(),
+                rx,
+            );
 
             let persona_before = coord
                 .db()
@@ -593,35 +692,12 @@ impl TaskCoordinator {
                 error_summary: None,
             });
 
-            let (tx, mut rx) = mpsc::channel::<SyncProgress>(64);
-            let status_clone = Arc::clone(&coord.bookmark_sync_status);
-            let host_event = Arc::clone(&coord.host_event);
-            let progress_job_id = task_job_id.clone();
-
-            let forwarder = tokio::spawn(async move {
-                while let Some(prog) = rx.recv().await {
-                    let total = prog.total.max(1);
-                    let pct = ((prog.current.min(total) * 100) / total) as u32;
-                    let stage = if prog.stage == "bookmark_cluster" {
-                        "bookmarks".to_owned()
-                    } else {
-                        prog.stage
-                    };
-                    {
-                        let mut st = status_clone.lock().unwrap_or_else(|p| p.into_inner());
-                        st.sync_stage = Some(stage.clone());
-                        st.sync_progress_pct = Some(pct);
-                    }
-                    host_event.emit(HostEventMessage::SyncProgress {
-                        track: SyncTrack::Bookmarks,
-                        job_id: progress_job_id.clone(),
-                        stage,
-                        detail: prog.message,
-                        completed: prog.current as u32,
-                        total: prog.total as u32,
-                    });
-                }
-            });
+            let (tx, rx) = mpsc::channel::<SyncProgress>(64);
+            let forwarder = coord.spawn_track_progress_forwarder(
+                SyncTrack::Bookmarks,
+                task_job_id.clone(),
+                rx,
+            );
 
             let svc = coord.cold_start_service();
             let maybe_summary = {

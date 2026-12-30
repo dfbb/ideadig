@@ -12,7 +12,7 @@ use ideadig_core::{
     WritingSample, WritingStyle, load_methodology, load_profile,
     save_methodology as core_save_methodology, save_profile as core_save_profile,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -22,8 +22,9 @@ use super::dto::{
     InterestsConfigDto, MethodologyDoc, PendingInterestCandidateDto, PersonaEvolutionResultDto,
     ProfileConfigDto, ProfileScoringRuleVersionDto, ProfileStance, ProfileSuggestionDto,
     ProfileSuggestionStatus, RecommenderEffectivenessResponse, ResolveProfileSuggestionRequest,
-    TextDiffLineDto, VersionDiffDto, WikiEvolvedEvent, WritingStyleProfile,
+    TextDiffLineDto, VersionDiffDto, WritingStyleProfile,
 };
+use crate::host_event::HostEventMessage;
 use super::{clamp_i64_to_i32, clamp_u64_to_u32};
 use crate::profile_suggestion::{
     apply_profile_suggestion_to_config, format_profile_suggestion_display, parse_suggestion_kind,
@@ -43,7 +44,6 @@ pub async fn get_profile(state: State<'_, Arc<AppState>>) -> Result<ProfileConfi
 #[tauri::command(rename_all = "snake_case")]
 pub async fn save_profile(
     profile: ProfileConfigDto,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileConfigDto, String> {
     let paths = state.paths();
@@ -52,18 +52,16 @@ pub async fn save_profile(
     core_save_profile(&paths, &after).map_err(|e| e.to_string())?;
 
     let updater = state.wiki_updater();
+    let host_event = state.host_event();
     tokio::spawn(async move {
         match updater.reconcile_profile(&before, &after).await {
             Ok(Some(report)) => {
-                let _ = app.emit(
-                    "wiki_evolved",
-                    WikiEvolvedEvent {
-                        commit_oid: report.commit_hash,
-                        summary: report.commit_summary,
-                        touched_pages: report.touched_slugs,
-                        trigger_kind: "profile_reconcile".to_owned(),
-                    },
-                );
+                host_event.emit(HostEventMessage::WikiEvolved {
+                    commit_oid: report.commit_hash,
+                    summary: report.commit_summary,
+                    touched_pages: report.touched_slugs,
+                    trigger_kind: "profile_reconcile".to_owned(),
+                });
             }
             Ok(None) => {}
             Err(err) => warn!("profile reconcile skipped/failed: {err}"),
@@ -77,7 +75,6 @@ pub async fn save_profile(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn resolve_profile_suggestion(
     req: ResolveProfileSuggestionRequest,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileConfigDto, String> {
     let paths = state.paths();
@@ -102,18 +99,16 @@ pub async fn resolve_profile_suggestion(
         core_save_profile(&paths, &profile).map_err(|e| e.to_string())?;
 
         let updater = state.wiki_updater();
+        let host_event = state.host_event();
         tokio::spawn(async move {
             match updater.reconcile_profile(&before, &profile).await {
                 Ok(Some(report)) => {
-                    let _ = app.emit(
-                        "wiki_evolved",
-                        WikiEvolvedEvent {
-                            commit_oid: report.commit_hash,
-                            summary: report.commit_summary,
-                            touched_pages: report.touched_slugs,
-                            trigger_kind: "profile_reconcile".to_owned(),
-                        },
-                    );
+                    host_event.emit(HostEventMessage::WikiEvolved {
+                        commit_oid: report.commit_hash,
+                        summary: report.commit_summary,
+                        touched_pages: report.touched_slugs,
+                        trigger_kind: "profile_reconcile".to_owned(),
+                    });
                 }
                 Ok(None) => {}
                 Err(err) => warn!("profile suggestion reconcile skipped/failed: {err}"),

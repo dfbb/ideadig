@@ -4,6 +4,7 @@
 //! deduplicated native OS anomaly notifications via [`crate::notify_os`]). Headless tests inject
 //! [`MemoryHostEventAdapter`] to assert exact event ordering without spawning a desktop window.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -11,8 +12,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::commands::{
-    ContentTranslationEvent, InterestGenerationEvent, InterestGenerationEventKind, JobErrorEvent,
-    JobKind, PiChatEvent, SyncProgressEvent, WikiEvolvedEvent,
+    ContentTranslationEvent, GuiFeedReadStateEvent, InterestGenerationEvent,
+    InterestGenerationEventKind, JobErrorEvent, JobKind, PiApprovalRequestEvent, PiChatEvent,
+    StudioEvent, SyncProgressEvent, UiPrefsDto, WidgetOpenItemEvent, WikiEvolvedEvent,
 };
 use crate::notify_os;
 
@@ -175,6 +177,15 @@ pub enum HostEventMessage {
     FeedTitlesTranslated,
     ContentTranslation(ContentTranslationEvent),
     PiChat(PiChatEvent),
+    RssFeedCleared,
+    UiPrefsUpdated(UiPrefsDto),
+    WidgetItemRead {
+        item_id: String,
+    },
+    GuiFeedReadState(GuiFeedReadStateEvent),
+    WidgetOpenFeedItem(WidgetOpenItemEvent),
+    PiApprovalRequest(PiApprovalRequestEvent),
+    Studio(StudioEvent),
     AnomalyNotification {
         dedup_key: String,
         title: String,
@@ -185,6 +196,12 @@ pub enum HostEventMessage {
 /// Explicit port seam for emitting background progress, state updates, and OS anomaly alerts.
 pub trait HostEvent: Send + Sync {
     fn emit(&self, event: HostEventMessage);
+
+    /// Returns `true` when an interactive desktop UI is attached and can answer approval prompts.
+    /// Headless and test adapters default to `false` so approval gating fails closed in 0ms.
+    fn can_prompt_approval(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -230,6 +247,10 @@ impl TauriHostEventAdapter {
 }
 
 impl HostEvent for TauriHostEventAdapter {
+    fn can_prompt_approval(&self) -> bool {
+        self.app_handle().is_some()
+    }
+
     fn emit(&self, event: HostEventMessage) {
         let maybe_app = self.app_handle();
         match event {
@@ -343,6 +364,45 @@ impl HostEvent for TauriHostEventAdapter {
                     let _ = app.emit("pi_chat_event", event);
                 }
             }
+            HostEventMessage::RssFeedCleared => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("rss_feed_cleared", ());
+                }
+            }
+            HostEventMessage::UiPrefsUpdated(prefs) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("ui_prefs_updated", prefs);
+                }
+            }
+            HostEventMessage::WidgetItemRead { item_id } => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("widget_item_read", item_id);
+                }
+            }
+            HostEventMessage::GuiFeedReadState(ev) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit_to(
+                        crate::widget::WIDGET_WINDOW_LABEL,
+                        "gui_feed_read_state",
+                        ev,
+                    );
+                }
+            }
+            HostEventMessage::WidgetOpenFeedItem(ev) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit_to("main", "widget_open_feed_item", ev);
+                }
+            }
+            HostEventMessage::PiApprovalRequest(ev) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("pi_approval_request", ev);
+                }
+            }
+            HostEventMessage::Studio(ev) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("studio_event", ev);
+                }
+            }
             HostEventMessage::AnomalyNotification {
                 dedup_key,
                 title,
@@ -370,11 +430,16 @@ impl HostEvent for TauriHostEventAdapter {
 pub struct MemoryHostEventAdapter {
     events: Arc<Mutex<Vec<HostEventMessage>>>,
     notify: Arc<Notify>,
+    can_prompt_approval: Arc<AtomicBool>,
 }
 
 impl MemoryHostEventAdapter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_can_prompt_approval(&self, allowed: bool) {
+        self.can_prompt_approval.store(allowed, Ordering::SeqCst);
     }
 
     pub fn events(&self) -> Vec<HostEventMessage> {
@@ -401,6 +466,10 @@ impl MemoryHostEventAdapter {
 }
 
 impl HostEvent for MemoryHostEventAdapter {
+    fn can_prompt_approval(&self) -> bool {
+        self.can_prompt_approval.load(Ordering::SeqCst)
+    }
+
     fn emit(&self, event: HostEventMessage) {
         self.events
             .lock()

@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ideadig_core::{AppPaths, STORAGE_CONFIG_FILENAME, load_settings, write_file_atomic};
-use tauri::Emitter;
 use tracing::warn;
 
 use crate::commands::{
     StorageDirectoriesStatus, StorageSubdirectoryEntry, UpdateStorageDirectoryRequest,
     UpdateStorageDirectoryResult, build_app_status, build_settings_dto, read_ui_appearance,
 };
+use crate::host_event::HostEventMessage;
 use crate::state::{AppState, StudioPptxMeta};
 
 /// Builds a snapshot of the main data root directory and all read-only subdirectories derived from it.
@@ -574,10 +574,12 @@ pub async fn apply_storage_directory_update(
         }
         crate::tray::refresh_tray_menu(&app, next_locale);
         crate::widget::sync_desktop_widget_window_with_opts(&app, true);
-        let latest = read_ui_appearance(state);
-        let _ = app.emit("ui_prefs_updated", latest);
-        let _ = app.emit("rss_feed_cleared", ());
     }
+    let latest = read_ui_appearance(state);
+    state
+        .host_event()
+        .emit(HostEventMessage::UiPrefsUpdated(latest));
+    state.host_event().emit(HostEventMessage::RssFeedCleared);
 
     let locale = crate::i18n::active_locale();
     let dir_str = new_dir.display().to_string();

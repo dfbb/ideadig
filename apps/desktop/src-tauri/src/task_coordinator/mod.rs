@@ -137,12 +137,6 @@ pub struct SyncStatusResetGuard {
     status: Arc<Mutex<SyncRuntimeState>>,
 }
 
-impl SyncStatusResetGuard {
-    pub(crate) fn new(status: Arc<Mutex<SyncRuntimeState>>) -> Self {
-        Self { status }
-    }
-}
-
 impl Drop for SyncStatusResetGuard {
     fn drop(&mut self) {
         let mut st = self.status.lock().unwrap_or_else(|p| p.into_inner());
@@ -393,16 +387,25 @@ impl TaskCoordinator {
         Arc::clone(&self.host_event)
     }
 
-    pub fn rss_status_handle(&self) -> Arc<Mutex<SyncRuntimeState>> {
-        Arc::clone(&self.rss_status)
+    pub fn rss_status_snapshot(&self) -> SyncRuntimeState {
+        self.rss_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
-    pub fn active_search_status_handle(&self) -> Arc<Mutex<SyncRuntimeState>> {
-        Arc::clone(&self.active_search_status)
+    pub fn active_search_status_snapshot(&self) -> SyncRuntimeState {
+        self.active_search_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
-    pub fn bookmark_sync_status_handle(&self) -> Arc<Mutex<SyncRuntimeState>> {
-        Arc::clone(&self.bookmark_sync_status)
+    pub fn bookmark_sync_status_snapshot(&self) -> SyncRuntimeState {
+        self.bookmark_sync_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn is_rss_sync_running(&self) -> bool {

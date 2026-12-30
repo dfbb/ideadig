@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
+use tauri::State;
 use uuid::Uuid;
 
 use super::dto::{
     CorpusHitDto, CorpusOrigin, CorpusSearchRequest, CorpusStatus, UploadPersonalDocRequest,
-    UploadPersonalDocResult, WikiCommitEntry, WikiEdgeRelation, WikiEvolvedEvent, WikiGraph,
+    UploadPersonalDocResult, WikiCommitEntry, WikiEdgeRelation, WikiGraph,
     WikiGraphEdge, WikiGraphNode, WikiGraphRequest, WikiHistoryRequest, WikiLinkRef,
     WikiListRequest, WikiPageDetail, WikiPageSummaryDto, WikiPageType, WikiSearchHitDto,
     WikiSearchRequest, WikiSourceRef,
 };
+use crate::host_event::HostEventMessage;
 use crate::state::AppState;
 
 // 8. wiki_list
@@ -409,7 +410,6 @@ pub async fn corpus_search(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn upload_personal_doc(
     req: UploadPersonalDocRequest,
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<UploadPersonalDocResult, String> {
     let paths = state.paths();
@@ -437,15 +437,12 @@ pub async fn upload_personal_doc(
         .await
         .map_err(|e| e.to_string())?;
 
-    let _ = app.emit(
-        "wiki_evolved",
-        WikiEvolvedEvent {
-            commit_oid: row.id.clone(),
-            summary: format!("吸收上传写作：{}", row.title),
-            touched_pages: Vec::new(),
-            trigger_kind: "user_upload".to_owned(),
-        },
-    );
+    state.host_event().emit(HostEventMessage::WikiEvolved {
+        commit_oid: row.id.clone(),
+        summary: format!("吸收上传写作：{}", row.title),
+        touched_pages: Vec::new(),
+        trigger_kind: "user_upload".to_owned(),
+    });
 
     let _ = state.db().set_interest_inputs_dirty(true);
     if !state.task_coordinator().has_interests_ready() {
