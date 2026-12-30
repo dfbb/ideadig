@@ -6,6 +6,14 @@ use serde_json::Value;
 
 use crate::error::AgentError;
 
+/// Host-injected session and turn identity bound to each Pi Agent invocation.
+/// Never read from LLM tool JSON arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TurnContext {
+    pub session_id: String,
+    pub turn_id: String,
+}
+
 /// Scoped concurrency/GPU-priority permit held during a Pi Agent provider request
 /// and temporarily released while executing local tools or waiting on user approval
 /// (preventing self-deadlock when a tool such as `studio_create_blueprint` invokes `LlmClient`
@@ -163,6 +171,7 @@ pub trait IdeaDigToolBackend: Send + Sync {
     async fn social_read(&self, req: SocialReadParams) -> Result<Value, AgentError>;
     async fn wiki_propose_evolution(
         &self,
+        ctx: TurnContext,
         req: WikiProposeEvolutionParams,
     ) -> Result<Value, AgentError>;
     async fn studio_create_blueprint(

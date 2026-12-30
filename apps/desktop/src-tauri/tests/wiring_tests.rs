@@ -153,20 +153,37 @@ async fn app_state_bootstrap_and_core_tool_backend_wiring() {
 
     let prop_val = state
         .tool_backend
-        .wiki_propose_evolution(WikiProposeEvolutionParams {
-            target_slug: "claims/wiring-test".to_owned(),
-            page_type: Some("claim".to_owned()),
-            title: Some("Wiring Test Claim".to_owned()),
-            layer: "AI_INFERENCE".to_owned(),
-            summary: "Test pending proposal capture".to_owned(),
-            content_markdown: "- Proposed inference note.".to_owned(),
-            sources: vec!["doc_wiring_1".to_owned()],
-            confidence: Some(0.8),
-        })
+        .wiki_propose_evolution(
+            ideadig_agent::TurnContext {
+                session_id: "sess_wiring".to_owned(),
+                turn_id: "turn_wiring".to_owned(),
+            },
+            WikiProposeEvolutionParams {
+                target_slug: "claims/wiring-test".to_owned(),
+                page_type: Some("claim".to_owned()),
+                title: Some("Wiring Test Claim".to_owned()),
+                layer: "AI_INFERENCE".to_owned(),
+                summary: "Test pending proposal capture".to_owned(),
+                content_markdown: "- Proposed inference note.".to_owned(),
+                sources: vec!["doc_wiring_1".to_owned()],
+                confidence: Some(0.8),
+            },
+        )
         .await
         .expect("wiki_propose_evolution");
     assert_eq!(prop_val["status"].as_str(), Some("pending_confirmation"));
-    assert!(state.tool_backend.latest_proposal().is_some());
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("sess_wiring", Some("turn_wiring"))
+            .is_some()
+    );
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("other_session", Some("turn_wiring"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -5912,43 +5929,199 @@ async fn feed_article_followup_context_and_session_title_rules() {
 
 #[tokio::test]
 async fn pi_confirm_evolution_proposal_isolation_and_followup_context() {
-    use ideadig_agent::{IdeaDigToolBackend, WikiProposeEvolutionParams};
-    use ideadig_desktop_lib::commands::{PiConfirmEvolutionRequest, build_pi_confirm_evolution_job};
+    use ideadig_agent::{IdeaDigToolBackend, PiStreamEvent, TurnContext, WikiProposeEvolutionParams};
+    use ideadig_core::{load_settings, save_settings};
+    use ideadig_desktop_lib::commands::{
+        PiChatEventKind, PiConfirmEvolutionRequest, build_pi_confirm_evolution_job,
+        confirm_pi_evolution_with_timeout, emit_pi_stream_event,
+    };
+    use ideadig_desktop_lib::host_event::{HostEvent, HostEventMessage, MemoryHostEventAdapter};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let should_fail_srv = Arc::clone(&should_fail);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let should_fail_srv = Arc::clone(&should_fail_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                if should_fail_srv.load(Ordering::SeqCst) {
+                    let body = r#"{"error":{"message":"transient failure"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let plan = serde_json::json!({
+                    "commit_summary": "wiki: confirmed session-a proposal",
+                    "methodologies_used": [],
+                    "operations": [{
+                        "action": "upsert",
+                        "slug": "claims/session-a-topic",
+                        "frontmatter": {
+                            "id": "claims/session-a-topic",
+                            "type": "claim",
+                            "title": "Session A Claim",
+                            "directions": [],
+                            "confidence": 0.8,
+                            "updated_at": "2026-12-30T00:00:00Z",
+                            "methodologies_applied": [],
+                            "sources": [],
+                            "links": []
+                        },
+                        "body_md": "## 客观事实 [FACT]\n- fact\n\n## 外部观点 [EXT_VIEW]\n- view\n\n## 个人立场 [MY_STANCE]\n- Session A bullet\n\n## AI 方法论推论 [AI_INFERENCE]\n- inf\n\n## 观点演化记录\n- 2026-12-30: confirmed\n"
+                    }],
+                    "profile_suggestions": []
+                });
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "role": "assistant", "content": plan.to_string() } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
 
     let tmp = tempdir().expect("tempdir");
     let paths = AppPaths::new(tmp.path().to_path_buf());
-    let state = AppState::bootstrap(paths, SecretStore::in_memory(), tokio::runtime::Handle::current())
-        .expect("bootstrap");
+    paths.ensure_dirs().expect("ensure_dirs");
+    ideadig_core::ensure_default_configs(&paths).expect("defaults");
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.llm_base_url = format!("http://{addr}/v1");
+    cfg.llm_model = "test-model".to_owned();
+    cfg.local_llm_base_url.clear();
+    cfg.local_llm_model.clear();
+    cfg.free_llm_fallback_enabled = false;
+    save_settings(&paths, &cfg).expect("save_settings");
 
-    // Session A produces a wiki_propose_evolution proposal bound to (sess_a, turn_a)
+    let mem_events = Arc::new(MemoryHostEventAdapter::new());
+    let state = Arc::new(
+        AppState::bootstrap_with_host_event(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&mem_events) as Arc<dyn HostEvent>,
+        )
+        .expect("bootstrap"),
+    );
+
+    // Concurrent sessions A and C produce proposals keyed strictly by host TurnContext.
     state
         .tool_backend
-        .wiki_propose_evolution(WikiProposeEvolutionParams {
-            target_slug: "claims/session-a-topic".to_owned(),
-            page_type: Some("claim".to_owned()),
-            title: Some("Session A Claim".to_owned()),
-            layer: "MY_STANCE".to_owned(),
-            summary: "Session A proposal summary".to_owned(),
-            content_markdown: "- Session A bullet".to_owned(),
-            sources: vec!["S1".to_owned()],
-            confidence: Some(0.8),
-        })
+        .wiki_propose_evolution(
+            TurnContext {
+                session_id: "sess_a".to_owned(),
+                turn_id: "turn_a".to_owned(),
+            },
+            WikiProposeEvolutionParams {
+                target_slug: "claims/session-a-topic".to_owned(),
+                page_type: Some("claim".to_owned()),
+                title: Some("Session A Claim".to_owned()),
+                layer: "MY_STANCE".to_owned(),
+                summary: "Session A proposal summary".to_owned(),
+                content_markdown: "- Session A bullet".to_owned(),
+                sources: vec!["S1".to_owned()],
+                confidence: Some(0.8),
+            },
+        )
         .await
-        .expect("propose evolution");
+        .expect("propose evolution A");
+
     state
         .tool_backend
-        .bind_latest_proposal_context("sess_a", "turn_a");
+        .wiki_propose_evolution(
+            TurnContext {
+                session_id: "sess_c".to_owned(),
+                turn_id: "turn_c".to_owned(),
+            },
+            WikiProposeEvolutionParams {
+                target_slug: "claims/session-c-topic".to_owned(),
+                page_type: Some("claim".to_owned()),
+                title: Some("Session C Claim".to_owned()),
+                layer: "AI_INFERENCE".to_owned(),
+                summary: "Session C proposal summary".to_owned(),
+                content_markdown: "- Session C bullet".to_owned(),
+                sources: vec!["S2".to_owned()],
+                confidence: Some(0.6),
+            },
+        )
+        .await
+        .expect("propose evolution C");
 
-    // Session B (article follow-up) must NOT hijack Session A's proposal
+    // Emit ToolEnd + TurnComplete through pi_context -> MemoryHostEventAdapter.
+    let he: Arc<dyn HostEvent> = Arc::clone(&mem_events) as Arc<dyn HostEvent>;
+    emit_pi_stream_event(
+        &he,
+        &state.tool_backend,
+        "sess_a",
+        "turn_a",
+        PiStreamEvent::ToolEnd {
+            session_id: "sess_a".to_owned(),
+            tool_call_id: "call_1".to_owned(),
+            tool_name: "wiki_propose_evolution".to_owned(),
+            is_error: false,
+            output_preview: "ok".to_owned(),
+        },
+    );
+    emit_pi_stream_event(
+        &he,
+        &state.tool_backend,
+        "sess_a",
+        "turn_a",
+        PiStreamEvent::TurnComplete {
+            session_id: "sess_a".to_owned(),
+            full_text: "See [W:claims/session-a-topic] and [S:https://example.com/1]".to_owned(),
+            stop_reason: "stop".to_owned(),
+        },
+    );
+    let streamed = mem_events.drain();
+    assert!(streamed.iter().any(|ev| matches!(
+        ev,
+        HostEventMessage::PiChat(e)
+            if e.session_id == "sess_a"
+                && e.turn_id == "turn_a"
+                && e.kind == PiChatEventKind::EvolutionProposal
+                && e.proposal_summary.as_deref() == Some("Session A proposal summary")
+    )));
+    assert!(streamed.iter().any(|ev| matches!(
+        ev,
+        HostEventMessage::PiChat(e) if e.kind == PiChatEventKind::Citation
+    )));
+    assert!(streamed.iter().any(|ev| matches!(
+        ev,
+        HostEventMessage::PiChat(e) if e.kind == PiChatEventKind::Done
+    )));
+
+    // Session B must NOT see Session A's or C's proposal.
     assert!(
         state
             .tool_backend
-            .take_proposal_for_turn("sess_b", Some("turn_b"))
+            .peek_proposal("sess_b", Some("turn_b"))
             .is_none(),
-        "confirming evolution in session B must not steal session A's proposal"
+        "session B must not see another session's proposal"
+    );
+    assert!(
+        state.tool_backend.peek_proposal("sess_b", None).is_none(),
+        "session B turn_id=None peek must stay strictly scoped to sess_b"
     );
 
-    // Session B builds a meaningful follow-up WikiEvolveJob with topic title & hint_query
+    // Session B builds a meaningful follow-up WikiEvolveJob with topic title & hint_query.
     let req_b = PiConfirmEvolutionRequest {
         session_id: "sess_b".to_owned(),
         turn_id: Some("turn_b".to_owned()),
@@ -5973,14 +6146,54 @@ async fn pi_confirm_evolution_proposal_isolation_and_followup_context() {
     );
     assert!(job_b.source.content.contains("12 条实战方法核心总结"));
 
-    // Session A can still consume its own proposal cleanly
-    let prop_a = state
-        .tool_backend
-        .take_proposal_for_turn("sess_a", Some("turn_a"))
-        .expect("session A proposal still available");
-    assert_eq!(prop_a.target_slug, "claims/session-a-topic");
+    // Failed confirm_pi_evolution must retain Session A's structured proposal for retry.
+    let req_a = PiConfirmEvolutionRequest {
+        session_id: "sess_a".to_owned(),
+        turn_id: Some("turn_a".to_owned()),
+        summary_note: "确认沉淀".to_owned(),
+        source_refs: vec![],
+    };
+    let err = confirm_pi_evolution_with_timeout(&state, req_a.clone(), Duration::from_secs(5))
+        .await
+        .expect_err("transient 500 should fail confirm");
+    assert!(!err.is_empty());
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("sess_a", Some("turn_a"))
+            .is_some(),
+        "failed confirmation must keep structured proposal for retry"
+    );
+
+    // Retry succeeds -> removes Session A's proposal only, leaves Session C intact, emits WikiEvolved.
+    should_fail.store(false, Ordering::SeqCst);
+    let ok = confirm_pi_evolution_with_timeout(&state, req_a, Duration::from_secs(10))
+        .await
+        .expect("retry confirm succeeds");
+    assert_eq!(ok.touched_pages, vec!["claims/session-a-topic"]);
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("sess_a", Some("turn_a"))
+            .is_none(),
+        "successful confirmation must remove exact (session_id, turn_id) proposal"
+    );
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("sess_c", Some("turn_c"))
+            .is_some(),
+        "unrelated session C proposal must remain untouched"
+    );
+    assert!(mem_events.drain().iter().any(|ev| matches!(
+        ev,
+        HostEventMessage::WikiEvolved { trigger_kind, touched_pages, .. }
+            if trigger_kind == "pi_chat_confirmed"
+                && touched_pages == &vec!["claims/session-a-topic".to_owned()]
+    )));
 
     state.shutdown_background_tasks();
+    srv.abort();
 }
 
 #[tokio::test]

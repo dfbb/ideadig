@@ -603,6 +603,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     let mut chat_rx = pi_host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
@@ -661,6 +662,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     let mut outline_rx = pi_host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::StudioPptx {
                 project_id: "e2e-pptx".to_owned(),
                 export_dir: studio_export_dir.clone(),
@@ -707,6 +709,7 @@ async fn e2e_full_pipeline_cold_start_rss_jev_wiki_docx_pi_pptx() {
     let mut build_rx = pi_host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::StudioPptx {
                 project_id: "e2e-pptx".to_owned(),
                 export_dir: studio_export_dir.clone(),

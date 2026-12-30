@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{
     CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams, SocialReadParams,
-    SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope, WikiGraphParams,
+    SocialSearchParams, StudioCreateBlueprintParams, TurnContext, TurnPermitScope, WikiGraphParams,
     WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams,
 };
@@ -320,6 +320,7 @@ impl DomainOp {
 }
 
 pub type ActiveTurnPermitSlot = Arc<Mutex<Option<Arc<dyn TurnPermitScope>>>>;
+pub(crate) type ActiveTurnContextSlot = Arc<Mutex<Option<TurnContext>>>;
 
 pub(crate) async fn with_suspended_turn_permit<F, T>(
     slot: &ActiveTurnPermitSlot,
@@ -365,6 +366,7 @@ struct DomainTool {
     backend: Arc<dyn IdeaDigToolBackend>,
     tokio_handle: tokio::runtime::Handle,
     turn_permit_slot: ActiveTurnPermitSlot,
+    turn_context_slot: ActiveTurnContextSlot,
 }
 
 impl DomainTool {
@@ -373,12 +375,14 @@ impl DomainTool {
         backend: Arc<dyn IdeaDigToolBackend>,
         tokio_handle: tokio::runtime::Handle,
         turn_permit_slot: ActiveTurnPermitSlot,
+        turn_context_slot: ActiveTurnContextSlot,
     ) -> Self {
         Self {
             op,
             backend,
             tokio_handle,
             turn_permit_slot,
+            turn_context_slot,
         }
     }
 }
@@ -440,6 +444,7 @@ impl Tool for DomainTool {
         let op = self.op;
         let tool_name = op.name();
         let tokio_handle = self.tokio_handle.clone();
+        let turn_context_slot = Arc::clone(&self.turn_context_slot);
 
         let result = with_suspended_turn_permit(&self.turn_permit_slot, tokio_handle.clone(), async move {
             match op {
@@ -524,10 +529,15 @@ impl Tool for DomainTool {
                     .await
                 }
                 DomainOp::WikiProposeEvolution => {
+                    let ctx = turn_context_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone()
+                        .ok_or_else(|| PiError::tool(tool_name, "missing active turn context"))?;
                     let req: WikiProposeEvolutionParams = serde_json::from_value(input)
                         .map_err(|e| PiError::validation(format!("{tool_name}: {e}")))?;
                     run_on_tokio(&tokio_handle, async move {
-                        backend.wiki_propose_evolution(req).await
+                        backend.wiki_propose_evolution(ctx, req).await
                     })
                     .await
                 }
@@ -944,6 +954,7 @@ fn build_read_only_tools_with_roots(
     tokio_handle: tokio::runtime::Handle,
     skill_roots: SkillRoots,
     turn_permit_slot: ActiveTurnPermitSlot,
+    turn_context_slot: ActiveTurnContextSlot,
 ) -> Vec<Box<dyn Tool>> {
     let ops = [
         DomainOp::WikiSearch,
@@ -965,6 +976,7 @@ fn build_read_only_tools_with_roots(
                 Arc::clone(&backend),
                 tokio_handle.clone(),
                 Arc::clone(&turn_permit_slot),
+                Arc::clone(&turn_context_slot),
             )) as Box<dyn Tool>
         })
         .collect();
@@ -987,6 +999,7 @@ pub fn build_read_only_tools(
         tokio_handle,
         SkillRoots::Static(skill_roots),
         Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
     )
 }
 
@@ -997,6 +1010,7 @@ fn build_tool_registry_with_roots(
     skill_roots: SkillRoots,
     python_bin: Option<PathBuf>,
     turn_permit_slot: ActiveTurnPermitSlot,
+    turn_context_slot: ActiveTurnContextSlot,
     config: Option<&Config>,
 ) -> ToolRegistry {
     let mut registry = ToolRegistry::without_builtins(config);
@@ -1006,6 +1020,7 @@ fn build_tool_registry_with_roots(
         tokio_handle.clone(),
         skill_roots,
         Arc::clone(&turn_permit_slot),
+        Arc::clone(&turn_context_slot),
     );
     registry.extend(read_only);
 
@@ -1016,12 +1031,14 @@ fn build_tool_registry_with_roots(
                 Arc::clone(&backend),
                 tokio_handle.clone(),
                 Arc::clone(&turn_permit_slot),
+                Arc::clone(&turn_context_slot),
             )));
             registry.push(Box::new(DomainTool::new(
                 DomainOp::StudioCreateBlueprint,
                 backend,
                 tokio_handle,
                 turn_permit_slot,
+                turn_context_slot,
             )));
         }
         AgentMode::StudioPptx {
@@ -1074,6 +1091,7 @@ pub fn build_tool_registry(
         SkillRoots::Static(skill_roots),
         python_bin,
         Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
         config,
     )
 }
@@ -1086,6 +1104,7 @@ pub struct IdeaDigToolFactory {
     skill_roots: SkillRoots,
     python_bin: Option<PathBuf>,
     turn_permit_slot: ActiveTurnPermitSlot,
+    turn_context_slot: ActiveTurnContextSlot,
 }
 
 impl IdeaDigToolFactory {
@@ -1103,6 +1122,7 @@ impl IdeaDigToolFactory {
             skill_roots: SkillRoots::Static(skill_roots),
             python_bin,
             turn_permit_slot: Arc::new(Mutex::new(None)),
+            turn_context_slot: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1121,7 +1141,16 @@ impl IdeaDigToolFactory {
             skill_roots: SkillRoots::Shared(loaded_skills),
             python_bin,
             turn_permit_slot,
+            turn_context_slot: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn with_turn_context_slot(
+        mut self,
+        turn_context_slot: ActiveTurnContextSlot,
+    ) -> Self {
+        self.turn_context_slot = turn_context_slot;
+        self
     }
 }
 
@@ -1134,6 +1163,7 @@ impl ToolFactory for IdeaDigToolFactory {
             self.skill_roots.clone(),
             self.python_bin.clone(),
             Arc::clone(&self.turn_permit_slot),
+            Arc::clone(&self.turn_context_slot),
             Some(config),
         )
     }

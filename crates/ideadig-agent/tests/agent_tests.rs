@@ -17,7 +17,7 @@ use ideadig_agent::{
     AgentError, AgentMode, ApprovalCallback, ChatTurnRequest, CorpusSearchParams, FeedQueryParams,
     IdeaDigToolBackend, LoadedSkills, PiAgentHost, PiProviderConfig, PiStreamEvent,
     ProfileReadParams, SkillReadTool, SocialReadParams, SocialSearchParams,
-    StudioCreateBlueprintParams, StudioPptxPhase, StudioReadTool, WikiGraphParams,
+    StudioCreateBlueprintParams, StudioPptxPhase, StudioReadTool, TurnContext, WikiGraphParams,
     WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams, build_read_only_tools, build_tool_registry, configure_pi_process_env,
     install_builtin_skills, pi_env_test_lock, run_sandboxed_pptx_python, sync_pi_models_json,
@@ -32,6 +32,7 @@ use tempfile::tempdir;
 #[derive(Default)]
 struct MockBackend {
     wiki_search_queries: Mutex<Vec<String>>,
+    recorded_proposals: Mutex<Vec<(TurnContext, WikiProposeEvolutionParams)>>,
 }
 
 #[async_trait]
@@ -91,8 +92,13 @@ impl IdeaDigToolBackend for MockBackend {
 
     async fn wiki_propose_evolution(
         &self,
+        ctx: TurnContext,
         req: WikiProposeEvolutionParams,
     ) -> Result<Value, AgentError> {
+        self.recorded_proposals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((ctx, req.clone()));
         Ok(json!({ "status": "pending_confirmation", "target_slug": req.target_slug }))
     }
 
@@ -818,6 +824,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
     let mut rx = host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
@@ -957,6 +964,7 @@ async fn asupersync_tokio_bridge_session_and_abort() {
     let mut abort_rx = host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider,
             fallback_provider: None,
@@ -1124,6 +1132,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
     let mut slow_rx = host
         .send_turn(ChatTurnRequest {
             session_id: Some("sess-slow".to_string()),
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
@@ -1147,6 +1156,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
     let mut fast_rx = host
         .send_turn(ChatTurnRequest {
             session_id: Some("sess-fast".to_string()),
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
@@ -1230,6 +1240,7 @@ async fn reload_skills_concurrent_sessions_and_session_restore() {
     let mut followup_rx = host2
         .send_turn(ChatTurnRequest {
             session_id: Some("sess-fast".to_string()),
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider,
             fallback_provider: None,
@@ -1405,6 +1416,7 @@ fn simple_turn_req(
 ) -> ChatTurnRequest {
     ChatTurnRequest {
         session_id: Some(session_id.to_string()),
+        turn_id: None,
         mode: AgentMode::WikiChat,
         provider,
         fallback_provider,
@@ -1979,6 +1991,7 @@ async fn attached_feed_article_context_persists_across_turns_and_strips_from_his
     let mut rx1 = host
         .send_turn(ChatTurnRequest {
             session_id: None,
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider: provider.clone(),
             fallback_provider: None,
@@ -2019,6 +2032,7 @@ async fn attached_feed_article_context_persists_across_turns_and_strips_from_his
     let rx2 = host
         .send_turn(ChatTurnRequest {
             session_id: Some(new_sid.clone()),
+            turn_id: None,
             mode: AgentMode::WikiChat,
             provider,
             fallback_provider: None,
@@ -2061,4 +2075,244 @@ async fn attached_feed_article_context_persists_across_turns_and_strips_from_his
 
     drop(host);
     server_task.abort();
+}
+
+#[tokio::test]
+async fn wiki_propose_evolution_uses_host_turn_context_across_concurrent_sessions_and_fallback_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_tool_sse_server(
+        mode: &'static str,
+        tool_call_seq: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_headers: HeaderMap, body: axum::body::Bytes| {
+                let seq = Arc::clone(&tool_call_seq);
+                async move {
+                    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let msgs = payload["messages"].as_array().cloned().unwrap_or_default();
+                    let has_tool_result = msgs
+                        .iter()
+                        .any(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
+                    let last_user = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                        .and_then(|m| m.get("content").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if mode == "fail_primary" {
+                        return Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"error":{"message":"primary down"}}"#))
+                            .expect("resp");
+                    }
+                    if !has_tool_result {
+                        let n = seq.fetch_add(1, Ordering::SeqCst);
+                        let slug = if last_user.contains("SESS_A") {
+                            "claims/from-a"
+                        } else if last_user.contains("SESS_B") {
+                            "claims/from-b"
+                        } else {
+                            "claims/from-fallback"
+                        };
+                        let args = json!({
+                            "target_slug": slug,
+                            "layer": "MY_STANCE",
+                            "summary": format!("summary-{slug}"),
+                            "content_markdown": format!("- bullet {slug}"),
+                            "session_id": "SPOOFED_SESSION",
+                            "turn_id": "SPOOFED_TURN"
+                        });
+                        let sse = format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "id": format!("chatcmpl-{n}"),
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": format!("call_{n}"),
+                                            "type": "function",
+                                            "function": {
+                                                "name": "wiki_propose_evolution",
+                                                "arguments": args.to_string()
+                                            }
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            }),
+                            json!({
+                                "id": format!("chatcmpl-{n}"),
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": "tool_calls"
+                                }]
+                            })
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .expect("sse");
+                    }
+                    let sse = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "id": "chatcmpl-done",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "proposed" }, "finish_reason": null }]
+                        }),
+                        json!({
+                            "id": "chatcmpl-done",
+                            "object": "chat.completion.chunk",
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                        })
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .expect("done sse")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    let seq = Arc::new(AtomicUsize::new(1));
+    let (ok_url, ok_srv) = spawn_tool_sse_server("ok", Arc::clone(&seq)).await;
+    let (fail_url, fail_srv) = spawn_tool_sse_server("fail_primary", Arc::clone(&seq)).await;
+
+    let dir = tempdir().expect("tempdir");
+    let pi_agent_dir = dir.path().join("pi-agent");
+    let sessions_dir = dir.path().join("sessions");
+    let _env_guard = pi_env_test_lock();
+    configure_pi_process_env(&pi_agent_dir, &sessions_dir);
+    sync_pi_models_manifest(
+        &pi_agent_dir,
+        &ok_url,
+        "test-model",
+        &[PiStaticProviderEntry {
+            provider_id: "ideadig-local".to_owned(),
+            base_url: fail_url.clone(),
+            api: OPENAI_COMPLETIONS_API.to_owned(),
+            auth_header: false,
+            models: vec!["local-model".to_owned()],
+        }],
+    )
+    .expect("sync manifest");
+
+    let backend = Arc::new(MockBackend::default());
+    let host = PiAgentHost::spawn(
+        dir.path().to_path_buf(),
+        Vec::new(),
+        Arc::clone(&backend) as Arc<dyn IdeaDigToolBackend>,
+        tokio::runtime::Handle::current(),
+        auto_deny_approval(),
+    )
+    .expect("spawn host");
+
+    let ok_provider = PiProviderConfig {
+        provider_id: OPENROUTER_PROVIDER_ID.to_owned(),
+        base_url: ok_url,
+        model_id: "test-model".to_owned(),
+        api_key: "sk-test".to_owned(),
+        auth_header: true,
+    };
+    let fail_local = PiProviderConfig {
+        provider_id: LOCAL_PROVIDER_ID.to_owned(),
+        base_url: fail_url,
+        model_id: "local-model".to_owned(),
+        api_key: String::new(),
+        auth_header: false,
+    };
+
+    let make_req = |sid: &str, tid: &str, msg: &str, p: PiProviderConfig, fb: Option<PiProviderConfig>, local: bool| ChatTurnRequest {
+        session_id: Some(sid.to_owned()),
+        turn_id: Some(tid.to_owned()),
+        mode: AgentMode::WikiChat,
+        provider: p,
+        fallback_provider: fb,
+        primary_is_local: local,
+        user_message: msg.to_owned(),
+        profile_summary: None,
+        methodology_names: Vec::new(),
+        attached_wiki_slugs: Vec::new(),
+        attached_feed_item_id: None,
+        attached_feed_context: None,
+        studio_topic: None,
+        studio_target_audience: None,
+        studio_expected_slides: None,
+        studio_phase_payload: None,
+        max_tool_iterations: Some(4),
+        python_bin: None,
+    };
+
+    let (rx_a, rx_b) = tokio::join!(
+        host.send_turn(make_req("sess-a", "turn-a", "SESS_A propose", ok_provider.clone(), None, false)),
+        host.send_turn(make_req("sess-b", "turn-b", "SESS_B propose", ok_provider.clone(), None, false)),
+    );
+    let (ta, tb) = tokio::join!(
+        collect_turn_text(rx_a.expect("rx_a")),
+        collect_turn_text(rx_b.expect("rx_b")),
+    );
+    assert_eq!(ta, "proposed");
+    assert_eq!(tb, "proposed");
+
+    let rx_fb = host
+        .send_turn(make_req(
+            "sess-fb",
+            "turn-fb-stable",
+            "FALLBACK propose",
+            fail_local,
+            Some(ok_provider),
+            true,
+        ))
+        .await
+        .expect("rx_fb");
+    assert_eq!(collect_turn_text(rx_fb).await, "proposed");
+
+    let recorded = backend
+        .recorded_proposals
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 3, "expected 3 recorded proposals, got {recorded:?}");
+    for (sid, tid, slug) in [
+        ("sess-a", "turn-a", "claims/from-a"),
+        ("sess-b", "turn-b", "claims/from-b"),
+        ("sess-fb", "turn-fb-stable", "claims/from-fallback"),
+    ] {
+        assert!(
+            recorded.iter().any(|(ctx, req)| {
+                ctx.session_id == sid && ctx.turn_id == tid && req.target_slug == slug
+            }),
+            "missing host-bound ({sid}, {tid}) -> {slug} in {recorded:?}"
+        );
+    }
+    assert!(
+        recorded
+            .iter()
+            .all(|(ctx, _)| ctx.session_id != "SPOOFED_SESSION" && ctx.turn_id != "SPOOFED_TURN"),
+        "LLM JSON spoofed keys must never override TurnContext"
+    );
+
+    drop(host);
+    ok_srv.abort();
+    fail_srv.abort();
 }

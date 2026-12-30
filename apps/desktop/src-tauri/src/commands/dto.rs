@@ -2086,7 +2086,7 @@ pub struct WikiEvolvedEvent {
     pub trigger_kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct PiCitationDto {
     pub code: String,
     pub title: String,
@@ -2094,7 +2094,7 @@ pub struct PiCitationDto {
     pub kind: PiCitationKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct PiChatEvent {
     pub session_id: String,
     pub turn_id: String,

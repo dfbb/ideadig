@@ -103,7 +103,8 @@ pub struct AppState {
     pub tool_backend: Arc<CoreToolBackend>,
     pub pi_host: Arc<PiAgentHost>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
-    host_event: Arc<TauriHostEventAdapter>,
+    host_event: Arc<dyn HostEvent>,
+    tauri_host_event: Option<Arc<TauriHostEventAdapter>>,
     coordinator: Arc<TaskCoordinator>,
     // Compat aliases pointing directly to TaskCoordinator status handles until Wave 6 Ticket 10.
     pub sync_status: Arc<Mutex<SyncRuntimeState>>,
@@ -134,11 +135,38 @@ impl AppState {
         tokio_handle: tokio::runtime::Handle,
         resource_dir: Option<PathBuf>,
     ) -> Result<Self, StateError> {
+        Self::bootstrap_inner(paths, secrets, tokio_handle, resource_dir, None)
+    }
+
+    /// Bootstraps `AppState` with a custom [`HostEvent`] adapter (e.g. `MemoryHostEventAdapter`).
+    pub fn bootstrap_with_host_event(
+        paths: AppPaths,
+        secrets: SecretStore,
+        tokio_handle: tokio::runtime::Handle,
+        host_event: Arc<dyn HostEvent>,
+    ) -> Result<Self, StateError> {
+        Self::bootstrap_inner(paths, secrets, tokio_handle, None, Some(host_event))
+    }
+
+    fn bootstrap_inner(
+        paths: AppPaths,
+        secrets: SecretStore,
+        tokio_handle: tokio::runtime::Handle,
+        resource_dir: Option<PathBuf>,
+        custom_host_event: Option<Arc<dyn HostEvent>>,
+    ) -> Result<Self, StateError> {
         ensure_default_configs(&paths)?;
 
         let rss = RssConnector::new()?;
         let local_model_health = LocalModelHealthRegistry::new();
-        let host_event = Arc::new(TauriHostEventAdapter::default());
+        let (host_event, tauri_host_event): (Arc<dyn HostEvent>, Option<Arc<TauriHostEventAdapter>>) =
+            match custom_host_event {
+                Some(he) => (he, None),
+                None => {
+                    let adapter = Arc::new(TauriHostEventAdapter::default());
+                    (Arc::clone(&adapter) as Arc<dyn HostEvent>, Some(adapter))
+                }
+            };
         {
             let he = Arc::clone(&host_event);
             local_model_health.set_on_change(Some(Arc::new(move || {
@@ -164,7 +192,6 @@ impl AppState {
                 .build()?,
         );
 
-        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&host_event) as Arc<dyn HostEvent>;
         let initial_env = Arc::new(RuntimeEnv::build(
             BuildMode::Fresh {
                 paths: paths.clone(),
@@ -178,7 +205,7 @@ impl AppState {
                 free_llm: &free_llm,
                 free_translator: &free_translator,
                 local_model_health: &local_model_health,
-                host_event: &host_event_dyn,
+                host_event: &host_event,
                 synced_free_models: &synced_free_models,
                 persona_evolve_running: None,
                 tokio_handle: Some(&tokio_handle),
@@ -189,10 +216,11 @@ impl AppState {
         let tool_backend = Arc::new(CoreToolBackend::new(env.clone()));
         let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let approval_cb = build_approval_callback(
-            Arc::clone(&pending_approvals),
-            host_event.handle_slot(),
-        );
+        let handle_slot = tauri_host_event
+            .as_ref()
+            .map(|a| a.handle_slot())
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        let approval_cb = build_approval_callback(Arc::clone(&pending_approvals), handle_slot);
 
         let pi_host = Arc::new(PiAgentHost::spawn(
             paths.root.clone(),
@@ -231,7 +259,7 @@ impl AppState {
                 env.clone(),
                 resource_dir.clone(),
                 rss.clone(),
-                host_event_dyn,
+                Arc::clone(&host_event),
             )
             .with_chrome_disconnect_gate(chrome_gate)
             .with_free_llm(Arc::clone(&free_llm)),
@@ -264,6 +292,7 @@ impl AppState {
             pi_host,
             pending_approvals,
             host_event,
+            tauri_host_event,
             coordinator,
             sync_status,
             active_search_status,
@@ -366,7 +395,7 @@ impl AppState {
     }
 
     pub fn host_event(&self) -> Arc<dyn HostEvent> {
-        Arc::clone(&self.host_event) as Arc<dyn HostEvent>
+        Arc::clone(&self.host_event)
     }
 
     pub fn is_syncing(&self) -> bool {
@@ -402,7 +431,6 @@ impl AppState {
             .await;
         self.reconfigure_free_services(&new_paths, &settings, &new_secrets);
 
-        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
         let next_env = Arc::new(RuntimeEnv::build(
             BuildMode::Fresh {
                 paths: new_paths.clone(),
@@ -416,7 +444,7 @@ impl AppState {
                 free_llm: &self.free_llm,
                 free_translator: &self.free_translator,
                 local_model_health: &self.local_model_health,
-                host_event: &host_event_dyn,
+                host_event: &self.host_event,
                 synced_free_models: &self.synced_free_models,
                 persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
                 tokio_handle: None,
@@ -469,11 +497,15 @@ impl AppState {
     }
 
     pub fn attach_app_handle(&self, handle: AppHandle) {
-        self.host_event.attach_app_handle(handle);
+        if let Some(adapter) = &self.tauri_host_event {
+            adapter.attach_app_handle(handle);
+        }
     }
 
     pub fn app_handle(&self) -> Option<AppHandle> {
-        self.host_event.app_handle()
+        self.tauri_host_event
+            .as_ref()
+            .and_then(|a| a.app_handle())
     }
 
     pub fn wiki_updater(&self) -> WikiUpdater {
@@ -495,7 +527,6 @@ impl AppState {
         let settings = load_settings(&prev.paths)?;
         self.reconfigure_free_services(&prev.paths, &settings, &prev.secrets);
 
-        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
         let next_env = Arc::new(RuntimeEnv::build(
             BuildMode::RefreshClients { prev: &prev },
             RuntimeEnvBuildContext {
@@ -506,7 +537,7 @@ impl AppState {
                 free_llm: &self.free_llm,
                 free_translator: &self.free_translator,
                 local_model_health: &self.local_model_health,
-                host_event: &host_event_dyn,
+                host_event: &self.host_event,
                 synced_free_models: &self.synced_free_models,
                 persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
                 tokio_handle: None,
@@ -679,7 +710,6 @@ impl AppState {
 
         let settings = load_settings(paths)?;
         let new_wiki_store = Arc::new(WikiStore::open(paths)?);
-        let host_event_dyn: Arc<dyn HostEvent> = Arc::clone(&self.host_event) as Arc<dyn HostEvent>;
         let next_env = Arc::new(RuntimeEnv::build(
             BuildMode::ReinitWiki {
                 prev: &prev,
@@ -693,7 +723,7 @@ impl AppState {
                 free_llm: &self.free_llm,
                 free_translator: &self.free_translator,
                 local_model_health: &self.local_model_health,
-                host_event: &host_event_dyn,
+                host_event: &self.host_event,
                 synced_free_models: &self.synced_free_models,
                 persona_evolve_running: Some(self.coordinator.persona_evolve_flag()),
                 tokio_handle: None,

@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 
 use crate::commands::{
     ContentTranslationEvent, InterestGenerationEvent, InterestGenerationEventKind, JobErrorEvent,
-    JobKind, SyncProgressEvent, WikiEvolvedEvent,
+    JobKind, PiChatEvent, SyncProgressEvent, WikiEvolvedEvent,
 };
 use crate::notify_os;
 
@@ -142,7 +142,7 @@ impl From<InterestGenerationPayload> for InterestGenerationEvent {
 }
 
 /// Ordered host events emitted by [`crate::task_coordinator::TaskCoordinator`] and host services.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HostEventMessage {
     SyncProgress {
         track: SyncTrack,
@@ -174,6 +174,7 @@ pub enum HostEventMessage {
     LocalModelHealthChanged,
     FeedTitlesTranslated,
     ContentTranslation(ContentTranslationEvent),
+    PiChat(PiChatEvent),
     AnomalyNotification {
         dedup_key: String,
         title: String,
@@ -335,6 +336,11 @@ impl HostEvent for TauriHostEventAdapter {
             HostEventMessage::ContentTranslation(event) => {
                 if let Some(app) = maybe_app {
                     let _ = app.emit("content_translation_progress", event);
+                }
+            }
+            HostEventMessage::PiChat(event) => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("pi_chat_event", event);
                 }
             }
             HostEventMessage::AnomalyNotification {

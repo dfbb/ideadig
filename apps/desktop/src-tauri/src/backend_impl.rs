@@ -2,15 +2,16 @@
 //! directly to IdeaDig's local `WikiStore`, `Database`, `SocialConnector`, `WikiUpdater`,
 //! and `DocStudioService`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use ideadig_agent::{
     AgentError, CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams,
-    SocialReadParams, SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope,
-    WikiGraphParams, WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
-    WikiSearchParams,
+    SocialReadParams, SocialSearchParams, StudioCreateBlueprintParams, TurnContext,
+    TurnPermitScope, WikiGraphParams, WikiHistoryParams, WikiListParams,
+    WikiProposeEvolutionParams, WikiReadParams, WikiSearchParams,
 };
 use ideadig_connectors::SocialConnector;
 use ideadig_core::feedback::{FeedPoolAndFeedback, FeedView, FeedViewQuery};
@@ -24,16 +25,16 @@ use uuid::Uuid;
 
 use crate::state::RuntimeEnvHandle;
 
+const MAX_PENDING_PROPOSALS: usize = 64;
+
 /// Structured Wiki evolution proposal captured when Pi calls `wiki_propose_evolution`.
 /// Proposals are NEVER written directly to `wiki/`; they await explicit UI confirmation
 /// through `pi_confirm_evolution` -> `WikiUpdater`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingEvolutionProposal {
     pub id: String,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub turn_id: Option<String>,
+    pub session_id: String,
+    pub turn_id: String,
     pub target_slug: String,
     pub page_type: Option<String>,
     pub title: Option<String>,
@@ -49,14 +50,14 @@ pub struct PendingEvolutionProposal {
 #[derive(Clone)]
 pub struct CoreToolBackend {
     env: RuntimeEnvHandle,
-    pending_proposals: Arc<Mutex<Vec<PendingEvolutionProposal>>>,
+    pending_proposals: Arc<Mutex<HashMap<(String, String), PendingEvolutionProposal>>>,
 }
 
 impl CoreToolBackend {
     pub fn new(env: RuntimeEnvHandle) -> Self {
         Self {
             env,
-            pending_proposals: Arc::new(Mutex::new(Vec::new())),
+            pending_proposals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -80,70 +81,40 @@ impl CoreToolBackend {
         self.env.snapshot().wiki_updater.clone()
     }
 
-    /// Associates the latest unbound proposal with the originating `(session_id, turn_id)`
-    /// so cross-session confirmations never steal another conversation's proposal.
-    pub fn bind_latest_proposal_context(&self, session_id: &str, turn_id: &str) -> Option<PendingEvolutionProposal> {
-        let mut guard = self
-            .pending_proposals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let idx = guard
-            .iter()
-            .rposition(|p| p.session_id.is_none())
-            .or_else(|| guard.len().checked_sub(1))?;
-        let prop = &mut guard[idx];
-        prop.session_id = Some(session_id.to_owned());
-        prop.turn_id = Some(turn_id.to_owned());
-        Some(prop.clone())
-    }
-
-    /// Takes the pending evolution proposal belonging to `(session_id, turn_id)` (or the latest
-    /// unbound proposal if none were bound yet). Never consumes a proposal tagged with a
-    /// different session ID.
-    pub fn take_proposal_for_turn(
+    /// Peeks the pending evolution proposal strictly scoped to `session_id` (and exact
+    /// `turn_id` when supplied). Never touches proposals belonging to other sessions.
+    pub fn peek_proposal(
         &self,
         session_id: &str,
         turn_id: Option<&str>,
+    ) -> Option<PendingEvolutionProposal> {
+        let guard = self
+            .pending_proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tid) = turn_id {
+            return guard
+                .get(&(session_id.to_owned(), tid.to_owned()))
+                .cloned();
+        }
+        guard
+            .values()
+            .filter(|p| p.session_id == session_id)
+            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+            .cloned()
+    }
+
+    /// Removes the exact pending evolution proposal keyed by `(session_id, turn_id)`.
+    pub fn remove_proposal(
+        &self,
+        session_id: &str,
+        turn_id: &str,
     ) -> Option<PendingEvolutionProposal> {
         let mut guard = self
             .pending_proposals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tid) = turn_id
-            && let Some(idx) = guard.iter().rposition(|p| {
-                p.session_id.as_deref() == Some(session_id) && p.turn_id.as_deref() == Some(tid)
-            })
-        {
-            return Some(guard.remove(idx));
-        }
-        if let Some(idx) = guard
-            .iter()
-            .rposition(|p| p.session_id.as_deref() == Some(session_id))
-        {
-            return Some(guard.remove(idx));
-        }
-        if let Some(idx) = guard.iter().rposition(|p| p.session_id.is_none()) {
-            return Some(guard.remove(idx));
-        }
-        None
-    }
-
-    /// Takes the most recent pending evolution proposal (if any) for confirmation handoff.
-    pub fn take_latest_proposal(&self) -> Option<PendingEvolutionProposal> {
-        let mut guard = self
-            .pending_proposals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pop()
-    }
-
-    /// Peeks the most recent pending evolution proposal without removing it.
-    pub fn latest_proposal(&self) -> Option<PendingEvolutionProposal> {
-        let guard = self
-            .pending_proposals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.last().cloned()
+        guard.remove(&(session_id.to_owned(), turn_id.to_owned()))
     }
 }
 
@@ -605,12 +576,13 @@ impl IdeaDigToolBackend for CoreToolBackend {
 
     async fn wiki_propose_evolution(
         &self,
+        ctx: TurnContext,
         req: WikiProposeEvolutionParams,
     ) -> Result<Value, AgentError> {
         let proposal = PendingEvolutionProposal {
             id: format!("prop_{}", Uuid::new_v4().simple()),
-            session_id: None,
-            turn_id: None,
+            session_id: ctx.session_id.clone(),
+            turn_id: ctx.turn_id.clone(),
             target_slug: req.target_slug.clone(),
             page_type: req.page_type.clone(),
             title: req.title.clone(),
@@ -627,10 +599,18 @@ impl IdeaDigToolBackend for CoreToolBackend {
                 .pending_proposals
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.push(proposal.clone());
-            if guard.len() > 32 {
-                let overflow = guard.len() - 32;
-                guard.drain(0..overflow);
+            let key = (ctx.session_id, ctx.turn_id);
+            guard.insert(key, proposal.clone());
+            while guard.len() > MAX_PENDING_PROPOSALS {
+                let oldest_key = guard
+                    .iter()
+                    .min_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
             }
         }
 

@@ -12,7 +12,7 @@ pub mod tools;
 
 pub use backend::{
     CorpusSearchParams, FeedQueryParams, IdeaDigToolBackend, ProfileReadParams, SocialReadParams,
-    SocialSearchParams, StudioCreateBlueprintParams, TurnPermitScope, WikiGraphParams,
+    SocialSearchParams, StudioCreateBlueprintParams, TurnContext, TurnPermitScope, WikiGraphParams,
     WikiHistoryParams, WikiListParams, WikiProposeEvolutionParams, WikiReadParams,
     WikiSearchParams,
 };

@@ -144,6 +144,8 @@ pub type ApprovalCallback =
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatTurnRequest {
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
     pub mode: AgentMode,
     pub provider: PiProviderConfig,
     #[serde(default)]
@@ -247,6 +249,7 @@ struct StoredSession {
     provider_auth_header: bool,
     skills_generation: u64,
     active_turn_permit: crate::tools::ActiveTurnPermitSlot,
+    active_turn_context: crate::tools::ActiveTurnContextSlot,
 }
 
 struct SessionTurnCommand {
@@ -705,6 +708,25 @@ async fn handle_send_turn(
     }
 
     let prompt_text = format_user_turn(ctx, &req);
+    let resolved_turn_id = req
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4().simple()));
+
+    struct ActiveTurnContextGuard {
+        slot: crate::tools::ActiveTurnContextSlot,
+    }
+    impl Drop for ActiveTurnContextGuard {
+        fn drop(&mut self) {
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
 
     loop {
         let (abort_handle, abort_signal) = AgentSessionHandle::new_abort_handle();
@@ -760,6 +782,16 @@ async fn handle_send_turn(
             .active_turn_permit
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&turn_permit));
+        *stored
+            .active_turn_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(crate::backend::TurnContext {
+            session_id: session_key.to_string(),
+            turn_id: resolved_turn_id.clone(),
+        });
+        let turn_context_guard = ActiveTurnContextGuard {
+            slot: Arc::clone(&stored.active_turn_context),
+        };
         let turn_result = stored
             .handle
             .prompt_with_abort(prompt_text.clone(), abort_signal, move |event| {
@@ -775,6 +807,7 @@ async fn handle_send_turn(
                 );
             })
             .await;
+        drop(turn_context_guard);
         *stored
             .active_turn_permit
             .lock()
@@ -976,14 +1009,18 @@ async fn open_or_create_session(
     let skills_generation = ctx.skills_generation.load(Ordering::SeqCst);
     let system_prompt = render_system_prompt(ctx, req);
     let active_turn_permit: crate::tools::ActiveTurnPermitSlot = Arc::new(Mutex::new(None));
-    let tool_factory = Arc::new(IdeaDigToolFactory::with_shared_skills(
-        req.mode.clone(),
-        Arc::clone(&ctx.backend),
-        ctx.tokio_handle.clone(),
-        Arc::clone(&ctx.loaded_skills),
-        req.python_bin.clone(),
-        Arc::clone(&active_turn_permit),
-    ));
+    let active_turn_context: crate::tools::ActiveTurnContextSlot = Arc::new(Mutex::new(None));
+    let tool_factory = Arc::new(
+        IdeaDigToolFactory::with_shared_skills(
+            req.mode.clone(),
+            Arc::clone(&ctx.backend),
+            ctx.tokio_handle.clone(),
+            Arc::clone(&ctx.loaded_skills),
+            req.python_bin.clone(),
+            Arc::clone(&active_turn_permit),
+        )
+        .with_turn_context_slot(Arc::clone(&active_turn_context)),
+    );
     let tool_approval = build_tool_approval_handler(
         Arc::clone(&ctx.approval_cb),
         ctx.tokio_handle.clone(),
@@ -1038,6 +1075,7 @@ async fn open_or_create_session(
         provider_auth_header: req.provider.auth_header,
         skills_generation,
         active_turn_permit,
+        active_turn_context,
     })
 }
 

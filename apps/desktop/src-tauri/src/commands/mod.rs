@@ -37,7 +37,8 @@ pub use wiki::list_wiki_pages;
 pub use crate::connectivity::{run_api_connectivity_test, run_free_services_test};
 pub use crate::pi_context::{
     PI_CONFIRM_EVOLUTION_TIMEOUT_SECS, build_attached_feed_context,
-    build_pi_confirm_evolution_job, derive_pi_session_title,
+    build_pi_confirm_evolution_job, confirm_pi_evolution, confirm_pi_evolution_with_timeout,
+    derive_pi_session_title, emit_pi_stream_event,
 };
 pub use crate::profile_suggestion::{
     apply_profile_suggestion_to_config, format_profile_suggestion_display, parse_suggestion_kind,

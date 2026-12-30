@@ -582,7 +582,7 @@ fn extract_links(fm: &Value) -> Vec<WikiLinkRef> {
         .unwrap_or_default()
 }
 
-pub(super) fn extract_methodology_names(md: &str) -> Vec<String> {
+pub(crate) fn extract_methodology_names(md: &str) -> Vec<String> {
     md.lines()
         .filter_map(|line| {
             let trimmed = line.trim();

@@ -1,8 +1,27 @@
-//! Pi follow-up attached article context assembly, session title derivation, and evolution jobs.
+//! Pi follow-up attached article context assembly, turn orchestration, citation extraction,
+//! `HostEvent` emission, session title derivation, and retry-safe evolution confirmation.
 
-use ideadig_core::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::commands::{PiConfirmEvolutionRequest, PiReferenceContext, PiReferenceKind};
+use chrono::Utc;
+use ideadig_agent::{AgentMode, ChatTurnRequest, LOCAL_PROVIDER_ID, PiStreamEvent, StudioPptxPhase};
+use ideadig_core::{
+    ProfileConfig, WikiEvolveJob, WikiSourcePayload, WikiTriggerKind, load_methodology,
+    load_profile, load_settings,
+};
+use uuid::Uuid;
+
+use crate::backend_impl::CoreToolBackend;
+use crate::commands::wiki::extract_methodology_names;
+use crate::commands::{
+    AgentModeKind, PiChatEvent, PiChatEventKind, PiCitationDto, PiCitationKind,
+    PiConfirmEvolutionRequest, PiConfirmEvolutionResult, PiReferenceContext, PiReferenceKind,
+    PiSendMessageRequest, PiSendMessageResult, StudioPptxPhaseDto,
+};
+use crate::host_event::{HostEvent, HostEventMessage};
+use crate::state::{AppState, PiSessionRecord};
 
 const ATTACHED_FEED_PRIMARY_BODY_MAX_CHARS: usize = 9_000;
 const ATTACHED_FEED_ORIGINAL_BODY_MAX_CHARS: usize = 4_000;
@@ -233,6 +252,448 @@ pub fn build_pi_confirm_evolution_job(
         },
         hint_query,
     }
+}
+
+pub fn format_profile_summary(profile: &ProfileConfig) -> String {
+    let mut parts = Vec::new();
+    if !profile.worldview.is_empty() {
+        let wv: Vec<&str> = profile
+            .worldview
+            .iter()
+            .take(3)
+            .map(|w| w.statement.as_str())
+            .collect();
+        parts.push(format!("世界观：{}", wv.join("；")));
+    }
+    if !profile.stances.is_empty() {
+        let st: Vec<String> = profile
+            .stances
+            .iter()
+            .take(4)
+            .map(|s| format!("{}（置信度 {:.2}）", s.position, s.confidence))
+            .collect();
+        parts.push(format!("核心立场：{}", st.join("；")));
+    }
+    parts.join("\n")
+}
+
+pub fn extract_inline_citations(text: &str) -> Vec<PiCitationDto> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inner = &after_open[..close];
+        if let Some(slug) = inner.strip_prefix("W:")
+            && !slug.is_empty()
+            && seen.insert(inner.to_owned())
+        {
+            out.push(PiCitationDto {
+                code: inner.to_owned(),
+                title: slug.to_owned(),
+                target_id: slug.to_owned(),
+                kind: PiCitationKind::Wiki,
+            });
+        } else if let Some(src) = inner.strip_prefix("S:")
+            && !src.is_empty()
+            && seen.insert(inner.to_owned())
+        {
+            let kind = if src.starts_with("http://") || src.starts_with("https://") {
+                PiCitationKind::Source
+            } else {
+                PiCitationKind::Corpus
+            };
+            out.push(PiCitationDto {
+                code: inner.to_owned(),
+                title: src.to_owned(),
+                target_id: src.to_owned(),
+                kind,
+            });
+        }
+        rest = &after_open[close + 1..];
+    }
+    out
+}
+
+/// Assembles a host-bound [`ChatTurnRequest`] carrying an explicit `turn_id`.
+pub async fn build_turn_request(
+    state: &Arc<AppState>,
+    req: &PiSendMessageRequest,
+    turn_id: &str,
+) -> Result<ChatTurnRequest, String> {
+    let (provider, fallback_provider) = state
+        .build_pi_provider_configs()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let paths = state.paths();
+    let mode = match req.mode {
+        AgentModeKind::WikiChat => AgentMode::WikiChat,
+        AgentModeKind::StudioPptx => {
+            let project_id = req
+                .project_id
+                .clone()
+                .unwrap_or_else(|| format!("ppt_{}", Uuid::new_v4().simple()));
+            let export_dir = paths.exports_dir().join(format!("studio-{project_id}"));
+            let phase = match req.pptx_phase.unwrap_or(StudioPptxPhaseDto::Outline) {
+                StudioPptxPhaseDto::Outline => StudioPptxPhase::Outline,
+                StudioPptxPhaseDto::Build => StudioPptxPhase::Build,
+                StudioPptxPhaseDto::Revise => StudioPptxPhase::Revise,
+            };
+            AgentMode::StudioPptx {
+                project_id,
+                export_dir,
+                phase,
+            }
+        }
+    };
+
+    let profile = load_profile(&paths).unwrap_or_default();
+    let methodology_md = load_methodology(&paths).unwrap_or_default();
+    let methodology_names = extract_methodology_names(&methodology_md);
+    let profile_summary = format_profile_summary(&profile);
+
+    let attached_wiki_slugs: Vec<String> = req
+        .references
+        .iter()
+        .filter(|r| r.kind == PiReferenceKind::Wiki)
+        .map(|r| r.id.clone())
+        .collect();
+    let attached_feed_item_id = req
+        .references
+        .iter()
+        .find(|r| r.kind == PiReferenceKind::Feed)
+        .map(|r| r.id.clone());
+    let attached_feed_context = attached_feed_item_id.as_deref().and_then(|feed_id| {
+        state
+            .db()
+            .get_feed_item(feed_id)
+            .ok()
+            .flatten()
+            .map(|row| build_attached_feed_context(&row))
+            .filter(|ctx| !ctx.trim().is_empty())
+    });
+
+    let primary_is_local = provider.provider_id == LOCAL_PROVIDER_ID;
+    Ok(ChatTurnRequest {
+        session_id: req.session_id.clone(),
+        turn_id: Some(turn_id.to_owned()),
+        mode,
+        provider,
+        fallback_provider,
+        primary_is_local,
+        user_message: req.message.clone(),
+        profile_summary: Some(profile_summary),
+        methodology_names,
+        attached_wiki_slugs,
+        attached_feed_item_id,
+        attached_feed_context,
+        studio_topic: None,
+        studio_target_audience: None,
+        studio_expected_slides: None,
+        studio_phase_payload: None,
+        max_tool_iterations: Some(12),
+        python_bin: load_settings(&paths).ok().and_then(|s| s.python_path),
+    })
+}
+
+/// Forwards a [`PiStreamEvent`] through the [`HostEvent`] seam, peeking host-bound
+/// evolution proposals without mutating or hijacking other sessions.
+pub fn emit_pi_stream_event(
+    host_event: &Arc<dyn HostEvent>,
+    tool_backend: &CoreToolBackend,
+    session_id: &str,
+    turn_id: &str,
+    ev: PiStreamEvent,
+) {
+    let emit_chat = |event: PiChatEvent| host_event.emit(HostEventMessage::PiChat(event));
+    match ev {
+        PiStreamEvent::TextDelta { delta, .. } => {
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::Delta,
+                text: Some(delta),
+                tool_name: None,
+                tool_args: None,
+                tool_output: None,
+                citation: None,
+                proposal_summary: None,
+                error: None,
+            });
+        }
+        PiStreamEvent::ThinkingDelta { delta, .. } => {
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::Thinking,
+                text: Some(delta),
+                tool_name: None,
+                tool_args: None,
+                tool_output: None,
+                citation: None,
+                proposal_summary: None,
+                error: None,
+            });
+        }
+        PiStreamEvent::ToolStart {
+            tool_name, args, ..
+        } => {
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::ToolStart,
+                text: None,
+                tool_name: Some(tool_name),
+                tool_args: Some(serde_json::to_string(&args).unwrap_or_default()),
+                tool_output: None,
+                citation: None,
+                proposal_summary: None,
+                error: None,
+            });
+        }
+        PiStreamEvent::ToolEnd {
+            tool_name,
+            is_error,
+            output_preview,
+            ..
+        } => {
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::ToolEnd,
+                text: None,
+                tool_name: Some(tool_name.clone()),
+                tool_args: None,
+                tool_output: Some(output_preview),
+                citation: None,
+                proposal_summary: None,
+                error: None,
+            });
+            if tool_name == "wiki_propose_evolution"
+                && !is_error
+                && let Some(prop) = tool_backend.peek_proposal(session_id, Some(turn_id))
+            {
+                emit_chat(PiChatEvent {
+                    session_id: session_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    kind: PiChatEventKind::EvolutionProposal,
+                    text: None,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    citation: None,
+                    proposal_summary: Some(prop.summary),
+                    error: None,
+                });
+            }
+        }
+        PiStreamEvent::TurnComplete { full_text, .. } => {
+            for cit in extract_inline_citations(&full_text) {
+                emit_chat(PiChatEvent {
+                    session_id: session_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    kind: PiChatEventKind::Citation,
+                    text: None,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_output: None,
+                    citation: Some(cit),
+                    proposal_summary: None,
+                    error: None,
+                });
+            }
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::Done,
+                text: Some(full_text),
+                tool_name: None,
+                tool_args: None,
+                tool_output: None,
+                citation: None,
+                proposal_summary: None,
+                error: None,
+            });
+        }
+        PiStreamEvent::Error { message, .. } => {
+            emit_chat(PiChatEvent {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                kind: PiChatEventKind::Error,
+                text: None,
+                tool_name: None,
+                tool_args: None,
+                tool_output: None,
+                citation: None,
+                proposal_summary: None,
+                error: Some(message),
+            });
+        }
+        PiStreamEvent::SessionReady { .. } => {}
+    }
+}
+
+/// Starts a Pi turn, records session metadata, and spawns `HostEvent` stream forwarding.
+pub async fn send_pi_message(
+    state: &Arc<AppState>,
+    req: PiSendMessageRequest,
+) -> Result<PiSendMessageResult, String> {
+    let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+    let turn_req = build_turn_request(state, &req, &turn_id).await?;
+
+    let mut rx = state
+        .pi_host
+        .send_turn(turn_req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut resolved_session_id = req
+        .session_id
+        .clone()
+        .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+
+    let host_event = state.host_event();
+    if let Some(first_ev) = rx.recv().await {
+        match first_ev {
+            PiStreamEvent::SessionReady { session_id, .. } => {
+                resolved_session_id = session_id;
+            }
+            other => {
+                emit_pi_stream_event(
+                    &host_event,
+                    &state.tool_backend,
+                    &resolved_session_id,
+                    &turn_id,
+                    other,
+                );
+            }
+        }
+    }
+
+    let active_skill = req
+        .message
+        .trim_start()
+        .strip_prefix("/skill:")
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_owned);
+
+    let prev_record = state
+        .pi_sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&resolved_session_id)
+        .cloned();
+    let prev_count = prev_record.as_ref().map(|r| r.message_count).unwrap_or(0);
+    let title = derive_pi_session_title(
+        prev_record.as_ref().map(|r| r.title.as_str()),
+        &req.message,
+        &req.references,
+    );
+    state.record_pi_session(PiSessionRecord {
+        session_id: resolved_session_id.clone(),
+        title,
+        mode: match req.mode {
+            AgentModeKind::WikiChat => "wiki_chat".to_owned(),
+            AgentModeKind::StudioPptx => "studio_pptx".to_owned(),
+        },
+        updated_at: Utc::now().to_rfc3339(),
+        message_count: prev_count + 1,
+        active_skill: active_skill.or_else(|| prev_record.and_then(|r| r.active_skill)),
+    });
+
+    let stream_sid = resolved_session_id.clone();
+    let stream_tid = turn_id.clone();
+    let state_arc = Arc::clone(state);
+    tokio::spawn(async move {
+        let he = state_arc.host_event();
+        while let Some(ev) = rx.recv().await {
+            emit_pi_stream_event(&he, &state_arc.tool_backend, &stream_sid, &stream_tid, ev);
+        }
+    });
+
+    Ok(PiSendMessageResult {
+        session_id: resolved_session_id,
+        turn_id,
+    })
+}
+
+/// Retry-safe evolution confirmation: peeks the proposal before enqueueing and removes it
+/// strictly after `WikiUpdater::enqueue_with_timeout` returns `Ok(report)`.
+pub async fn confirm_pi_evolution(
+    state: &Arc<AppState>,
+    req: PiConfirmEvolutionRequest,
+) -> Result<PiConfirmEvolutionResult, String> {
+    confirm_pi_evolution_with_timeout(
+        state,
+        req,
+        Duration::from_secs(PI_CONFIRM_EVOLUTION_TIMEOUT_SECS),
+    )
+    .await
+}
+
+pub async fn confirm_pi_evolution_with_timeout(
+    state: &Arc<AppState>,
+    req: PiConfirmEvolutionRequest,
+    timeout: Duration,
+) -> Result<PiConfirmEvolutionResult, String> {
+    let proposal = state
+        .tool_backend
+        .peek_proposal(&req.session_id, req.turn_id.as_deref());
+    let proposal_key = proposal
+        .as_ref()
+        .map(|p| (p.session_id.clone(), p.turn_id.clone()));
+    let session_title = state
+        .pi_sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&req.session_id)
+        .map(|r| r.title.clone());
+    let attached_feed_title = req
+        .source_refs
+        .iter()
+        .find(|r| r.starts_with("item_"))
+        .and_then(|feed_id| state.db().get_feed_item(feed_id).ok().flatten())
+        .map(|row| {
+            row.translated_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&row.title)
+                .to_owned()
+        });
+
+    let job = build_pi_confirm_evolution_job(
+        &req,
+        proposal,
+        session_title.as_deref(),
+        attached_feed_title.as_deref(),
+    );
+
+    let report = state
+        .wiki_updater()
+        .enqueue_with_timeout(job, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some((psid, ptid)) = proposal_key {
+        state.tool_backend.remove_proposal(&psid, &ptid);
+    }
+
+    state.host_event().emit(HostEventMessage::WikiEvolved {
+        commit_oid: report.commit_hash.clone(),
+        summary: report.commit_summary,
+        touched_pages: report.touched_slugs.clone(),
+        trigger_kind: "pi_chat_confirmed".to_owned(),
+    });
+
+    Ok(PiConfirmEvolutionResult {
+        commit_oid: report.commit_hash,
+        touched_pages: report.touched_slugs,
+    })
 }
 
 #[cfg(test)]

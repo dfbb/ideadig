@@ -377,6 +377,7 @@ pub async fn studio_start_pptx(
     let primary_is_local = provider.provider_id == LOCAL_PROVIDER_ID;
     let turn_req = ChatTurnRequest {
         session_id: existing_session_id.clone(),
+        turn_id: None,
         mode: AgentMode::StudioPptx {
             project_id: project_id.clone(),
             export_dir: export_dir.clone(),
