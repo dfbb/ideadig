@@ -1,5 +1,6 @@
 //! Atomic persistence for merged feedback terminal states, raw event streams, and block rules.
 
+use chrono::Utc;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -554,4 +555,122 @@ impl Database {
         }
         Ok(out)
     }
+}
+
+// ---------------------------------------------------------------------------
+// feedback_events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewFeedbackEvent {
+    pub id: Option<String>,
+    pub item_id: String,
+    pub action: String,
+    pub matched_node: Option<String>,
+    pub author_key: Option<String>,
+    pub created_at: Option<String>,
+    pub wiki_synced: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedbackEventRow {
+    pub id: String,
+    pub item_id: String,
+    pub action: String,
+    pub matched_node: Option<String>,
+    pub author_key: Option<String>,
+    pub created_at: String,
+    pub wiki_synced: bool,
+}
+
+
+impl Database {
+    pub fn record_feedback(&self, event: &NewFeedbackEvent) -> Result<String> {
+        let conn = self.lock_conn()?;
+        let id = event
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("fb_{}", Uuid::new_v4().simple()));
+        let created_at = event
+            .created_at
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        conn.execute(
+            "INSERT INTO feedback_events (id, item_id, action, matched_node, author_key, created_at, wiki_synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                event.item_id,
+                event.action,
+                event.matched_node,
+                event.author_key,
+                created_at,
+                i64::from(event.wiki_synced),
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn mark_feedback_wiki_synced(&self, event_id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE feedback_events SET wiki_synced = 1 WHERE id = ?1",
+            params![event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_feedback_event(&self, item_id: &str, action: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM feedback_events WHERE item_id = ?1 AND action = ?2 LIMIT 1",
+                params![item_id, action],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn list_feedback_events(
+        &self,
+        item_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FeedbackEventRow>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(iid) = item_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, item_id, action, matched_node, author_key, created_at, wiki_synced
+                 FROM feedback_events WHERE item_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![iid, limit as i64], map_feedback_event_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, item_id, action, matched_node, author_key, created_at, wiki_synced
+                 FROM feedback_events ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit as i64], map_feedback_event_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn map_feedback_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeedbackEventRow> {
+    let synced: i64 = row.get(6)?;
+    Ok(FeedbackEventRow {
+        id: row.get(0)?,
+        item_id: row.get(1)?,
+        action: row.get(2)?,
+        matched_node: row.get(3)?,
+        author_key: row.get(4)?,
+        created_at: row.get(5)?,
+        wiki_synced: synced != 0,
+    })
 }
