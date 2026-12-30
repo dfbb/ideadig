@@ -193,10 +193,10 @@ pub fn run(paths: AppPaths) {
                 .map(|s| s.corpus_dirs)
                 .unwrap_or_default();
             state.restart_watcher(watched_dirs);
-            state.restart_scheduler();
+            state.task_coordinator().restart_scheduler();
             let state_tq = Arc::clone(&state);
             tokio::spawn(async move {
-                let _ = state_tq
+                let _ = state_tq.task_coordinator()
                     .submit_translation(crate::task_coordinator::TranslationTrigger::Startup)
                     .await;
             });

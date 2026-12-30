@@ -315,7 +315,7 @@ pub fn resolve_widget_open_item(
         .get_article(&item_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到对应条目".to_owned())?;
-    let _ = state.feed_pool().record_feedback(
+    let _ = state.task_coordinator().feed_pool().record_feedback(
         &item_id,
         PoolFeedbackEvent::WidgetClick,
         Utc::now(),
@@ -374,7 +374,7 @@ pub async fn mark_feed_item_read_quiet(
     let widget_only = widget_only.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         if widget_only {
-            state
+            state.task_coordinator()
                 .feed_pool()
                 .record_feedback(&item_id, PoolFeedbackEvent::WidgetClick, Utc::now(), None)
                 .map(|o| o.recorded)
@@ -405,7 +405,7 @@ pub async fn apply_settings(
     let secrets = state.secrets();
     let db = state.db();
     let mut core_settings = load_settings(&paths).map_err(|e| e.to_string())?;
-    let catalog = state.profile_catalog();
+    let catalog = state.task_coordinator().profile_catalog();
     for feed in &settings.rss_feeds {
         if let Some(ref route_id) = feed.profile_route {
             catalog
@@ -632,7 +632,7 @@ pub async fn apply_settings(
     }
     state.refresh_clients().await.map_err(|e| e.to_string())?;
     state.restart_watcher(core_settings.corpus_dirs.clone());
-    state.restart_scheduler();
+    state.task_coordinator().restart_scheduler();
 
     let added_corpus_dirs: Vec<PathBuf> = core_settings
         .corpus_dirs
@@ -645,9 +645,9 @@ pub async fn apply_settings(
         })
         .cloned()
         .collect();
-    if !state.has_interests_ready() {
+    if !state.task_coordinator().has_interests_ready() {
         let _ = state.db().set_interest_inputs_dirty(true);
-        state
+        state.task_coordinator()
             .try_trigger_immediate_icebreaker_if_needed("保存设置")
             .await;
     } else if !added_corpus_dirs.is_empty() {
@@ -690,7 +690,7 @@ pub async fn apply_settings(
     if free_translation_config_changed {
         let state_tq = Arc::clone(state);
         tokio::spawn(async move {
-            let _ = state_tq
+            let _ = state_tq.task_coordinator()
                 .submit_translation(
                     crate::task_coordinator::TranslationTrigger::FreeServiceRecovered,
                 )
@@ -819,7 +819,7 @@ pub async fn reset_free_service_cooldowns(
     let health = state.refresh_free_service_health().await;
     let state_tq = Arc::clone(state.inner());
     tokio::spawn(async move {
-        let _ = state_tq
+        let _ = state_tq.task_coordinator()
             .submit_translation(crate::task_coordinator::TranslationTrigger::FreeServiceRecovered)
             .await;
     });
@@ -856,7 +856,7 @@ pub async fn check_chrome_bridge(
             })
             .collect()
     } else {
-        state.mark_chrome_bridge_connected();
+        state.task_coordinator().mark_chrome_bridge_connected();
         let rows = match social.auth_status(&targets).await {
             Ok(rows) => {
                 let enabled_social: HashSet<String> = load_settings(&state.paths())
@@ -886,7 +886,7 @@ pub async fn check_chrome_bridge(
                     })
                     .map(|r| r.site.clone())
                     .collect();
-                state.set_chrome_unauthenticated_platforms_for_scope(&scope_vec, &unauth, false);
+                state.task_coordinator().set_chrome_unauthenticated_platforms_for_scope(&scope_vec, &unauth, false);
 
                 rows.into_iter()
                     .map(|r| PlatformAuthStatus {
@@ -965,8 +965,8 @@ pub async fn trigger_platform_login(
     match state.social().auth_login(&req.platform).await {
         Ok(res) => {
             if res.logged_in {
-                state.mark_chrome_bridge_connected();
-                state.set_chrome_unauthenticated_platforms_for_scope(std::slice::from_ref(&req.platform), &[], false);
+                state.task_coordinator().mark_chrome_bridge_connected();
+                state.task_coordinator().set_chrome_unauthenticated_platforms_for_scope(std::slice::from_ref(&req.platform), &[], false);
             }
             Ok(TriggerPlatformLoginResult {
                 platform: res.site,
@@ -1192,7 +1192,7 @@ pub async fn sync_social_bookmarks(
 ) -> Result<SyncBookmarksResult, String> {
     let reset_existing = req.is_some_and(|r| r.reset_existing);
     let (_job_id, start_detail) =
-        state.start_bookmark_sync_background(SyncTrigger::Manual, reset_existing)?;
+        state.task_coordinator().start_bookmark_sync_background(SyncTrigger::Manual, reset_existing)?;
     let total_bookmarks: usize = state
         .db()
         .count_bookmarks_by_platform()
@@ -1303,7 +1303,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
 
-    let catalog = state.profile_catalog();
+    let catalog = state.task_coordinator().profile_catalog();
 
     let rss_sources = db
         .list_sources(Some("rss"))

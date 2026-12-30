@@ -243,7 +243,7 @@ fn trigger_tray_sync(app: &AppHandle) {
     let state = Arc::clone(state.inner());
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = state.start_all_collection_tracks_background(SyncTrigger::Manual, false, None) {
+        if let Err(err) = state.task_coordinator().start_all_collection_tracks_background(SyncTrigger::Manual, false, None) {
             warn!("tray manual sync failed: {err}");
             let _ = app_handle.emit(
                 "job_error",

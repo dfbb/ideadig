@@ -17,6 +17,7 @@ pub const LOCAL_MODEL_PROBE_INTERVAL: Duration = Duration::from_secs(300);
 const LOCAL_MODEL_PROBE_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
 impl AppState {
+    /// Probes every configured local model slot currently marked unavailable once.
     pub async fn probe_unhealthy_local_models_once(&self) -> usize {
         probe_unhealthy_local_models_once_with(
             &self.paths,

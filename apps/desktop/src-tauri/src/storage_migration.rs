@@ -348,7 +348,7 @@ fn restart_background_tasks_for_paths(state: &Arc<AppState>, paths: &AppPaths) {
         .map(|s| s.corpus_dirs)
         .unwrap_or_default();
     state.restart_watcher(dirs);
-    state.restart_scheduler();
+    state.task_coordinator().restart_scheduler();
 }
 
 /// Applies a main data root directory update (or reset to default), optionally migrating all
@@ -359,7 +359,7 @@ pub async fn apply_storage_directory_update(
     bootstrap_dir: Option<&Path>,
     req: UpdateStorageDirectoryRequest,
 ) -> Result<UpdateStorageDirectoryResult, String> {
-    let _migration_guard = state.try_acquire_maintenance_guard()?;
+    let _migration_guard = state.task_coordinator().try_acquire_maintenance_guard()?;
 
     let bootstrap_dir_buf = bootstrap_dir
         .map(Path::to_path_buf)
@@ -553,7 +553,7 @@ pub async fn apply_storage_directory_update(
     drop(_migration_guard);
     let state_tq = Arc::clone(state);
     tokio::spawn(async move {
-        let _ = state_tq
+        let _ = state_tq.task_coordinator()
             .submit_translation(crate::task_coordinator::TranslationTrigger::Startup)
             .await;
     });

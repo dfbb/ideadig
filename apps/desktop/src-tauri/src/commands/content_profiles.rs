@@ -69,7 +69,7 @@ fn snapshot_to_content_profiles_dto(
 
 /// Thin DTO projection over `ContentProfileCatalog::snapshot`.
 pub fn content_profiles_state_dto(state: &AppState) -> ContentProfilesStateDto {
-    snapshot_to_content_profiles_dto(state.profile_catalog().snapshot())
+    snapshot_to_content_profiles_dto(state.task_coordinator().profile_catalog().snapshot())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -89,7 +89,7 @@ pub async fn save_content_profile(
 ) -> Result<ContentProfilesStateDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .profile_catalog()
             .save_profile(&req.id, &req.match_md, &req.analysis_md, &req.enrichment_md)
             .map(snapshot_to_content_profiles_dto)
@@ -108,7 +108,7 @@ pub async fn clone_content_profile(
 ) -> Result<ContentProfilesStateDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .profile_catalog()
             .clone_profile(&source_id, &new_id, &new_name)
             .map(snapshot_to_content_profiles_dto)
@@ -125,7 +125,7 @@ pub async fn delete_content_profile(
 ) -> Result<ContentProfilesStateDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .profile_catalog()
             .delete_profile(&id, &state.db())
             .map(snapshot_to_content_profiles_dto)
@@ -142,7 +142,7 @@ pub async fn import_content_profile(
 ) -> Result<ContentProfilesStateDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .profile_catalog()
             .import_profile(Path::new(dir.trim()))
             .map(snapshot_to_content_profiles_dto)
@@ -159,7 +159,7 @@ pub async fn save_content_profiles_config(
 ) -> Result<ContentProfilesStateDto, String> {
     let app_state = Arc::clone(app_state.inner());
     tokio::task::spawn_blocking(move || {
-        let catalog = app_state.profile_catalog();
+        let catalog = app_state.task_coordinator().profile_catalog();
         let existing = catalog.config();
         let mut profiles_map = BTreeMap::new();
         for p in state.profiles {

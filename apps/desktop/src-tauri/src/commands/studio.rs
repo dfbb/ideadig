@@ -100,10 +100,10 @@ pub async fn studio_create_doc_blueprint(
         })
         .await
         .map_err(|e| {
-            state.flush_degraded_llm_notice();
+            state.task_coordinator().emit_degraded_llm_notice_if_any();
             e.to_string()
         })?;
-    state.flush_degraded_llm_notice();
+    state.task_coordinator().emit_degraded_llm_notice_if_any();
 
     let pptx_meta_map = state
         .studio_pptx_meta
@@ -138,10 +138,10 @@ pub async fn studio_generate_doc_draft(
         .generate_draft_stream(&req.project_id, &core_bp)
         .await
         .map_err(|e| {
-            state.flush_degraded_llm_notice();
+            state.task_coordinator().emit_degraded_llm_notice_if_any();
             e.to_string()
         })?;
-    state.flush_degraded_llm_notice();
+    state.task_coordinator().emit_degraded_llm_notice_if_any();
 
     let project_id = req.project_id;
     let state_arc = Arc::clone(state.inner());
@@ -167,7 +167,7 @@ pub async fn studio_generate_doc_draft(
                 }
                 Err(err) => {
                     failed = true;
-                    state_arc.flush_degraded_llm_notice();
+                    state_arc.task_coordinator().emit_degraded_llm_notice_if_any();
                     let _ = app.emit(
                         "studio_event",
                         StudioEvent {
@@ -184,7 +184,7 @@ pub async fn studio_generate_doc_draft(
                 }
             }
         }
-        state_arc.flush_degraded_llm_notice();
+        state_arc.task_coordinator().emit_degraded_llm_notice_if_any();
         if !failed {
             if accumulated.trim().is_empty() {
                 let _ = app.emit(

@@ -431,7 +431,7 @@ pub async fn upload_personal_doc(
         return Err("Either source_path or content_text must be provided".to_owned());
     };
 
-    let svc = state.cold_start_service();
+    let svc = state.task_coordinator().cold_start_service();
     let row = svc
         .ingest_uploaded_doc(&target_path)
         .await
@@ -448,9 +448,9 @@ pub async fn upload_personal_doc(
     );
 
     let _ = state.db().set_interest_inputs_dirty(true);
-    if !state.has_interests_ready() {
+    if !state.task_coordinator().has_interests_ready() {
         state
-            .inner()
+            .inner().task_coordinator()
             .try_trigger_immediate_icebreaker_if_needed(&format!("上传个人文档《{}》", row.title))
             .await;
     }

@@ -30,7 +30,7 @@ use ideadig_core::config::{
     resolve_asr_api_key, resolve_local_asr_api_key,
 };
 use ideadig_core::{
-    AppPaths, ColdStartResult, ColdStartService, ContentProfileCatalog, ContentTranslator,
+    AppPaths, ColdStartService, ContentProfileCatalog, ContentTranslator,
     CorpusDocRow, DailySyncService, Database, DocStudioService, FeedPoolAndFeedback,
     FeedbackService, InterestDomain, InterestsConfig, LlmClient, LlmPriority, LocalHealthSlot,
     LocalInterestModel, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
@@ -428,10 +428,6 @@ impl AppState {
         ))
     }
 
-    pub fn flush_degraded_llm_notice(&self) {
-        self.coordinator.emit_degraded_llm_notice_if_any();
-    }
-
     pub fn cached_free_service_health(&self) -> crate::commands::FreeServiceHealthSummary {
         self.free_service_health_cache
             .lock()
@@ -478,25 +474,6 @@ impl AppState {
             .reconfigure(build_waterfall_config(paths, settings, secrets));
     }
 
-    pub async fn submit_translation(
-        &self,
-        trigger: crate::task_coordinator::TranslationTrigger,
-    ) -> Result<crate::task_coordinator::TranslationSubmitResult, String> {
-        self.coordinator.submit_translation(trigger).await
-    }
-
-    pub fn pause_translation(&self) -> u32 {
-        self.coordinator.pause_translation()
-    }
-
-    pub fn evict_translation_source(&self, source: ideadig_core::TranslationSource) -> u32 {
-        self.coordinator.evict_translation_source(source)
-    }
-
-    pub fn translation_snapshot(&self) -> crate::commands::ContentTranslationStatus {
-        self.coordinator.translation_snapshot()
-    }
-
     pub fn task_coordinator(&self) -> &Arc<TaskCoordinator> {
         &self.coordinator
     }
@@ -505,56 +482,8 @@ impl AppState {
         Arc::clone(&self.host_event) as Arc<dyn HostEvent>
     }
 
-    pub fn interest_model(&self) -> Arc<LocalInterestModel> {
-        self.coordinator.interest_model()
-    }
-
-    pub fn profile_catalog(&self) -> Arc<ContentProfileCatalog> {
-        self.coordinator.profile_catalog()
-    }
-
-    pub fn interest_domain(&self) -> Arc<InterestDomain> {
-        self.coordinator.interest_domain()
-    }
-
-    pub fn feed_pool(&self) -> Arc<FeedPoolAndFeedback> {
-        self.coordinator.feed_pool()
-    }
-
-    pub fn recommender_pipeline(&self) -> Arc<RecommenderPipeline> {
-        self.coordinator.recommender_pipeline()
-    }
-
     pub fn is_syncing(&self) -> bool {
         self.coordinator.is_rss_sync_running()
-    }
-
-    pub fn is_interest_gen_running(&self) -> bool {
-        self.coordinator.is_interest_gen_running()
-    }
-
-    pub fn is_active_search_running(&self) -> bool {
-        self.coordinator.is_active_search_running()
-    }
-
-    pub fn is_bookmark_sync_running(&self) -> bool {
-        self.coordinator.is_bookmark_sync_running()
-    }
-
-    pub fn is_storage_migration_running(&self) -> bool {
-        self.coordinator.is_storage_migration_running()
-    }
-
-    pub fn try_acquire_bookmark_sync(&self) -> Result<SyncStatusResetGuard, String> {
-        self.coordinator.try_acquire_bookmark_sync()
-    }
-
-    pub fn try_acquire_storage_migration(&self) -> Result<AtomicFlagGuard, String> {
-        self.coordinator.try_acquire_storage_migration()
-    }
-
-    pub fn try_acquire_maintenance_guard(&self) -> Result<AtomicFlagGuard, String> {
-        self.coordinator.try_acquire_maintenance_guard()
     }
 
     /// Hot-reloads all storage-backed handles, services, runtime metadata, watcher, and scheduler
@@ -574,17 +503,17 @@ impl AppState {
                 ));
             }
         }
-        if self.is_active_search_running() {
+        if self.coordinator.is_active_search_running() {
             return Err(StateError::Busy(
                 "6 平台主动搜索正在进行中，请等待完成后再切换存储目录".to_owned(),
             ));
         }
-        if self.is_bookmark_sync_running() {
+        if self.coordinator.is_bookmark_sync_running() {
             return Err(StateError::Busy(
                 "社媒收藏抓取正在进行中，请等待完成后再切换存储目录".to_owned(),
             ));
         }
-        if self.interest_gen_runtime().running {
+        if self.coordinator.interest_gen_runtime().running {
             return Err(StateError::Busy(
                 "关注点生成/冷启动正在进行中，请等待完成后再切换存储目录".to_owned(),
             ));
@@ -772,7 +701,7 @@ impl AppState {
         }
 
         self.restart_watcher(settings.corpus_dirs.clone());
-        self.restart_scheduler();
+        self.coordinator.restart_scheduler();
 
         Ok(())
     }
@@ -797,14 +726,6 @@ impl AppState {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    pub fn cold_start_service(&self) -> ColdStartService {
-        self.coordinator.cold_start_service()
-    }
-
-    pub fn daily_sync_service(&self) -> DailySyncService {
-        self.coordinator.daily_sync_service()
     }
 
     pub fn doc_studio_service(&self) -> DocStudioService {
@@ -1026,7 +947,7 @@ impl AppState {
     /// cache + cold-start checkpoints under a single storage-migration mutex guard for Ctrl+click
     /// cold-start reruns.
     pub async fn reset_for_cold_start_rerun(&self) -> Result<(usize, usize, usize), StateError> {
-        let _mig_guard = self
+        let _mig_guard = self.coordinator
             .try_acquire_maintenance_guard()
             .map_err(StateError::Busy)?;
         let preserved = self.reset_generated_profile_and_reinit_wiki_locked().await?;
@@ -1038,10 +959,10 @@ impl AppState {
     }
 
     async fn reset_generated_profile_and_reinit_wiki_locked(&self) -> Result<usize, StateError> {
-        if self.is_interest_gen_running()
+        if self.coordinator.is_interest_gen_running()
             || self.is_syncing()
-            || self.is_active_search_running()
-            || self.is_bookmark_sync_running()
+            || self.coordinator.is_active_search_running()
+            || self.coordinator.is_bookmark_sync_running()
         {
             return Err(StateError::Busy(
                 "存在正在运行的采集或关注点生成任务，请先中断或等待完成后再清除".to_owned(),
@@ -1163,7 +1084,7 @@ impl AppState {
     /// and hot-rebuilds a blank LLM Wiki, then notifies UI views.
     pub async fn clear_generated_profile_and_wiki(&self) -> Result<(usize, usize), StateError> {
         let (cleared_watched_docs, preserved_custom_keywords) = {
-            let _mig_guard = self
+            let _mig_guard = self.coordinator
                 .try_acquire_maintenance_guard()
                 .map_err(StateError::Busy)?;
             let preserved = self.reset_generated_profile_and_reinit_wiki_locked().await?;
@@ -1183,7 +1104,7 @@ impl AppState {
             queued_count: 0,
             directions_count: 0,
             nodes_count: preserved_custom_keywords as u32,
-            interests_ready: self.has_interests_ready(),
+            interests_ready: self.coordinator.has_interests_ready(),
             error: None,
         });
 
@@ -1305,40 +1226,6 @@ impl AppState {
         Ok(self.build_pi_provider_configs().await?.0)
     }
 
-    /// Returns the UTC timestamp until which automatic background orchestration stays quiet
-    /// after app bootstrap or system sleep/wake.
-    pub fn quiet_until_utc(&self) -> DateTime<Utc> {
-        self.coordinator.quiet_until_utc()
-    }
-
-    /// Returns a snapshot of the current Chrome `19825` bridge & auth alert state.
-    pub fn chrome_alert_snapshot(&self) -> ChromeAlertState {
-        self.coordinator.chrome_alert_snapshot()
-    }
-
-    /// Clears the pending daily Chrome disconnect modal when the bridge reconnects.
-    pub fn mark_chrome_bridge_connected(&self) {
-        self.coordinator.mark_chrome_bridge_connected();
-    }
-
-    /// Updates unauthenticated social platforms strictly for `scope` and emits an OS anomaly
-    /// notification on automatic runs when non-empty.
-    pub fn set_chrome_unauthenticated_platforms_for_scope(
-        &self,
-        scope: &[String],
-        unauth: &[String],
-        notify_skip: bool,
-    ) {
-        self.coordinator
-            .set_chrome_unauthenticated_platforms_for_scope(scope, unauth, notify_skip);
-    }
-
-    /// Records a Chrome `19825` bridge offline skip during an automatic task.
-    pub fn record_chrome_bridge_offline_skip(&self, source_label: &str) {
-        self.coordinator
-            .record_chrome_bridge_offline_skip(source_label);
-    }
-
     /// Dismisses today's Chrome disconnect dialog and persists the local calendar date.
     pub fn dismiss_chrome_disconnect_dialog(&self) -> Result<(), StateError> {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1347,11 +1234,6 @@ impl AppState {
             self.coordinator.clear_pending_disconnect_dialog();
         })?;
         Ok(())
-    }
-
-    /// Returns `true` when the configured primary/fallback LLM client is usable.
-    pub fn main_llm_usable(&self) -> bool {
-        self.coordinator.main_llm_usable()
     }
 
     /// Builds an [`OrchestratorSnapshot`] shared by the 30s orchestrator loop and `AppStatus`.
@@ -1371,14 +1253,6 @@ impl AppState {
             .map_err(StateError::Busy)
     }
 
-    /// Immediately triggers Phase A icebreaker when `!interests_ready`, main LLM is usable,
-    /// and valid corpus/bookmark inputs exist.
-    pub async fn try_trigger_immediate_icebreaker_if_needed(self: &Arc<Self>, reason: &str) {
-        self.coordinator
-            .try_trigger_immediate_icebreaker_if_needed(reason)
-            .await;
-    }
-
     /// Handles newly ingested/updated personal corpus docs incrementally.
     pub fn handle_newly_ingested_personal_docs(
         self: &Arc<Self>,
@@ -1389,11 +1263,11 @@ impl AppState {
             return;
         }
         let _ = self.db().set_interest_inputs_dirty(true);
-        if !self.has_interests_ready() {
+        if !self.coordinator.has_interests_ready() {
             let state = Arc::clone(self);
             let reason = reason.to_owned();
             tokio::spawn(async move {
-                state
+                state.task_coordinator()
                     .try_trigger_immediate_icebreaker_if_needed(&reason)
                     .await;
             });
@@ -1437,44 +1311,6 @@ impl AppState {
         });
     }
 
-    /// Starts (or restarts) the 30s `PipelineOrchestrator` background loop via `TaskCoordinator`.
-    pub fn restart_scheduler(self: &Arc<Self>) {
-        self.coordinator.restart_scheduler();
-    }
-
-    /// Returns `true` if `interests.yaml` contains at least one active interest node.
-    pub fn has_interests_ready(&self) -> bool {
-        self.coordinator.has_interests_ready()
-    }
-
-    /// Returns a snapshot of the exclusive singleton interest-generation worker & queue.
-    pub fn interest_gen_runtime(&self) -> InterestGenRuntimeState {
-        self.coordinator.interest_gen_runtime()
-    }
-
-    pub fn enqueue_interest_generation_if_idle(
-        self: &Arc<Self>,
-        req: InterestGenTrigger,
-    ) -> bool {
-        self.coordinator.enqueue_interest_generation_if_idle(req)
-    }
-
-    pub fn enqueue_interest_generation_background(
-        self: &Arc<Self>,
-        req: InterestGenTrigger,
-    ) -> bool {
-        self.coordinator.enqueue_interest_generation_background(req)
-    }
-
-    pub async fn enqueue_interest_generation_and_wait(
-        self: &Arc<Self>,
-        req: InterestGenTrigger,
-    ) -> Result<ColdStartResult, String> {
-        self.coordinator
-            .enqueue_interest_generation_and_wait(req)
-            .await
-    }
-
     pub(crate) fn emit_interest_event(&self, event: crate::commands::InterestGenerationEvent) {
         self.coordinator
             .emit_interest_event(InterestGenerationPayload::from(event));
@@ -1506,8 +1342,6 @@ impl AppState {
         }
     }
 
-    /// Probes every configured local model slot currently marked unavailable once.
-
     /// Stops scheduler and corpus directory watcher.
     pub fn stop_scheduler_and_watcher(&self) {
         if self.coordinator.is_storage_migration_running() {
@@ -1534,42 +1368,6 @@ impl AppState {
         self.social().webcli().shutdown_nonblocking();
     }
 
-    pub fn start_rss_sync_background(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-        force: bool,
-    ) -> Result<String, String> {
-        self.coordinator.start_rss_sync_background(trigger, force)
-    }
-
-    pub fn start_active_search_background(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-        platforms: Option<Vec<String>>,
-    ) -> Result<String, String> {
-        self.coordinator
-            .start_active_search_background(trigger, platforms)
-    }
-
-    pub fn start_bookmark_sync_background(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-        reset_existing: bool,
-    ) -> Result<(String, String), String> {
-        self.coordinator
-            .start_bookmark_sync_background(trigger, reset_existing)
-    }
-
-    pub fn start_all_collection_tracks_background(
-        self: &Arc<Self>,
-        trigger: SyncTrigger,
-        force: bool,
-        platforms: Option<Vec<String>>,
-    ) -> Result<Vec<String>, String> {
-        self.coordinator
-            .start_all_collection_tracks_background(trigger, force, platforms)
-    }
-
     #[allow(dead_code)]
     pub async fn run_daily_sync_with_events(
         self: &Arc<Self>,
@@ -1590,11 +1388,11 @@ impl AppState {
         trigger: SyncTrigger,
         options: ideadig_core::daily_sync::SyncOptions,
     ) -> Result<ideadig_core::DailySyncStats, String> {
-        if self.is_storage_migration_running() {
+        if self.coordinator.is_storage_migration_running() {
             return Err("存储目录正在切换中，请等待切换完成后再开始同步".to_owned());
         }
-        if !self.has_interests_ready() {
-            let msg = if self.is_interest_gen_running() {
+        if !self.coordinator.has_interests_ready() {
+            let msg = if self.coordinator.is_interest_gen_running() {
                 "正在生成关注点，请等待关注点生成就绪后再开始抓取。".to_owned()
             } else {
                 NO_INTERESTS_ERROR.to_owned()
@@ -1639,7 +1437,7 @@ impl AppState {
             }
         });
 
-        let result = self
+        let result = self.coordinator
             .daily_sync_service()
             .run_daily_sync_with_options(trigger, options, Some(tx))
             .await;

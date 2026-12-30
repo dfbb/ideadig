@@ -118,7 +118,7 @@ pub async fn translate_item(
 pub async fn run_trigger_content_translation(
     state: &Arc<AppState>,
 ) -> Result<ContentTranslationActionResult, String> {
-    let res = state
+    let res = state.task_coordinator()
         .submit_translation(crate::task_coordinator::TranslationTrigger::Manual)
         .await?;
     let locale = crate::i18n::active_locale();
@@ -144,7 +144,7 @@ pub async fn trigger_content_translation(
 
 /// Pauses the background content translation queue, cancels in-flight work, and clears queued items.
 pub fn run_pause_content_translation(state: &Arc<AppState>) -> ContentTranslationActionResult {
-    let pending = state.pause_translation();
+    let pending = state.task_coordinator().pause_translation();
     ContentTranslationActionResult {
         accepted: true,
         pending,

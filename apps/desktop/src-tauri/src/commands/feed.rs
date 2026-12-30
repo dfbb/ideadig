@@ -55,7 +55,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         let paths = st.paths();
         let db = st.db();
         let wiki_store = st.wiki_store();
-        let interests_ready = st.has_interests_ready();
+        let interests_ready = st.task_coordinator().has_interests_ready();
         let (corpus_count, unread_feed_count) = db.sidebar_counts().map_err(|e| e.to_string())?;
         let wiki_page_count = wiki_store.page_count().map_err(|e| e.to_string())?;
         let runtime = st
@@ -73,15 +73,15 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let interest_runtime = st.interest_gen_runtime();
+        let interest_runtime = st.task_coordinator().interest_gen_runtime();
         let persona_evolve_running = st.task_coordinator().is_persona_evolve_running();
-        let active_persona_version = st
+        let active_persona_version = st.task_coordinator()
             .interest_domain()
             .active_persona()
             .ok()
             .flatten()
             .map(|p| clamp_i64_to_i32(p.version));
-        let effective_interactions_since_persona = st
+        let effective_interactions_since_persona = st.task_coordinator()
             .interest_domain()
             .effective_interactions_since_active()
             .map(clamp_u64_to_u32)
@@ -107,17 +107,17 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
     let bridge = state.social().bridge_status().await;
     let bridge_connected = bridge.connected || bridge.diting_running || bridge.extension_connected;
     if bridge_connected {
-        state.mark_chrome_bridge_connected();
+        state.task_coordinator().mark_chrome_bridge_connected();
     }
     let (snapshot, _snap_settings) = state
         .build_orchestrator_snapshot(Utc::now(), Some(bridge_connected), false)
         .await
         .map_err(|e| e.to_string())?;
     let next_scheduled_sync =
-        compute_next_scheduled_run(&snapshot, Some(state.quiet_until_utc()))
+        compute_next_scheduled_run(&snapshot, Some(state.task_coordinator().quiet_until_utc()))
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string());
-    let chrome_alert = state.chrome_alert_snapshot();
-    let content_translation = state.translation_snapshot();
+    let chrome_alert = state.task_coordinator().chrome_alert_snapshot();
+    let content_translation = state.task_coordinator().translation_snapshot();
 
     Ok(AppStatus {
         initialized: interests_ready || corpus_count > 0 || wiki_page_count > 0,
@@ -167,7 +167,7 @@ pub async fn run_cold_start(
     _app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ColdStartResultDto, String> {
-    if state.is_storage_migration_running() {
+    if state.task_coordinator().is_storage_migration_running() {
         return Err("存储目录正在切换中，请稍后再执行冷启动".to_owned());
     }
     if req.reset_existing {
@@ -177,9 +177,9 @@ pub async fn run_cold_start(
             .unwrap_or_else(|p| p.into_inner())
             .syncing;
         if daily_syncing
-            || state.is_active_search_running()
-            || state.interest_gen_runtime().running
-            || state.is_bookmark_sync_running()
+            || state.task_coordinator().is_active_search_running()
+            || state.task_coordinator().interest_gen_runtime().running
+            || state.task_coordinator().is_bookmark_sync_running()
         {
             return Err(
                 "RSS 采集、主动搜索、冷启动或社媒收藏抓取正在进行中，请等待完成后再清空重新冷启动"
@@ -201,7 +201,7 @@ pub async fn run_cold_start(
             queued_count: 0,
             directions_count: 0,
             nodes_count: 0,
-            interests_ready: state.has_interests_ready(),
+            interests_ready: state.task_coordinator().has_interests_ready(),
             error: None,
         });
     }
@@ -232,7 +232,7 @@ pub async fn run_cold_start(
     };
 
     let res = state
-        .inner()
+        .inner().task_coordinator()
         .enqueue_interest_generation_and_wait(trigger)
         .await?;
 
@@ -252,9 +252,9 @@ pub async fn trigger_daily_sync(
     state: State<'_, Arc<AppState>>,
 ) -> Result<DailySyncResultDto, String> {
     let job_id = if req.rss_only {
-        state.start_rss_sync_background(SyncTrigger::Manual, req.force)?
+        state.task_coordinator().start_rss_sync_background(SyncTrigger::Manual, req.force)?
     } else {
-        state
+        state.task_coordinator()
             .start_all_collection_tracks_background(SyncTrigger::Manual, req.force, req.platforms)?
             .into_iter()
             .next()
@@ -274,7 +274,7 @@ pub async fn trigger_active_search(
     state: State<'_, Arc<AppState>>,
 ) -> Result<BackgroundTaskStartResult, String> {
     let platforms = req.and_then(|r| r.platforms);
-    let job_id = state.start_active_search_background(SyncTrigger::Manual, platforms)?;
+    let job_id = state.task_coordinator().start_active_search_background(SyncTrigger::Manual, platforms)?;
     Ok(BackgroundTaskStartResult {
         job_id,
         started: true,
@@ -555,7 +555,7 @@ fn query_pool_dtos_for_date(state: &AppState, feed_date: Option<&str>) -> Result
         limit: 200,
         ..Default::default()
     };
-    let views = state.feed_pool().query(&query).map_err(|e| e.to_string())?;
+    let views = state.task_coordinator().feed_pool().query(&query).map_err(|e| e.to_string())?;
     Ok(map_view_list_to_dtos(&state.db(), views))
 }
 
@@ -595,7 +595,7 @@ pub async fn query_feed_items(
             limit: filter.limit.unwrap_or(100) as usize,
             offset: filter.offset.unwrap_or(0) as usize,
         };
-        let views = state.feed_pool().query(&query).map_err(|e| e.to_string())?;
+        let views = state.task_coordinator().feed_pool().query(&query).map_err(|e| e.to_string())?;
         Ok(map_view_list_to_dtos(&state.db(), views))
     })
     .await
@@ -661,7 +661,7 @@ pub async fn apply_pool_feedback(
             .ok()
             .flatten()
             .and_then(|a| a.feed_date);
-        let outcome = st_record
+        let outcome = st_record.task_coordinator()
             .feed_pool()
             .record_feedback(&item_for_record, event, now, pool_date.as_deref())
             .map_err(|e| e.to_string())?;
@@ -672,7 +672,7 @@ pub async fn apply_pool_feedback(
     .map_err(|e| e.to_string())??;
 
     if let Some(pending) = outcome.pending_wiki {
-        let feed_pool = state.feed_pool();
+        let feed_pool = state.task_coordinator().feed_pool();
         let host_event = state.host_event();
         let trigger_label = pending.job.trigger_kind.as_str().to_owned();
         tokio::spawn(async move {
@@ -1206,13 +1206,13 @@ pub async fn clear_rss_feed(
             .sync_status
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if state.is_storage_migration_running() {
+        if state.task_coordinator().is_storage_migration_running() {
             return Err("存储目录正在切换中，请稍后再清除抓取".to_owned());
         }
         if rss_st.syncing {
             return Err("RSS 采集正在进行中，请等待完成后再清除 RSS 抓取".to_owned());
         }
-        state.evict_translation_source(ideadig_core::TranslationSource::Rss);
+        state.task_coordinator().evict_translation_source(ideadig_core::TranslationSource::Rss);
         let res = state
             .db()
             .clear_fetched_rss_items()
@@ -1253,13 +1253,13 @@ pub async fn clear_active_search_feed(
             .active_search_status
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if state.is_storage_migration_running() {
+        if state.task_coordinator().is_storage_migration_running() {
             return Err("存储目录正在切换中，请稍后再清除主动搜索内容".to_owned());
         }
         if search_st.syncing {
             return Err("6 平台主动搜索正在进行中，请等待完成后再清除主动搜索内容".to_owned());
         }
-        state.evict_translation_source(ideadig_core::TranslationSource::ActiveSearch);
+        state.task_coordinator().evict_translation_source(ideadig_core::TranslationSource::ActiveSearch);
         let deleted = state
             .db()
             .clear_fetched_active_search_items()

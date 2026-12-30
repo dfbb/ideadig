@@ -563,7 +563,7 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
     );
 
     // 1. Before interests exist, daily sync MUST be gated and rejected cleanly.
-    assert!(!state.has_interests_ready());
+    assert!(!state.task_coordinator().has_interests_ready());
     let gate_err = state
         .run_daily_sync_with_events(SyncTrigger::Manual)
         .await
@@ -576,7 +576,7 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
     // 2. Start Run 1; while Run 1 is in flight, enqueue a follow-up trigger.
     let st1 = Arc::clone(&state);
     let handle1 = tokio::spawn(async move {
-        st1.enqueue_interest_generation_and_wait(InterestGenTrigger {
+        st1.task_coordinator().enqueue_interest_generation_and_wait(InterestGenTrigger {
             reason: "首次导入本地写作".to_owned(),
             corpus_dirs: vec![personal_dir.clone()],
             include_bookmarks: false,
@@ -591,18 +591,18 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
 
     // Wait until singleton worker is actively running.
     for _ in 0..50 {
-        if state.interest_gen_runtime().running {
+        if state.task_coordinator().interest_gen_runtime().running {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        state.interest_gen_runtime().running,
+        state.task_coordinator().interest_gen_runtime().running,
         "interest generation should be running"
     );
 
     // Trigger 2 arrives mid-flight -> MUST queue rather than spawn in parallel.
-    let queued = state.enqueue_interest_generation_background(InterestGenTrigger {
+    let queued = state.task_coordinator().enqueue_interest_generation_background(InterestGenTrigger {
         reason: "运行期间新增写作文档".to_owned(),
         corpus_dirs: Vec::new(),
         include_bookmarks: false,
@@ -613,7 +613,7 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
         skip_wiki_seed: false,
     });
     assert!(queued, "second trigger during active run must be queued");
-    assert!(state.interest_gen_runtime().queued_count >= 1);
+    assert!(state.task_coordinator().interest_gen_runtime().queued_count >= 1);
 
     let res1 = handle1
         .await
@@ -623,16 +623,16 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
 
     // Wait for queued follow-up pass to drain completely.
     for _ in 0..100 {
-        if !state.interest_gen_runtime().running {
+        if !state.task_coordinator().interest_gen_runtime().running {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        !state.interest_gen_runtime().running,
+        !state.task_coordinator().interest_gen_runtime().running,
         "follow-up pass should finish cleanly"
     );
-    assert_eq!(state.interest_gen_runtime().queued_count, 0);
+    assert_eq!(state.task_coordinator().interest_gen_runtime().queued_count, 0);
     assert_eq!(
         max_in_flight.load(Ordering::SeqCst),
         1,
@@ -644,7 +644,7 @@ async fn singleton_interest_queue_serializes_followup_and_gates_daily_sync() {
         "both initial run and queued follow-up pass must execute sequentially"
     );
     assert!(
-        state.has_interests_ready(),
+        state.task_coordinator().has_interests_ready(),
         "interests must be ready after generation completes"
     );
     assert!(
@@ -1393,7 +1393,7 @@ async fn storage_directory_switch_migration_and_live_reload() {
 
     // 0a. Reject directory migration while manual bookmark sync guard is held.
     {
-        let _bm_guard = state
+        let _bm_guard = state.task_coordinator()
             .try_acquire_bookmark_sync()
             .expect("acquire bookmark sync guard");
         let busy_err = apply_storage_directory_update(
@@ -1925,7 +1925,7 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
         search_err.is_err(),
         "clear_active_search_feed must reject while active_search_running == true"
     );
-    let search_mig_err = state.try_acquire_storage_migration();
+    let search_mig_err = state.task_coordinator().try_acquire_storage_migration();
     assert!(
         search_mig_err.is_err(),
         "storage migration must reject while active_search_running == true"
@@ -1959,7 +1959,7 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
     assert!(!st_during_bm.syncing);
     assert!(!st_during_bm.active_search_running);
     assert!(
-        state.try_acquire_storage_migration().is_err(),
+        state.task_coordinator().try_acquire_storage_migration().is_err(),
         "storage migration must reject while bookmark_sync_running == true"
     );
     {
@@ -1972,7 +1972,7 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
 
     // 4b. clear_rss_feed & clear_active_search_feed reject while storage migration is active.
     {
-        let _mig_guard = state
+        let _mig_guard = state.task_coordinator()
             .try_acquire_storage_migration()
             .expect("acquire storage migration guard");
         let mig_err = clear_rss_feed(&state).await;
@@ -2264,7 +2264,7 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
         "clear_generated_profile_and_wiki must not hang waiting on stalled WikiUpdater queue"
     );
     assert!(
-        !state.is_storage_migration_running(),
+        !state.task_coordinator().is_storage_migration_running(),
         "storage_migration_running lock must be released immediately after clear"
     );
     assert_eq!(cleared_watched_docs, 1);
@@ -3023,7 +3023,7 @@ async fn local_model_fallback_and_probe_recovery() {
     );
 
     // 1. Real LLM business call while local returns 500 -> falls back to external and marks local unavailable.
-    let res = state
+    let res = state.task_coordinator()
         .enqueue_interest_generation_and_wait(InterestGenTrigger {
             reason: "fallback test".to_owned(),
             corpus_dirs: vec![personal_dir],
@@ -3221,7 +3221,7 @@ async fn test_zero_key_bootstrap_reconfigure_rebind_and_purge_legacy_keys() {
     );
 
     // Zero-key startup is immediately usable via free LLM fallback and routes Pi to ideadig-free-*.
-    assert!(state.main_llm_usable());
+    assert!(state.task_coordinator().main_llm_usable());
     let (primary, fallback) = state
         .build_pi_provider_configs()
         .await
@@ -3249,7 +3249,7 @@ async fn test_zero_key_bootstrap_reconfigure_rebind_and_purge_legacy_keys() {
     assert!(saved_dto.deeplx_token_configured);
     assert!(saved_dto.free_service_health.deeplx_active);
     assert!(!state.free_llm().is_enabled());
-    assert!(!state.main_llm_usable());
+    assert!(!state.task_coordinator().main_llm_usable());
 
     // Rebinding storage paths updates free_llm and free_translator cache targets in place.
     let _ = fs::remove_file(old_paths.free_translate_health_path());
@@ -3801,7 +3801,7 @@ async fn personal_doc_increment_when_interests_ready_marks_dirty_without_cold_st
         pending_candidates: Vec::new(),
     };
     save_interests(&state.paths(), &interests).expect("save_interests");
-    assert!(state.has_interests_ready());
+    assert!(state.task_coordinator().has_interests_ready());
 
     state
         .db()
@@ -3830,7 +3830,7 @@ async fn personal_doc_increment_when_interests_ready_marks_dirty_without_cold_st
             .expect("is_interest_inputs_dirty")
     );
     assert!(
-        !state.interest_gen_runtime().running,
+        !state.task_coordinator().interest_gen_runtime().running,
         "incremental personal doc must NOT trigger full cold start when interests_ready"
     );
 
@@ -3855,11 +3855,11 @@ async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
         .expect("bootstrap"),
     );
 
-    state.record_chrome_bridge_offline_skip("测试轨道");
-    assert!(state.chrome_alert_snapshot().pending_disconnect_dialog);
+    state.task_coordinator().record_chrome_bridge_offline_skip("测试轨道");
+    assert!(state.task_coordinator().chrome_alert_snapshot().pending_disconnect_dialog);
 
     state.dismiss_chrome_disconnect_dialog().expect("dismiss dialog");
-    assert!(!state.chrome_alert_snapshot().pending_disconnect_dialog);
+    assert!(!state.task_coordinator().chrome_alert_snapshot().pending_disconnect_dialog);
 
     let today = Local::now().format("%Y-%m-%d").to_string();
     let stored = state
@@ -3870,9 +3870,9 @@ async fn dismiss_chrome_disconnect_dialog_suppresses_same_day_rearm() {
         .clone();
     assert_eq!(stored.as_deref(), Some(today.as_str()));
 
-    state.record_chrome_bridge_offline_skip("同日第二次跳过");
+    state.task_coordinator().record_chrome_bridge_offline_skip("同日第二次跳过");
     assert!(
-        !state.chrome_alert_snapshot().pending_disconnect_dialog,
+        !state.task_coordinator().chrome_alert_snapshot().pending_disconnect_dialog,
         "same-day offline skip must not re-arm disconnect dialog after dismissal"
     );
 
@@ -4266,7 +4266,7 @@ async fn content_profile_commands_crud_and_route_purge() {
         .expect("bootstrap"),
     );
 
-    let catalog = state.profile_catalog();
+    let catalog = state.task_coordinator().profile_catalog();
     let initial = content_profiles_state_dto(&state);
     assert_eq!(initial.profiles.len(), 12);
     assert!(initial.load_errors.is_empty());
@@ -4862,11 +4862,11 @@ async fn ticket10_feedback_blocks_detail_settings_and_effectiveness_wiring() {
     assert!(status.effective_interactions_since_persona >= 1);
 
     // 5. Effectiveness metrics aggregate the recorded exposure/read/like.
-    state
+    state.task_coordinator()
         .feed_pool()
         .refresh_daily_metrics(&today)
         .expect("refresh daily metrics");
-    let eff7 = state
+    let eff7 = state.task_coordinator()
         .feed_pool()
         .effectiveness(7, &today)
         .expect("7d effectiveness");
@@ -4883,17 +4883,17 @@ async fn ticket10_feedback_blocks_detail_settings_and_effectiveness_wiring() {
         .db()
         .save_interest_persona_version("line a\nline c", None, 20, "manual_refresh")
         .expect("persona v2");
-    let versions = state
+    let versions = state.task_coordinator()
         .interest_domain()
         .list_persona_versions(30)
         .expect("list persona versions");
     assert_eq!(versions.len(), 2);
-    let diff = state
+    let diff = state.task_coordinator()
         .interest_domain()
         .diff_persona_versions(1, 2)
         .expect("diff persona");
     assert!(!diff.lines.is_empty());
-    let rolled = state
+    let rolled = state.task_coordinator()
         .interest_domain()
         .rollback_persona(1)
         .expect("rollback persona");
@@ -5443,13 +5443,13 @@ async fn clear_rss_and_active_search_succeed_while_translation_running_and_evict
         "Bookmark Keep",
         "Detailed benchmark text for bookmark keep.",
     );
-    state
+    state.task_coordinator()
         .submit_translation(TranslationTrigger::Collected(
             TranslationSource::ActiveSearch,
         ))
         .await
         .expect("submit as");
-    state
+    state.task_coordinator()
         .submit_translation(TranslationTrigger::Collected(TranslationSource::Bookmarks))
         .await
         .expect("submit bm");
@@ -5461,7 +5461,7 @@ async fn clear_rss_and_active_search_succeed_while_translation_running_and_evict
     gate.release_gate();
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while state.translation_snapshot().phase != ContentTranslationPhase::Done {
+    while state.task_coordinator().translation_snapshot().phase != ContentTranslationPhase::Done {
         assert!(Instant::now() < deadline, "timed out after clear_rss_feed");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -5523,7 +5523,7 @@ async fn clear_rss_and_active_search_succeed_while_translation_running_and_evict
         "RSS Keep",
         "Detailed benchmark text for RSS keep.",
     );
-    state
+    state.task_coordinator()
         .submit_translation(TranslationTrigger::Collected(TranslationSource::Rss))
         .await
         .expect("submit rss");
@@ -5535,7 +5535,7 @@ async fn clear_rss_and_active_search_succeed_while_translation_running_and_evict
     gate.release_gate();
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while state.translation_snapshot().phase != ContentTranslationPhase::Done {
+    while state.task_coordinator().translation_snapshot().phase != ContentTranslationPhase::Done {
         assert!(
             Instant::now() < deadline,
             "timed out after clear_active_search_feed"
@@ -5605,7 +5605,7 @@ async fn apply_settings_triggers_free_service_recovery_only_on_free_translation_
     let mut dto = apply_settings(&state, dto).await.expect("save unrelated");
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
-        state.translation_snapshot().phase,
+        state.task_coordinator().translation_snapshot().phase,
         ContentTranslationPhase::Paused
     );
     assert!(
@@ -5622,7 +5622,7 @@ async fn apply_settings_triggers_free_service_recovery_only_on_free_translation_
     let wait_done = async |id: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if state.translation_snapshot().phase == ContentTranslationPhase::Done
+            if state.task_coordinator().translation_snapshot().phase == ContentTranslationPhase::Done
                 && state
                     .db()
                     .get_feed_item(id)
@@ -5757,7 +5757,7 @@ async fn clear_profile_and_same_dir_storage_preserve_paused_translation() {
 
     run_pause_content_translation(&state);
     assert_eq!(
-        state.translation_snapshot().phase,
+        state.task_coordinator().translation_snapshot().phase,
         ContentTranslationPhase::Paused
     );
 
@@ -5766,7 +5766,7 @@ async fn clear_profile_and_same_dir_storage_preserve_paused_translation() {
         .await
         .expect("clear_generated_profile_and_wiki");
     assert_eq!(
-        state.translation_snapshot().phase,
+        state.task_coordinator().translation_snapshot().phase,
         ContentTranslationPhase::Paused
     );
 
@@ -5804,7 +5804,7 @@ async fn clear_profile_and_same_dir_storage_preserve_paused_translation() {
     .await;
     assert!(failed_mig.is_err(), "target conflict should fail migration");
     assert_eq!(
-        state.translation_snapshot().phase,
+        state.task_coordinator().translation_snapshot().phase,
         ContentTranslationPhase::Paused,
         "failed storage migration must preserve user Paused state"
     );

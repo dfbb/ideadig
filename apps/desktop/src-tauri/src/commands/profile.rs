@@ -133,7 +133,7 @@ pub async fn resolve_profile_suggestion(
 pub async fn get_interests(state: State<'_, Arc<AppState>>) -> Result<InterestsConfigDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let skeleton = state.interest_domain().skeleton().map_err(|e| e.to_string())?;
+        let skeleton = state.task_coordinator().interest_domain().skeleton().map_err(|e| e.to_string())?;
         Ok(skeleton_to_dto_interests(&skeleton, &state.db()))
     })
     .await
@@ -147,7 +147,7 @@ pub async fn save_interests(
 ) -> Result<InterestsConfigDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let domain = state.interest_domain();
+        let domain = state.task_coordinator().interest_domain();
         let existing = domain.skeleton().map_err(|e| e.to_string())?;
         let next = dto_to_skeleton_interests(&interests, &existing);
         let saved = domain.replace_skeleton(next).map_err(|e| e.to_string())?;
@@ -164,7 +164,7 @@ pub async fn accept_interest_candidate(
 ) -> Result<InterestsConfigDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        let saved = state
+        let saved = state.task_coordinator()
             .interest_domain()
             .accept_candidate(
                 &req.candidate_id,
@@ -283,7 +283,7 @@ pub async fn list_persona_versions(
     let state = Arc::clone(state.inner());
     let capped = limit.unwrap_or(30).clamp(1, 30) as usize;
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .list_persona_versions(capped)
             .map(|rows| rows.into_iter().map(persona_row_to_dto).collect())
@@ -301,7 +301,7 @@ pub async fn diff_persona_versions(
 ) -> Result<VersionDiffDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .diff_persona_versions(i64::from(from_version), i64::from(to_version))
             .map(version_diff_to_dto)
@@ -318,7 +318,7 @@ pub async fn rollback_persona_version(
 ) -> Result<InterestPersonaVersionDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .rollback_persona(i64::from(version))
             .map(persona_row_to_dto)
@@ -337,7 +337,7 @@ pub async fn list_profile_rule_versions(
     let state = Arc::clone(state.inner());
     let capped = limit.unwrap_or(30).clamp(1, 30) as usize;
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .list_profile_rule_versions(&profile_id, capped)
             .map(|rows| rows.into_iter().map(profile_rule_row_to_dto).collect())
@@ -356,7 +356,7 @@ pub async fn diff_profile_rule_versions(
 ) -> Result<VersionDiffDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .diff_profile_rule_versions(
                 &profile_id,
@@ -378,7 +378,7 @@ pub async fn rollback_profile_rule_version(
 ) -> Result<ProfileScoringRuleVersionDto, String> {
     let state = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        state
+        state.task_coordinator()
             .interest_domain()
             .rollback_profile_rule(&profile_id, i64::from(version))
             .map(profile_rule_row_to_dto)
@@ -413,13 +413,13 @@ pub async fn get_recommender_effectiveness(
             .filter(|d| !d.is_empty())
             .unwrap_or(&today);
         if effective_end == today {
-            let _ = state.feed_pool().refresh_daily_metrics(effective_end);
+            let _ = state.task_coordinator().feed_pool().refresh_daily_metrics(effective_end);
         }
-        let last_7 = state
+        let last_7 = state.task_coordinator()
             .feed_pool()
             .effectiveness(7, effective_end)
             .map_err(|e| e.to_string())?;
-        let last_30 = state
+        let last_30 = state.task_coordinator()
             .feed_pool()
             .effectiveness(30, effective_end)
             .map_err(|e| e.to_string())?;
