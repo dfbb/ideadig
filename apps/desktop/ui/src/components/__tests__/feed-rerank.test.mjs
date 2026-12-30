@@ -325,6 +325,7 @@ test("Slice 5: background feed refreshes never flicker already-loaded article or
   // and App must not defeat memo(FeedView) with inline arrow props.
   const uiSrcDir = path.resolve(componentsDir, "..");
   const feedViewSrc = fs.readFileSync(path.join(uiSrcDir, "views", "FeedView.tsx"), "utf8");
+  const dailyListSrc = fs.readFileSync(path.join(uiSrcDir, "components", "DailyList.tsx"), "utf8");
   const appSrc = fs.readFileSync(path.join(uiSrcDir, "App.tsx"), "utf8");
 
   assert.equal(
@@ -332,9 +333,9 @@ test("Slice 5: background feed refreshes never flicker already-loaded article or
     false,
     "FeedView must pass a stable useCallback for onAutoFallback instead of an inline arrow",
   );
-  const listFeedBlock = feedViewSrc.slice(
-    feedViewSrc.indexOf("listFeed("),
-    feedViewSrc.indexOf("const handlePoolOrder"),
+  const listFeedBlock = dailyListSrc.slice(
+    dailyListSrc.indexOf("listFeed("),
+    dailyListSrc.indexOf("const handlePoolOrder"),
   );
   const depsMatch = listFeedBlock.match(/},\s*\[([^\]]+)\]\);/);
   assert.ok(depsMatch, "DailyList listFeed useEffect must have an explicit dependency array");
