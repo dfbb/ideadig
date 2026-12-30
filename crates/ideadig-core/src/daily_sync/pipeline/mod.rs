@@ -675,228 +675,278 @@ impl RecommenderPipeline {
         let valid_profile_ids: Vec<&str> = profile_specs.iter().map(|s| s.id.as_str()).collect();
         let default_profile_id = catalog_snap.config.default_profile.clone();
 
-        let p25_batches: Vec<Vec<(String, String)>> = kept
+        let mut pending_p25: Vec<(String, Vec<(String, String)>, bool)> = kept
             .chunks(P25_BATCH_SIZE)
-            .map(|c| c.to_vec())
+            .enumerate()
+            .map(|(bi, c)| (format!("b{bi}"), c.to_vec(), false))
             .collect();
-        let mut p25_jobs = Vec::with_capacity(p25_batches.len());
-        for batch in &p25_batches {
-            let batch_cands: Vec<P25Candidate> = batch
-                .iter()
-                .map(|(key, aid)| {
-                    let item = &prep_by_key[key];
-                    P25Candidate {
-                        item_id: aid.clone(),
-                        platform: item.cand.raw.platform.clone(),
-                        source: item
-                            .cand
-                            .source_title
-                            .clone()
-                            .or_else(|| item.cand.source_id.clone())
-                            .unwrap_or_else(|| item.cand.raw.platform.clone()),
-                        author: item.cand.raw.author.clone(),
-                        url: item.canonical_url.clone(),
-                        published_at: item.cand.raw.published_at.clone(),
-                        title: item.cand.raw.title.clone(),
-                        content: item.cand.raw.content.chars().take(2400).collect(),
-                        locked_profile_id: item.cand.static_route_profile_id.clone(),
-                    }
-                })
-                .collect();
-            let prompt = p25_understand_and_score_batch(&profile_specs, &batch_cands)?;
-            p25_jobs.push((batch_cands, prompt));
-        }
-
-        let mut p25_results: Vec<(usize, Result<(String, LlmJsonTrace)>)> = Vec::new();
         let llm_ref = &self.llm;
-        run_llm_queue(
-            llm_ref,
-            p25_jobs.len(),
-            |bi| {
-                let llm = llm_ref.clone();
-                let prompt = p25_jobs[bi].1.clone();
-                async move {
-                    let (val, trace) = llm
-                        .chat_json_with_trace::<serde_json::Value>(&prompt.system, &prompt.user)
-                        .await?;
-                    Ok((val.to_string(), trace))
-                }
-            },
-            |bi, res| p25_results.push((bi, res)),
-        )
-        .await;
-
         let mut understood: Vec<UnderstoodItem> = Vec::new();
-        for (bi, res) in p25_results {
-            let batch = &p25_batches[bi];
-            let (ref batch_cands, ref prompt) = p25_jobs[bi];
-            let batch_id = format!("p25_b{bi}_{}", Uuid::new_v4().simple());
-            let batch_tracks: Vec<FilterTrack> = batch
-                .iter()
-                .filter_map(|(k, _)| filter_log.track_for(&prep_by_key[k].canonical_url))
-                .collect();
-            match res {
-                Ok((_, trace)) => {
-                    let parsed = match parse_p25_response(
-                        &trace.raw_output,
-                        batch_cands,
-                        &valid_profile_ids,
-                    ) {
-                        Ok(list) => list,
-                        Err(err) => {
-                            let msg = format!("P25 batch {bi} parse failed: {err}");
-                            warn!("{msg}");
-                            stats.errors.push(msg);
-                            continue;
-                        }
-                    };
-                    if filter_log.is_enabled() {
-                        filter_log.write_batch_artifact(
-                            &batch_tracks,
-                            &FilterBatchArtifact {
-                                batch_id: batch_id.clone(),
-                                stage: FilterStage::UnderstandScore.as_str().to_owned(),
-                                model: Some(trace.model.clone()),
-                                algorithm: "P25 understand_and_score_batch".to_owned(),
-                                prompt_system: Some(prompt.system.clone()),
-                                prompt_user: Some(prompt.user.clone()),
-                                raw_output: Some(trace.raw_output.clone()),
-                                retried: false,
-                                error: None,
-                                created_at: Utc::now().to_rfc3339(),
-                            },
-                        );
-                    }
-                    for out in parsed {
-                        let Some((key, aid)) = batch.get(out.index) else {
-                            continue;
-                        };
-                        let item = &prep_by_key[key];
-                        let effective_profile = item
-                            .cand
-                            .static_route_profile_id
-                            .clone()
-                            .unwrap_or_else(|| {
-                                if valid_profile_ids.contains(&out.profile_id.as_str()) {
-                                    out.profile_id.clone()
-                                } else {
-                                    default_profile_id.clone()
-                                }
-                            });
-                        let quality_10 = compute_quality_10(
-                            out.scores.quality,
-                            out.scores.importance,
-                            out.scores.originality,
-                        );
-                        let features_json = json!({
-                            "topics": out.topics,
-                            "keywords": out.keywords,
-                            "claims": out.claims,
-                            "innovation": out.innovation,
-                        })
-                        .to_string();
-                        let tags_json = serde_json::to_string(&out.topics)
-                            .unwrap_or_else(|_| "[]".to_owned());
-                        let translated_title = {
-                            let t = out.zh_title.trim();
-                            (!t.is_empty()).then(|| t.to_owned())
-                        };
-                        self.db.update_article_understanding(
-                            aid,
-                            &ArticleUnderstandingUpdate {
-                                profile_id: Some(effective_profile.clone()),
-                                translated_title,
-                                features_json: Some(features_json),
-                                tags_json: Some(tags_json),
-                                quality_score_10: Some(out.scores.quality),
-                                importance_score_10: Some(out.scores.importance),
-                                originality_score_10: Some(out.scores.originality),
-                                info_gain_score_10: Some(out.scores.info_gain),
-                                quality_10: Some(quality_10),
-                            },
-                        )?;
-                        stats.understood_count += 1;
 
-                        let scores = vec![
-                            FilterScoreEntry::new("profile_id", "Profile", &effective_profile),
-                            FilterScoreEntry::new("quality_10", "质量均值(0-10)", format!("{quality_10:.2}")),
-                            FilterScoreEntry::new("info_gain_10", "信息增量(0-10)", format!("{:.2}", out.scores.info_gain)),
-                        ];
-                        if let Some(hit_topic) = first_blocked_topic(&out.topics, &blocked_topics) {
-                            stats.blocked_topic_filtered += 1;
-                            let reason = format!("命中话题屏蔽规则：{hit_topic}");
+        while !pending_p25.is_empty() {
+            let current_wave = std::mem::take(&mut pending_p25);
+            let mut p25_jobs = Vec::with_capacity(current_wave.len());
+            for (_, batch, _) in &current_wave {
+                let batch_cands: Vec<P25Candidate> = batch
+                    .iter()
+                    .map(|(key, aid)| {
+                        let item = &prep_by_key[key];
+                        P25Candidate {
+                            item_id: aid.clone(),
+                            platform: item.cand.raw.platform.clone(),
+                            source: item
+                                .cand
+                                .source_title
+                                .clone()
+                                .or_else(|| item.cand.source_id.clone())
+                                .unwrap_or_else(|| item.cand.raw.platform.clone()),
+                            author: item.cand.raw.author.clone(),
+                            url: item.canonical_url.clone(),
+                            published_at: item.cand.raw.published_at.clone(),
+                            title: item.cand.raw.title.clone(),
+                            content: item.cand.raw.content.chars().take(2400).collect(),
+                            locked_profile_id: item.cand.static_route_profile_id.clone(),
+                        }
+                    })
+                    .collect();
+                let prompt = p25_understand_and_score_batch(&profile_specs, &batch_cands)?;
+                p25_jobs.push((batch_cands, prompt));
+            }
+
+            let mut p25_results: Vec<(usize, Result<(String, LlmJsonTrace)>)> = Vec::new();
+            run_llm_queue(
+                llm_ref,
+                p25_jobs.len(),
+                |bi| {
+                    let llm = llm_ref.clone();
+                    let prompt = p25_jobs[bi].1.clone();
+                    async move {
+                        let (val, trace) = llm
+                            .chat_json_with_trace::<serde_json::Value>(&prompt.system, &prompt.user)
+                            .await?;
+                        Ok((val.to_string(), trace))
+                    }
+                },
+                |bi, res| p25_results.push((bi, res)),
+            )
+            .await;
+
+            for (bi, res) in p25_results {
+                let (ref label, ref batch, retried) = current_wave[bi];
+                let (ref batch_cands, ref prompt) = p25_jobs[bi];
+                let batch_id = format!("p25_{label}_{}", Uuid::new_v4().simple());
+                let batch_tracks: Vec<FilterTrack> = batch
+                    .iter()
+                    .filter_map(|(k, _)| filter_log.track_for(&prep_by_key[k].canonical_url))
+                    .collect();
+                match res {
+                    Ok((_, trace)) => {
+                        let parsed = match parse_p25_response(
+                            &trace.raw_output,
+                            batch_cands,
+                            &valid_profile_ids,
+                        ) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                let msg = format!("P25 batch {label} parse failed: {err}");
+                                warn!("{msg}");
+                                if filter_log.is_enabled() {
+                                    filter_log.write_batch_artifact(
+                                        &batch_tracks,
+                                        &FilterBatchArtifact {
+                                            batch_id: batch_id.clone(),
+                                            stage: FilterStage::UnderstandScore.as_str().to_owned(),
+                                            model: Some(trace.model.clone()),
+                                            algorithm: "P25 understand_and_score_batch".to_owned(),
+                                            prompt_system: Some(prompt.system.clone()),
+                                            prompt_user: Some(prompt.user.clone()),
+                                            raw_output: Some(trace.raw_output.clone()),
+                                            retried,
+                                            error: Some(err.to_string()),
+                                            created_at: Utc::now().to_rfc3339(),
+                                        },
+                                    );
+                                }
+                                if batch.len() > 1 {
+                                    let mid = batch.len() / 2;
+                                    pending_p25.push((
+                                        format!("{label}a"),
+                                        batch[..mid].to_vec(),
+                                        true,
+                                    ));
+                                    pending_p25.push((
+                                        format!("{label}b"),
+                                        batch[mid..].to_vec(),
+                                        true,
+                                    ));
+                                } else {
+                                    stats.errors.push(msg);
+                                    for (key, _) in batch {
+                                        let item = &prep_by_key[key];
+                                        filter_log.record_stage_step(
+                                            &item.canonical_url,
+                                            FilterStage::UnderstandScore,
+                                            "degraded",
+                                            "P25 understand_and_score_batch",
+                                            Some(trace.model.clone()),
+                                            Vec::new(),
+                                            format!("P25 解析失败：{err}"),
+                                            Some(batch_id.clone()),
+                                            None,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        if filter_log.is_enabled() {
+                            filter_log.write_batch_artifact(
+                                &batch_tracks,
+                                &FilterBatchArtifact {
+                                    batch_id: batch_id.clone(),
+                                    stage: FilterStage::UnderstandScore.as_str().to_owned(),
+                                    model: Some(trace.model.clone()),
+                                    algorithm: "P25 understand_and_score_batch".to_owned(),
+                                    prompt_system: Some(prompt.system.clone()),
+                                    prompt_user: Some(prompt.user.clone()),
+                                    raw_output: Some(trace.raw_output.clone()),
+                                    retried,
+                                    error: None,
+                                    created_at: Utc::now().to_rfc3339(),
+                                },
+                            );
+                        }
+                        for out in parsed {
+                            let Some((key, aid)) = batch.get(out.index) else {
+                                continue;
+                            };
+                            let item = &prep_by_key[key];
+                            let effective_profile = item
+                                .cand
+                                .static_route_profile_id
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    if valid_profile_ids.contains(&out.profile_id.as_str()) {
+                                        out.profile_id.clone()
+                                    } else {
+                                        default_profile_id.clone()
+                                    }
+                                });
+                            let quality_10 = compute_quality_10(
+                                out.scores.quality,
+                                out.scores.importance,
+                                out.scores.originality,
+                            );
+                            let features_json = json!({
+                                "topics": out.topics,
+                                "keywords": out.keywords,
+                                "claims": out.claims,
+                                "innovation": out.innovation,
+                            })
+                            .to_string();
+                            let tags_json = serde_json::to_string(&out.topics)
+                                .unwrap_or_else(|_| "[]".to_owned());
+                            let translated_title = {
+                                let t = out.zh_title.trim();
+                                (!t.is_empty()).then(|| t.to_owned())
+                            };
+                            self.db.update_article_understanding(
+                                aid,
+                                &ArticleUnderstandingUpdate {
+                                    profile_id: Some(effective_profile.clone()),
+                                    translated_title,
+                                    features_json: Some(features_json),
+                                    tags_json: Some(tags_json),
+                                    quality_score_10: Some(out.scores.quality),
+                                    importance_score_10: Some(out.scores.importance),
+                                    originality_score_10: Some(out.scores.originality),
+                                    info_gain_score_10: Some(out.scores.info_gain),
+                                    quality_10: Some(quality_10),
+                                },
+                            )?;
+                            stats.understood_count += 1;
+
+                            let scores = vec![
+                                FilterScoreEntry::new("profile_id", "Profile", &effective_profile),
+                                FilterScoreEntry::new("quality_10", "质量均值(0-10)", format!("{quality_10:.2}")),
+                                FilterScoreEntry::new("info_gain_10", "信息增量(0-10)", format!("{:.2}", out.scores.info_gain)),
+                            ];
+                            if let Some(hit_topic) = first_blocked_topic(&out.topics, &blocked_topics) {
+                                stats.blocked_topic_filtered += 1;
+                                let reason = format!("命中话题屏蔽规则：{hit_topic}");
+                                filter_log.record_stage_step(
+                                    &item.canonical_url,
+                                    FilterStage::UnderstandScore,
+                                    "filtered",
+                                    "P25 + block_rules(topic)",
+                                    Some(trace.model.clone()),
+                                    scores,
+                                    reason.clone(),
+                                    Some(batch_id.clone()),
+                                    None,
+                                );
+                                filter_log.set_final(&item.canonical_url, "blocked_topic", reason, Some(&effective_profile), None);
+                                continue;
+                            }
                             filter_log.record_stage_step(
                                 &item.canonical_url,
                                 FilterStage::UnderstandScore,
-                                "filtered",
-                                "P25 + block_rules(topic)",
+                                "passed",
+                                "P25 understand_and_score_batch",
                                 Some(trace.model.clone()),
                                 scores,
-                                reason.clone(),
+                                format!("路由至 {effective_profile}，质量 {quality_10:.2}/10"),
                                 Some(batch_id.clone()),
                                 None,
                             );
-                            filter_log.set_final(&item.canonical_url, "blocked_topic", reason, Some(&effective_profile), None);
-                            continue;
-                        }
-                        filter_log.record_stage_step(
-                            &item.canonical_url,
-                            FilterStage::UnderstandScore,
-                            "passed",
-                            "P25 understand_and_score_batch",
-                            Some(trace.model.clone()),
-                            scores,
-                            format!("路由至 {effective_profile}，质量 {quality_10:.2}/10"),
-                            Some(batch_id.clone()),
-                            None,
-                        );
-                        let mut fixed_out = out;
-                        fixed_out.profile_id = effective_profile;
-                        understood.push(UnderstoodItem {
-                            key: key.clone(),
-                            article_id: aid.clone(),
-                            p25: fixed_out,
-                            quality_10,
-                            info_gain: 0.0,
-                            topic_penalty: 0.0,
-                            repeat_event_cluster: false,
-                            half_life_days: item.half_life_days,
-                            coarse_breakdown: UnifiedRankBreakdown {
-                                quality_norm: 0.0,
-                                local_interest: item.local_interest,
-                                llm_semantic: 0.0,
+                            let mut fixed_out = out;
+                            fixed_out.profile_id = effective_profile;
+                            understood.push(UnderstoodItem {
+                                key: key.clone(),
+                                article_id: aid.clone(),
+                                p25: fixed_out,
+                                quality_10,
                                 info_gain: 0.0,
-                                explore: item.explore,
-                                is_coarse: true,
-                                pre_decay_score: 0.0,
-                                time_decay: 1.0,
                                 topic_penalty: 0.0,
-                                cluster_penalty: 0.0,
-                                total_penalty: 0.0,
-                                final_score: 0.0,
-                            },
-                            final_breakdown: None,
-                            recommend_reason: None,
-                        });
+                                repeat_event_cluster: false,
+                                half_life_days: item.half_life_days,
+                                coarse_breakdown: UnifiedRankBreakdown {
+                                    quality_norm: 0.0,
+                                    local_interest: item.local_interest,
+                                    llm_semantic: 0.0,
+                                    info_gain: 0.0,
+                                    explore: item.explore,
+                                    is_coarse: true,
+                                    pre_decay_score: 0.0,
+                                    time_decay: 1.0,
+                                    topic_penalty: 0.0,
+                                    cluster_penalty: 0.0,
+                                    total_penalty: 0.0,
+                                    final_score: 0.0,
+                                },
+                                final_breakdown: None,
+                                recommend_reason: None,
+                            });
+                        }
                     }
-                }
-                Err(err) => {
-                    let msg = format!("P25 batch {bi} failed: {err}");
-                    warn!("{msg}");
-                    stats.errors.push(msg);
-                    for (key, _) in batch {
-                        let item = &prep_by_key[key];
-                        filter_log.record_stage_step(
-                            &item.canonical_url,
-                            FilterStage::UnderstandScore,
-                            "degraded",
-                            "P25 understand_and_score_batch",
-                            None,
-                            Vec::new(),
-                            format!("P25 调用失败：{err}"),
-                            Some(batch_id.clone()),
-                            None,
-                        );
+                    Err(err) => {
+                        let msg = format!("P25 batch {label} failed: {err}");
+                        warn!("{msg}");
+                        stats.errors.push(msg);
+                        for (key, _) in batch {
+                            let item = &prep_by_key[key];
+                            filter_log.record_stage_step(
+                                &item.canonical_url,
+                                FilterStage::UnderstandScore,
+                                "degraded",
+                                "P25 understand_and_score_batch",
+                                None,
+                                Vec::new(),
+                                format!("P25 调用失败：{err}"),
+                                Some(batch_id.clone()),
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -1010,103 +1060,142 @@ impl RecommenderPipeline {
             .get_active_interest_persona()?
             .map(|r| r.content_md)
             .unwrap_or_default();
-        let p26_batches: Vec<Vec<usize>> = (0..coarse_kept.len())
+        let mut pending_p26: Vec<(String, Vec<usize>, bool)> = (0..coarse_kept.len())
             .collect::<Vec<_>>()
             .chunks(P26_BATCH_SIZE)
-            .map(|c| c.to_vec())
+            .enumerate()
+            .map(|(bi, c)| (format!("b{bi}"), c.to_vec(), false))
             .collect();
-        let mut p26_jobs = Vec::with_capacity(p26_batches.len());
-        for indices in &p26_batches {
-            let batch_cands: Vec<P26Candidate> = indices
-                .iter()
-                .map(|&idx| {
-                    let u = &coarse_kept[idx];
-                    let item = &prep_by_key[&u.key];
-                    let zh_title = {
-                        let t = u.p25.zh_title.trim();
-                        (!t.is_empty()).then(|| t.to_owned())
-                    };
-                    P26Candidate {
-                        item_id: u.article_id.clone(),
-                        title: item.cand.raw.title.clone(),
-                        zh_title,
-                        profile_id: u.p25.profile_id.clone(),
-                        topics: u.p25.topics.clone(),
-                        keywords: u.p25.keywords.clone(),
-                        claims: u.p25.claims.clone(),
-                        innovation: u.p25.innovation.clone(),
-                    }
-                })
-                .collect();
-            let prompt = p26_rerank_batch(&persona_md, &batch_cands)?;
-            p26_jobs.push((batch_cands, prompt));
-        }
-
-        let mut p26_results: Vec<(usize, Result<(String, LlmJsonTrace)>)> = Vec::new();
-        run_llm_queue(
-            llm_ref,
-            p26_jobs.len(),
-            |bi| {
-                let llm = llm_ref.clone();
-                let prompt = p26_jobs[bi].1.clone();
-                async move {
-                    let (val, trace) = llm
-                        .chat_json_with_trace::<serde_json::Value>(&prompt.system, &prompt.user)
-                        .await?;
-                    Ok((val.to_string(), trace))
-                }
-            },
-            |bi, res| p26_results.push((bi, res)),
-        )
-        .await;
-
         let mut reranked_map: HashMap<usize, (P26ItemOutput, String, String)> = HashMap::new();
-        for (bi, res) in p26_results {
-            let indices = &p26_batches[bi];
-            let (ref batch_cands, ref prompt) = p26_jobs[bi];
-            let batch_id = format!("p26_b{bi}_{}", Uuid::new_v4().simple());
-            let batch_tracks: Vec<FilterTrack> = indices
-                .iter()
-                .filter_map(|&idx| filter_log.track_for(&prep_by_key[&coarse_kept[idx].key].canonical_url))
-                .collect();
-            match res {
-                Ok((_, trace)) => {
-                    let parsed = match parse_p26_response(&trace.raw_output, batch_cands) {
-                        Ok(list) => list,
-                        Err(err) => {
-                            let msg = format!("P26 batch {bi} parse failed: {err}");
-                            warn!("{msg}");
-                            stats.errors.push(msg);
-                            continue;
+
+        while !pending_p26.is_empty() {
+            let current_wave = std::mem::take(&mut pending_p26);
+            let mut p26_jobs = Vec::with_capacity(current_wave.len());
+            for (_, indices, _) in &current_wave {
+                let batch_cands: Vec<P26Candidate> = indices
+                    .iter()
+                    .map(|&idx| {
+                        let u = &coarse_kept[idx];
+                        let item = &prep_by_key[&u.key];
+                        let zh_title = {
+                            let t = u.p25.zh_title.trim();
+                            (!t.is_empty()).then(|| t.to_owned())
+                        };
+                        P26Candidate {
+                            item_id: u.article_id.clone(),
+                            title: item.cand.raw.title.clone(),
+                            zh_title,
+                            profile_id: u.p25.profile_id.clone(),
+                            topics: u.p25.topics.clone(),
+                            keywords: u.p25.keywords.clone(),
+                            claims: u.p25.claims.clone(),
+                            innovation: u.p25.innovation.clone(),
                         }
-                    };
-                    if filter_log.is_enabled() {
-                        filter_log.write_batch_artifact(
-                            &batch_tracks,
-                            &FilterBatchArtifact {
-                                batch_id: batch_id.clone(),
-                                stage: FilterStage::LlmRerank.as_str().to_owned(),
-                                model: Some(trace.model.clone()),
-                                algorithm: "P26 llm_rerank_batch".to_owned(),
-                                prompt_system: Some(prompt.system.clone()),
-                                prompt_user: Some(prompt.user.clone()),
-                                raw_output: Some(trace.raw_output.clone()),
-                                retried: false,
-                                error: None,
-                                created_at: Utc::now().to_rfc3339(),
-                            },
-                        );
+                    })
+                    .collect();
+                let prompt = p26_rerank_batch(&persona_md, &batch_cands)?;
+                p26_jobs.push((batch_cands, prompt));
+            }
+
+            let mut p26_results: Vec<(usize, Result<(String, LlmJsonTrace)>)> = Vec::new();
+            run_llm_queue(
+                llm_ref,
+                p26_jobs.len(),
+                |bi| {
+                    let llm = llm_ref.clone();
+                    let prompt = p26_jobs[bi].1.clone();
+                    async move {
+                        let (val, trace) = llm
+                            .chat_json_with_trace::<serde_json::Value>(&prompt.system, &prompt.user)
+                            .await?;
+                        Ok((val.to_string(), trace))
                     }
-                    for out in parsed {
-                        if let Some(&global_idx) = indices.get(out.index) {
-                            reranked_map.insert(global_idx, (out, trace.model.clone(), batch_id.clone()));
+                },
+                |bi, res| p26_results.push((bi, res)),
+            )
+            .await;
+
+            for (bi, res) in p26_results {
+                let (ref label, ref indices, retried) = current_wave[bi];
+                let (ref batch_cands, ref prompt) = p26_jobs[bi];
+                let batch_id = format!("p26_{label}_{}", Uuid::new_v4().simple());
+                let batch_tracks: Vec<FilterTrack> = indices
+                    .iter()
+                    .filter_map(|&idx| {
+                        filter_log.track_for(&prep_by_key[&coarse_kept[idx].key].canonical_url)
+                    })
+                    .collect();
+                match res {
+                    Ok((_, trace)) => {
+                        let parsed = match parse_p26_response(&trace.raw_output, batch_cands) {
+                            Ok(list) => list,
+                            Err(err) => {
+                                let msg = format!("P26 batch {label} parse failed: {err}");
+                                warn!("{msg}");
+                                if filter_log.is_enabled() {
+                                    filter_log.write_batch_artifact(
+                                        &batch_tracks,
+                                        &FilterBatchArtifact {
+                                            batch_id: batch_id.clone(),
+                                            stage: FilterStage::LlmRerank.as_str().to_owned(),
+                                            model: Some(trace.model.clone()),
+                                            algorithm: "P26 llm_rerank_batch".to_owned(),
+                                            prompt_system: Some(prompt.system.clone()),
+                                            prompt_user: Some(prompt.user.clone()),
+                                            raw_output: Some(trace.raw_output.clone()),
+                                            retried,
+                                            error: Some(err.to_string()),
+                                            created_at: Utc::now().to_rfc3339(),
+                                        },
+                                    );
+                                }
+                                if indices.len() > 1 {
+                                    let mid = indices.len() / 2;
+                                    pending_p26.push((
+                                        format!("{label}a"),
+                                        indices[..mid].to_vec(),
+                                        true,
+                                    ));
+                                    pending_p26.push((
+                                        format!("{label}b"),
+                                        indices[mid..].to_vec(),
+                                        true,
+                                    ));
+                                } else {
+                                    stats.errors.push(msg);
+                                }
+                                continue;
+                            }
+                        };
+                        if filter_log.is_enabled() {
+                            filter_log.write_batch_artifact(
+                                &batch_tracks,
+                                &FilterBatchArtifact {
+                                    batch_id: batch_id.clone(),
+                                    stage: FilterStage::LlmRerank.as_str().to_owned(),
+                                    model: Some(trace.model.clone()),
+                                    algorithm: "P26 llm_rerank_batch".to_owned(),
+                                    prompt_system: Some(prompt.system.clone()),
+                                    prompt_user: Some(prompt.user.clone()),
+                                    raw_output: Some(trace.raw_output.clone()),
+                                    retried,
+                                    error: None,
+                                    created_at: Utc::now().to_rfc3339(),
+                                },
+                            );
+                        }
+                        for out in parsed {
+                            if let Some(&global_idx) = indices.get(out.index) {
+                                reranked_map
+                                    .insert(global_idx, (out, trace.model.clone(), batch_id.clone()));
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    let msg = format!("P26 batch {bi} failed: {err}");
-                    warn!("{msg}");
-                    stats.errors.push(msg);
+                    Err(err) => {
+                        let msg = format!("P26 batch {label} failed: {err}");
+                        warn!("{msg}");
+                        stats.errors.push(msg);
+                    }
                 }
             }
         }

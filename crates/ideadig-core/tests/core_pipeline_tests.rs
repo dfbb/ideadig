@@ -4374,3 +4374,212 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
     assert!(stages.iter().all(|s| s == "rss_classify"));
     assert!(!stages.is_empty());
 }
+
+#[tokio::test]
+async fn p25_and_p26_split_retry_recovers_from_shifted_llm_batch_without_corrupting_titles() {
+    use ideadig_connectors::RawFeedItem;
+    use ideadig_core::{
+        ContentProfileCatalog, ContentProfileCatalogConfig, LocalInterestModel, PipelineCandidate,
+        PipelineInput, RecommendationConfig, RecommenderPipeline,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("db"));
+
+    let encoder = Arc::new(HashTestEncoder::new("test-p25-shift-v1"));
+    let local_model = Arc::new(LocalInterestModel::with_encoder(encoder, &db).expect("model"));
+    let catalog = Arc::new(ContentProfileCatalog::load(paths.clone(), None).expect("catalog"));
+    catalog
+        .save_config(ContentProfileCatalogConfig {
+            daily_max_items: 10,
+            ..catalog.config()
+        })
+        .expect("set daily_max=10");
+
+    let p25_calls = Arc::new(AtomicUsize::new(0));
+    let p26_calls = Arc::new(AtomicUsize::new(0));
+    let p25_calls_c = Arc::clone(&p25_calls);
+    let p26_calls_c = Arc::clone(&p26_calls);
+
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let p25_c = Arc::clone(&p25_calls_c);
+            let p26_c = Arc::clone(&p26_calls_c);
+            async move {
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                let usr = body["messages"][1]["content"].as_str().unwrap_or("");
+                if sys.contains("理解与评分") {
+                    p25_c.fetch_add(1, Ordering::SeqCst);
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    if arr.len() >= 4 {
+                        // Simulate DeepSeek-V4-Flash dropping item 1 and shifting indices 1..2.
+                        let shifted = vec![
+                            json!({
+                                "index": 0,
+                                "item_id": arr[0]["item_id"],
+                                "profile_id": "ai-research",
+                                "zh_title": format!("中文:{}", arr[0]["title"].as_str().unwrap()),
+                                "topics": ["视觉"],
+                                "keywords": ["vqa"],
+                                "claims": ["claim0"],
+                                "innovation": "inn0",
+                                "scores": { "quality": 8.0, "importance": 8.0, "originality": 8.0, "info_gain": 8.0 }
+                            }),
+                            json!({
+                                "index": 1,
+                                "item_id": arr[2]["item_id"],
+                                "profile_id": "tech-news",
+                                "zh_title": "错位标题-绝不能写入",
+                                "topics": ["招聘"],
+                                "keywords": ["job"],
+                                "claims": [],
+                                "innovation": "",
+                                "scores": { "quality": 1.0, "importance": 1.0, "originality": 1.0, "info_gain": 1.0 }
+                            }),
+                            json!({
+                                "index": 2,
+                                "item_id": arr[3]["item_id"],
+                                "profile_id": "ai-creator",
+                                "zh_title": "错位标题2-绝不能写入",
+                                "topics": ["配置"],
+                                "keywords": ["cfg"],
+                                "claims": [],
+                                "innovation": "",
+                                "scores": { "quality": 2.0, "importance": 2.0, "originality": 2.0, "info_gain": 2.0 }
+                            }),
+                        ];
+                        return Json(json!({ "choices": [{ "message": { "content": json!({ "results": shifted }).to_string() } }] }));
+                    }
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let title = it["title"].as_str().unwrap();
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "profile_id": "ai-research",
+                                "zh_title": format!("中文:{title}"),
+                                "topics": [format!("前沿研究:{title}")],
+                                "keywords": ["arxiv"],
+                                "claims": [format!("观点:{title}")],
+                                "innovation": format!("创新:{title}"),
+                                "scores": { "quality": 8.5, "importance": 8.0, "originality": 8.0, "info_gain": 8.0 }
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else if sys.contains("精排") {
+                    p26_c.fetch_add(1, Ordering::SeqCst);
+                    let start = usr.find("<untrusted_items>").unwrap() + "<untrusted_items>".len();
+                    let end = usr.find("</untrusted_items>").unwrap();
+                    let arr: Vec<Value> = serde_json::from_str(usr[start..end].trim()).unwrap();
+                    if arr.len() >= 4 {
+                        // Simulate P26 swapping item_ids across index 0 and 1.
+                        let bad = vec![
+                            json!({ "index": 0, "item_id": arr[1]["item_id"], "semantic": 0.1, "recommend_reason": "错位精排理由0" }),
+                            json!({ "index": 1, "item_id": arr[0]["item_id"], "semantic": 0.1, "recommend_reason": "错位精排理由1" }),
+                            json!({ "index": 2, "item_id": arr[2]["item_id"], "semantic": 0.8, "recommend_reason": "ok2" }),
+                            json!({ "index": 3, "item_id": arr[3]["item_id"], "semantic": 0.8, "recommend_reason": "ok3" }),
+                        ];
+                        return Json(json!({ "choices": [{ "message": { "content": json!({ "results": bad }).to_string() } }] }));
+                    }
+                    let results: Vec<Value> = arr
+                        .iter()
+                        .map(|it| {
+                            let title = it["title"].as_str().unwrap();
+                            json!({
+                                "index": it["index"],
+                                "item_id": it["item_id"],
+                                "semantic": 0.85,
+                                "recommend_reason": format!("理由:{title}")
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "choices": [{ "message": { "content": json!({ "results": results }).to_string() } }] }))
+                } else {
+                    Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                }
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(base_url, "tok", "mock-model")
+        .unwrap()
+        .without_free_fallback();
+    let pipeline = RecommenderPipeline::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        local_model,
+        catalog,
+        None,
+        None,
+    )
+    .with_recommendation(RecommendationConfig::default());
+
+    let titles = [
+        "Beyond Invariance Typed Multiview",
+        "PROVE Visual Reasoning VQA",
+        "Eta0 RL Embodied Intelligence",
+        "Sparse Attention Million Context",
+    ];
+    let now = Utc::now();
+    let candidates: Vec<PipelineCandidate> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| PipelineCandidate {
+            source_id: Some(format!("src_{i}")),
+            source_title: Some(format!("Source {i}")),
+            raw: RawFeedItem {
+                external_id: format!("arxiv_2612_4530{i}"),
+                url: format!("https://arxiv.org/abs/2612.4530{i}v1"),
+                title: (*title).to_owned(),
+                author: Some(format!("Author {i}")),
+                platform: "arxiv".to_owned(),
+                published_at: Some(now.to_rfc3339()),
+                content: format!("Detailed experimental paper body for {title} with unique benchmarks #{i}."),
+                is_bookmark: false,
+                needs_full_text: false,
+            },
+            static_route_profile_id: None,
+            is_just_persisted_rss: false,
+        })
+        .collect();
+
+    let stats = pipeline
+        .run(
+            PipelineInput {
+                feed_date: "2026-12-30".to_owned(),
+                now,
+                candidates,
+                run_id: "run_p25_shift".to_owned(),
+                debug_log: false,
+            },
+            None,
+        )
+        .await
+        .expect("pipeline run");
+
+    assert_eq!(stats.understood_count, 4, "all 4 items recovered via split retry");
+    assert_eq!(stats.reranked_count, 4, "all 4 items reranked via split retry");
+    assert_eq!(stats.selected_ids.len(), 4);
+    assert!(p25_calls.load(Ordering::SeqCst) >= 3, "initial 4-batch + split retries");
+    assert!(p26_calls.load(Ordering::SeqCst) >= 3, "initial 4-batch + split retries");
+
+    let rows: Vec<_> = stats
+        .selected_ids
+        .iter()
+        .map(|id| db.get_article(id).unwrap().expect("article row"))
+        .collect();
+    for title in titles {
+        let row = rows.iter().find(|r| r.title == title).expect("article row");
+        assert_eq!(row.translated_title.as_deref(), Some(format!("中文:{title}").as_str()));
+        assert_eq!(row.recommend_reason.as_deref(), Some(format!("理由:{title}").as_str()));
+        assert_eq!(row.profile_id.as_deref(), Some("ai-research"));
+    }
+}

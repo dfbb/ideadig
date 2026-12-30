@@ -1182,6 +1182,45 @@ fn clamp_score(value: f64, min: f64, max: f64, field: &str) -> Result<f64> {
     Ok(value.clamp(min, max))
 }
 
+fn validate_batch_item_id(
+    stage: &str,
+    index: usize,
+    expected_id: &str,
+    raw_id: &str,
+    batch_len: usize,
+) -> Result<String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        if batch_len == 1 {
+            return Ok(expected_id.to_owned());
+        }
+        return Err(CoreError::Llm(format!(
+            "{stage} missing item_id for index {index} in {batch_len}-item batch (expected `{expected_id}`)"
+        )));
+    }
+    if trimmed != expected_id {
+        return Err(CoreError::Llm(format!(
+            "{stage} item_id mismatch for index {index}: expected `{expected_id}`, got `{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn ensure_batch_complete(stage: &str, seen: &[bool], got: usize) -> Result<()> {
+    if seen.iter().all(|&s| s) {
+        return Ok(());
+    }
+    let missing: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &present)| (!present).then_some(idx))
+        .collect();
+    Err(CoreError::Llm(format!(
+        "{stage} incomplete batch: got {got} of {} items (missing indices {missing:?})",
+        seen.len()
+    )))
+}
+
 pub fn parse_p25_response(
     raw: &str,
     items: &[P25Candidate],
@@ -1208,9 +1247,13 @@ pub fn parse_p25_response(
         seen[out.index] = true;
 
         let candidate = &items[out.index];
-        if out.item_id.trim().is_empty() {
-            out.item_id = candidate.item_id.clone();
-        }
+        out.item_id = validate_batch_item_id(
+            "P25",
+            out.index,
+            &candidate.item_id,
+            &out.item_id,
+            items.len(),
+        )?;
         if let Some(locked) = candidate
             .locked_profile_id
             .as_deref()
@@ -1232,6 +1275,7 @@ pub fn parse_p25_response(
         out.scores.info_gain = clamp_score(out.scores.info_gain, 0.0, 10.0, "scores.info_gain")?;
     }
 
+    ensure_batch_complete("P25", &seen, parsed.results.len())?;
     parsed.results.sort_by_key(|r| r.index);
     Ok(parsed.results)
 }
@@ -1362,9 +1406,13 @@ pub fn parse_p26_response(raw: &str, items: &[P26Candidate]) -> Result<Vec<P26It
         }
         seen[out.index] = true;
 
-        if out.item_id.trim().is_empty() {
-            out.item_id = items[out.index].item_id.clone();
-        }
+        out.item_id = validate_batch_item_id(
+            "P26",
+            out.index,
+            &items[out.index].item_id,
+            &out.item_id,
+            items.len(),
+        )?;
         out.semantic = clamp_score(out.semantic, 0.0, 1.0, "semantic")?;
         out.recommend_reason = out.recommend_reason.trim().to_owned();
         if out.recommend_reason.is_empty() {
@@ -1375,6 +1423,7 @@ pub fn parse_p26_response(raw: &str, items: &[P26Candidate]) -> Result<Vec<P26It
         }
     }
 
+    ensure_batch_complete("P26", &seen, parsed.results.len())?;
     parsed.results.sort_by_key(|r| r.index);
     Ok(parsed.results)
 }
@@ -1890,6 +1939,58 @@ mod tests {
     }
 
     #[test]
+    fn p25_rejects_shifted_item_id_incomplete_or_missing_multi_item_id() {
+        let mk = |id: &str, title: &str| P25Candidate {
+            item_id: id.to_owned(),
+            platform: "arxiv".to_owned(),
+            source: "arxiv".to_owned(),
+            author: None,
+            url: format!("https://arxiv.org/abs/{id}"),
+            published_at: None,
+            title: title.to_owned(),
+            content: "body".to_owned(),
+            locked_profile_id: None,
+        };
+        let items = vec![
+            mk("item_a", "Paper A"),
+            mk("item_b", "Paper B"),
+            mk("item_c", "Paper C"),
+        ];
+        let valid = &["ai-research", "tech-news"];
+
+        // Shifted + incomplete batch (LLM dropped item_b and placed item_c at index 1).
+        let shifted = r#"{"results":[
+            {"index":0,"item_id":"item_a","profile_id":"ai-research","zh_title":"论文A","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}},
+            {"index":1,"item_id":"item_c","profile_id":"tech-news","zh_title":"论文C","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":2,"importance":2,"originality":2,"info_gain":2}}
+        ]}"#;
+        assert!(parse_p25_response(shifted, &items, valid).is_err());
+
+        // Complete length but swapped item_id between index 1 and index 2.
+        let swapped = r#"{"results":[
+            {"index":0,"item_id":"item_a","profile_id":"ai-research","zh_title":"论文A","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}},
+            {"index":1,"item_id":"item_c","profile_id":"ai-research","zh_title":"论文C","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}},
+            {"index":2,"item_id":"item_b","profile_id":"ai-research","zh_title":"论文B","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}}
+        ]}"#;
+        assert!(parse_p25_response(swapped, &items, valid).is_err());
+
+        // Missing item_id in a multi-item batch cannot guarantee alignment.
+        let missing_id = r#"{"results":[
+            {"index":0,"item_id":"","profile_id":"ai-research","zh_title":"论文A","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}},
+            {"index":1,"item_id":"item_b","profile_id":"ai-research","zh_title":"论文B","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}},
+            {"index":2,"item_id":"item_c","profile_id":"ai-research","zh_title":"论文C","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}}
+        ]}"#;
+        assert!(parse_p25_response(missing_id, &items, valid).is_err());
+
+        // Single-item batch with omitted item_id is unambiguous and allowed.
+        let single_omitted = r#"{"results":[
+            {"index":0,"profile_id":"ai-research","zh_title":"论文A","topics":["AI"],"keywords":["k"],"claims":["c"],"innovation":"","scores":{"quality":7,"importance":7,"originality":7,"info_gain":7}}
+        ]}"#;
+        let parsed = parse_p25_response(single_omitted, &items[..1], valid).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].item_id, "item_a");
+    }
+
+    #[test]
     fn p26_rerank_batch_enforces_limit_and_parses_semantic_and_reason() {
         let items = vec![
             P26Candidate {
@@ -1948,6 +2049,41 @@ mod tests {
 
         let empty_reason = r#"{"results":[{"index":0,"semantic":0.5,"recommend_reason":"   "}]}"#;
         assert!(parse_p26_response(empty_reason, &items).is_err());
+    }
+
+    #[test]
+    fn p26_rejects_shifted_item_id_incomplete_or_missing_multi_item_id() {
+        let mk = |id: &str, title: &str| P26Candidate {
+            item_id: id.to_owned(),
+            title: title.to_owned(),
+            zh_title: Some(title.to_owned()),
+            profile_id: "ai-research".to_owned(),
+            topics: vec!["AI".to_owned()],
+            keywords: vec!["k".to_owned()],
+            claims: vec!["c".to_owned()],
+            innovation: String::new(),
+        };
+        let items = vec![mk("it_1", "A"), mk("it_2", "B")];
+
+        let incomplete = r#"{"results":[{"index":0,"item_id":"it_1","semantic":0.8,"recommend_reason":"理由A"}]}"#;
+        assert!(parse_p26_response(incomplete, &items).is_err());
+
+        let swapped = r#"{"results":[
+            {"index":0,"item_id":"it_2","semantic":0.8,"recommend_reason":"理由B"},
+            {"index":1,"item_id":"it_1","semantic":0.7,"recommend_reason":"理由A"}
+        ]}"#;
+        assert!(parse_p26_response(swapped, &items).is_err());
+
+        let missing_id = r#"{"results":[
+            {"index":0,"semantic":0.8,"recommend_reason":"理由A"},
+            {"index":1,"item_id":"it_2","semantic":0.7,"recommend_reason":"理由B"}
+        ]}"#;
+        assert!(parse_p26_response(missing_id, &items).is_err());
+
+        let single_omitted = r#"{"results":[{"index":0,"semantic":0.8,"recommend_reason":"理由A"}]}"#;
+        let parsed = parse_p26_response(single_omitted, &items[..1]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].item_id, "it_1");
     }
 
     #[test]
