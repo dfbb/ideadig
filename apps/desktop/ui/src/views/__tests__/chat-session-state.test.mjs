@@ -124,3 +124,82 @@ test("chatSessionState helpers honor injected non-zh translator", async () => {
     /Evolution timed out after 0s\. Please retry\./
   );
 });
+
+test("splitThinkContent strips matched, unclosed, and orphan think blocks while preserving visible text", () => {
+  assert.deepEqual(chatState.splitThinkContent("Plain answer"), {
+    thinking: "",
+    content: "Plain answer",
+  });
+
+  assert.deepEqual(
+    chatState.splitThinkContent("<think>step 1</think>\n\nFinal answer"),
+    {
+      thinking: "step 1",
+      content: "Final answer",
+    }
+  );
+
+  assert.deepEqual(
+    chatState.splitThinkContent("<think>first</think>mid<think>second</think>  body"),
+    {
+      thinking: "first\nsecond",
+      content: "mid  body",
+    }
+  );
+
+  assert.deepEqual(
+    chatState.splitThinkContent("prefix<think>still streaming"),
+    {
+      thinking: "still streaming",
+      content: "prefix",
+    }
+  );
+
+  assert.deepEqual(
+    chatState.splitThinkContent("prompt thought</think>\nVisible reply"),
+    {
+      thinking: "prompt thought",
+      content: "Visible reply",
+    }
+  );
+
+  assert.deepEqual(
+    chatState.splitThinkContent("<think>a</think>b</think>c"),
+    {
+      thinking: "a\nb",
+      content: "c",
+    }
+  );
+});
+
+test("getSkillDisplay and getSkillTitle map known skills via translator and fall back to slash name", () => {
+  const dict = {
+    "chat.skill.contradiction-audit.title": "Contradiction Audit",
+    "chat.skill.contradiction-audit.summary": "Find conflicts across notes.",
+  };
+  const mockT = (key) => dict[key] ?? key;
+
+  assert.deepEqual(
+    chatState.getSkillDisplay(
+      { name: "contradiction-audit", description: "ignored desc" },
+      mockT
+    ),
+    {
+      title: "Contradiction Audit",
+      summary: "Find conflicts across notes.",
+    }
+  );
+  assert.equal(chatState.getSkillTitle("contradiction-audit", mockT), "Contradiction Audit");
+
+  assert.deepEqual(
+    chatState.getSkillDisplay(
+      { name: "custom-skill", description: "Custom summary" },
+      mockT
+    ),
+    {
+      title: "/custom-skill",
+      summary: "Custom summary",
+    }
+  );
+  assert.equal(chatState.getSkillTitle("custom-skill", mockT), "/custom-skill");
+});

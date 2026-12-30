@@ -1,27 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   AtSign,
-  BookMarked,
   BookOpen,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Copy,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  PenTool,
-  Plus,
-  RotateCcw,
-  Search,
-  Send,
-  Settings,
   Sparkles,
-  Square,
   Terminal,
-  X,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
 import {
@@ -43,59 +29,21 @@ import type {
   PiSkillSummary,
   WikiSearchHit,
 } from "../lib/types";
-import { MarkdownView } from "../components/MarkdownView";
-import {
-  defaultZhTranslator,
-  useI18n,
-  type TranslateFn,
-  type TranslationKey,
-} from "../i18n";
+import { useI18n, type TranslationKey } from "../i18n";
 import {
   PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
   applyCrossViewSeedDraft,
   buildArticleStarterPrompts,
   buildConfirmEvolutionPayload,
+  getSkillDisplay,
   resolveInitialActiveSessionId,
+  splitThinkContent,
   withEvolutionTimeout,
   type ChatDraftState,
 } from "./chatSessionState";
-
-const SKILL_META_KEYS: Record<string, { titleKey: TranslationKey; summaryKey: TranslationKey }> = {
-  "contradiction-audit": {
-    titleKey: "chat.skill.contradiction-audit.title",
-    summaryKey: "chat.skill.contradiction-audit.summary",
-  },
-  "methodology-deep-dive": {
-    titleKey: "chat.skill.methodology-deep-dive.title",
-    summaryKey: "chat.skill.methodology-deep-dive.summary",
-  },
-  pptx: {
-    titleKey: "chat.skill.pptx.title",
-    summaryKey: "chat.skill.pptx.summary",
-  },
-  "topic-research": {
-    titleKey: "chat.skill.topic-research.title",
-    summaryKey: "chat.skill.topic-research.summary",
-  },
-  "writing-coach": {
-    titleKey: "chat.skill.writing-coach.title",
-    summaryKey: "chat.skill.writing-coach.summary",
-  },
-};
-
-const TOOL_LABEL_KEYS: Record<string, TranslationKey> = {
-  wiki_search: "chat.tool.wiki_search",
-  wiki_read: "chat.tool.wiki_read",
-  wiki_list: "chat.tool.wiki_list",
-  wiki_graph: "chat.tool.wiki_graph",
-  corpus_search: "chat.tool.corpus_search",
-  feed_query: "chat.tool.feed_query",
-  feed_search: "chat.tool.feed_search",
-  social_search: "chat.tool.social_search",
-  web_search: "chat.tool.web_search",
-  wiki_propose_evolution: "chat.tool.wiki_propose_evolution",
-  studio_create_blueprint: "chat.tool.studio_create_blueprint",
-};
+import { ChatComposer } from "./chat/ChatComposer";
+import { ChatMessageItem, type ChatMessage } from "./chat/ChatMessageItem";
+import { ChatContextSidebar, ChatSessionSidebar } from "./chat/ChatSidebar";
 
 const WIKI_DIR_KEYS: Record<string, TranslationKey> = {
   claims: "chat.wikiDir.claims",
@@ -136,83 +84,6 @@ const STARTER_PROMPT_SPECS: ReadonlyArray<{
     commandPrefix: "/skill:writing-coach ",
   },
 ];
-
-function getSkillDisplay(skill: PiSkillSummary, t: TranslateFn): { title: string; summary: string } {
-  const mapped = SKILL_META_KEYS[skill.name];
-  if (mapped) return { title: t(mapped.titleKey), summary: t(mapped.summaryKey) };
-  return { title: `/${skill.name}`, summary: skill.description };
-}
-
-function getSkillTitle(skillName: string, t: TranslateFn): string {
-  const mapped = SKILL_META_KEYS[skillName];
-  return mapped ? t(mapped.titleKey) : `/${skillName}`;
-}
-
-/**
- * Splits reasoning blocks (`<think>...</think>`, orphan `...</think>` from servers that
- * inject `<think>` in the prompt template, or unclosed `<think>...`) out of visible text.
- */
-function splitThinkContent(raw: string): { thinking: string; content: string } {
-  const thoughtParts: string[] = [];
-  let text = raw;
-
-  // 1. Matched <think>...</think> blocks
-  let openIdx = text.indexOf("<think>");
-  while (openIdx !== -1) {
-    const closeIdx = text.indexOf("</think>", openIdx + 7);
-    if (closeIdx !== -1) {
-      thoughtParts.push(text.slice(openIdx + 7, closeIdx));
-      text = text.slice(0, openIdx) + text.slice(closeIdx + 8);
-      openIdx = text.indexOf("<think>");
-    } else {
-      // Unclosed <think>... still streaming
-      thoughtParts.push(text.slice(openIdx + 7));
-      text = text.slice(0, openIdx);
-      break;
-    }
-  }
-
-  // 2. Orphan ...</think> prefix (local SGLang/vLLM prompt-template <think>)
-  let orphanClose = text.indexOf("</think>");
-  while (orphanClose !== -1) {
-    thoughtParts.push(text.slice(0, orphanClose));
-    text = text.slice(orphanClose + 8);
-    orphanClose = text.indexOf("</think>");
-  }
-
-  return {
-    thinking: thoughtParts.join("\n").trim(),
-    content: text.replace(/^\s+/, ""),
-  };
-}
-
-interface ChatToolCall {
-  name: string;
-  args: string;
-  output?: string;
-  done: boolean;
-}
-
-interface ChatCitation {
-  code: string;
-  title: string;
-  target_id: string;
-  kind: "wiki" | "corpus" | "source";
-}
-
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  thinking?: string;
-  streamingText?: string;
-  aborted?: boolean;
-  isError?: boolean;
-  tools: ChatToolCall[];
-  citations: ChatCitation[];
-  proposalSummary?: string;
-  evolvedCommit?: string;
-}
 
 interface ChatViewProps {
   onDirtyChange: (dirty: boolean) => void;
@@ -861,90 +732,28 @@ export function ChatView({
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Left session list (collapsible) */}
       {leftPanelOpen && (
-      <div
-        className="flex w-[clamp(184px,16vw,220px)] shrink-0 flex-col border-r"
-        style={{
-          borderColor: "var(--border)",
-          backgroundColor: "var(--bg-canvas)",
-        }}
-      >
-        <div className="space-y-2 border-b p-2.5" style={{ borderColor: "var(--border)" }}>
-          <button
-            type="button"
-            onClick={() => {
-              preferNewSessionRef.current = true;
-              setExplicitNewSession(true);
-              setActiveSessionId(null);
-              composer.current?.focus();
-            }}
-            className="btn-base btn-secondary w-full justify-start"
-            title={t("chat.sessions.newTooltip")}
-          >
-            <Plus size={13} />
-            <span>{t("chat.sessions.newButton")}</span>
-          </button>
-          {sessions.length > 3 && (
-            <div className="search-field relative flex items-center">
-              <Search
-                size={12}
-                className="pointer-events-none absolute left-2.5"
-                style={{ color: "var(--ink-muted)" }}
-              />
-              <input
-                type="text"
-                value={sessionFilter}
-                onChange={(e) => setSessionFilter(e.target.value)}
-                placeholder={t("chat.sessions.filterPlaceholder")}
-                aria-label={t("chat.sessions.filterAria")}
-                className="input-desktop w-full text-[12px]"
-                style={{ height: "25px" }}
-              />
-            </div>
-          )}
-        </div>
-        <div className="scroll-region flex-1 space-y-0.5 p-2">
-          {loadingSessions && sessions.length === 0 ? (
-            <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              {t("chat.sessions.loading")}
-            </div>
-          ) : filteredSessions.length === 0 ? (
-            <div className="px-2 py-3 text-[12px]" style={{ color: "var(--ink-muted)" }}>
-              {sessionFilter ? t("chat.sessions.emptyFiltered") : t("chat.sessions.empty")}
-            </div>
-          ) : (
-            filteredSessions.map((s) => (
-              <button
-                key={s.session_id}
-                type="button"
-                aria-selected={s.session_id === activeSessionId}
-                onClick={() => {
-                  preferNewSessionRef.current = false;
-                  setExplicitNewSession(false);
-                  setActiveSessionId(s.session_id);
-                }}
-                title={s.title}
-                className="list-row flex w-full min-w-0 flex-col rounded-[5px] px-2.5 py-2 text-left"
-              >
-                <span className="block w-full truncate text-[12.5px] font-medium" style={{ color: "var(--ink)" }}>
-                  {s.title}
-                </span>
-                <span className="mt-0.5 flex w-full items-center justify-between text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                  <span className="truncate">
-                    {s.active_skill
-                      ? getSkillTitle(s.active_skill, t)
-                      : t("shell.menu.navChat")}
-                  </span>
-                  <span className="shrink-0 pl-1">
-                    {streaming && streamingSessionId === s.session_id
-                      ? t("chat.sessions.streaming")
-                      : t("common.itemCount", { count: s.message_count })}
-                  </span>
-                </span>
-              </button>
-            ))
-          )}
-        </div>
-      </div>
+        <ChatSessionSidebar
+          sessions={sessions}
+          filteredSessions={filteredSessions}
+          sessionFilter={sessionFilter}
+          onSessionFilterChange={setSessionFilter}
+          loadingSessions={loadingSessions}
+          activeSessionId={activeSessionId}
+          streaming={streaming}
+          streamingSessionId={streamingSessionId}
+          onNewSession={() => {
+            preferNewSessionRef.current = true;
+            setExplicitNewSession(true);
+            setActiveSessionId(null);
+            composer.current?.focus();
+          }}
+          onSelectSession={(sessionId) => {
+            preferNewSessionRef.current = false;
+            setExplicitNewSession(false);
+            setActiveSessionId(sessionId);
+          }}
+          t={t}
+        />
       )}
 
       {/* Center streaming AI conversation */}
@@ -1103,588 +912,92 @@ export function ChatView({
               </div>
             )}
 
-            {currentMessages.map((msg, msgIdx) => {
-              const prevUserMsg =
-                msg.role === "assistant" && msgIdx > 0 && currentMessages[msgIdx - 1]?.role === "user"
-                  ? currentMessages[msgIdx - 1]
-                  : null;
-              const errorLabel = t("chat.error.label");
-              const zhErrorLabel = defaultZhTranslator("chat.error.label");
-              const trimmedContent = msg.content.trim();
-              const isErrorReply =
-                msg.role === "assistant" &&
-                (Boolean(msg.isError) ||
-                  trimmedContent.startsWith(`> ${errorLabel}`) ||
-                  trimmedContent.startsWith(errorLabel) ||
-                  trimmedContent.startsWith(`> ${zhErrorLabel}`) ||
-                  trimmedContent.startsWith(zhErrorLabel));
-              return (
-              <div
+            {currentMessages.map((msg, msgIdx) => (
+              <ChatMessageItem
                 key={msg.id}
-                className="rounded-[6px] border px-4 py-3"
-                style={{
-                  borderColor: isErrorReply ? "var(--danger)" : "var(--border)",
-                  backgroundColor:
-                    msg.role === "user" ? "var(--bg-canvas)" : "var(--bg-surface)",
+                msg={msg}
+                prevUserMsg={
+                  msg.role === "assistant" && msgIdx > 0 && currentMessages[msgIdx - 1]?.role === "user"
+                    ? currentMessages[msgIdx - 1]
+                    : null
+                }
+                streaming={streaming}
+                copiedId={copiedId}
+                expandedTools={expandedTools}
+                evolvingIds={evolvingIds}
+                evolvingNow={evolvingNow}
+                evolvingStartedAt={evolvingStartedAt}
+                activeSessionTitle={activeSession?.title}
+                onEditResend={(content) => {
+                  setInput(content);
+                  composer.current?.focus();
                 }}
-              >
-                <div className="mb-1.5 flex items-center justify-between text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                  <span className="font-semibold" style={{ color: msg.role === "user" ? "var(--ink)" : "var(--accent)" }}>
-                    {msg.role === "user" ? t("chat.message.roleUser") : t("chat.message.roleAssistant")}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {msg.role === "user" && !streaming && msg.content && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInput(msg.content);
-                          composer.current?.focus();
-                        }}
-                        className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title={t("chat.message.editResendTitle")}
-                      >
-                        <RotateCcw size={11} />
-                        <span>{t("chat.message.editResend")}</span>
-                      </button>
-                    )}
-                    {prevUserMsg && !streaming && (
-                      <button
-                        type="button"
-                        onClick={() => void handleSend(prevUserMsg.content)}
-                        className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title={t("chat.message.regenerateTitle")}
-                      >
-                        <RotateCcw size={11} />
-                        <span>{t("chat.message.regenerate")}</span>
-                      </button>
-                    )}
-                    {msg.content && (
-                      <button
-                        type="button"
-                        onClick={() => handleCopyMessage(msg)}
-                        className="btn-base btn-ghost btn-sm px-1.5 text-[11px]"
-                        title={t("chat.message.copyTitle")}
-                      >
-                        {copiedId === msg.id ? <Check size={11} /> : <Copy size={11} />}
-                        <span>{copiedId === msg.id ? t("chat.message.copied") : t("chat.message.copy")}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Collapsible reasoning block */}
-                {msg.thinking && (
-                  <details
-                    className="group mb-2.5 rounded-[5px] border text-[12px]"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-canvas)",
-                    }}
-                  >
-                    <summary
-                      className="flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium"
-                      style={{ color: "var(--ink-muted)" }}
-                    >
-                      <ChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
-                      <span>{t("chat.thinking.summary", { count: msg.thinking.length })}</span>
-                    </summary>
-                    <div
-                      className="selectable max-h-[220px] overflow-auto whitespace-pre-wrap border-t px-2.5 py-2 text-[11.5px] leading-relaxed"
-                      style={{ borderColor: "var(--border)", color: "var(--ink-secondary)" }}
-                    >
-                      {msg.thinking}
-                    </div>
-                  </details>
-                )}
-
-                {/* Collapsible tool call pills */}
-                {msg.tools.length > 0 && (
-                  <div className="mb-2.5 space-y-1">
-                    {msg.tools.map((tool, tIdx) => {
-                      const key = `${msg.id}-${tIdx}`;
-                      const open = Boolean(expandedTools[key]);
-                      return (
-                        <div
-                          key={key}
-                          className="rounded-[5px] border text-[12px]"
-                          style={{
-                            borderColor: "var(--border)",
-                            backgroundColor: "var(--bg-canvas)",
-                          }}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }))
-                            }
-                            className="flex w-full items-center justify-between px-2.5 py-1 text-left"
-                          >
-                            <span className="flex items-center gap-1.5 text-[11.5px]">
-                              {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                              <Terminal size={11} style={{ color: "var(--layer-fact)" }} />
-                              <span className="font-medium">
-                                {TOOL_LABEL_KEYS[tool.name] ? t(TOOL_LABEL_KEYS[tool.name]) : tool.name}
-                              </span>
-                            </span>
-                            <span className="text-[11px]" style={{ color: tool.done ? "var(--success)" : "var(--ink-muted)" }}>
-                              {tool.done ? t("chat.tool.done") : t("chat.tool.running")}
-                            </span>
-                          </button>
-                          {open && (
-                            <div
-                              className="selectable max-h-[200px] overflow-auto border-t px-2.5 py-1.5 font-mono text-[11px]"
-                              style={{ borderColor: "var(--border)", color: "var(--ink-secondary)" }}
-                            >
-                              <div>{t("chat.tool.args", { args: tool.args })}</div>
-                              {tool.output && (
-                                <div className="mt-1 whitespace-pre-wrap">
-                                  {t("chat.tool.output", { output: tool.output })}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {msg.content ? (
-                  isErrorReply ? (
-                    <div
-                      className="flex flex-col gap-2.5 rounded-[5px] border p-3 text-[12.5px]"
-                      style={{
-                        borderColor: "var(--danger)",
-                        backgroundColor: "var(--danger-soft)",
-                        color: "var(--danger)",
-                      }}
-                    >
-                      <div className="flex items-start gap-2">
-                        <AlertTriangle size={14} className="mt-0.5 shrink-0" />
-                        <span className="selectable leading-relaxed">
-                          {msg.content.replace(/^>\s*/, "")}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {prevUserMsg && (
-                          <button
-                            type="button"
-                            disabled={streaming}
-                            onClick={() => void handleSend(prevUserMsg.content)}
-                            className="btn-base btn-secondary btn-sm"
-                          >
-                            <RotateCcw size={11} />
-                            <span>{t("common.retry")}</span>
-                          </button>
-                        )}
-                        {onJumpSettings && (
-                          <button
-                            type="button"
-                            onClick={() => onJumpSettings("models")}
-                            className="btn-base btn-primary btn-sm"
-                          >
-                            <Settings size={11} />
-                            <span>{t("chat.error.goModelConfig")}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <MarkdownView
-                      markdown={msg.content}
-                      onSelectWikiId={handleJumpResolvedWiki}
-                      resolveWikiLabel={resolveWikiLabel}
-                    />
-                  )
-                ) : (
-                  <div className="text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                    {msg.aborted ? t("chat.message.abortedPlaceholder") : t("chat.message.thinkingPlaceholder")}
-                  </div>
-                )}
-
-                {/* Clickable citation links & evolution / studio handoff */}
-                {msg.role === "assistant" && (msg.citations.length > 0 || msg.content.length > 0) && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-2.5" style={{ borderColor: "var(--border)" }}>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {msg.citations.map((c) => (
-                        <button
-                          key={c.code}
-                          type="button"
-                          onClick={() => {
-                            if (c.kind === "wiki") {
-                              onJumpToWiki(c.target_id);
-                            } else {
-                              onNotify(t("chat.citation.sourceToast", { source: c.title || c.target_id }));
-                            }
-                          }}
-                          className="btn-base btn-secondary btn-sm font-mono text-[11px]"
-                          title={c.kind === "wiki" ? t("chat.citation.jumpWikiTitle", { title: c.title }) : c.title}
-                        >
-                          [{c.code}]
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {msg.evolvedCommit ? (
-                        <span className="font-mono text-[11.5px]" style={{ color: "var(--success)" }}>
-                          {t("chat.evolution.committed", { commit: msg.evolvedCommit })}
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={evolvingIds.has(msg.id) || streaming}
-                          onClick={() => void handleConfirmEvolution(msg)}
-                          className="btn-base btn-secondary btn-sm"
-                        >
-                          <BookMarked size={12} />
-                          <span>
-                            {evolvingIds.has(msg.id)
-                              ? t("chat.evolution.inProgress", {
-                                  seconds: Math.max(
-                                    1,
-                                    Math.floor((evolvingNow - (evolvingStartedAt[msg.id] ?? evolvingNow)) / 1000)
-                                  ),
-                                })
-                              : t("chat.evolution.save")}
-                          </span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onTransferToStudio(
-                            msg.proposalSummary || activeSession?.title || t("chat.message.defaultStudioTopic"),
-                            msg.citations.filter((c) => c.kind === "wiki").map((c) => c.target_id)
-                          )
-                        }
-                        className="btn-base btn-ghost btn-sm"
-                      >
-                        <PenTool size={12} />
-                        <span>{t("chat.message.transferToStudio")}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-            })}
+                onRegenerate={(prompt) => void handleSend(prompt)}
+                onCopyMessage={handleCopyMessage}
+                onToggleTool={(key) =>
+                  setExpandedTools((prev) => ({ ...prev, [key]: !prev[key] }))
+                }
+                onJumpResolvedWiki={handleJumpResolvedWiki}
+                resolveWikiLabel={resolveWikiLabel}
+                onJumpToWiki={onJumpToWiki}
+                onConfirmEvolution={(targetMsg) => void handleConfirmEvolution(targetMsg)}
+                onTransferToStudio={onTransferToStudio}
+                onJumpSettings={onJumpSettings}
+                onNotify={onNotify}
+                t={t}
+              />
+            ))}
           </div>
         </div>
 
         {/* Composer with / Skill and @ Reference popovers */}
-        <div
-          className="relative shrink-0 border-t px-5 py-3"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "var(--bg-canvas)",
+        <ChatComposer
+          composerRef={composer}
+          input={input}
+          references={references}
+          skills={skills}
+          streaming={streaming}
+          waitingInitialSession={waitingInitialSession}
+          needsHistory={needsHistory}
+          newSessionFeedRef={newSessionFeedRef}
+          currentMessages={currentMessages}
+          pickerOpen={pickerOpen}
+          slashOpen={slashOpen}
+          atQuery={atQuery}
+          searching={searching}
+          options={options}
+          optionIndex={optionIndex}
+          onOptionIndexChange={setOptionIndex}
+          onSelectOption={selectOption}
+          onInputChange={handleInputChange}
+          onSetInput={setInput}
+          onClosePickers={() => {
+            setSlashOpen(false);
+            setAtOpen(false);
           }}
-        >
-          {pickerOpen && (
-            <div
-              id="chat-options"
-              role="listbox"
-              aria-label={slashOpen ? t("chat.picker.skillsLabel") : t("chat.picker.referencesLabel")}
-              className="absolute bottom-full left-5 right-5 z-20 mb-1 max-h-[220px] overflow-auto rounded-[6px] border p-1 shadow-md"
-              style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
-            >
-              {options.length === 0 && (
-                <p role="status" className="px-2 py-1.5 text-[12px] text-[var(--ink-muted)]">
-                  {slashOpen ? t("chat.picker.noMatchingSkills") : searching ? t("chat.picker.searching") :
-                    atQuery ? t("chat.picker.noMatchingRefs") : t("chat.picker.refHint")}
-                  <span className="float-right">{t("chat.picker.escClose")}</span>
-                </p>
-              )}
-              {options.map((opt, i) => (
-                <button
-                  key={"skill" in opt ? opt.skill.name : `${opt.kind}-${opt.id}`}
-                  id={`chat-option-${i}`}
-                  type="button"
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={i === optionIndex}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => selectOption(i)}
-                  className="list-row flex w-full items-center justify-between gap-3 rounded-[4px] px-2.5 py-1.5 text-left text-[12px]"
-                >
-                  <span className={slashOpen ? "max-w-[65%] shrink-0 truncate font-mono font-semibold text-[var(--accent)]" : "truncate"}>
-                    {opt.title}
-                  </span>
-                  <span className="truncate text-[var(--ink-secondary)]" title={opt.hint}>{opt.hint}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Attached references */}
-          {references.length > 0 && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5">
-              {references.map((ref) => (
-                <span
-                  key={`${ref.kind}-${ref.id}`}
-                  className="inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[11.5px]"
-                  style={{
-                    borderColor: ref.kind === "feed" ? "var(--accent)" : "var(--border-strong)",
-                    backgroundColor: "var(--bg-surface)",
-                  }}
-                >
-                  {ref.kind === "feed" ? (
-                    <BookOpen size={11} style={{ color: "var(--accent)" }} />
-                  ) : (
-                    <AtSign size={11} style={{ color: "var(--accent)" }} />
-                  )}
-                  {ref.kind === "feed" && (
-                    <span className="shrink-0 font-medium" style={{ color: "var(--accent)" }}>
-                      {t("chat.article.currentLabel")}
-                    </span>
-                  )}
-                  <span className="max-w-[220px] truncate" title={ref.title}>
-                    {ref.title}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setReferences((prev) => prev.filter((r) => !(r.id === ref.id && r.kind === ref.kind)))
-                    }
-                    aria-label={t("chat.picker.removeRefAria")}
-                    className="btn-ghost rounded p-0.5"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          <div
-            className="rounded-[7px] border p-2 transition-colors focus-within:border-[var(--accent)]"
-            style={{
-              borderColor: "var(--border-strong)",
-              backgroundColor: "var(--bg-surface)",
-            }}
-          >
-            <textarea
-              ref={composer}
-              aria-label={t("chat.composer.ariaLabel")}
-              aria-autocomplete="list"
-              aria-controls={pickerOpen ? "chat-options" : undefined}
-              aria-activedescendant={options[optionIndex] ? `chat-option-${optionIndex}` : undefined}
-              value={input}
-              onBlur={() => { setSlashOpen(false); setAtOpen(false); }}
-              onChange={(e) => {
-                handleInputChange(e.target.value);
-                e.currentTarget.style.height = "auto";
-                e.currentTarget.style.height = `${Math.min(180, Math.max(44, e.currentTarget.scrollHeight))}px`;
-              }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                if (e.key === "Escape" && !pickerOpen && streaming) {
-                  e.preventDefault();
-                  void handleAbort();
-                  return;
-                }
-                if (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
-                if (pickerOpen) {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setSlashOpen(false);
-                    setAtOpen(false);
-                  } else if (e.key === "Enter" || (e.key === "Tab" && options.length)) {
-                    e.preventDefault();
-                    selectOption(optionIndex);
-                  } else if (options.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-                    e.preventDefault();
-                    const step = e.key === "ArrowDown" ? 1 : -1;
-                    setOptionIndex((i) => (i + step + options.length) % options.length);
-                  }
-                  return;
-                }
-                if (e.key === "ArrowUp" && !input.trim()) {
-                  const lastUser = [...currentMessages].reverse().find((m) => m.role === "user");
-                  if (lastUser?.content) {
-                    e.preventDefault();
-                    setInput(lastUser.content);
-                  }
-                  return;
-                }
-                if (e.key === "Enter" && !e.repeat) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              rows={2}
-              placeholder={
-                newSessionFeedRef
-                  ? t("chat.composer.placeholderArticle", { title: newSessionFeedRef.title })
-                  : t("chat.composer.placeholderDefault")
-              }
-              className="w-full resize-none bg-transparent text-[13px] leading-relaxed outline-none"
-              style={{ color: "var(--ink)", minHeight: "44px", maxHeight: "180px" }}
-            />
-
-            <div className="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5" style={{ borderColor: "var(--border)" }}>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleInputChange(`${input}${input && !input.endsWith(" ") ? " " : ""}@`);
-                    composer.current?.focus();
-                  }}
-                  className="btn-base btn-ghost btn-sm px-1.5 text-[11.5px]"
-                  title={t("chat.composer.refTooltip")}
-                >
-                  <AtSign size={12} />
-                  <span>{t("chat.composer.refButton")}</span>
-                </button>
-                {skills.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleInputChange("/");
-                      composer.current?.focus();
-                    }}
-                    className="btn-base btn-ghost btn-sm px-1.5 text-[11.5px]"
-                    title={t("chat.composer.skillTooltip")}
-                  >
-                    <Terminal size={12} />
-                    <span>{t("chat.composer.skillButton")}</span>
-                  </button>
-                )}
-              </div>
-
-              {streaming ? (
-                <button type="button" onClick={() => void handleAbort()} className="btn-base btn-secondary btn-sm" title={t("chat.composer.stopTooltip")}>
-                  <Square size={11} />
-                  <span>{t("chat.composer.stop")}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!input.trim() || waitingInitialSession || needsHistory}
-                  onClick={() => void handleSend()}
-                  className="btn-base btn-primary btn-sm"
-                >
-                  <Send size={12} />
-                  <span>{t("chat.composer.send")}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+          onRemoveReference={(ref) =>
+            setReferences((prev) => prev.filter((r) => !(r.id === ref.id && r.kind === ref.kind)))
+          }
+          onSend={() => void handleSend()}
+          onAbort={() => void handleAbort()}
+          t={t}
+        />
       </div>
 
       {/* Right context summary panel (collapsible on all widths) */}
       {rightPanelOpen && (
-      <div
-        className="scroll-region w-[clamp(214px,18vw,248px)] shrink-0 border-l p-3"
-        style={{
-          borderColor: "var(--border)",
-          backgroundColor: "var(--bg-canvas)",
-        }}
-      >
-        <h3 className="mb-2 text-[12px] font-semibold" style={{ color: "var(--ink)" }}>
-          {t("chat.right.title")}
-        </h3>
-
-        <div className="mb-4 space-y-1.5 text-[12px]">
-          <div className="flex items-center justify-between">
-            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.modeLabel")}</span>
-            <span>{t("chat.right.modeValue")}</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.skillLabel")}</span>
-            <span style={{ color: "var(--accent)" }}>
-              {activeSession?.active_skill
-                ? getSkillTitle(activeSession.active_skill, t)
-                : t("chat.right.generalChat")}
-            </span>
-          </div>
-          <div className="flex items-center justify-between tabular-nums">
-            <span style={{ color: "var(--ink-muted)" }}>{t("chat.right.messageCountLabel")}</span>
-            <span>{currentMessages.length}</span>
-          </div>
-          {attachedFeedRef && (
-            <div
-              className="mt-2 rounded-[5px] border p-2"
-              style={{
-                borderColor: "var(--border-strong)",
-                backgroundColor: "var(--bg-surface)",
-              }}
-            >
-              <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--accent)" }}>
-                <BookOpen size={11} />
-                <span>{t("chat.right.articleContext")}</span>
-              </div>
-              <div
-                className="line-clamp-2 text-[11.5px] leading-snug"
-                style={{ color: "var(--ink)" }}
-                title={attachedFeedRef.title}
-              >
-                {attachedFeedRef.title}
-              </div>
-            </div>
-          )}
-        </div>
-
-        <h4 className="mb-1.5 flex items-center gap-1 text-[12px] font-semibold">
-          <Sparkles size={12} style={{ color: "var(--accent)" }} />
-          <span>{t("chat.right.skillsHeading", { count: skills.length })}</span>
-        </h4>
-        <div className="mb-4 space-y-1">
-          {skills.map((sk) => {
-            const disp = getSkillDisplay(sk, t);
-            return (
-              <button
-                key={sk.name}
-                type="button"
-                onClick={() => handlePickSkill(sk)}
-                title={`/${sk.name} — ${disp.summary}`}
-                className="list-row block w-full rounded-[4px] px-2 py-1.5 text-left text-[12px]"
-              >
-                <div className="flex items-baseline justify-between gap-1.5">
-                  <span className="truncate font-medium" style={{ color: "var(--ink)" }}>
-                    {disp.title}
-                  </span>
-                </div>
-                <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug" style={{ color: "var(--ink-muted)" }}>
-                  {disp.summary}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        <h4 className="mb-1.5 text-[12px] font-semibold">{t("chat.right.citationsHeading")}</h4>
-        {uniqueCitations.length === 0 ? (
-          <div className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-            {t("chat.right.citationsEmpty")}
-          </div>
-        ) : (
-          <div className="space-y-1">
-            {uniqueCitations.map((c, idx) => (
-              <button
-                key={`${c.target_id}-${idx}`}
-                type="button"
-                onClick={() => {
-                  if (c.kind === "wiki") handleJumpResolvedWiki(c.target_id);
-                  else onNotify(t("chat.citation.sourceToast", { source: c.title || c.target_id }));
-                }}
-                title={c.title}
-                className="list-row block w-full rounded-[4px] px-2 py-1 text-left text-[12px]"
-              >
-                <div className="truncate font-medium" style={{ color: "var(--ink)" }}>
-                  {c.title}
-                </div>
-                {c.code !== wikiPageLabel && c.code !== c.title && (
-                  <div className="font-mono text-[10.5px]" style={{ color: "var(--accent)" }}>
-                    [{c.code}]
-                  </div>
-                )}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+        <ChatContextSidebar
+          activeSession={activeSession}
+          currentMessagesCount={currentMessages.length}
+          attachedFeedRef={attachedFeedRef}
+          skills={skills}
+          onPickSkill={handlePickSkill}
+          uniqueCitations={uniqueCitations}
+          wikiPageLabel={wikiPageLabel}
+          onJumpResolvedWiki={handleJumpResolvedWiki}
+          onNotify={onNotify}
+          t={t}
+        />
       )}
     </div>
   );

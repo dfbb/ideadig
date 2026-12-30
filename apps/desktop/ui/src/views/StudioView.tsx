@@ -1,26 +1,15 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
-  ChevronDown,
-  ChevronRight,
   Download,
-  ExternalLink,
   FileText,
-  FolderOpen,
-  Play,
   Plus,
   Presentation,
-  RefreshCw,
   Save,
   Search,
-  Trash2,
-  X,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
 import {
   onStudioEvent,
-  openExternalPath,
   studioCreateDocBlueprint,
   studioExportDoc,
   studioGenerateDocDraft,
@@ -34,8 +23,9 @@ import type {
   StudioProject,
 } from "../lib/types";
 import { Modal } from "../components/Modal";
-import { MarkdownView } from "../components/MarkdownView";
 import { useI18n, type TranslationKey } from "../i18n";
+import { StudioDocMode, type DraftViewMode } from "./studio/StudioDocMode";
+import { StudioPptxMode } from "./studio/StudioPptxMode";
 
 interface StudioViewProps {
   onDirtyChange: (dirty: boolean) => void;
@@ -47,7 +37,6 @@ interface StudioViewProps {
 }
 
 type StudioMode = "doc" | "ppt";
-type DraftViewMode = "split" | "edit" | "preview";
 
 const OUTPUT_KIND_KEYS: Record<string, TranslationKey> = {
   article: "studio.kind.article",
@@ -55,18 +44,6 @@ const OUTPUT_KIND_KEYS: Record<string, TranslationKey> = {
   speech: "studio.kind.speech",
   ppt: "studio.kind.ppt",
 };
-
-const DOC_SAMPLE_KEYS: ReadonlyArray<TranslationKey> = [
-  "studio.doc.sampleTopic1",
-  "studio.doc.sampleTopic2",
-  "studio.doc.sampleTopic3",
-];
-
-const PPT_SAMPLE_KEYS: ReadonlyArray<TranslationKey> = [
-  "studio.ppt.sampleTopic1",
-  "studio.ppt.sampleTopic2",
-  "studio.ppt.sampleTopic3",
-];
 
 const draftStorageKey = (projectId: string) => `ideadig-studio-draft:${projectId}`;
 
@@ -798,683 +775,74 @@ export function StudioView({
 
         {/* Mode 1: Document Mode */}
         {mode === "doc" && (
-          <div className="scroll-region flex-1 px-6 py-5">
-            <div className="mx-auto max-w-[880px] space-y-5">
-              {!blueprint && !hasDraft && (
-                <div className="pt-[10vh] text-center">
-                  <FileText size={26} className="mx-auto mb-3.5 text-[var(--accent)]" />
-                  <h2 className="mb-2 text-[19px] font-semibold">{t("studio.doc.emptyTitle")}</h2>
-                  <p className="text-[13px] text-[var(--ink-secondary)]">
-                    {t("studio.doc.emptySubtitle")}
-                  </p>
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  aria-label={t("studio.doc.topicAria")}
-                  disabled={isBusy || loadingProjects}
-                  value={docTopic}
-                  onChange={(e) => setDocTopic(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter" && docTopic.trim() && !isBusy && !loadingProjects) {
-                      e.preventDefault();
-                      if (blueprintChanged || draftSaved === false) {
-                        setPendingAction({ message: t("studio.confirm.newBlueprintReplace"), run: handleCreateBlueprint });
-                      } else void handleCreateBlueprint();
-                    }
-                  }}
-                  placeholder={t("studio.doc.topicPlaceholder")}
-                  className="input-desktop min-w-[260px] flex-1"
-                />
-                <select
-                  disabled={isBusy || loadingProjects}
-                  value={docKind}
-                  onChange={(e) => setDocKind(e.target.value as "article" | "report" | "speech")}
-                  className="input-desktop"
-                  aria-label={t("studio.doc.kindAria")}
-                >
-                  <option value="article">{t("studio.kind.article")}</option>
-                  <option value="report">{t("studio.kind.report")}</option>
-                  <option value="speech">{t("studio.kind.speech")}</option>
-                </select>
-                <button
-                  type="button"
-                  disabled={loadingProjects || isBusy || !docTopic.trim()}
-                  onClick={() => {
-                    if (blueprintChanged || draftSaved === false) {
-                      setPendingAction({ message: t("studio.confirm.newBlueprintReplace"), run: handleCreateBlueprint });
-                    } else void handleCreateBlueprint();
-                  }}
-                  className="btn-base btn-primary"
-                >
-                  {creatingBlueprint ? t("studio.doc.creatingBlueprint") : t("studio.doc.createBlueprint")}
-                </button>
-              </div>
-
-              {!blueprint && !hasDraft && !docTopic.trim() && (
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                    {t("studio.quickStart.label")}
-                  </span>
-                  {DOC_SAMPLE_KEYS.map((key) => {
-                    const sample = t(key);
-                    return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setDocTopic(sample)}
-                      className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                      style={{
-                        borderColor: "var(--border-strong)",
-                        backgroundColor: "var(--bg-canvas)",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      {sample}
-                    </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {docSourceIds.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                  <span style={{ color: "var(--ink-muted)" }}>{t("studio.doc.linkedRefsLabel")}</span>
-                  {docSourceIds.map((wid) => (
-                    <span
-                      key={wid}
-                      className="inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]"
-                      style={{
-                        borderColor: "var(--border-strong)",
-                        backgroundColor: "var(--bg-canvas)",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      <span>{wid}</span>
-                      <button
-                        type="button"
-                        aria-label={t("studio.doc.removeRefAria", { id: wid })}
-                        onClick={() => setDocSourceIds((prev) => prev.filter((id) => id !== wid))}
-                        className="btn-ghost rounded p-0.5"
-                      >
-                        <X size={10} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {blueprint && (
-                <section
-                  className="rounded-[6px] border p-4"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                  }}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setBlueprintCollapsed((v) => !v)}
-                      aria-expanded={!blueprintCollapsed}
-                      className="flex items-center gap-1.5 text-[13px] font-semibold"
-                    >
-                      {blueprintCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                      <span>{t("studio.doc.blueprintHeading", { count: blueprint.sections.length })}</span>
-                    </button>
-                    <div className="flex items-center gap-1.5">
-                      {!blueprintCollapsed && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() =>
-                            setBlueprint({
-                              ...blueprint,
-                              sections: [
-                                ...blueprint.sections,
-                                {
-                                  id: `sec-${Date.now()}`,
-                                  heading: t("studio.doc.newSectionHeading", { index: blueprint.sections.length + 1 }),
-                                  key_points: [""],
-                                  citations: [],
-                                },
-                              ],
-                            })
-                          }
-                          className="btn-base btn-secondary btn-sm"
-                        >
-                          <Plus size={12} />
-                          <span>{t("studio.doc.addSection")}</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => {
-                          if (hasDraft) setPendingAction({ message: t("studio.confirm.regenerateDraftReplace"), run: handleGenerateDraft });
-                          else void handleGenerateDraft();
-                        }}
-                        className="btn-base btn-primary btn-sm"
-                      >
-                        <Play size={12} />
-                        <span>{docStreaming ? t("studio.doc.generatingDraft") : t("studio.doc.generateDraft")}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {!blueprintCollapsed && (
-                    <>
-                      <label className="mb-2 mt-3 block text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                        {t("studio.doc.thesisLabel")}
-                        <input
-                          type="text"
-                          readOnly={isBusy}
-                          value={blueprint.thesis}
-                          onChange={(e) => setBlueprint({ ...blueprint, thesis: e.target.value })}
-                          className="input-desktop mt-1 w-full"
-                        />
-                      </label>
-
-                      <div inert={isBusy} className="mt-3 space-y-2.5">
-                        {blueprint.sections.map((sec, idx) => (
-                          <div
-                            key={sec.id}
-                            className="rounded-[5px] border p-2.5"
-                            style={{
-                              borderColor: "var(--border)",
-                              backgroundColor: "var(--bg-surface)",
-                            }}
-                          >
-                            <div className="mb-1.5 flex items-center gap-1.5">
-                              <input
-                                type="text"
-                                aria-label={t("studio.doc.sectionTitleAria", { index: idx + 1 })}
-                                value={sec.heading}
-                                onChange={(e) => {
-                                  const next = [...blueprint.sections];
-                                  next[idx] = { ...sec, heading: e.target.value };
-                                  setBlueprint({ ...blueprint, sections: next });
-                                }}
-                                className="input-desktop flex-1 font-medium"
-                              />
-                              <button
-                                type="button"
-                                disabled={idx === 0}
-                                onClick={() => moveBlueprintSection(idx, -1)}
-                                className="btn-base btn-ghost btn-sm px-1"
-                                title={t("studio.doc.moveSectionUp")}
-                                aria-label={t("studio.doc.moveSectionUp")}
-                              >
-                                <ArrowUp size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={idx === blueprint.sections.length - 1}
-                                onClick={() => moveBlueprintSection(idx, 1)}
-                                className="btn-base btn-ghost btn-sm px-1"
-                                title={t("studio.doc.moveSectionDown")}
-                                aria-label={t("studio.doc.moveSectionDown")}
-                              >
-                                <ArrowDown size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setBlueprint({
-                                    ...blueprint,
-                                    sections: blueprint.sections.filter((_, i) => i !== idx),
-                                  })
-                                }
-                                className="btn-base btn-ghost btn-sm px-1.5"
-                                title={t("studio.doc.deleteSection")}
-                                aria-label={t("studio.doc.deleteSection")}
-                              >
-                                <Trash2 size={12} />
-                              </button>
-                            </div>
-                            <input
-                              type="text"
-                              aria-label={t("studio.doc.sectionPointsAria", { index: idx + 1 })}
-                              value={sec.key_points.join(keyPointSeparator)}
-                              onChange={(e) => {
-                                const next = [...blueprint.sections];
-                                next[idx] = {
-                                  ...sec,
-                                  key_points: e.target.value.split(keyPointSeparator),
-                                };
-                                setBlueprint({ ...blueprint, sections: next });
-                              }}
-                              className="input-desktop w-full text-[12px]"
-                              placeholder={t("studio.doc.sectionPointsPlaceholder")}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </>
-                  )}
-                </section>
-              )}
-
-              {hasDraft && (
-                <section className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-[13px] font-semibold">{t("studio.doc.draftHeading")}</h3>
-                      <span className="text-[11.5px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                        {t("studio.doc.charCount", { count: draftWordCount })}
-                      </span>
-                      {draftSaved === false && <span role="alert" className="text-[11.5px] text-[var(--danger)]">{t("studio.doc.draftUnsaved")}</span>}
-                      {draftSaved && <span className="text-[11.5px] text-[var(--ink-muted)]">{t("studio.doc.draftSaved")}</span>}
-                      {restoredDraft && (
-                        <span className="text-[11.5px]" style={{ color: "var(--accent)" }}>
-                          {t("studio.doc.draftRestored")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <div className="segmented" role="tablist" aria-label={t("studio.doc.viewModeAria")}>
-                        {(
-                          [
-                            ["edit", t("studio.doc.viewEdit")],
-                            ["split", t("studio.doc.viewSplit")],
-                            ["preview", t("studio.doc.viewPreview")],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            role="tab"
-                            aria-selected={draftViewMode === id}
-                            onClick={() => setDraftViewMode(id)}
-                            className="segmented-item"
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      {exportPath && (
-                        <button
-                          type="button"
-                          onClick={() => void openExternalPath({ target: exportPath, reveal_in_folder: true })}
-                          title={exportPath}
-                          className="btn-base btn-ghost btn-sm text-[11.5px]"
-                        >
-                          <FolderOpen size={12} />
-                          <span>{t("studio.doc.revealExport")}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div
-                    className={
-                      draftViewMode === "split"
-                        ? "grid grid-cols-1 gap-4 lg:grid-cols-2"
-                        : "grid grid-cols-1"
-                    }
-                  >
-                    {draftViewMode !== "preview" && (
-                      <textarea
-                        aria-label={t("studio.doc.editorAria")}
-                        readOnly={isBusy}
-                        value={draftMd}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setDraftMd(val);
-                          setRestoredDraft(false);
-                          if (activeProjectId) {
-                            setDraftSaved(writeSavedDraft(activeProjectId, val));
-                          }
-                        }}
-                        rows={draftViewMode === "edit" ? 24 : 18}
-                        className="textarea-desktop font-mono text-[12px]"
-                      />
-                    )}
-                    {draftViewMode !== "edit" && (
-                      <div
-                        className={`scroll-region rounded-[6px] border p-4 ${draftViewMode === "preview" ? "max-h-[640px]" : "max-h-[460px]"}`}
-                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                      >
-                        <MarkdownView markdown={draftPreview} />
-                      </div>
-                    )}
-                  </div>
-                </section>
-              )}
-            </div>
-          </div>
+          <StudioDocMode
+            docTopic={docTopic}
+            docKind={docKind}
+            docSourceIds={docSourceIds}
+            blueprint={blueprint}
+            blueprintCollapsed={blueprintCollapsed}
+            blueprintChanged={blueprintChanged}
+            draftMd={draftMd}
+            draftPreview={draftPreview}
+            draftSaved={draftSaved}
+            restoredDraft={restoredDraft}
+            draftWordCount={draftWordCount}
+            draftViewMode={draftViewMode}
+            hasDraft={hasDraft}
+            exportPath={exportPath}
+            isBusy={isBusy}
+            loadingProjects={loadingProjects}
+            creatingBlueprint={creatingBlueprint}
+            docStreaming={docStreaming}
+            keyPointSeparator={keyPointSeparator}
+            onDocTopicChange={setDocTopic}
+            onDocKindChange={setDocKind}
+            onRemoveSourceId={(wid) => setDocSourceIds((prev) => prev.filter((id) => id !== wid))}
+            onBlueprintChange={setBlueprint}
+            onToggleBlueprintCollapsed={() => setBlueprintCollapsed((v) => !v)}
+            onMoveBlueprintSection={moveBlueprintSection}
+            onCreateBlueprint={() => void handleCreateBlueprint()}
+            onGenerateDraft={() => void handleGenerateDraft()}
+            onDraftChange={(val) => {
+              setDraftMd(val);
+              setRestoredDraft(false);
+              if (activeProjectId) {
+                setDraftSaved(writeSavedDraft(activeProjectId, val));
+              }
+            }}
+            onDraftViewModeChange={setDraftViewMode}
+            onConfirmAction={(message, run) => setPendingAction({ message, run })}
+            t={t}
+          />
         )}
 
         {/* Mode 2: PPTX Mode (Pi Agent StudioPptx + /skill:pptx) */}
         {mode === "ppt" && (
-          <div className="scroll-region flex-1 px-6 py-5">
-            <div className="mx-auto max-w-[880px] space-y-5">
-              {!pptOutline.length && !pptLogs.length && !pptPath && (
-                <div className="pt-[12vh] text-center">
-                  <Presentation size={26} className="mx-auto mb-4 text-[var(--accent)]" />
-                  <h2 className="mb-2 text-[19px] font-semibold">{t("studio.ppt.emptyTitle")}</h2>
-                  <p className="text-[13px] text-[var(--ink-secondary)]">
-                    {t("studio.ppt.emptySubtitle")}
-                  </p>
-                </div>
-              )}
-              <div
-                className="rounded-[6px] border p-4"
-                style={{
-                  borderColor: "var(--border)",
-                  backgroundColor: "var(--bg-canvas)",
-                }}
-              >
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-[13px] font-semibold">
-                    {t("studio.ppt.setupHeading")}
-                  </h3>
-                </div>
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
-                  <input
-                    type="text"
-                    aria-label={t("studio.ppt.topicAria")}
-                    disabled={isBusy || loadingProjects}
-                    value={pptTopic}
-                    onChange={(e) => setPptTopic(e.target.value)}
-                    placeholder={t("studio.ppt.topicPlaceholder")}
-                    className="input-desktop sm:col-span-2"
-                  />
-                  <input
-                    type="text"
-                    aria-label={t("studio.ppt.audienceAria")}
-                    disabled={isBusy || loadingProjects}
-                    value={effectivePptAudience}
-                    onChange={(e) => setPptAudience(e.target.value)}
-                    placeholder={t("studio.ppt.audiencePlaceholder")}
-                    className="input-desktop"
-                  />
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={3}
-                      max={30}
-                      disabled={isBusy || loadingProjects}
-                      value={pptSlidesCount}
-                      onChange={(e) => setPptSlidesCount(Number(e.target.value) || 8)}
-                      className="input-desktop w-[70px] tabular-nums"
-                      aria-label={t("studio.ppt.slidesAria")}
-                    />
-                    <button
-                      type="button"
-                      disabled={loadingProjects || isBusy || !pptTopic.trim() || !Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30}
-                      onClick={() => {
-                        if (outlineChanged) setPendingAction({ message: t("studio.confirm.regenerateOutlineReplace"), run: handlePptOutline });
-                        else void handlePptOutline();
-                      }}
-                      className="btn-base btn-primary flex-1"
-                    >
-                      {t("studio.ppt.generateOutline")}
-                    </button>
-                  </div>
-                </div>
-                {(!Number.isInteger(pptSlidesCount) || pptSlidesCount < 3 || pptSlidesCount > 30) && (
-                  <p role="alert" className="mt-2 text-[11.5px]" style={{ color: "var(--danger)" }}>
-                    {t("studio.ppt.slidesError")}
-                  </p>
-                )}
-              </div>
-
-              {!pptOutline.length && !pptLogs.length && !pptPath && !pptTopic.trim() && (
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <span className="text-[11.5px]" style={{ color: "var(--ink-muted)" }}>
-                    {t("studio.quickStart.label")}
-                  </span>
-                  {PPT_SAMPLE_KEYS.map((key) => {
-                    const sample = t(key);
-                    return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setPptTopic(sample)}
-                      className="rounded-full border px-3 py-1 text-[12px] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                      style={{
-                        borderColor: "var(--border-strong)",
-                        backgroundColor: "var(--bg-canvas)",
-                        color: "var(--ink-secondary)",
-                      }}
-                    >
-                      {sample}
-                    </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Editable Slide Outline */}
-              {pptOutline.length > 0 && (
-                <section className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[13px] font-semibold">
-                      {t("studio.ppt.outlineHeading", { count: pptOutline.length })}
-                    </h3>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPptOutline((prev) => [
-                            ...prev,
-                            {
-                              index: prev.length + 1,
-                              title: t("studio.ppt.newSlideTitle"),
-                              core_claim: "",
-                              visual_suggestion: "",
-                              citations: [],
-                              speaker_notes: "",
-                            },
-                          ])
-                        }
-                        className="btn-base btn-secondary btn-sm"
-                      >
-                        <Plus size={12} />
-                        <span>{t("studio.ppt.addSlide")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={pptBusy}
-                        onClick={() => void handlePptBuild()}
-                        className="btn-base btn-primary btn-sm"
-                      >
-                        <Play size={12} />
-                        <span>{pptBusy ? t("studio.ppt.buildingPpt") : t("studio.ppt.buildPpt")}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div inert={pptBusy} className="space-y-2">
-                    {pptOutline.map((slide, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded-[5px] border p-3"
-                        style={{
-                          borderColor: "var(--border)",
-                          backgroundColor: "var(--bg-canvas)",
-                        }}
-                      >
-                        <div className="mb-2 flex items-center gap-2">
-                          <span className="font-mono text-[12px] font-semibold tabular-nums" style={{ color: "var(--accent)" }}>
-                            P{slide.index}
-                          </span>
-                          <input
-                            type="text"
-                            aria-label={t("studio.ppt.slideTitleAria", { index: slide.index })}
-                            value={slide.title}
-                            onChange={(e) => {
-                              const next = [...pptOutline];
-                              next[idx] = { ...slide, title: e.target.value };
-                              setPptOutline(next);
-                            }}
-                            className="input-desktop flex-1 font-medium"
-                          />
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => movePptSlide(idx, -1)}
-                            className="btn-base btn-ghost btn-sm px-1"
-                            title={t("studio.ppt.moveSlideUp")}
-                            aria-label={t("studio.ppt.moveSlideUp")}
-                          >
-                            <ArrowUp size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === pptOutline.length - 1}
-                            onClick={() => movePptSlide(idx, 1)}
-                            className="btn-base btn-ghost btn-sm px-1"
-                            title={t("studio.ppt.moveSlideDown")}
-                            aria-label={t("studio.ppt.moveSlideDown")}
-                          >
-                            <ArrowDown size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPptOutline(
-                                pptOutline
-                                  .filter((_, i) => i !== idx)
-                                  .map((s, i) => ({ ...s, index: i + 1 }))
-                              )
-                            }
-                            className="btn-base btn-ghost btn-sm px-1.5"
-                            title={t("studio.ppt.deleteSlide")}
-                            aria-label={t("studio.ppt.deleteSlide")}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          <input
-                            type="text"
-                            value={slide.core_claim}
-                            onChange={(e) => {
-                              const next = [...pptOutline];
-                              next[idx] = { ...slide, core_claim: e.target.value };
-                              setPptOutline(next);
-                            }}
-                            placeholder={t("studio.ppt.slideClaimPlaceholder")}
-                            className="input-desktop text-[12px]"
-                          />
-                          <input
-                            type="text"
-                            value={slide.visual_suggestion}
-                            onChange={(e) => {
-                              const next = [...pptOutline];
-                              next[idx] = { ...slide, visual_suggestion: e.target.value };
-                              setPptOutline(next);
-                            }}
-                            placeholder={t("studio.ppt.slideVisualPlaceholder")}
-                            className="input-desktop text-[12px]"
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {/* Live sandbox build log */}
-              {pptLogs.length > 0 && (
-                <section>
-                  <h4 className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--ink-secondary)" }}>
-                    {t("studio.ppt.logsHeading")}
-                  </h4>
-                  <pre
-                    className="selectable max-h-[150px] overflow-auto rounded-[5px] border p-2.5 text-[11.5px]"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-canvas)",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  >
-                    {pptLogs.join("\n")}
-                  </pre>
-                </section>
-              )}
-
-              {/* Generated .pptx artifact + multi-turn Revise */}
-              {pptPath && (
-                <section
-                  className="rounded-[6px] border p-4"
-                  style={{
-                    borderColor: "var(--layer-stance)",
-                    backgroundColor: "var(--layer-stance-bg)",
-                  }}
-                >
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-[13px] font-semibold" style={{ color: "var(--layer-stance)" }}>
-                        {t("studio.ppt.doneHeading")}
-                      </div>
-                      <div className="selectable font-mono text-[12px]" style={{ color: "var(--ink)" }}>
-                        {pptPath}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void openExternalPath({ target: pptPath, reveal_in_folder: false })}
-                        className="btn-base btn-primary btn-sm"
-                      >
-                        <ExternalLink size={12} />
-                        <span>{t("studio.ppt.openSystem")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void openExternalPath({ target: pptPath, reveal_in_folder: true })}
-                        className="btn-base btn-secondary btn-sm"
-                      >
-                        <FolderOpen size={12} />
-                        <span>{t("studio.ppt.revealFile")}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {pptSummaries.length > 0 && (
-                    <ul className="selectable mb-3 list-disc space-y-1 pl-5 text-[12.5px]">
-                      {pptSummaries.map((line, i) => (
-                        <li key={i}>{line}</li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {/* Multi-turn Revise prompt */}
-                  <div className="flex items-center gap-2 pt-2 border-t" style={{ borderColor: "var(--border)" }}>
-                    <input
-                      type="text"
-                      aria-label={t("studio.ppt.revisionAria")}
-                      readOnly={pptBusy}
-                      value={pptRevision}
-                      onChange={(e) => setPptRevision(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void handlePptRevise();
-                        }
-                      }}
-                      placeholder={t("studio.ppt.revisionPlaceholder")}
-                      className="input-desktop flex-1"
-                    />
-                    <button
-                      type="button"
-                      disabled={pptBusy || !pptRevision.trim()}
-                      onClick={() => void handlePptRevise()}
-                      className="btn-base btn-secondary"
-                    >
-                      <RefreshCw size={12} />
-                      <span>{t("studio.ppt.reviseButton")}</span>
-                    </button>
-                  </div>
-                </section>
-              )}
-            </div>
-          </div>
+          <StudioPptxMode
+            pptTopic={pptTopic}
+            effectivePptAudience={effectivePptAudience}
+            pptSlidesCount={pptSlidesCount}
+            pptOutline={pptOutline}
+            pptLogs={pptLogs}
+            pptPath={pptPath}
+            pptSummaries={pptSummaries}
+            pptRevision={pptRevision}
+            outlineChanged={outlineChanged}
+            isBusy={isBusy}
+            loadingProjects={loadingProjects}
+            pptBusy={pptBusy}
+            onPptTopicChange={setPptTopic}
+            onPptAudienceChange={setPptAudience}
+            onPptSlidesCountChange={setPptSlidesCount}
+            onPptOutlineChange={setPptOutline}
+            onMovePptSlide={movePptSlide}
+            onPptRevisionChange={setPptRevision}
+            onGenerateOutline={() => void handlePptOutline()}
+            onBuildPptx={() => void handlePptBuild()}
+            onRevisePptx={() => void handlePptRevise()}
+            onConfirmAction={(message, run) => setPendingAction({ message, run })}
+            t={t}
+          />
         )}
       </div>
       {pendingAction && (

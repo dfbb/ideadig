@@ -1,5 +1,83 @@
-import { defaultZhTranslator, type TranslateFn } from "../i18n/core";
-import type { PiReferenceContext, PiSessionSummary } from "../lib/types";
+import { defaultZhTranslator, type TranslateFn, type TranslationKey } from "../i18n/core";
+import type { PiReferenceContext, PiSessionSummary, PiSkillSummary } from "../lib/types";
+
+const SKILL_META_KEYS: Record<string, { titleKey: TranslationKey; summaryKey: TranslationKey }> = {
+  "contradiction-audit": {
+    titleKey: "chat.skill.contradiction-audit.title",
+    summaryKey: "chat.skill.contradiction-audit.summary",
+  },
+  "methodology-deep-dive": {
+    titleKey: "chat.skill.methodology-deep-dive.title",
+    summaryKey: "chat.skill.methodology-deep-dive.summary",
+  },
+  pptx: {
+    titleKey: "chat.skill.pptx.title",
+    summaryKey: "chat.skill.pptx.summary",
+  },
+  "topic-research": {
+    titleKey: "chat.skill.topic-research.title",
+    summaryKey: "chat.skill.topic-research.summary",
+  },
+  "writing-coach": {
+    titleKey: "chat.skill.writing-coach.title",
+    summaryKey: "chat.skill.writing-coach.summary",
+  },
+};
+
+export function getSkillDisplay(
+  skill: PiSkillSummary,
+  t: TranslateFn = defaultZhTranslator
+): { title: string; summary: string } {
+  const mapped = SKILL_META_KEYS[skill.name];
+  if (mapped) return { title: t(mapped.titleKey), summary: t(mapped.summaryKey) };
+  return { title: `/${skill.name}`, summary: skill.description };
+}
+
+export function getSkillTitle(
+  skillName: string,
+  t: TranslateFn = defaultZhTranslator
+): string {
+  const mapped = SKILL_META_KEYS[skillName];
+  return mapped ? t(mapped.titleKey) : `/${skillName}`;
+}
+
+/**
+ * Splits reasoning blocks (`<think>...</think>`, orphan `...</think>` from servers that
+ * inject `<think>` in the prompt template, or unclosed `<think>...`) out of visible text.
+ */
+export function splitThinkContent(raw: string): { thinking: string; content: string } {
+  const thoughtParts: string[] = [];
+  let text = raw;
+
+  // 1. Matched <think>...</think> blocks
+  let openIdx = text.indexOf("<think>");
+  while (openIdx !== -1) {
+    const closeIdx = text.indexOf("</think>", openIdx + 7);
+    if (closeIdx !== -1) {
+      thoughtParts.push(text.slice(openIdx + 7, closeIdx));
+      text = text.slice(0, openIdx) + text.slice(closeIdx + 8);
+      openIdx = text.indexOf("<think>");
+    } else {
+      // Unclosed <think>... still streaming
+      thoughtParts.push(text.slice(openIdx + 7));
+      text = text.slice(0, openIdx);
+      break;
+    }
+  }
+
+  // 2. Orphan ...</think> prefix (local SGLang/vLLM prompt-template <think>)
+  let orphanClose = text.indexOf("</think>");
+  while (orphanClose !== -1) {
+    thoughtParts.push(text.slice(0, orphanClose));
+    text = text.slice(orphanClose + 8);
+    orphanClose = text.indexOf("</think>");
+  }
+
+  return {
+    thinking: thoughtParts.join("\n").trim(),
+    content: text.replace(/^\s+/, ""),
+  };
+}
 
 export interface ChatDraftState {
   input: string;
