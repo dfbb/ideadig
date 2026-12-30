@@ -955,9 +955,12 @@ export function createReadingFlowSession(
     },
     getSnapshot: () => snapshot,
     subscribe: (listener) => {
-      // Allow React StrictMode simulated unmount/remount to re-attach cleanly.
+      // Allow React StrictMode / Activity hide-show re-entry to re-attach cleanly.
       disposed = false;
       listeners.add(listener);
+      if (!tracker && detail && selectedId === detail.id) {
+        startTrackerForDetail(detail);
+      }
       return () => {
         listeners.delete(listener);
       };

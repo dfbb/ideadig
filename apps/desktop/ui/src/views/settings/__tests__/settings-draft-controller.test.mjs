@@ -455,3 +455,79 @@ test("persist failure rolls back only when isLatest and never clobbers newer edi
   assert.equal(latestFailCtrl.getSnapshot().settings?.max_bookmarks_per_platform, 18);
   assert.equal(latestFailCtrl.getSnapshot().autoSaveBanner, "error");
 });
+
+test("re-subscribing after dispose() restores StrictMode/Activity lifecycle without stale load clobber or skeleton flash", async () => {
+  const load1 = createDeferred();
+  const load3 = createDeferred();
+  let getSettingsCall = 0;
+  let notify2 = 0;
+  let notify3 = 0;
+
+  const env = makePorts({
+    debounceMs: 500,
+    getSettings: async () => {
+      getSettingsCall += 1;
+      if (getSettingsCall === 1) return load1.promise;
+      if (getSettingsCall === 2) return makeSettings({ max_bookmarks_per_platform: 45 });
+      return load3.promise;
+    },
+    getUiAppearance: async () => makePrefs({ ui_font_size: 15 }),
+  });
+
+  const ctrl = createSettingsDraftController(env.ports);
+
+  // StrictMode simulated mount -> load -> unmount(dispose) -> remount -> load
+  const unsub1 = ctrl.subscribe(() => {});
+  const pLoad1 = ctrl.load();
+  unsub1();
+  ctrl.dispose();
+
+  const unsub2 = ctrl.subscribe(() => {
+    notify2 += 1;
+  });
+  await ctrl.load();
+
+  // Stale load1 resolving after remount must NOT overwrite newer load2 state
+  load1.resolve(makeSettings({ max_bookmarks_per_platform: 11 }));
+  await pLoad1;
+
+  assert.equal(ctrl.getSnapshot().settings?.max_bookmarks_per_platform, 45);
+  assert.equal(ctrl.getSnapshot().appearance?.ui_font_size, 15);
+  assert.ok(notify2 > 0);
+
+  // Activity hide -> show re-entry: no skeleton flash, preserves unsaved local input, refreshes server stats, commit works
+  unsub2();
+  ctrl.dispose();
+
+  const unsub3 = ctrl.subscribe(() => {
+    notify3 += 1;
+  });
+  const pLoad3 = ctrl.load();
+  assert.equal(ctrl.getSnapshot().loadingSettings, false);
+
+  ctrl.patchSettings(
+    (prev) => ({ ...prev, max_bookmarks_per_platform: 77 }),
+    "schedule"
+  );
+  load3.resolve(
+    makeSettings({
+      max_bookmarks_per_platform: 12,
+      local_llm_available: true,
+    })
+  );
+  await pLoad3;
+
+  assert.equal(ctrl.getSnapshot().settings?.max_bookmarks_per_platform, 77);
+  assert.equal(ctrl.getSnapshot().settings?.local_llm_available, true);
+
+  const ok = await ctrl.commitSettings(
+    makeSettings({ max_bookmarks_per_platform: 66, local_llm_available: true })
+  );
+  assert.equal(ok, true);
+  assert.equal(ctrl.getSnapshot().settings?.max_bookmarks_per_platform, 66);
+  assert.equal(env.getSettingsSavedCount(), 1);
+  assert.ok(notify3 > 0);
+
+  unsub3();
+  ctrl.dispose();
+});

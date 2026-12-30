@@ -465,3 +465,42 @@ test("blockSource and blockTopic support undo and refresh with fresh order", asy
   assert.deepEqual(calls.addBlockRule[1], { kind: "topic", value: "crypto", label: "crypto" });
   session.dispose();
 });
+
+test("re-subscribing after dispose() restarts ReadingTracker for the still-open article across Activity hide/show", async () => {
+  const article = makeItem("r1", { raw_text: "中".repeat(667) });
+  const fake = createFakePorts({
+    listFeed: async () => [article],
+    getFeedItemDetail: async () => article,
+  });
+  const session = createReadingFlowSession(fake.ports);
+  const unsub1 = session.subscribe(() => {});
+  await session.switchScope({
+    feedDate: "2026-12-30",
+    tab: "recommended",
+    recScope: "today",
+    query: "",
+  });
+  await session.selectItem("r1", { markRead: false });
+
+  // Simulate Activity mode="hidden"
+  unsub1();
+  session.dispose();
+  assert.equal(fake.calls.recordReadingProgress.length, 0);
+
+  // Simulate Activity mode="visible" + DailyList silent refresh (skips fetchDetail when selectedId === detail.id)
+  const unsub2 = session.subscribe(() => {});
+  await session.refresh({ silent: true, adoptFreshOrder: true });
+
+  fake.advanceClock(30_000);
+  session.onScroll(350, 250, 1000);
+  session.tick();
+  await Promise.resolve();
+
+  assert.equal(fake.calls.recordReadingProgress.length, 1);
+  assert.equal(fake.calls.recordReadingProgress[0].item_id, "r1");
+  assert.equal(fake.calls.recordReadingProgress[0].dwell_secs, 30);
+  assert.equal(fake.calls.recordReadingProgress[0].scroll_progress, 0.6);
+
+  unsub2();
+  session.dispose();
+});

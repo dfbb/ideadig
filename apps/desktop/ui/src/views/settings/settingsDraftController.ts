@@ -212,6 +212,7 @@ export function createSettingsDraftController(
     ports.widgetIntervalDebounceMs ?? DEFAULT_WIDGET_INTERVAL_DEBOUNCE_MS;
 
   let disposed = false;
+  let loadSeq = 0;
   let settings: SettingsConfig | null = null;
   let loadingSettings = true;
   let settingsPending: SerializedAutoSavePendingState = { debouncing: false, savingCount: 0 };
@@ -479,23 +480,31 @@ export function createSettingsDraftController(
   });
 
   const load = async (): Promise<void> => {
-    loadingSettings = true;
-    emit();
+    const seq = ++loadSeq;
+    if (settings === null) {
+      loadingSettings = true;
+      emit();
+    }
     const settingsTask = ports
       .getSettings()
       .then((cfg) => {
-        if (disposed) return;
+        if (disposed || seq !== loadSeq) return;
+        if (settings !== null) {
+          syncRemoteSettings(cfg);
+          return;
+        }
         settings = cfg;
         if (savedContentProfiles) {
           settings = pruneStaleRoutesFromSettings(settings, savedContentProfiles.profiles);
         }
       })
       .catch((err) => {
-        if (!disposed) {
+        if (!disposed && seq === loadSeq) {
           ports.onNotify(ports.formatError(ports.messages.loadSettingsFailed, err));
         }
       })
       .finally(() => {
+        if (disposed || seq !== loadSeq) return;
         loadingSettings = false;
         emit();
       });
@@ -503,7 +512,7 @@ export function createSettingsDraftController(
     const prefsTask = ports
       .getUiAppearance()
       .then((prefs) => {
-        if (disposed) return;
+        if (disposed || seq !== loadSeq) return;
         savedAppearance = prefs;
         appearance = prefs;
         widgetIntervalDraft = String(prefs.widget_page_interval_secs);
@@ -695,6 +704,8 @@ export function createSettingsDraftController(
     },
     getSnapshot: () => snapshot,
     subscribe: (listener) => {
+      // Allow React StrictMode / Activity hide-show re-entry to re-attach cleanly.
+      disposed = false;
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
