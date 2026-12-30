@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::db::Database;
-use crate::local_ranker::{Bm25FCorpus, LocalRankCandidate, add_weighted_tokens};
+use crate::local_ranker::{Bm25FCorpus, LocalRankCandidate, add_weighted_tokens, truncate_chars};
 use crate::wiki::WikiStore;
 
 const DUCKDUCKGO_HTML_URL: &str = "https://html.duckduckgo.com/html/";
@@ -302,13 +302,6 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    text.chars().take(max_chars).collect()
 }
 
 #[cfg(test)]

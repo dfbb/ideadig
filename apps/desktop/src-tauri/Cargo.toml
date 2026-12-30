@@ -24,7 +24,6 @@ ideadig-core = { path = "../../../crates/ideadig-core" }
 ideadig-agent = { path = "../../../crates/ideadig-agent" }
 ideadig-connectors = { path = "../../../crates/ideadig-connectors" }
 ideadig-ingest = { path = "../../../crates/ideadig-ingest" }
-ideadig-export = { path = "../../../crates/ideadig-export" }
 tracing-subscriber = "0.3"
 tokio = { workspace = true }
 reqwest = { workspace = true }

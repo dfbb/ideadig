@@ -15,6 +15,8 @@ use crate::config::{DEFAULT_OPENROUTER_BASE_URL, ensure_openrouter_floor_model};
 use crate::error::{CoreError, Result};
 use crate::gpu::{CachedGpuSampler, GpuSampler};
 use crate::llm_log;
+use crate::local_ranker::truncate_chars;
+pub use ideadig_connectors::is_loopback_url;
 
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 240;
 const FREE_FALLBACK_TIMEOUT_WITH_PRIMARY: Duration = Duration::from_secs(20);
@@ -243,7 +245,7 @@ pub fn record_total_llm_failure(summary: &str) {
     let mut guard = last_total_llm_failure_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    *guard = Some(truncate_error(trimmed, 300));
+    *guard = Some(truncate_chars(trimmed, 300));
 }
 
 /// Takes and clears the most recent total LLM failure summary, if any.
@@ -267,7 +269,7 @@ pub fn record_degraded_llm_notice(summary: &str) {
     let mut guard = last_degraded_llm_notice_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    *guard = Some(truncate_error(trimmed, 300));
+    *guard = Some(truncate_chars(trimmed, 300));
 }
 
 /// Takes and clears the most recent degraded-to-free LLM notice, if any.
@@ -1847,10 +1849,10 @@ impl LlmClient {
             vec![
                 ChatMessage::system(system),
                 ChatMessage::user(user),
-                ChatMessage::assistant(truncate_error(&first.cleaned, 1200)),
+                ChatMessage::assistant(truncate_chars(&first.cleaned, 1200)),
                 ChatMessage::user(format!(
                     "上一次响应无法解析为目标 JSON Schema（{}）。请直接输出唯一一个合法的纯 JSON 对象，不要包含思考过程、额外解释或 Markdown 代码围栏。",
-                    truncate_error(&first_err, 240)
+                    truncate_chars(&first_err, 240)
                 )),
             ]
         };
@@ -2414,13 +2416,13 @@ fn parse_chat_completion_response(
         return Err(CoreError::Llm(format!(
             "HTTP {}: {}",
             status.as_u16(),
-            truncate_error(raw_text, 400)
+            truncate_chars(raw_text, 400)
         )));
     }
     let parsed: ChatCompletionResponse = serde_json::from_str(raw_text).map_err(|e| {
         CoreError::Llm(format!(
             "invalid chat completion JSON: {e}; body={}",
-            truncate_error(raw_text, 300)
+            truncate_chars(raw_text, 300)
         ))
     })?;
     let choice = parsed
@@ -2508,7 +2510,7 @@ async fn open_stream_request(
         return Err(CoreError::Llm(format!(
             "HTTP {}: {}",
             status.as_u16(),
-            truncate_error(&err_body, 400)
+            truncate_chars(&err_body, 400)
         )));
     }
     llm_log::log_stream_headers(
@@ -2681,7 +2683,7 @@ pub fn extract_json_payload(raw: &str) -> Result<String> {
 
     Err(CoreError::Llm(format!(
         "no valid JSON payload found in LLM response: {}",
-        truncate_error(trimmed, 300)
+        truncate_chars(trimmed, 300)
     )))
 }
 
@@ -2702,7 +2704,7 @@ fn try_deserialize_json_response<T: DeserializeOwned>(
         };
         return Err(format!(
             "no valid JSON payload found in LLM response{suffix}: {}",
-            truncate_error(trimmed, 300)
+            truncate_chars(trimmed, 300)
         ));
     }
 
@@ -2714,7 +2716,7 @@ fn try_deserialize_json_response<T: DeserializeOwned>(
                 if first_err.is_none() {
                     first_err = Some(format!(
                         "failed to deserialize LLM JSON: {e}; payload={}",
-                        truncate_error(candidate, 400)
+                        truncate_chars(candidate, 400)
                     ));
                 }
             }
@@ -2724,7 +2726,7 @@ fn try_deserialize_json_response<T: DeserializeOwned>(
     Err(first_err.unwrap_or_else(|| {
         format!(
             "no valid JSON payload found in LLM response: {}",
-            truncate_error(trimmed, 300)
+            truncate_chars(trimmed, 300)
         )
     }))
 }
@@ -2844,22 +2846,6 @@ fn find_balanced_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
-}
-
-pub fn is_loopback_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return false;
-    };
-    match parsed.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
-fn truncate_error(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
 }
 
 #[cfg(test)]
@@ -2984,6 +2970,7 @@ mod tests {
             .with_concurrency_limiter(remote_pool.clone());
 
         assert!(!is_loopback_url("https://my-colab.ngrok-free.app/v1"));
+        assert!(is_loopback_url("  http://127.0.0.1:11434/v1  "));
         assert!(!colab_client.uses_local_gpu_pool());
         assert_eq!(colab_client.current_concurrency(), 8);
 

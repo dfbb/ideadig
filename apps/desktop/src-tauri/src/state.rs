@@ -33,8 +33,8 @@ use ideadig_core::{
     LocalInterestModel, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
     ProfileConfig, RecommenderPipeline, SecretStore, Settings, SyncProgress, SyncTrigger,
     WikiEvolveJob, WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater,
-    ensure_default_configs, is_loopback_url, load_interests, load_settings, save_interests,
-    save_profile, with_llm_priority, write_file_atomic,
+    ensure_default_configs, is_loopback_url, load_interests, load_settings, same_url_origin,
+    save_interests, save_profile, with_llm_priority, write_file_atomic,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -1086,7 +1086,7 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or(settings.llm_model);
         let allow_saved_secret =
-            base_url_override.is_none() || same_origin(&resolved_base_url, &saved_base_url);
+            base_url_override.is_none() || same_url_origin(&resolved_base_url, &saved_base_url);
         let resolved_api_key = api_key_input
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1128,7 +1128,7 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or(settings.asr_model);
         let allow_saved_asr_secret =
-            base_url_override.is_none() || same_origin(&resolved_base_url, &saved_base_url);
+            base_url_override.is_none() || same_url_origin(&resolved_base_url, &saved_base_url);
         let effective_llm_base_url = req
             .and_then(|r| r.llm_base_url.as_deref())
             .map(str::trim)
@@ -1148,7 +1148,7 @@ impl AppState {
                 if !is_openrouter_origin(&resolved_base_url) {
                     return None;
                 }
-                if same_origin(&resolved_base_url, effective_llm_base_url) {
+                if same_url_origin(&resolved_base_url, effective_llm_base_url) {
                     if let Some(k) = req
                         .and_then(|r| r.llm_api_key_input.as_deref())
                         .map(str::trim)
@@ -1156,7 +1156,7 @@ impl AppState {
                     {
                         return Some(k.to_owned());
                     }
-                    if same_origin(&resolved_base_url, &settings.llm_base_url)
+                    if same_url_origin(&resolved_base_url, &settings.llm_base_url)
                         && let Some(k) = secrets.get_openrouter_token()
                     {
                         return Some(k);
@@ -2402,16 +2402,4 @@ fn load_all_studio_pptx_meta(paths: &AppPaths) -> HashMap<String, StudioPptxMeta
         }
     }
     map
-}
-
-fn same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a.trim()), url::Url::parse(b.trim())) {
-        (Ok(ua), Ok(ub)) => {
-            ua.host_str().is_some()
-                && ua.scheme() == ub.scheme()
-                && ua.host_str() == ub.host_str()
-                && ua.port_or_known_default() == ub.port_or_known_default()
-        }
-        _ => a.trim().eq_ignore_ascii_case(b.trim()),
-    }
 }

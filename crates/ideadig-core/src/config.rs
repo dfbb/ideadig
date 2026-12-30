@@ -1664,4 +1664,27 @@ local_translate_model = "hy-mt:7b"
         let decoded: Settings = toml::from_str(&encoded).expect("toml deserialize");
         assert_eq!(decoded, settings);
     }
+
+    #[test]
+    fn test_same_url_origin_rejects_malformed_urls() {
+        assert!(same_url_origin(
+            "https://openrouter.ai/api/v1",
+            "https://openrouter.ai/api/v2"
+        ));
+        assert!(same_url_origin(
+            "  https://openrouter.ai:443/api/v1  ",
+            "https://openrouter.ai/api/v1"
+        ));
+        assert!(!same_url_origin(
+            "https://openrouter.ai/api/v1",
+            "http://openrouter.ai/api/v1"
+        ));
+        assert!(!same_url_origin("not-a-url", "not-a-url"));
+        assert!(!same_url_origin("  NOT-A-URL  ", "not-a-url"));
+        assert!(!same_url_origin("", ""));
+        assert!(!same_url_origin(
+            "https://openrouter.ai/api/v1",
+            "openrouter.ai/api/v1"
+        ));
+    }
 }

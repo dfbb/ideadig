@@ -45,7 +45,7 @@ pub use social::{
 pub use video::{
     AudioTranscriber, DEFAULT_OPENROUTER_ASR_MODEL, LocalAsrFallbackConfig, MAX_ASR_CHUNK_BYTES,
     MAX_ASR_CHUNKS, NoopVideoConnector, OpenRouterAsrConfig, OpenRouterTranscriber, VideoConnector,
-    VideoMetadata, format_asr_transcript_markdown, format_subtitle_cues_markdown,
+    VideoMetadata, format_asr_transcript_markdown, format_subtitle_cues_markdown, is_loopback_url,
     split_mp3_on_frame_boundaries,
 };
 

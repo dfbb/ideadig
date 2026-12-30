@@ -218,13 +218,10 @@ type TopicPenaltyMap = BTreeMap<String, Vec<TopicPenaltyRecord>>;
 pub struct RecommenderPipeline {
     paths: AppPaths,
     db: Arc<Database>,
-    #[allow(dead_code)]
     llm: LlmClient,
     local_model: Arc<LocalInterestModel>,
     profile_catalog: Arc<ContentProfileCatalog>,
-    #[allow(dead_code)]
     social: Option<SocialConnector>,
-    #[allow(dead_code)]
     wiki_store: Option<Arc<WikiStore>>,
     recommendation: Option<RecommendationConfig>,
 }

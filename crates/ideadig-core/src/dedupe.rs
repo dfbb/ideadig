@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::local_ranker::tokenize_bilingual;
+use crate::local_ranker::{tokenize_bilingual, truncate_chars};
 use crate::ranking::cosine_similarity;
 
 const TRACKING_EXACT_PARAMS: &[&str] = &["fbclid", "gclid", "spm", "ref", "mc_cid", "mc_eid"];
@@ -91,10 +91,6 @@ pub struct ClusteredBatch {
     pub sources: Vec<String>,
     pub score: f64,
     pub uncertainty: Option<String>,
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
 }
 
 fn initial_candidate_score(item: &RawFeedItem) -> f64 {

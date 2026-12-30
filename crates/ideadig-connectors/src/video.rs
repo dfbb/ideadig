@@ -394,7 +394,7 @@ fn build_asr_multipart_body(boundary: &str, model: &str, mp3_bytes: &[u8]) -> Ve
     body
 }
 
-fn is_loopback_url(raw: &str) -> bool {
+pub fn is_loopback_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
     };
@@ -1126,5 +1126,15 @@ mod tests {
         assert!(text.contains("Chunk 1 transcribed cleanly."));
         assert!(text.contains("Chunk 2 transcribed cleanly."));
         assert!(text.contains("Chunk 3 transcribed cleanly."));
+    }
+
+    #[test]
+    fn test_is_loopback_url_trims_and_matches_loopback_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("  http://127.0.0.1:11434/v1  "));
+        assert!(is_loopback_url("HTTP://LOCALHOST:8080/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("https://example.com/v1"));
+        assert!(!is_loopback_url("not-a-url"));
     }
 }
