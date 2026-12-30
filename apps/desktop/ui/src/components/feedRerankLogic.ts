@@ -1,5 +1,5 @@
 import { defaultZhTranslator, type TranslateFn, type TranslationKey } from "../i18n/core";
-import type { FeedbackActionDto, VoteStateDto } from "../lib/bindings";
+import type { FeedbackAction, VoteStateDto } from "../lib/types";
 
 export interface FeedbackBadgeMeta {
   text: string;
@@ -99,7 +99,7 @@ export function computeAnchorScrollTop(
 export function resolveVoteAction(
   currentVote: VoteStateDto | null | undefined,
   clickedVote: VoteStateDto,
-): FeedbackActionDto {
+): FeedbackAction {
   return currentVote === clickedVote ? "clear_vote" : clickedVote;
 }
 
@@ -367,15 +367,18 @@ const BOOKMARK_STAGE_DEFS: ReadonlyArray<{ stage: string; key: TranslationKey }>
   { stage: "bookmark_positive_sample", key: "shell.pipeline.stage.bookmark_positive_sample" },
 ];
 
-export const PIPELINE_FILTER_STAGES = PIPELINE_STAGE_DEFS.map((def) => ({
-  stage: def.stage,
-  label: defaultZhTranslator(def.key),
-}));
-
-export const BOOKMARK_FILTER_STAGES = BOOKMARK_STAGE_DEFS.map((def) => ({
-  stage: def.stage,
-  label: defaultZhTranslator(def.key),
-}));
+export function feedbackToneColor(tone: FeedbackBadgeMeta["tone"]): string {
+  switch (tone) {
+    case "success":
+      return "var(--success)";
+    case "warning":
+      return "var(--warning)";
+    case "danger":
+      return "var(--danger)";
+    default:
+      return "var(--ink-muted)";
+  }
+}
 
 const STAGE_LABEL_KEYS = new Map<string, TranslationKey>(
   [...PIPELINE_STAGE_DEFS, ...BOOKMARK_STAGE_DEFS].map((def) => [def.stage, def.key]),

@@ -1,7 +1,7 @@
 // Desktop shell helpers enforcing desktop-native, desktop-keyboard, and window-chrome rules.
 import { defaultZhTranslator, type TranslateFn } from "../i18n/core";
 
-export type HostPlatform = "macos" | "windows" | "linux";
+type HostPlatform = "macos" | "windows" | "linux";
 export type ThemePreference =
   | "light"
   | "dark"
@@ -17,7 +17,7 @@ export type ThemePreference =
   | "solarized_dark"
   | "solarized_light";
 
-export interface ThemeOptionMeta {
+interface ThemeOptionMeta {
   value: ThemePreference;
   label: string;
   group: "default" | "ropad";
@@ -25,7 +25,7 @@ export interface ThemeOptionMeta {
   swatches: readonly [string, string, string, string];
 }
 
-export interface WidgetThemePalette {
+interface WidgetThemePalette {
   isDark: boolean;
   cardBg: string;
   cardBorder: string;
@@ -39,7 +39,7 @@ export interface WidgetThemePalette {
   gripHoverStroke: string;
 }
 
-export const THEME_OPTIONS: ReadonlyArray<ThemeOptionMeta> = [
+const THEME_OPTIONS: ReadonlyArray<ThemeOptionMeta> = [
   {
     value: "light",
     label: defaultZhTranslator("desktop.theme.light"),
@@ -133,7 +133,7 @@ export const THEME_OPTIONS: ReadonlyArray<ThemeOptionMeta> = [
   },
 ];
 
-export function getThemeLabel(
+function getThemeLabel(
   preference: ThemePreference,
   t: TranslateFn = defaultZhTranslator
 ): string {
@@ -359,6 +359,10 @@ export const FONT_FAMILY_PRESETS: ReadonlyArray<{ label: string; value: string }
   { label: defaultZhTranslator("desktop.font.microsoft_yahei"), value: "Microsoft YaHei" },
 ];
 
+export function isPresetFontFamily(value: string): boolean {
+  return FONT_FAMILY_PRESETS.some((p) => p.value === value);
+}
+
 export function getLocalizedFontFamilyPresets(
   t: TranslateFn = defaultZhTranslator
 ): ReadonlyArray<{ label: string; value: string }> {
@@ -419,14 +423,28 @@ export function computeWidgetItemsPerPage(height: number, fontSize: number): num
   return Math.max(2, Math.floor(available / rowSlotHeight));
 }
 
-function formatLocalYmd(d: Date): string {
+export function formatLocalDate(d: Date): string {
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
 }
 
-export function extractTimestampLocalYmd(raw: string | null | undefined): string | null {
+export function getTodayLocalDate(): string {
+  return formatLocalDate(new Date());
+}
+
+export function shiftLocalDate(ymd: string, deltaDays: number): string {
+  const parts = ymd.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
+    return getTodayLocalDate();
+  }
+  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+  dt.setDate(dt.getDate() + deltaDays);
+  return formatLocalDate(dt);
+}
+
+function extractTimestampLocalYmd(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
 
@@ -439,7 +457,7 @@ export function extractTimestampLocalYmd(raw: string | null | undefined): string
     const num = Number(trimmed);
     const ms = trimmed.length <= 10 ? num * 1000 : num;
     const dt = new Date(ms);
-    return Number.isNaN(dt.getTime()) ? null : formatLocalYmd(dt);
+    return Number.isNaN(dt.getTime()) ? null : formatLocalDate(dt);
   }
 
   let normalized = trimmed
@@ -451,7 +469,7 @@ export function extractTimestampLocalYmd(raw: string | null | undefined): string
       .replace(/\s*([+-]\d{2}):?(\d{2})$/, "$1:$2");
   }
   const dt = new Date(normalized);
-  return Number.isNaN(dt.getTime()) ? null : formatLocalYmd(dt);
+  return Number.isNaN(dt.getTime()) ? null : formatLocalDate(dt);
 }
 
 export function isWidgetRssPublishedOnDate(
@@ -566,7 +584,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function detectHostPlatform(): HostPlatform {
+function detectHostPlatform(): HostPlatform {
   if (typeof navigator === "undefined") return "macos";
   const plat = (navigator.platform || "").toLowerCase();
   if (plat.includes("mac")) return "macos";
@@ -575,10 +593,6 @@ export function detectHostPlatform(): HostPlatform {
 }
 
 let cachedPlatform: HostPlatform = detectHostPlatform();
-
-export function getHostPlatform(): HostPlatform {
-  return cachedPlatform;
-}
 
 // DK-01: Strictly one platform modifier (Command on macOS, Ctrl on Windows/Linux).
 export function isPlatformMod(e: KeyboardEvent): boolean {

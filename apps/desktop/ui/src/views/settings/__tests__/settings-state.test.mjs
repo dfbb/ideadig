@@ -685,11 +685,12 @@ test("Slice 8 (i18n): settingsState pure helpers accept optional translator and 
   assert.equal(searchStages.find((s) => s.id === "active_search")?.label, "[shell.translationTier.active_search]");
 
   const interestStages = state.getLocalizedInterestPipelineStages(stubT);
-  assert.equal(interestStages.find((s) => s.id === "corpus_scan")?.label, "[settingsCore.stage.corpus_scan]");
+  assert.equal(interestStages.find((s) => s.id === "corpus_scan")?.label, "[settingsSub.collection.stage.corpusScan]");
 
   const logLabels = state.getLocalizedLogStageLabels(stubT);
-  assert.equal(logLabels["同步完成"], "[settingsCore.stage.sync_done]");
-  assert.equal(logLabels.tq_item, "[settingsCore.stage.tq_item]");
+  assert.equal(logLabels["同步完成"], "[settingsSub.collection.logStage.syncDone]");
+  assert.equal(logLabels.tq_item, "[settingsSub.collection.logStage.tqItem]");
+  assert.equal(logLabels.tq_paused, "[settingsSub.collection.logStage.cancelled]");
   assert.equal(logLabels.rerank, "[shell.pipeline.stage.llm_rerank]");
 
   const tiers = state.getLocalizedTranslationTierLabels(stubT);

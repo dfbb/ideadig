@@ -329,6 +329,10 @@ export function localizeBackendMessage(message: string, t: TranslateFn): string 
   return message;
 }
 
+export function formatBackendError(err: unknown, t: TranslateFn): string {
+  return localizeBackendMessage(err instanceof Error ? err.message : String(err), t);
+}
+
 const STAGE_LABEL_KEYS: Record<string, TranslationKey> = {
   rss: "shell.stage.rss",
   active_search: "shell.translationTier.active_search",

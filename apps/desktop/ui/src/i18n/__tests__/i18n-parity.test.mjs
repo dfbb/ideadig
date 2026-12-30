@@ -572,6 +572,7 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
   const cjkRe = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
 
   const excludedFiles = new Set(["lib/previewAdapter.ts", "lib/bindings.ts"]);
+  const excludedPrefixes = ["lib/previewAdapter/"];
 
   // Tightly-scoped non-UI protocol, parser, autonym, and backend error-matching allowlist.
   const lineAllowlist = new Map([
@@ -601,7 +602,7 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
     ],
     [
       "views/settings/settingsState.ts",
-      [/^\s*同步完成:\s*t\("settingsCore\.stage\.sync_done"\),/],
+      [/^\s*同步完成:\s*t\("settingsSub\.collection\.logStage\.syncDone"\),/],
     ],
     [
       "views/settings/CollectionScheduleSubview.tsx",
@@ -625,6 +626,7 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
     const rel = path.relative(UI_SRC_DIR, fullPath).replace(/\\/g, "/");
     if (rel.startsWith("locales/") || rel.includes("/__tests__/")) return false;
     if (excludedFiles.has(rel)) return false;
+    if (excludedPrefixes.some((prefix) => rel.startsWith(prefix))) return false;
     return true;
   }).sort();
 

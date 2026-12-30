@@ -124,6 +124,8 @@ test("localizeBackendMessage translates canonical core errors and passes unknown
     i18n.localizeBackendMessage("Custom provider error 502", zhT),
     "Custom provider error 502"
   );
+  assert.equal(i18n.formatBackendError(new Error(rawNoInterests), zhT), zhT("errors.noInterests"));
+  assert.equal(i18n.formatBackendError("Custom provider error 502", zhT), "Custom provider error 502");
 });
 
 test("formatNumber and formatDateTime format using the requested locale", () => {

@@ -15,7 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
-import { localizeBackendMessage, useI18n, type TranslationKey } from "../i18n";
+import { formatBackendError, useI18n, type TranslationKey } from "../i18n";
 import { formatShortcut } from "../lib/desktopShell";
 import { useListNavigation } from "../lib/useListNavigation";
 import { SearchField } from "../components/SearchField";
@@ -153,7 +153,7 @@ export function WikiView({
         if (!cancelled) {
           onNotify(
             tRef.current("wiki.notify.loadListFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -183,7 +183,7 @@ export function WikiView({
         setSearchHits([]);
         onNotify(
           tRef.current("wiki.notify.searchFailed", {
-            error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            error: formatBackendError(err, tRef.current),
           })
         );
       });
@@ -215,7 +215,7 @@ export function WikiView({
         if (!cancelled) {
           onNotify(
             tRef.current("wiki.notify.readFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -242,7 +242,7 @@ export function WikiView({
         if (!cancelled) {
           onNotify(
             tRef.current("wiki.notify.graphFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -271,7 +271,7 @@ export function WikiView({
         if (!cancelled) {
           onNotify(
             tRef.current("wiki.notify.historyFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -410,7 +410,7 @@ export function WikiView({
     } catch (err) {
       onNotify(
         t("wiki.notify.uploadFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         }),
         true
       );
@@ -941,7 +941,7 @@ export function WikiView({
               } catch (err) {
                 onNotify(
                   t("wiki.notify.readDropFileFailed", {
-                    error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+                    error: formatBackendError(err, t),
                   }),
                   true
                 );
@@ -985,7 +985,7 @@ export function WikiView({
                     } catch (err) {
                       onNotify(
                         t("wiki.notify.readFileFailed", {
-                          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+                          error: formatBackendError(err, t),
                         }),
                         true
                       );

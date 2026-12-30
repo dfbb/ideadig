@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useEffectEvent, useRef, useState } from "react";
 import { ArrowRight, Check, Pencil, Plus, Save, Sparkles, Trash2, X } from "lucide-react";
 import type { NotifyFn } from "../App";
-import { localizeBackendMessage, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
+import { formatBackendError, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
 import {
   acceptInterestCandidate,
   getInterests,
@@ -122,7 +122,7 @@ export function ProfileView({
         if (!cancelled) {
           onNotify(
             tRef.current("profile.notify.loadInterestsFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -139,7 +139,7 @@ export function ProfileView({
         if (!cancelled) {
           onNotify(
             tRef.current("profile.notify.loadProfileFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -160,7 +160,7 @@ export function ProfileView({
         if (!cancelled) {
           onNotify(
             tRef.current("profile.notify.loadMethodologyFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+              error: formatBackendError(err, tRef.current),
             })
           );
         }
@@ -239,7 +239,7 @@ export function ProfileView({
     } catch (err) {
       onNotify(
         t("profile.notify.saveInterestsFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         })
       );
     } finally {
@@ -308,7 +308,7 @@ export function ProfileView({
     } catch (err) {
       onNotify(
         t("profile.notify.candidateFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         })
       );
     } finally {
@@ -353,7 +353,7 @@ export function ProfileView({
     } catch (err) {
       onNotify(
         t("profile.notify.saveProfileFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         })
       );
     } finally {
@@ -411,7 +411,7 @@ export function ProfileView({
     } catch (err) {
       onNotify(
         t("profile.notify.suggestionFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         })
       );
     } finally {
@@ -430,7 +430,7 @@ export function ProfileView({
     } catch (err) {
       onNotify(
         t("profile.notify.saveMethodologyFailed", {
-          error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+          error: formatBackendError(err, t),
         })
       );
     } finally {

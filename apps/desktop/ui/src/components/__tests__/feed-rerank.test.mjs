@@ -372,6 +372,10 @@ test("Slice 6: pure reader helpers accept custom TranslateFn while defaulting to
   assert.deepEqual(logic.formatFeedbackLabel("like", customT), { text: "Liked", tone: "success" });
   assert.deepEqual(logic.formatFeedbackLabel("disagree", customT), { text: "Disagreed", tone: "warning" });
   assert.equal(logic.formatFeedbackLabel("unread", customT), null);
+  assert.equal(logic.feedbackToneColor("success"), "var(--success)");
+  assert.equal(logic.feedbackToneColor("warning"), "var(--warning)");
+  assert.equal(logic.feedbackToneColor("danger"), "var(--danger)");
+  assert.equal(logic.feedbackToneColor("muted"), "var(--ink-muted)");
 
   assert.equal(logic.getFilterStageLabel("understand_score", undefined, customT), "Understand & Score");
   assert.equal(logic.getFilterStageLabel("select_quota_mmr", "fallback", customT), "Select, Quota & MMR");

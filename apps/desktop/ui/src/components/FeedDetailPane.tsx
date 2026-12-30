@@ -22,8 +22,7 @@ import {
 } from "lucide-react";
 import { defaultZhTranslator, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
 import { useContentProfileNames } from "../lib/contentProfiles";
-import type { VoteStateDto } from "../lib/bindings";
-import type { FeedComment, FeedItem } from "../lib/types";
+import type { FeedComment, FeedItem, VoteStateDto } from "../lib/types";
 
 const MarkdownView = lazy(() => import("./MarkdownView").then((m) => ({ default: m.MarkdownView })));
 

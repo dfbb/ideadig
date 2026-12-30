@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type MouseEvent, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bookmark,
@@ -36,11 +36,13 @@ import type {
   SyncProgressEvent,
 } from "../../lib/types";
 import {
-  ACTIVE_SEARCH_PIPELINE_STAGES,
   type CollectionTab,
-  INTEREST_PIPELINE_STAGES,
+  getLocalizedActiveSearchPipelineStages,
+  getLocalizedInterestPipelineStages,
+  getLocalizedLogStageLabels,
+  getLocalizedRssPipelineStages,
+  getLocalizedTranslationTierLabels,
   resolveSyncLogCategory,
-  RSS_PIPELINE_STAGES,
   type SyncLogCategory,
 } from "./settingsState";
 
@@ -201,150 +203,6 @@ function getJobStatusLabel(status: string, t: TranslateFn): string {
   }
 }
 
-function getPipelineStageLabel(stageId: string, t: TranslateFn): string | undefined {
-  switch (stageId) {
-    case "rss":
-      return t("settingsSub.collection.stage.rss");
-    case "active_search":
-      return t("desktop.source.activeSearch");
-    case "dedupe":
-      return t("settingsSub.collection.stage.dedupe");
-    case "prefilter":
-      return t("shell.pipeline.stage.vector_prefilter");
-    case "understand":
-      return t("shell.pipeline.stage.understand_score");
-    case "coarse_rank":
-      return t("shell.pipeline.stage.coarse_rank");
-    case "rerank":
-      return t("shell.pipeline.stage.llm_rerank");
-    case "select_pool":
-      return t("settingsSub.collection.stage.selectPool");
-    case "enrich":
-      return t("shell.pipeline.stage.deep_analysis");
-    case "corpus_scan":
-      return t("settingsSub.collection.stage.corpusScan");
-    case "bookmark_cluster":
-      return t("settingsSub.collection.stage.bookmarkCluster");
-    case "doc_map":
-      return t("settingsSub.collection.stage.docMap");
-    case "profile_reduce":
-      return t("settingsSub.collection.stage.profileReduce");
-    case "wiki_seed":
-      return t("settingsSub.collection.stage.wikiSeed");
-    case "rss_classify":
-      return t("settingsSub.collection.stage.rssClassify");
-    case "finalize":
-      return t("settingsSub.collection.stage.finalize");
-    default:
-      return undefined;
-  }
-}
-
-function getLogStageLabel(stage: string, t: TranslateFn): string {
-  if (stage === BACKEND_SYNC_DONE_STAGE) return t("settingsSub.collection.logStage.syncDone");
-  switch (stage) {
-    case "rss":
-      return t("settingsSub.collection.stage.rss");
-    case "active_search":
-      return t("desktop.source.activeSearch");
-    case "bookmarks":
-    case "bookmark_sync":
-      return t("settingsSub.collection.logStage.bookmarks");
-    case "dedupe":
-      return t("settingsSub.collection.stage.dedupe");
-    case "prefilter":
-      return t("shell.pipeline.stage.vector_prefilter");
-    case "understand":
-      return t("shell.pipeline.stage.understand_score");
-    case "coarse_rank":
-      return t("shell.pipeline.stage.coarse_rank");
-    case "rerank":
-      return t("shell.pipeline.stage.llm_rerank");
-    case "select_pool":
-    case "rank":
-      return t("settingsSub.collection.stage.selectPool");
-    case "enrich":
-    case "summarize":
-      return t("shell.pipeline.stage.deep_analysis");
-    case "hydrate":
-      return t("settingsSub.collection.logStage.hydrate");
-    case "translate":
-      return t("settingsSub.collection.logStage.translate");
-    case "persona_evolve":
-      return t("settingsSub.collection.logStage.personaEvolve");
-    case "cancelled":
-    case "tq_paused":
-      return t("settingsSub.collection.logStage.cancelled");
-    case "failed":
-      return t("settingsSub.collection.logStage.failed");
-    case "corpus_scan":
-      return t("settingsSub.collection.stage.corpusScan");
-    case "bookmark_cluster":
-      return t("settingsSub.collection.stage.bookmarkCluster");
-    case "doc_map":
-      return t("settingsSub.collection.logStage.docMapShort");
-    case "profile_reduce":
-      return t("settingsSub.collection.logStage.profileReduceShort");
-    case "wiki_seed":
-      return t("settingsSub.collection.stage.wikiSeed");
-    case "interest_bootstrap":
-      return t("settingsSub.collection.logStage.interestBootstrap");
-    case "rss_classify":
-      return t("settingsSub.collection.stage.rssClassify");
-    case "finalize":
-      return t("settingsSub.collection.logStage.finalizeShort");
-    case "interest_queue":
-      return t("settingsSub.collection.logStage.interestQueue");
-    case "interest_gen":
-      return t("settingsSub.collection.logStage.interestGen");
-    case "cold_start":
-      return t("settingsSub.collection.logStage.coldStart");
-    case "daily_sync":
-      return t("settingsSub.collection.logStage.dailySync");
-    case "tq_enqueue":
-      return t("settingsSub.collection.logStage.tqEnqueue");
-    case "tq_probe":
-      return t("settingsSub.collection.logStage.tqProbe");
-    case "tq_start":
-      return t("settingsSub.collection.logStage.tqStart");
-    case "tq_item":
-      return t("settingsSub.collection.logStage.tqItem");
-    case "tq_titles":
-      return t("settingsSub.collection.logStage.tqTitles");
-    case "tq_failed":
-      return t("settingsSub.collection.logStage.tqFailed");
-    case "tq_backoff":
-      return t("settingsSub.collection.logStage.tqBackoff");
-    case "tq_preempt":
-      return t("settingsSub.collection.logStage.tqPreempt");
-    case "tq_completed":
-      return t("settingsSub.collection.logStage.tqCompleted");
-    case "tq_evicted":
-      return t("settingsSub.collection.logStage.tqEvicted");
-    case "tq_idle":
-      return t("settingsSub.collection.logStage.tqIdle");
-    case "tq_cancelled":
-      return t("settingsSub.collection.logStage.tqCancelled");
-    default:
-      return stage;
-  }
-}
-
-function getTranslationTierLabel(tier: string, t: TranslateFn): string {
-  switch (tier) {
-    case "active_search":
-      return t("shell.translationTier.active_search");
-    case "rss_pool":
-      return t("shell.translationTier.rss_pool");
-    case "bookmarks":
-      return t("shell.translationTier.bookmarks");
-    case "rss_rest":
-      return t("shell.translationTier.rss_rest");
-    default:
-      return tier;
-  }
-}
-
 function formatShortTimestamp(
   raw: string,
   formatDateTime: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => string
@@ -410,7 +268,7 @@ function formatJobStatsSummary(
       if (typeof obj.stage === "string" && obj.stage) {
         parts.push(
           t("settingsSub.collection.jobStats.stage", {
-            stage: getLogStageLabel(obj.stage, t),
+            stage: getLocalizedLogStageLabels(t)[obj.stage] ?? obj.stage,
           })
         );
       }
@@ -479,6 +337,20 @@ export function CollectionScheduleSubview({
   onNotify,
 }: CollectionScheduleSubviewProps) {
   const { locale, t, formatDateTime, formatNumber } = useI18n();
+  const rssPipelineStages = useMemo(() => getLocalizedRssPipelineStages(t), [t]);
+  const activeSearchPipelineStages = useMemo(() => getLocalizedActiveSearchPipelineStages(t), [t]);
+  const interestPipelineStages = useMemo(() => getLocalizedInterestPipelineStages(t), [t]);
+  const logStageLabels = useMemo(() => getLocalizedLogStageLabels(t), [t]);
+  const translationTierLabels = useMemo(() => getLocalizedTranslationTierLabels(t), [t]);
+  const pipelineStageLabelMap = useMemo(
+    () =>
+      new Map<string, string>(
+        [...rssPipelineStages, ...activeSearchPipelineStages, ...interestPipelineStages].map(
+          (stage) => [stage.id, stage.label]
+        )
+      ),
+    [rssPipelineStages, activeSearchPipelineStages, interestPipelineStages]
+  );
   const [logFilter, setLogFilter] = useState<"all" | SyncLogCategory>("all");
   const [rssFilter, setRssFilter] = useState("");
   const [rssExpanded, setRssExpanded] = useState(false);
@@ -1269,7 +1141,7 @@ export function CollectionScheduleSubview({
                 !interestRunning &&
                 !interestCancelled &&
                 (liveInterestProgress?.kind === "completed" || Boolean(status?.interests_ready));
-              const stageIdx = INTEREST_PIPELINE_STAGES.findIndex(
+              const stageIdx = interestPipelineStages.findIndex(
                 (s) => s.id === liveInterestProgress?.stage
               );
               const pct = (() => {
@@ -1282,7 +1154,7 @@ export function CollectionScheduleSubview({
                       : 0;
                   return Math.min(
                     99,
-                    Math.round(((stageIdx + subRatio) / INTEREST_PIPELINE_STAGES.length) * 100)
+                    Math.round(((stageIdx + subRatio) / interestPipelineStages.length) * 100)
                   );
                 }
                 if (interestRunning) return 5;
@@ -1290,7 +1162,7 @@ export function CollectionScheduleSubview({
               })();
               const stageName =
                 (liveInterestProgress?.stage
-                  ? getPipelineStageLabel(liveInterestProgress.stage, t)
+                  ? pipelineStageLabelMap.get(liveInterestProgress.stage)
                   : undefined) ??
                 (liveInterestProgress?.stage === "interest_queue"
                   ? t("settingsSub.collection.interest.stageQueue")
@@ -1315,7 +1187,7 @@ export function CollectionScheduleSubview({
                     (l) =>
                       l.category === "interest_gen" ||
                       l.job_id === "interest_gen" ||
-                      INTEREST_PIPELINE_STAGES.some((s) => s.id === l.stage)
+                      interestPipelineStages.some((s) => s.id === l.stage)
                   )
                   .map((l) => l.stage)
               );
@@ -1385,7 +1257,7 @@ export function CollectionScheduleSubview({
                     />
                   </div>
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    {INTEREST_PIPELINE_STAGES.map((st) => {
+                    {interestPipelineStages.map((st) => {
                       const isCurrent = activeInterestStage === st.id;
                       const isSeen = seenInterestStages.has(st.id) || interestCompleted;
                       return (
@@ -1411,7 +1283,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {getPipelineStageLabel(st.id, t) ?? st.label}
+                          {st.label}
                         </span>
                       );
                     })}
@@ -1492,7 +1364,7 @@ export function CollectionScheduleSubview({
                         ? 100
                         : 0;
               const stageName = liveProgress?.stage
-                ? getLogStageLabel(liveProgress.stage, t)
+                ? logStageLabels[liveProgress.stage] ?? liveProgress.stage
                 : isRssSyncing
                   ? t("settingsSub.collection.rssProgress.starting")
                   : t("settingsSub.collection.status.waiting");
@@ -1553,7 +1425,7 @@ export function CollectionScheduleSubview({
                     />
                   </div>
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    {RSS_PIPELINE_STAGES.map((st) => {
+                    {rssPipelineStages.map((st) => {
                       const isCurrent = activeStage === st.id;
                       const isSeen = seenStages.has(st.id) || isDone;
                       return (
@@ -1579,7 +1451,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {getPipelineStageLabel(st.id, t) ?? st.label}
+                          {st.label}
                         </span>
                       );
                     })}
@@ -1668,7 +1540,7 @@ export function CollectionScheduleSubview({
                         ? 100
                         : 0;
               const stageName = liveActiveSearchProgress?.stage
-                ? getLogStageLabel(liveActiveSearchProgress.stage, t)
+                ? logStageLabels[liveActiveSearchProgress.stage] ?? liveActiveSearchProgress.stage
                 : isActiveSearching
                   ? t("settingsSub.collection.searchProgress.starting")
                   : t("settingsSub.collection.status.waiting");
@@ -1731,7 +1603,7 @@ export function CollectionScheduleSubview({
                     />
                   </div>
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    {ACTIVE_SEARCH_PIPELINE_STAGES.map((st) => {
+                    {activeSearchPipelineStages.map((st) => {
                       const isCurrent = activeStage === st.id;
                       const isSeen = seenStages.has(st.id) || isDone;
                       return (
@@ -1757,7 +1629,7 @@ export function CollectionScheduleSubview({
                             fontWeight: isCurrent ? 600 : 400,
                           }}
                         >
-                          {getPipelineStageLabel(st.id, t) ?? st.label}
+                          {st.label}
                         </span>
                       );
                     })}
@@ -1823,7 +1695,7 @@ export function CollectionScheduleSubview({
                       ? 100
                       : 0;
               const stageName = liveBookmarkProgress?.stage
-                ? getLogStageLabel(liveBookmarkProgress.stage, t)
+                ? logStageLabels[liveBookmarkProgress.stage] ?? liveBookmarkProgress.stage
                 : syncingBookmarks
                   ? t("settingsSub.collection.bookmarksProgress.starting")
                   : t("settingsSub.collection.status.waiting");
@@ -2045,7 +1917,7 @@ export function CollectionScheduleSubview({
                       >
                         {translationStatus.active_tier && (
                           <span className="mr-1.5 font-medium" style={{ color: "var(--ink)" }}>
-                            [{getTranslationTierLabel(translationStatus.active_tier, t)}]
+                            [{translationTierLabels[translationStatus.active_tier] ?? translationStatus.active_tier}]
                           </span>
                         )}
                         <span>{translationStatus.current_title ?? ""}</span>
@@ -2174,7 +2046,7 @@ export function CollectionScheduleSubview({
                   ) : (
                     <div className="space-y-1">
                       {[...filteredLogs].reverse().map((entry) => {
-                        const stageLabel = getLogStageLabel(entry.stage, t);
+                        const stageLabel = logStageLabels[entry.stage] ?? entry.stage;
                         const isInterest = resolveSyncLogCategory(entry) === "interest_gen";
                         return (
                           <div key={entry.id} className="flex items-start gap-2">

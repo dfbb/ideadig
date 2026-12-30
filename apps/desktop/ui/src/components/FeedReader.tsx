@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { NotifyFn } from "../App";
 import { useI18n, type TranslationKey } from "../i18n";
-import type { FeedItemDto_Serialize, VoteStateDto } from "../lib/bindings";
 import {
   addBlockRule,
   getFeedItemDetail,
@@ -13,7 +12,7 @@ import {
   submitFeedback,
   translateItem,
 } from "../lib/ipc";
-import type { FeedComment, FeedItem } from "../lib/types";
+import type { FeedComment, FeedItem, VoteStateDto } from "../lib/types";
 import { ignoreReaderKey } from "../lib/useListNavigation";
 import { FeedDetailPane } from "./FeedDetailPane";
 import {
@@ -37,7 +36,7 @@ interface ReaderProps<T extends Pick<FeedItem, "id" | "read_state" | "translated
   onTransferToStudio?: (item: FeedItem) => void;
   onOpenFilterLog?: (item: FeedItem) => void;
   onNextUnread?: () => void;
-  onPoolOrder?: (poolOrder: FeedItemDto_Serialize[], anchorItemId: string) => void;
+  onPoolOrder?: (poolOrder: FeedItem[], anchorItemId: string) => void;
   onBlocked?: () => void;
   markRead?: boolean;
   onMarkRead?: (id: string) => void;

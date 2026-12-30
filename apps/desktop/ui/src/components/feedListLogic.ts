@@ -1,4 +1,4 @@
-import type { FeedFilterRequest_Deserialize, FeedTabFilter } from "../lib/bindings";
+import type { FeedFilterRequest, FeedTabFilter } from "../lib/types";
 import { mergeFeedListPreservingOrder } from "./feedRerankLogic";
 
 export type RssSortMode = "source" | "score";
@@ -118,7 +118,7 @@ export function buildDailyListFeedFilter(params: {
   recScope: RecommendedScope;
   query: string;
   limit: number;
-}): FeedFilterRequest_Deserialize {
+}): FeedFilterRequest {
   if (isAllUnreadRecommendedScope(params.tab, params.recScope)) {
     return {
       tab: "unread",

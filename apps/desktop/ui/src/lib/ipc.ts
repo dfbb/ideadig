@@ -362,26 +362,7 @@ export const pauseContentTranslation = (): Promise<ContentTranslationActionResul
 // Date helpers
 // ---------------------------------------------------------------------------
 
-export function formatLocalDate(d: Date): string {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-export function getTodayLocalDate(): string {
-  return formatLocalDate(new Date());
-}
-
-export function shiftLocalDate(ymd: string, deltaDays: number): string {
-  const parts = ymd.split("-").map(Number);
-  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
-    return getTodayLocalDate();
-  }
-  const dt = new Date(parts[0], parts[1] - 1, parts[2]);
-  dt.setDate(dt.getDate() + deltaDays);
-  return formatLocalDate(dt);
-}
+export { formatLocalDate, getTodayLocalDate, shiftLocalDate } from "./desktopShell";
 
 // ---------------------------------------------------------------------------
 // Host events (Tauri runtime vs local preview emitter)
@@ -424,8 +405,6 @@ export const onInterestGeneration = (h: (e: InterestGenerationEvent) => void) =>
 export const onUiPrefsUpdated = (h: (e: UiPrefsConfig) => void) =>
   subscribeEvent("ui_prefs_updated", h);
 export const onRssFeedCleared = (h: () => void) => subscribeEvent("rss_feed_cleared", () => h());
-export const onWidgetItemRead = (h: (itemId: string) => void) =>
-  subscribeEvent("widget_item_read", h);
 export const onGuiFeedReadState = (h: (ev: GuiFeedReadStateEvent) => void) =>
   subscribeEvent("gui_feed_read_state", h);
 export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>

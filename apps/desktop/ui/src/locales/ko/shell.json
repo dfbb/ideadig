@@ -85,12 +85,9 @@
   "common.opening": "여는 중…",
   "common.close": "닫기",
   "common.cancel": "취소",
-  "common.confirm": "확인",
-  "common.save": "저장",
   "common.delete": "삭제",
   "common.retry": "다시 시도",
   "common.refresh": "새로고침",
-  "common.ok": "확인",
   "common.dismiss": "알림 닫기",
   "common.itemCount": "{count, plural, other {#건}}",
 

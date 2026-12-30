@@ -85,12 +85,9 @@
   "common.opening": "Opening…",
   "common.close": "Close",
   "common.cancel": "Cancel",
-  "common.confirm": "Confirm",
-  "common.save": "Save",
   "common.delete": "Delete",
   "common.retry": "Retry",
   "common.refresh": "Refresh",
-  "common.ok": "OK",
   "common.dismiss": "Dismiss",
   "common.itemCount": "{count, plural, one {# item} other {# items}}",
 

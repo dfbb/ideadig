@@ -19,9 +19,9 @@ import {
 } from "../../i18n";
 import {
   computeWidgetMinSize,
-  FONT_FAMILY_PRESETS,
   getLocalizedFontFamilyPresets,
   getLocalizedThemeOptions,
+  isPresetFontFamily,
   type ThemePreference,
 } from "../../lib/desktopShell";
 import type {
@@ -73,10 +73,6 @@ const STORAGE_SUBDIR_KEYS: Record<string, { label: TranslationKey; desc: Transla
     desc: "shell.storage.subdir.filter-logs.desc",
   },
 };
-
-function isPresetFontFamily(value: string): boolean {
-  return FONT_FAMILY_PRESETS.some((p) => p.value === value);
-}
 
 function formatFontSizeLabel(size: number): string {
   return `${Number.isInteger(size) ? size : size.toFixed(1)}px`;

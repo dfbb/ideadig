@@ -23,20 +23,7 @@ import {
   toggleRssSortMode,
   type RssSortMode,
 } from "./feedListLogic";
-import { formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
-
-function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
-  switch (tone) {
-    case "success":
-      return "var(--success)";
-    case "warning":
-      return "var(--warning)";
-    case "danger":
-      return "var(--danger)";
-    default:
-      return "var(--ink-muted)";
-  }
-}
+import { feedbackToneColor, formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 interface RssDirectoryPanelProps {
   feedDate: string;
@@ -324,7 +311,7 @@ export function RssDirectoryPanel({
           </span>
           <span className="flex shrink-0 items-center gap-1.5">
             {feedbackMeta && (
-              <span style={{ color: feedbackColor(feedbackMeta.tone) }}>
+              <span style={{ color: feedbackToneColor(feedbackMeta.tone) }}>
                 {feedbackMeta.text}
               </span>
             )}

@@ -30,6 +30,7 @@ export {
   createTranslator,
   defaultZhTranslator,
   detectBrowserLocale,
+  formatBackendError,
   formatDateTime,
   formatMessage,
   formatNumber,

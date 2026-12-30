@@ -85,12 +85,9 @@
   "common.opening": "開いています…",
   "common.close": "閉じる",
   "common.cancel": "キャンセル",
-  "common.confirm": "確認",
-  "common.save": "保存",
   "common.delete": "削除",
   "common.retry": "再試行",
   "common.refresh": "更新",
-  "common.ok": "OK",
   "common.dismiss": "閉じる",
   "common.itemCount": "{count, plural, other {# 件}}",
 

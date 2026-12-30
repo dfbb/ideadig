@@ -13,20 +13,7 @@ import {
 import { listBookmarkTree } from "../lib/ipc";
 import type { BookmarkTreeEntry, FeedFocusRequest, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
-import { formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
-
-function feedbackColor(tone: "success" | "warning" | "muted" | "danger"): string {
-  switch (tone) {
-    case "success":
-      return "var(--success)";
-    case "warning":
-      return "var(--warning)";
-    case "danger":
-      return "var(--danger)";
-    default:
-      return "var(--ink-muted)";
-  }
-}
+import { feedbackToneColor, formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 export interface BookmarksPanelProps {
   query: string;
@@ -337,7 +324,7 @@ export function BookmarksPanel({
                             </span>
                             <span className="flex shrink-0 items-center gap-1.5">
                               {feedbackMeta && (
-                                <span style={{ color: feedbackColor(feedbackMeta.tone) }}>
+                                <span style={{ color: feedbackToneColor(feedbackMeta.tone) }}>
                                   {feedbackMeta.text}
                                 </span>
                               )}

@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import type { NotifyFn } from "../App";
+import { formatAge } from "../components/FeedDetailPane";
 import { FeedReader } from "../components/FeedReader";
 import { SplitHandle, useResizableWidth } from "../components/SplitHandle";
 import {
@@ -29,6 +30,7 @@ import {
 } from "../components/feedListLogic";
 import {
   ExposureTracker,
+  feedbackToneColor,
   formatFeedbackLabel,
   mergeFeedListPreservingOrder,
   shouldShowBlockingListLoading,
@@ -40,8 +42,7 @@ import {
   type FilterLogTarget,
 } from "../components/FilterLogModal";
 import { SearchField } from "../components/SearchField";
-import { localizeBackendMessage, useI18n, type TranslateFn, type TranslationKey } from "../i18n";
-import type { FeedItemDto_Serialize } from "../lib/bindings";
+import { formatBackendError, localizeBackendMessage, useI18n, type TranslationKey } from "../i18n";
 import { useContentProfileNames } from "../lib/contentProfiles";
 import { formatWidgetItemSourceTitle } from "../lib/desktopShell";
 import { useListNavigation } from "../lib/useListNavigation";
@@ -103,35 +104,7 @@ const FEEDBACK_LABEL_KEYS: Record<string, TranslationKey> = {
 
 const AUTO_FALLBACK_DATE_TOKEN = "__IDEADIG_FALLBACK_DATE__";
 
-function formatFeedAge(iso: string | null, t: TranslateFn): string {
-  if (!iso) return t("feed.age.recent");
-  const trimmed = iso.trim();
-  const ts = /^\d{9,11}(?:\.\d+)?$/.test(trimmed)
-    ? Number(trimmed) * 1000
-    : /^\d{12,14}$/.test(trimmed)
-      ? Number(trimmed)
-      : Date.parse(trimmed);
-  if (Number.isNaN(ts)) return trimmed;
-  const hours = Math.max(0, Math.round((Date.now() - ts) / 3600000));
-  if (hours < 1) return t("feed.age.justNow");
-  if (hours < 24) return t("feed.age.hoursAgo", { count: hours });
-  return t("feed.age.daysAgo", { count: Math.round(hours / 24) });
-}
-
 const FEED_PAGE_SIZE = 300;
-
-function feedbackToneColor(tone: "success" | "warning" | "muted" | "danger"): string {
-  switch (tone) {
-    case "success":
-      return "var(--success)";
-    case "warning":
-      return "var(--warning)";
-    case "danger":
-      return "var(--danger)";
-    default:
-      return "var(--ink-muted)";
-  }
-}
 
 function itemInfoGainPercent(item: FeedItem): number {
   const raw =
@@ -545,7 +518,7 @@ function DailyList({
 
   // Keep existing items in their current reading order; update states in place and append any new items.
   const handlePoolOrder = useCallback(
-    (poolOrder: FeedItemDto_Serialize[], _anchorItemId: string) => {
+    (poolOrder: FeedItem[], _anchorItemId: string) => {
       const appendNew = shouldAppendNewFromPoolOrder({ tab, recScope, query });
       setItems((prev) =>
         mergeFeedListPreservingOrder(prev, poolOrder as unknown as FeedItem[], {
@@ -686,7 +659,7 @@ function DailyList({
                 .catch((e) =>
                   onNotify(
                     t("feed.notify.unblockFailed", {
-                      error: localizeBackendMessage(e instanceof Error ? e.message : String(e), t),
+                      error: formatBackendError(e, t),
                     }),
                     true
                   )
@@ -700,7 +673,7 @@ function DailyList({
         .catch((err) =>
           onNotify(
             t("feed.notify.blockFailed", {
-              error: localizeBackendMessage(err instanceof Error ? err.message : String(err), t),
+              error: formatBackendError(err, t),
             }),
             true
           )
@@ -1126,7 +1099,7 @@ function DailyList({
                         {t("feed.item.scoreSummary", {
                           rank: formatNumber(rankScorePct),
                           gain: formatNumber(infoGainPct),
-                          age: formatFeedAge(item.published_at, t),
+                          age: formatAge(item.published_at, t),
                         })}
                       </span>
                     </div>
@@ -1188,7 +1161,7 @@ function DailyList({
                         {t("feed.item.scoreSummary", {
                           rank: formatNumber(rankScorePct),
                           gain: formatNumber(infoGainPct),
-                          age: formatFeedAge(item.published_at, t),
+                          age: formatAge(item.published_at, t),
                         })}
                       </span>
                     </div>

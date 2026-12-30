@@ -6,6 +6,7 @@ import { invalidateContentProfileNames } from "../lib/contentProfiles";
 import {
   applyTheme,
   applyUiTypography,
+  isPresetFontFamily,
   type ThemePreference,
 } from "../lib/desktopShell";
 import {
@@ -55,7 +56,6 @@ import type {
   UiAppearanceUpdateRequest,
   UiPrefsConfig,
 } from "../lib/types";
-import { FONT_FAMILY_PRESETS } from "../lib/desktopShell";
 import {
   CollectionScheduleSubview,
   type PendingResetAction,
@@ -121,10 +121,6 @@ interface SettingsViewProps {
   onTriggerBookmarkSync?: (resetExisting?: boolean) => Promise<void> | void;
   initialSection?: SettingsSection | null;
   onConsumeInitialSection?: () => void;
-}
-
-function isPresetFontFamily(value: string): boolean {
-  return FONT_FAMILY_PRESETS.some((p) => p.value === value);
 }
 
 const AUTO_SAVE_DEBOUNCE_MS = 500;
