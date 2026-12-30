@@ -653,6 +653,13 @@ function DailyList({
       if (candidate && candidate.read_state === "unread") {
         setExplicitId(candidate.id);
         setSelectedId(candidate.id);
+        setItems((prev) =>
+          prev.map((row) =>
+            row.id === candidate.id && row.read_state === "unread"
+              ? { ...row, read_state: "read" }
+              : row
+          )
+        );
         return;
       }
     }

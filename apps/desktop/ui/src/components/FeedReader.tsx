@@ -102,6 +102,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     });
   };
   const lastClicked = useRef<string | null>(null);
+  const feedbackSeqRef = useRef(0);
 
   useEffect(() => {
     setLoadError("");
@@ -132,10 +133,15 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
     hasLoadedItem: Boolean(item),
   });
 
-  // 显式选中并成功加载详情后上报一次点击（弱正反馈），有效阅读由专注计时与滚动进度独立判定。
+  // 显式选中后立即上报一次点击并落盘已读状态（弱正反馈），有效阅读由专注计时与滚动进度独立判定。
   useEffect(() => {
-    if (!markRead || !id || id !== detail?.id || readerBlocking || lastClicked.current === id) return;
+    if (!markRead || !id) {
+      lastClicked.current = null;
+      return;
+    }
+    if (loading || lastClicked.current === id) return;
     lastClicked.current = id;
+    const reqSeq = ++feedbackSeqRef.current;
     onMarkRead?.(id);
     void submitFeedback({ item_id: id, action: "click" })
       .then((res) => {
@@ -150,7 +156,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
               }
             : prev
         );
-        if (res.pool_order && res.pool_order.length > 0) {
+        if (reqSeq === feedbackSeqRef.current && res.pool_order && res.pool_order.length > 0) {
           onPoolOrderRef.current?.(res.pool_order, id);
         } else {
           setRowsRef.current((rows) =>
@@ -162,7 +168,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
       .catch(() => {
         // Click telemetry failures are non-fatal; keep reading uninterrupted.
       });
-  }, [id, detail?.id, readerBlocking, markRead, onMarkRead]);
+  }, [id, loading, markRead, onMarkRead]);
 
   // 精确采集有效阅读：仅在页面可见且窗口聚焦期间累计时长，同时跟踪最大滚动进度 [0, 1]。
   useEffect(() => {
@@ -177,6 +183,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
     const sendProgress = (payload: ReturnType<ReadingTracker["flush"]>) => {
       if (!payload) return;
+      const reqSeq = ++feedbackSeqRef.current;
       void recordReadingProgress({ item_id: id, ...payload })
         .then((res) => {
           if (!disposed) {
@@ -194,7 +201,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
                 : prev
             );
           }
-          if (res.pool_order && res.pool_order.length > 0) {
+          if (reqSeq === feedbackSeqRef.current && res.pool_order && res.pool_order.length > 0) {
             onPoolOrderRef.current?.(res.pool_order, id);
           } else if (res.effective_read) {
             setRowsRef.current((rows) =>
@@ -248,7 +255,8 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
 
   const applyFeedbackResult = (
     targetId: string,
-    res: Awaited<ReturnType<typeof submitFeedback>>
+    res: Awaited<ReturnType<typeof submitFeedback>>,
+    reqSeq: number
   ) => {
     setDetail((prev) =>
       prev?.id === targetId
@@ -261,7 +269,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
           }
         : prev
     );
-    if (res.pool_order && res.pool_order.length > 0) {
+    if (reqSeq === feedbackSeqRef.current && res.pool_order && res.pool_order.length > 0) {
       onPoolOrderRef.current?.(res.pool_order, targetId);
     } else {
       setRows((rows) =>
@@ -274,6 +282,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   const vote = async (target: FeedItem, clickedVote: VoteStateDto, note?: string) => {
     if (submitting || readerBlocking) return;
     const action = note ? clickedVote : resolveVoteAction(target.vote_state, clickedVote);
+    const reqSeq = ++feedbackSeqRef.current;
     setSubmitting(target.id, true);
     try {
       const res = await submitFeedback({
@@ -281,7 +290,7 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
         action,
         note: note ?? null,
       });
-      applyFeedbackResult(target.id, res);
+      applyFeedbackResult(target.id, res, reqSeq);
       const notifyKey = VOTE_NOTIFY_KEYS[action];
       onNotify(notifyKey ? t(notifyKey) : t("reader.pane.vote.updated"));
     } catch (err) {
@@ -294,10 +303,11 @@ export function FeedReader<T extends Pick<FeedItem, "id" | "read_state" | "trans
   const toggleBookmark = async (target: FeedItem) => {
     if (submitting || readerBlocking) return;
     const action = target.bookmarked_in_app ? "unbookmark" : "bookmark";
+    const reqSeq = ++feedbackSeqRef.current;
     setSubmitting(target.id, true);
     try {
       const res = await submitFeedback({ item_id: target.id, action });
-      applyFeedbackResult(target.id, res);
+      applyFeedbackResult(target.id, res, reqSeq);
       onNotify(
         action === "bookmark" ? t("reader.pane.bookmark.added") : t("reader.pane.bookmark.removed")
       );

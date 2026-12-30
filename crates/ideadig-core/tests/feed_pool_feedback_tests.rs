@@ -1222,3 +1222,93 @@ fn query_view_all_dates_unread_returns_more_than_1000_pool_items_sorted_by_rank(
         );
     }
 }
+
+#[test]
+fn click_persists_read_state_across_multiple_clicks_and_clear_vote_without_breaking_widget_isolation() {
+    let (db, _model, svc) = new_service();
+    let now: DateTime<Utc> = "2026-12-25T10:00:00Z".parse().expect("now");
+    let date = "2026-12-25";
+
+    for (id, score) in [("a1", 0.9), ("a2", 0.8), ("a3", 0.7), ("a_widget", 0.6)] {
+        seed_pool_article(
+            &db,
+            id,
+            "src_rss",
+            "rss",
+            &format!("Title {id}"),
+            &format!("Body {id}"),
+            date,
+            &["rust"],
+            score,
+            8.0,
+            0.7,
+            2.0,
+            None,
+            0.0,
+        );
+    }
+
+    // 1. Single click on a1 must persist read_state = "read" in SQLite and outcome
+    //    without marking effective_read or incrementing effective_n.
+    let click1 = svc
+        .record_feedback("a1", PoolFeedbackEvent::Click, now, Some(date))
+        .expect("click a1");
+    assert!(click1.recorded);
+    assert_eq!(click1.read_state, "read");
+    assert!(!click1.effective_read);
+    assert_eq!(db.get_article("a1").unwrap().unwrap().read_state, "read");
+    assert_eq!(db.count_effective_interactions_since(None).unwrap(), 0);
+
+    // 2. Subsequent single clicks on a2 and a3 must keep all previously clicked items "read"
+    //    in the queried pool (which feeds `pool_order` to the UI).
+    let click2 = svc
+        .record_feedback("a2", PoolFeedbackEvent::Click, now, Some(date))
+        .expect("click a2");
+    assert_eq!(click2.read_state, "read");
+    let click3 = svc
+        .record_feedback("a3", PoolFeedbackEvent::Click, now, Some(date))
+        .expect("click a3");
+    assert_eq!(click3.read_state, "read");
+
+    let pool_after_clicks = FeedPoolAndFeedback::query_view(
+        &db,
+        &FeedViewQuery {
+            view: FeedView::Recommended,
+            feed_date: Some(date.to_owned()),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .expect("query recommended pool");
+    let states: std::collections::HashMap<String, String> = pool_after_clicks
+        .into_iter()
+        .map(|row| (row.id, row.read_state))
+        .collect();
+    assert_eq!(states.get("a1").map(String::as_str), Some("read"));
+    assert_eq!(states.get("a2").map(String::as_str), Some("read"));
+    assert_eq!(states.get("a3").map(String::as_str), Some("read"));
+    assert_eq!(states.get("a_widget").map(String::as_str), Some("unread"));
+
+    // 3. Clicking an already-voted item must NOT clobber its explicit vote_state/read_state;
+    //    clearing the vote on a clicked item must return to "read" (not "unread").
+    let liked = svc
+        .record_feedback("a1", PoolFeedbackEvent::Like { note: None }, now, Some(date))
+        .expect("like a1");
+    assert_eq!(liked.read_state, "like");
+    let reclick_liked = svc
+        .record_feedback("a1", PoolFeedbackEvent::Click, now, Some(date))
+        .expect("reclick liked a1");
+    assert_eq!(reclick_liked.read_state, "like");
+    let cleared = svc
+        .record_feedback("a1", PoolFeedbackEvent::ClearVote, now, Some(date))
+        .expect("clear vote a1");
+    assert_eq!(cleared.read_state, "read");
+    assert_eq!(db.get_article("a1").unwrap().unwrap().read_state, "read");
+
+    // 4. Desktop WidgetClick must remain strictly isolated and keep read_state = "unread".
+    let wclick = svc
+        .record_feedback("a_widget", PoolFeedbackEvent::WidgetClick, now, Some(date))
+        .expect("widget click");
+    assert_eq!(wclick.read_state, "unread");
+    assert_eq!(db.get_article("a_widget").unwrap().unwrap().read_state, "unread");
+}

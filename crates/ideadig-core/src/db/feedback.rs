@@ -216,6 +216,9 @@ impl Database {
                 if next.clicked_at.is_none() {
                     next.clicked_at = Some(at_rfc3339.to_owned());
                 }
+                if next.vote_state.is_none() && next_read_state == "unread" {
+                    next_read_state = "read".to_owned();
+                }
             }
             FeedbackSignal::WidgetClick => {
                 // Keep GUI `read_state` untouched when clicked inside the Desktop Widget.
@@ -252,7 +255,7 @@ impl Database {
             }
             FeedbackSignal::ClearVote => {
                 next.vote_state = None;
-                next_read_state = if next.effective_read {
+                next_read_state = if next.effective_read || next.clicked_at.is_some() {
                     "read".to_owned()
                 } else {
                     "unread".to_owned()
@@ -266,7 +269,7 @@ impl Database {
                 next.bookmarked_in_app = false;
                 if next.vote_state.as_deref() == Some("bookmark") {
                     next.vote_state = None;
-                    next_read_state = if next.effective_read {
+                    next_read_state = if next.effective_read || next.clicked_at.is_some() {
                         "read".to_owned()
                     } else {
                         "unread".to_owned()
