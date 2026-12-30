@@ -11,11 +11,14 @@ import {
   type FilterLogTarget,
 } from "./FilterLogModal";
 import { listBookmarkTree } from "../lib/ipc";
+import type { ReadingFlowSession, ReadingFlowSnapshot } from "../lib/readingFlowSession";
 import type { BookmarkTreeEntry, FeedFocusRequest, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
 import { feedbackToneColor, formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 export interface BookmarksPanelProps {
+  session: ReadingFlowSession;
+  snapshot: ReadingFlowSnapshot;
   query: string;
   refreshToken: number;
   focusRequest?: FeedFocusRequest | null;
@@ -49,6 +52,8 @@ interface PlatformGroup {
 }
 
 export function BookmarksPanel({
+  session,
+  snapshot,
   query,
   refreshToken,
   focusRequest = null,
@@ -69,6 +74,7 @@ export function BookmarksPanel({
 
   const treeReqSeqRef = useRef(0);
   const loadedScopeKeyRef = useRef<string | null>(null);
+  const prevRefreshTokenRef = useRef(refreshToken);
 
   // Fetch lightweight bookmark directory.
   useEffect(() => {
@@ -96,10 +102,31 @@ export function BookmarksPanel({
       });
   }, [query, refreshToken, onNotify]);
 
+  useEffect(() => {
+    if (prevRefreshTokenRef.current === refreshToken) return;
+    prevRefreshTokenRef.current = refreshToken;
+    void session.reloadDetail();
+  }, [session, refreshToken]);
+
+  const patchedEntries = useMemo<BookmarkTreeEntry[]>(() => {
+    if (Object.keys(snapshot.itemPatches).length === 0) return entries;
+    return entries.map((entry) => {
+      const patch = snapshot.itemPatches[entry.id];
+      if (!patch) return entry;
+      const readState = patch.read_state ?? entry.read_state;
+      const translatedTitle =
+        patch.translated_title !== undefined ? patch.translated_title : entry.translated_title;
+      if (readState === entry.read_state && translatedTitle === entry.translated_title) {
+        return entry;
+      }
+      return { ...entry, read_state: readState, translated_title: translatedTitle };
+    });
+  }, [entries, snapshot.itemPatches]);
+
   // Group entries by normalized platform key in fixed priority order + alphabetical fallback.
   const groups = useMemo<PlatformGroup[]>(() => {
     const map = new Map<string, PlatformGroup>();
-    for (const entry of entries) {
+    for (const entry of patchedEntries) {
       const key = entry.platform.trim().toLowerCase();
       const existing = map.get(key);
       if (existing) {
@@ -123,7 +150,7 @@ export function BookmarksPanel({
     }
     const rest = Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
     return [...ordered, ...rest];
-  }, [entries, t]);
+  }, [patchedEntries, t]);
 
   const isSearching = query.trim().length > 0;
   const groupKeysSig = useMemo(() => groups.map((g) => g.key).join("\0"), [groups]);
@@ -345,9 +372,9 @@ export function BookmarksPanel({
       {/* Shared right detail reader */}
       <FeedReader
         selection={selection}
-        setRows={setEntries}
+        session={session}
+        snapshot={snapshot}
         loading={loadingTree}
-        refreshToken={refreshToken}
         onNotify={onNotify}
         bookmarkPlatform={selection?.platform}
         emptyText={t("reader.bookmarks.readerEmpty")}

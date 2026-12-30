@@ -13,30 +13,12 @@ registerHooks(tsJsonHook);
 
 const logic = await import(pathToFileURL(path.join(componentsDir, "feedRerankLogic.ts")).href);
 
-test("Slice 1: authoritative pool_order replaces stale list order and computes scroll anchor delta", () => {
+test("Slice 1: mergeFeedListPreservingOrder preserves reading order and computes scroll anchor delta", () => {
   const prev = [
     { id: "a", read_state: "unread", score: 0.9 },
     { id: "b", read_state: "unread", score: 0.8 },
     { id: "c", read_state: "unread", score: 0.7 },
   ];
-  const authoritativePoolOrder = [
-    { id: "c", read_state: "unread", score: 0.95 },
-    { id: "a", read_state: "like", score: 0.9 },
-    { id: "b", read_state: "unread", score: 0.6 },
-  ];
-
-  // Must strictly follow backend authoritative order instead of locking prev order.
-  const next = logic.applyAuthoritativePoolOrder(prev, authoritativePoolOrder);
-  assert.deepEqual(
-    next.map((item) => item.id),
-    ["c", "a", "b"],
-  );
-  assert.equal(next[1].read_state, "like");
-  // Empty pool_order keeps current list untouched (no accidental wipe on null/empty fallback).
-  assert.deepEqual(
-    logic.applyAuthoritativePoolOrder(prev, []).map((item) => item.id),
-    ["a", "b", "c"],
-  );
 
   // Active reading session preserves existing item order, updates states in place, and appends new items.
   const incomingWithNew = [
@@ -321,28 +303,15 @@ test("Slice 5: background feed refreshes never flicker already-loaded article or
     false,
   );
 
-  // Regression guard: FeedView/DailyList must not put unstable callback props in listFeed effect deps,
-  // and App must not defeat memo(FeedView) with inline arrow props.
+  // Regression guard: FeedView and App must not defeat memo(FeedView) with inline arrow props.
   const uiSrcDir = path.resolve(componentsDir, "..");
   const feedViewSrc = fs.readFileSync(path.join(uiSrcDir, "views", "FeedView.tsx"), "utf8");
-  const dailyListSrc = fs.readFileSync(path.join(uiSrcDir, "components", "DailyList.tsx"), "utf8");
   const appSrc = fs.readFileSync(path.join(uiSrcDir, "App.tsx"), "utf8");
 
   assert.equal(
     /onAutoFallback=\{\(\s*fromDate\s*,\s*toDate\s*\)\s*=>/.test(feedViewSrc),
     false,
     "FeedView must pass a stable useCallback for onAutoFallback instead of an inline arrow",
-  );
-  const listFeedBlock = dailyListSrc.slice(
-    dailyListSrc.indexOf("listFeed("),
-    dailyListSrc.indexOf("const handlePoolOrder"),
-  );
-  const depsMatch = listFeedBlock.match(/},\s*\[([^\]]+)\]\);/);
-  assert.ok(depsMatch, "DailyList listFeed useEffect must have an explicit dependency array");
-  assert.equal(
-    /\bonAutoFallback\b|\bonChangeFeedDate\b/.test(depsMatch[1]),
-    false,
-    "DailyList listFeed effect deps must not include callback props (onAutoFallback / onChangeFeedDate)",
   );
   const feedViewJsx = appSrc.slice(appSrc.indexOf("<FeedView"), appSrc.indexOf("</Activity>", appSrc.indexOf("<FeedView")));
   assert.equal(

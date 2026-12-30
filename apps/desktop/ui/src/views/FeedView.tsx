@@ -1,10 +1,25 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { X } from "lucide-react";
 import type { NotifyFn } from "../App";
 import { DailyList } from "../components/DailyList";
 import { isAllUnreadRecommendedScope, type RecommendedScope } from "../components/feedListLogic";
 import { SearchField } from "../components/SearchField";
 import { useI18n, type TranslationKey } from "../i18n";
+import {
+  addBlockRule,
+  getFeedItemDetail,
+  getTodayLocalDate,
+  hydrateItem,
+  listFeed,
+  loadComments,
+  recordFeedExposure,
+  recordReadingProgress,
+  removeBlockRule,
+  shiftLocalDate,
+  submitFeedback,
+  translateItem,
+} from "../lib/ipc";
+import { createReadingFlowSession, type ReadingFlowPorts } from "../lib/readingFlowSession";
 import type {
   AppStatus,
   FeedFocusRequest,
@@ -13,6 +28,28 @@ import type {
   WidgetOpenItemEvent,
 } from "../lib/types";
 import type { SettingsSection } from "./settings/settingsState";
+
+function createBrowserReadingFlowPorts(): ReadingFlowPorts {
+  return {
+    listFeed,
+    getFeedItemDetail,
+    submitFeedback,
+    recordReadingProgress,
+    recordFeedExposure,
+    hydrateItem,
+    translateItem,
+    loadComments,
+    addBlockRule,
+    removeBlockRule,
+    now: () => Date.now(),
+    getTodayLocalDate,
+    shiftLocalDate,
+    isPageActive: () =>
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      document.hasFocus(),
+  };
+}
 
 const BookmarksPanel = lazy(() => import("../components/BookmarksPanel").then((m) => ({ default: m.BookmarksPanel })));
 const RssDirectoryPanel = lazy(() => import("../components/RssDirectoryPanel").then((m) => ({ default: m.RssDirectoryPanel })));
@@ -79,10 +116,13 @@ export const FeedView = memo(function FeedView({
     fromDate: string;
     toDate: string;
   } | null>(null);
-  const autoFallbackDoneRef = useRef(false);
   const appliedFocusSeqRef = useRef(0);
   const prevFeedDateRef = useRef(feedDate);
   const isAllUnreadScope = isAllUnreadRecommendedScope(tab, recScope);
+  const [session] = useState(() => createReadingFlowSession(createBrowserReadingFlowPorts()));
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+
+  useEffect(() => () => session.dispose(), [session]);
 
   useEffect(() => {
     if (prevFeedDateRef.current !== feedDate) {
@@ -120,6 +160,14 @@ export const FeedView = memo(function FeedView({
     },
     [onChangeFeedDate]
   );
+
+  useEffect(() => {
+    session.setCallbacks({
+      onRefreshStatus,
+      onAutoFallback: handleAutoFallback,
+      onConsumeFocusRequest,
+    });
+  }, [session, onRefreshStatus, handleAutoFallback, onConsumeFocusRequest]);
 
   const desiredTab = focusRequest ? resolveFocusTab(tab, focusRequest) : tab;
   const childFocusRequest =
@@ -213,6 +261,8 @@ export const FeedView = memo(function FeedView({
       <Suspense fallback={<div role="status" className="p-4">{t("feed.openingDirectory")}</div>}>
         {tab === "bookmarks" ? (
           <BookmarksPanel
+            session={session}
+            snapshot={snapshot}
             query={query}
             refreshToken={refreshToken}
             focusRequest={childFocusRequest}
@@ -224,6 +274,8 @@ export const FeedView = memo(function FeedView({
         ) : tab === "all" ? (
           <RssDirectoryPanel
             key={feedDate}
+            session={session}
+            snapshot={snapshot}
             feedDate={feedDate}
             dataDir={status?.data_dir}
             query={query}
@@ -233,10 +285,11 @@ export const FeedView = memo(function FeedView({
             onAskPiWithFeed={onAskPiWithFeed}
             onTransferToStudio={onTransferFeedToStudio}
             onNotify={onNotify}
-            onRefreshStatus={onRefreshStatus}
           />
         ) : (
           <DailyList
+            session={session}
+            snapshot={snapshot}
             isActive={isActive}
             feedDate={feedDate}
             onChangeFeedDate={onChangeFeedDate}
@@ -246,17 +299,13 @@ export const FeedView = memo(function FeedView({
             onChangeRecScope={setRecScope}
             query={query}
             onSwitchTab={setTab}
-            autoFallbackDoneRef={autoFallbackDoneRef}
-            onAutoFallback={handleAutoFallback}
             focusRequest={childFocusRequest}
-            onConsumeFocusRequest={onConsumeFocusRequest}
             refreshToken={refreshToken}
             onAskPiWithFeed={onAskPiWithFeed}
             onTransferFeedToStudio={onTransferFeedToStudio}
             onTriggerSync={onTriggerSync}
             onJumpSettings={onJumpSettings}
             onNotify={onNotify}
-            onRefreshStatus={onRefreshStatus}
           />
         )}
       </Suspense>

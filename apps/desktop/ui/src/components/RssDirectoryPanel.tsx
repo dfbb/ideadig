@@ -11,6 +11,7 @@ import {
   type FilterLogTarget,
 } from "./FilterLogModal";
 import { listRssDirectoryTree } from "../lib/ipc";
+import type { ReadingFlowSession, ReadingFlowSnapshot } from "../lib/readingFlowSession";
 import type { FeedFocusRequest, RssDirectoryEntry, FeedItem } from "../lib/types";
 import { formatAge } from "./FeedDetailPane";
 import {
@@ -26,6 +27,8 @@ import {
 import { feedbackToneColor, formatFeedbackLabel, shouldShowBlockingListLoading } from "./feedRerankLogic";
 
 interface RssDirectoryPanelProps {
+  session: ReadingFlowSession;
+  snapshot: ReadingFlowSnapshot;
   feedDate: string;
   dataDir?: string;
   query: string;
@@ -35,7 +38,6 @@ interface RssDirectoryPanelProps {
   onAskPiWithFeed: (item: FeedItem) => void;
   onTransferToStudio?: (item: FeedItem) => void;
   onNotify: NotifyFn;
-  onRefreshStatus?: () => void;
 }
 
 interface RssSourceGroup {
@@ -46,6 +48,8 @@ interface RssSourceGroup {
 }
 
 export function RssDirectoryPanel({
+  session,
+  snapshot,
   feedDate,
   query,
   refreshToken,
@@ -54,7 +58,6 @@ export function RssDirectoryPanel({
   onAskPiWithFeed,
   onTransferToStudio,
   onNotify,
-  onRefreshStatus,
 }: RssDirectoryPanelProps) {
   const { t, locale, formatNumber } = useI18n();
   const tRef = useRef(t);
@@ -76,6 +79,7 @@ export function RssDirectoryPanel({
   const treeReqSeqRef = useRef(0);
   const retriedFocusSeqRef = useRef(0);
   const loadedScopeKeyRef = useRef<string | null>(null);
+  const prevRefreshTokenRef = useRef(refreshToken);
 
   const loadTree = useCallback(async () => {
     const seq = ++treeReqSeqRef.current;
@@ -107,9 +111,30 @@ export function RssDirectoryPanel({
     void loadTree();
   }, [loadTree, refreshToken]);
 
+  useEffect(() => {
+    if (prevRefreshTokenRef.current === refreshToken) return;
+    prevRefreshTokenRef.current = refreshToken;
+    void session.reloadDetail();
+  }, [session, refreshToken]);
+
+  const patchedEntries = useMemo<RssDirectoryEntry[]>(() => {
+    if (Object.keys(snapshot.itemPatches).length === 0) return entries;
+    return entries.map((entry) => {
+      const patch = snapshot.itemPatches[entry.id];
+      if (!patch) return entry;
+      const readState = patch.read_state ?? entry.read_state;
+      const translatedTitle =
+        patch.translated_title !== undefined ? patch.translated_title : entry.translated_title;
+      if (readState === entry.read_state && translatedTitle === entry.translated_title) {
+        return entry;
+      }
+      return { ...entry, read_state: readState, translated_title: translatedTitle };
+    });
+  }, [entries, snapshot.itemPatches]);
+
   const groups = useMemo<RssSourceGroup[]>(() => {
     const bySource = new Map<string, RssDirectoryEntry[]>();
-    for (const entry of entries) {
+    for (const entry of patchedEntries) {
       const key = entry.source_title || "";
       const bucket = bySource.get(key);
       if (bucket) {
@@ -126,9 +151,12 @@ export function RssDirectoryPanel({
         items,
       }))
       .sort((a, b) => a.label.localeCompare(b.label, locale));
-  }, [entries, fallbackSourceTitle, locale]);
+  }, [patchedEntries, fallbackSourceTitle, locale]);
 
-  const scoreSortedEntries = useMemo(() => sortRssEntriesByScore(entries), [entries]);
+  const scoreSortedEntries = useMemo(
+    () => sortRssEntriesByScore(patchedEntries),
+    [patchedEntries]
+  );
 
   const isSearching = query.trim().length > 0;
 
@@ -446,12 +474,11 @@ export function RssDirectoryPanel({
       {/* Shared right detail reader */}
       <FeedReader
         selection={selection}
-        setRows={setEntries}
+        session={session}
+        snapshot={snapshot}
         markRead={explicitId === selectedId}
         loading={loadingTree}
-        refreshToken={refreshToken}
         onNotify={onNotify}
-        onRefreshStatus={onRefreshStatus}
         emptyText={t("reader.rss.readerEmpty")}
         onAskPiWithFeed={onAskPiWithFeed}
         onTransferToStudio={onTransferToStudio}
