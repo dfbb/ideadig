@@ -211,6 +211,13 @@ export interface WikiEvolvedEvent {
   commit_oid: string;
   touched_pages: string[];
   summary: string;
+  trigger_kind?: string;
+}
+
+export interface PersonaEvolvedEvent {
+  version: number;
+  trigger_reason: string;
+  effective_n_baseline: number;
 }
 
 export interface PiChatEvent {

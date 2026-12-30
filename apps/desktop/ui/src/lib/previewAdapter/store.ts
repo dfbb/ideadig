@@ -17,6 +17,7 @@ import type {
   GuiFeedReadStateEvent,
   InterestGenerationEvent,
   JobErrorEvent,
+  PersonaEvolvedEvent,
   PiApprovalRequestEvent,
   PiChatEvent,
   StudioEvent,
@@ -51,6 +52,13 @@ export type PreviewEventMap = {
   feed_titles_translated: number;
   content_translation_progress: ContentTranslationEvent;
   anomaly_notification: AnomalyNotificationEvent;
+  chrome_disconnect_prompt: null;
+  local_model_health_changed: null;
+  persona_evolved: PersonaEvolvedEvent;
+  "open-settings": null;
+  "menu-navigate-view": string;
+  "menu-toggle-sidebar": null;
+  "menu-open-shortcuts": null;
 };
 
 export type PreviewEventEmitter = <K extends keyof PreviewEventMap>(

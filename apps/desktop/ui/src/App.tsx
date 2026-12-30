@@ -1,5 +1,4 @@
-import { Activity, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { emit, listen } from "@tauri-apps/api/event";
+import { Activity, lazy, Suspense, useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -9,17 +8,25 @@ import { Sidebar } from "./components/Sidebar";
 import { SyncStatusPill } from "./components/SyncStatusPill";
 import { localizeBackendMessage, useI18n } from "./i18n";
 import { invalidateContentProfileNames } from "./lib/contentProfiles";
-import { selectLatestTranslationStatus, type SettingsSection } from "./views/settings/settingsState";
+import type { SettingsSection } from "./views/settings/settingsState";
 import {
   applyTheme,
   applyUiTypography,
   initDesktopShell,
   isEditableTarget,
   isPlatformMod,
-  isTauriRuntime,
   toggleThemePreference,
   type ThemePreference,
 } from "./lib/desktopShell";
+import { emitDraftState, subscribeHostEvent } from "./lib/hostEvents";
+import {
+  createInitialRuntimeEventState,
+  isTrackTerminalStage,
+  reduceRuntimeEvent,
+  type RuntimeDomainEvent,
+  type RuntimeEventContext,
+  type RuntimeEventState,
+} from "./lib/runtimeEventStore";
 import {
   checkChromeBridge,
   dismissChromeDisconnectDialog,
@@ -35,7 +42,10 @@ import {
   onFeedTitlesTranslated,
   onInterestGeneration,
   onJobError,
+  onLocalModelHealthChanged,
+  onPersonaEvolved,
   onPiApprovalRequest,
+  onRssFeedCleared,
   onSyncProgress,
   onUiPrefsUpdated,
   onWidgetOpenFeedItem,
@@ -47,15 +57,11 @@ import {
 } from "./lib/ipc";
 import type {
   AppStatus,
-  ContentTranslationStatus,
   FeedFocusRequest,
   FeedItem,
-  InterestGenerationEvent,
   PiApprovalRequestEvent,
   PiReferenceContext,
   SettingsConfig,
-  SyncLogEntry,
-  SyncProgressEvent,
   ViewId,
   WikiPageDetail,
 } from "./lib/types";
@@ -169,27 +175,44 @@ export function App() {
   const [settingsDirty, setSettingsDirty] = useState(false);
   const dirty = wikiDirty || chatDirty || studioDirty || profileDirty || settingsDirty;
   useEffect(() => {
-    if (isTauriRuntime()) void emit("draft-state", dirty);
+    void emitDraftState(dirty);
   }, [dirty]);
 
   const [feedDate, setFeedDate] = useState<string>(() => getTodayLocalDate());
   const [theme, setTheme] = useState<ThemePreference>("light");
   const [status, setStatus] = useState<AppStatus | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const [activeSearchRunning, setActiveSearchRunning] = useState(false);
-  const [bookmarkSyncRunning, setBookmarkSyncRunning] = useState(false);
-  const [liveProgress, setLiveProgress] = useState<SyncProgressEvent | null>(null);
-  const [liveActiveSearchProgress, setLiveActiveSearchProgress] =
-    useState<SyncProgressEvent | null>(null);
-  const [liveBookmarkProgress, setLiveBookmarkProgress] =
-    useState<SyncProgressEvent | null>(null);
-  const [liveInterestProgress, setLiveInterestProgress] = useState<InterestGenerationEvent | null>(
-    null
+  const [runtimeState, dispatchRuntime] = useReducer(
+    (state: RuntimeEventState, action: { event: RuntimeDomainEvent; ctx: RuntimeEventContext }) =>
+      reduceRuntimeEvent(state, action.event, action.ctx).next,
+    undefined,
+    createInitialRuntimeEventState
   );
-  const [liveTranslation, setLiveTranslation] = useState<ContentTranslationStatus | null>(null);
-  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const nextLogIdRef = useRef(0);
+  const dispatchDomainEvent = useCallback((event: RuntimeDomainEvent) => {
+    dispatchRuntime({
+      event,
+      ctx: {
+        timestamp: formatDateTimeRef.current(new Date(), {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: false,
+        }),
+        nextLogId: () => `log-${Date.now()}-${++nextLogIdRef.current}`,
+      },
+    });
+  }, []);
+  const syncing = runtimeState.tracks.rss.running;
+  const activeSearchRunning = runtimeState.tracks.active_search.running;
+  const bookmarkSyncRunning = runtimeState.tracks.bookmarks.running;
+  const liveProgress = runtimeState.tracks.rss.progress;
+  const liveActiveSearchProgress = runtimeState.tracks.active_search.progress;
+  const liveBookmarkProgress = runtimeState.tracks.bookmarks.progress;
+  const liveInterestProgress = runtimeState.interestProgress;
+  const liveTranslation = runtimeState.translation;
+  const syncLogs = runtimeState.syncLogs;
+  const { versions } = runtimeState;
   const [settingsSectionSeed, setSettingsSectionSeed] = useState<SettingsSection | null>(null);
-  const [refreshToken, setRefreshToken] = useState(0);
 
   // Cross-view handoff seeds
   const [feedFocusRequest, setFeedFocusRequest] = useState<FeedFocusRequest | null>(null);
@@ -270,9 +293,12 @@ export function App() {
           }
           return st;
         });
-        setSyncing(st.syncing);
-        setActiveSearchRunning(st.active_search_running);
-        setBookmarkSyncRunning(st.bookmark_sync_running);
+        dispatchDomainEvent({
+          type: "hydrate_status",
+          syncing: st.syncing,
+          activeSearchRunning: st.active_search_running,
+          bookmarkSyncRunning: st.bookmark_sync_running,
+        });
         if (st.chrome_bridge_connected) {
           setShowChromeDisconnectModal(false);
         } else if (st.pending_chrome_disconnect_dialog && !document.hidden) {
@@ -338,29 +364,25 @@ export function App() {
       applyTheme(prefs.theme);
       applyUiTypography(prefs.ui_font_family, prefs.ui_font_size ?? 13);
     }).then(register);
-    const menu = isTauriRuntime() ? listen("open-settings", () => {
+    subscribeHostEvent("open-settings", () => {
       if (!document.querySelector('[aria-modal="true"]')) navigateToView("settings");
-    }) : null;
-    const menuNav = isTauriRuntime() ? listen<string>("menu-navigate-view", (ev) => {
-      const target = ev.payload as ViewId;
+    }).then(register);
+    subscribeHostEvent("menu-navigate-view", (payload) => {
+      const target = payload as ViewId;
       if (VIEW_BY_INDEX.includes(target) && !document.querySelector('[aria-modal="true"]')) {
         navigateToView(target);
       }
-    }) : null;
-    const menuSidebar = isTauriRuntime() ? listen("menu-toggle-sidebar", () => {
+    }).then(register);
+    subscribeHostEvent("menu-toggle-sidebar", () => {
       toggleSidebar();
-    }) : null;
-    const menuShortcuts = isTauriRuntime() ? listen("menu-open-shortcuts", () => {
+    }).then(register);
+    subscribeHostEvent("menu-open-shortcuts", () => {
       setCommandPaletteOpen(false);
       setShortcutHelpOpen((prev) => !prev);
-    }) : null;
+    }).then(register);
     return () => {
       disposed = true;
       for (const fn of unlisteners) fn();
-      void menu?.then((stop) => stop());
-      void menuNav?.then((stop) => stop());
-      void menuSidebar?.then((stop) => stop());
-      void menuShortcuts?.then((stop) => stop());
       cleanupShell();
     };
   }, [refreshStatus, notify, navigateToView, toggleSidebar]);
@@ -404,22 +426,19 @@ export function App() {
     (nextStatus: AppStatus, nextSettings: SettingsConfig, message?: string) => {
       ++statusRequest.current;
       setStatus(nextStatus);
-      setSyncing(nextStatus.syncing);
-      setActiveSearchRunning(nextStatus.active_search_running);
-      setBookmarkSyncRunning(nextStatus.bookmark_sync_running);
-      setLiveProgress(null);
-      setLiveActiveSearchProgress(null);
-      setLiveBookmarkProgress(null);
-      setLiveInterestProgress(null);
-      setLiveTranslation(null);
+      dispatchDomainEvent({
+        type: "reset_after_storage_switch",
+        syncing: nextStatus.syncing,
+        activeSearchRunning: nextStatus.active_search_running,
+        bookmarkSyncRunning: nextStatus.bookmark_sync_running,
+      });
       setTheme(nextSettings.theme);
       applyTheme(nextSettings.theme);
       applyUiTypography(nextSettings.ui_font_family, nextSettings.ui_font_size ?? 13);
       invalidateContentProfileNames();
-      setRefreshToken((n) => n + 1);
       notify(message || tRef.current("app.storageSwitched", { path: nextStatus.data_dir }));
     },
-    [notify]
+    [notify, dispatchDomainEvent]
   );
 
   const handleToggleTheme = useCallback(() => {
@@ -521,84 +540,32 @@ export function App() {
     };
 
     onSyncProgress((ev) => {
-      setLiveProgress(ev);
-      const isTerminal =
-        ev.stage === "同步完成" ||
-        ev.stage === "done" ||
-        ev.stage === "failed" ||
-        ev.stage === "cancelled";
-      setSyncing(!isTerminal);
-      const isWarn =
-        ev.stage === "cancelled" ||
-        ev.detail.includes("失败") ||
-        ev.detail.includes("降级") ||
-        ev.detail.includes("未连接");
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: ev.job_id,
-          category: "daily_sync",
-          stage: ev.stage,
-          detail: ev.detail,
-          completed: ev.completed,
-          total: ev.total,
-          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-        },
-      ]);
-      if (isTerminal) {
+      dispatchDomainEvent({ type: "sync_progress", payload: ev });
+      if (isTrackTerminalStage(ev.stage)) {
         if (ev.stage !== "failed") {
           notify(ev.detail);
         }
-        setRefreshToken((n) => n + 1);
         refreshStatus();
-      } else if (ev.stage === "translate" && ev.total > 0 && ev.completed >= ev.total) {
-        setRefreshToken((n) => n + 1);
       }
     }).then(register);
 
     onActiveSearchProgress((ev) => {
-      setLiveActiveSearchProgress(ev);
-      const isTerminal =
-        ev.stage === "同步完成" ||
-        ev.stage === "done" ||
-        ev.stage === "failed" ||
-        ev.stage === "cancelled";
-      setActiveSearchRunning(!isTerminal);
-      const isWarn =
-        ev.stage === "cancelled" ||
-        ev.detail.includes("失败") ||
-        ev.detail.includes("降级") ||
-        ev.detail.includes("未连接") ||
-        ev.detail.includes("上限");
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `srch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: ev.job_id,
-          category: "active_search",
-          stage: ev.stage,
-          detail: ev.detail,
-          completed: ev.completed,
-          total: ev.total,
-          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-        },
-      ]);
-      if (isTerminal) {
+      dispatchDomainEvent({ type: "active_search_progress", payload: ev });
+      if (isTrackTerminalStage(ev.stage)) {
         if (ev.stage !== "failed") {
           notify(ev.detail);
         }
-        setRefreshToken((n) => n + 1);
         refreshStatus();
-      } else if (ev.stage === "translate" && ev.total > 0 && ev.completed >= ev.total) {
-        setRefreshToken((n) => n + 1);
       }
     }).then(register);
 
     onFeedTitlesTranslated(() => {
-      setRefreshToken((n) => n + 1);
+      dispatchDomainEvent({ type: "feed_titles_translated" });
+    }).then(register);
+
+    onRssFeedCleared(() => {
+      dispatchDomainEvent({ type: "rss_feed_cleared" });
+      refreshStatus();
     }).then(register);
 
     onAnomalyNotification((ev) => {
@@ -622,56 +589,21 @@ export function App() {
     }).then(register);
 
     onBookmarkSyncProgress((ev) => {
-      setLiveBookmarkProgress(ev);
-      const isTerminal = ev.stage === "同步完成" || ev.stage === "done" || ev.stage === "failed";
-      setBookmarkSyncRunning(!isTerminal);
-      const isWarn =
-        ev.detail.includes("跳过") ||
-        ev.detail.includes("失败") ||
-        ev.detail.includes("未连接");
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: ev.job_id,
-          category: "bookmark_sync",
-          stage: ev.stage,
-          detail: ev.detail,
-          completed: ev.completed,
-          total: ev.total,
-          level: ev.stage === "failed" ? "error" : isWarn ? "warn" : "info",
-        },
-      ]);
-      if (isTerminal) {
+      dispatchDomainEvent({ type: "bookmark_sync_progress", payload: ev });
+      if (isTrackTerminalStage(ev.stage)) {
         if (ev.stage !== "failed") {
           notify(ev.detail);
         }
-        setRefreshToken((n) => n + 1);
         refreshStatus();
       }
     }).then(register);
 
     onContentTranslationProgress((ev) => {
-      setLiveTranslation((prev) => selectLatestTranslationStatus(prev, ev.status));
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `tq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: ev.status.run_id ?? "content_translation",
-          category: "content_translation",
-          stage: ev.stage,
-          detail: ev.detail,
-          completed: ev.status.completed,
-          total: ev.status.total,
-          level: ev.level,
-        },
-      ]);
+      dispatchDomainEvent({ type: "content_translation_progress", payload: ev });
     }).then(register);
 
     onWikiEvolved((ev) => {
-      setRefreshToken((n) => n + 1);
+      dispatchDomainEvent({ type: "wiki_evolved", payload: ev });
       refreshStatus();
       notify(
         tRef.current("app.wikiEvolved", {
@@ -679,6 +611,15 @@ export function App() {
           oid: ev.commit_oid.slice(0, 7),
         })
       );
+    }).then(register);
+
+    onPersonaEvolved((ev) => {
+      dispatchDomainEvent({ type: "persona_evolved", payload: ev });
+      refreshStatus();
+    }).then(register);
+
+    onLocalModelHealthChanged(() => {
+      dispatchDomainEvent({ type: "local_model_health_changed" });
     }).then(register);
 
     onPiApprovalRequest((req) => {
@@ -697,40 +638,12 @@ export function App() {
         }),
         true
       );
-      const category: SyncLogEntry["category"] =
-        err.job_kind === "cold_start"
-          ? "interest_gen"
-          : err.job_kind === "active_search"
-            ? "active_search"
-            : err.job_kind === "bookmark_sync"
-              ? "bookmark_sync"
-              : "daily_sync";
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: err.job_id,
-          category,
-          stage: err.job_kind,
-          detail: err.message,
-          completed: 0,
-          total: 0,
-          level: "error",
-        },
-      ]);
-      if (err.job_kind === "active_search") {
-        setActiveSearchRunning(false);
-      } else if (err.job_kind === "bookmark_sync") {
-        setBookmarkSyncRunning(false);
-      } else if (err.job_kind === "daily_sync") {
-        setSyncing(false);
-      }
+      dispatchDomainEvent({ type: "job_error", payload: err });
       refreshStatus();
     }).then(register);
 
     onInterestGeneration((ev) => {
-      setLiveInterestProgress(ev);
+      dispatchDomainEvent({ type: "interest_generation_event", payload: ev });
       setStatus((prev) =>
         prev
           ? {
@@ -750,28 +663,7 @@ export function App() {
             }
           : prev
       );
-      const isWarn =
-        ev.kind === "cancelled" ||
-        ev.detail.includes("跳过") ||
-        ev.detail.includes("未连接") ||
-        ev.detail.includes("失败") ||
-        ev.detail.includes("不存在");
-      setSyncLogs((prev) => [
-        ...prev.slice(-399),
-        {
-          id: `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: formatDateTimeRef.current(new Date(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
-          job_id: "interest_gen",
-          category: "interest_gen",
-          stage: ev.stage || "interest_gen",
-          detail: ev.detail,
-          completed: ev.completed,
-          total: ev.total,
-          level: ev.kind === "failed" ? "error" : isWarn ? "warn" : "info",
-        },
-      ]);
       if (ev.kind === "completed") {
-        setRefreshToken((n) => n + 1);
         refreshStatus();
         notify(ev.detail, !ev.interests_ready);
       } else if (ev.kind === "failed") {
@@ -781,7 +673,6 @@ export function App() {
           true
         );
       } else if (ev.kind === "cancelled") {
-        setRefreshToken((n) => n + 1);
         refreshStatus();
         notify(ev.detail || tRef.current("app.interestGenCancelled"));
       } else if (ev.kind === "started" || ev.kind === "queued") {
@@ -793,7 +684,7 @@ export function App() {
       disposed = true;
       for (const fn of unlisteners) fn();
     };
-  }, [notify, refreshStatus]);
+  }, [notify, refreshStatus, dispatchDomainEvent]);
 
   const statusRef = useRef(status);
   statusRef.current = status;
@@ -838,13 +729,13 @@ export function App() {
   const handleTriggerRssSync = async () => {
     if (syncing) return;
     if (!checkInterestsReadyForSync()) return;
-    setSyncing(true);
+    dispatchDomainEvent({ type: "track_started", track: "rss" });
     try {
       await triggerDailySync({ force: true, rss_only: true });
       refreshStatus();
       notify(tRef.current("app.rssSyncStarted"));
     } catch (err) {
-      setSyncing(false);
+      dispatchDomainEvent({ type: "track_start_failed", track: "rss" });
       notify(
         tRef.current("app.rssSyncStartFailed", {
           error: localizeBackendMessage(String(err), tRef.current),
@@ -857,13 +748,13 @@ export function App() {
   const handleTriggerActiveSearch = async () => {
     if (activeSearchRunning) return;
     if (!checkInterestsReadyForSync()) return;
-    setActiveSearchRunning(true);
+    dispatchDomainEvent({ type: "track_started", track: "active_search" });
     try {
       const res = await triggerActiveSearch();
       refreshStatus();
       notify(res.message);
     } catch (err) {
-      setActiveSearchRunning(false);
+      dispatchDomainEvent({ type: "track_start_failed", track: "active_search" });
       notify(
         tRef.current("app.activeSearchStartFailed", {
           error: localizeBackendMessage(String(err), tRef.current),
@@ -875,13 +766,13 @@ export function App() {
 
   const handleTriggerBookmarkSync = async (resetExisting = false) => {
     if (bookmarkSyncRunning) return;
-    setBookmarkSyncRunning(true);
+    dispatchDomainEvent({ type: "track_started", track: "bookmarks" });
     try {
       const res = await syncSocialBookmarks(resetExisting ? { reset_existing: true } : undefined);
       refreshStatus();
       notify(res.message);
     } catch (err) {
-      setBookmarkSyncRunning(false);
+      dispatchDomainEvent({ type: "track_start_failed", track: "bookmarks" });
       notify(
         tRef.current("app.bookmarkSyncStartFailed", {
           error: localizeBackendMessage(String(err), tRef.current),
@@ -1054,7 +945,7 @@ export function App() {
               onJumpSettings={jumpSettings}
               onNotify={notify}
               onRefreshStatus={refreshStatus}
-              refreshToken={refreshToken}
+              refreshToken={versions.feed}
             />
           </Activity>
           <Suspense fallback={<div role="status" className="p-5">{t("common.opening")}</div>}>
@@ -1067,7 +958,7 @@ export function App() {
                   onTransferWikiToStudio={handleTransferWikiToStudio}
                   onJumpSettings={jumpSettings}
                   onNotify={notify}
-                  refreshToken={refreshToken}
+                  refreshToken={versions.wiki}
                 />
               </Activity>
             )}
@@ -1111,7 +1002,7 @@ export function App() {
                   onDirtyChange={setProfileDirty}
                   onJumpSettings={jumpSettings}
                   onNotify={notify}
-                  refreshToken={refreshToken}
+                  refreshToken={versions.profile}
                 />
               </Activity>
             )}
@@ -1126,12 +1017,15 @@ export function App() {
                   onSettingsSaved={refreshStatus}
                   onFetchedFeedCleared={() => {
                     refreshStatus();
-                    setRefreshToken((n) => n + 1);
+                    dispatchDomainEvent({ type: "bump_domains", domains: ["feed", "settings"] });
                   }}
                   onProfileWikiCleared={() => {
-                    setLiveInterestProgress(null);
+                    dispatchDomainEvent({ type: "clear_interest_progress" });
                     refreshStatus();
-                    setRefreshToken((n) => n + 1);
+                    dispatchDomainEvent({
+                      type: "bump_domains",
+                      domains: ["feed", "wiki", "profile", "settings"],
+                    });
                   }}
                   onStorageDirectorySwitched={handleStorageDirectorySwitched}
                   onNotify={notify}
@@ -1145,8 +1039,8 @@ export function App() {
                   liveInterestProgress={liveInterestProgress}
                   liveTranslation={liveTranslation}
                   syncLogs={syncLogs}
-                  refreshToken={refreshToken}
-                  onClearSyncLogs={() => setSyncLogs([])}
+                  refreshToken={versions.settings}
+                  onClearSyncLogs={() => dispatchDomainEvent({ type: "clear_sync_logs" })}
                   onTriggerRssSync={() => void handleTriggerRssSync()}
                   onTriggerActiveSearch={() => void handleTriggerActiveSearch()}
                   onTriggerBookmarkSync={(reset) => handleTriggerBookmarkSync(reset)}

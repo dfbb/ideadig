@@ -597,27 +597,11 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
       [/\^?\(\\d\{4\}\)\(\?:-\/年\)|\(\?:-\/月\)|日\?\$/],
     ],
     [
-      "components/SyncStatusPill.tsx",
-      [/^\s*同步完成:\s*"chrome\.syncPill\.stage\.syncCompleted",/],
-    ],
-    [
-      "views/settings/settingsState.ts",
-      [/^\s*同步完成:\s*t\("settingsSub\.collection\.logStage\.syncDone"\),/],
-    ],
-    [
-      "views/settings/collection/shared.ts",
-      [/const BACKEND_SYNC_DONE_STAGE = "同步完成";/],
-    ],
-    [
-      "App.tsx",
+      "lib/runtimeEventStore.ts",
       [
-        /ev\.stage === "同步完成"/,
+        /const BACKEND_SYNC_DONE_STAGE = "同步完成";/,
         /ev\.detail\.includes\("(?:失败|降级|未连接|上限|跳过|不存在)"\)/,
       ],
-    ],
-    [
-      "widget/RssWidgetApp.tsx",
-      [/ev\.stage === "同步完成"/],
     ],
   ]);
 
