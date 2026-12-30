@@ -1,6 +1,9 @@
 //! Central application state managing core stores, connectors, Pi Agent host,
 //! approval channels, background scheduler, and filesystem watcher.
 
+mod local_probe;
+mod prefs;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -34,15 +37,16 @@ use ideadig_core::{
     ProfileConfig, RecommenderPipeline, SecretStore, Settings, SyncProgress, SyncTrigger,
     WikiEvolveJob, WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater,
     ensure_default_configs, is_loopback_url, load_interests, load_settings, same_url_origin,
-    save_interests, save_profile, with_llm_priority, write_file_atomic,
+    save_interests, save_profile, with_llm_priority,
 };
-use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
+use self::local_probe::spawn_local_model_probe_thread;
+use self::prefs::{load_all_studio_pptx_meta, load_pi_sessions, load_ui_prefs};
 use crate::backend_impl::CoreToolBackend;
 use crate::host_event::{
     HostEvent, HostEventMessage, HostJobKind, InterestGenerationPayload, SyncTrack,
@@ -54,14 +58,14 @@ use crate::task_coordinator::{
 };
 use crate::watcher::{CorpusWatcherHandle, start_corpus_watcher};
 
+pub use self::local_probe::LOCAL_MODEL_PROBE_INTERVAL;
+pub use self::prefs::{PiSessionRecord, StudioPptxMeta, UiPrefs};
 pub use crate::task_coordinator::{
     AtomicFlagGuard, ChromeAlertState, InterestGenRuntimeState, InterestGenTrigger,
     SyncRuntimeState, SyncStatusResetGuard,
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
-pub const LOCAL_MODEL_PROBE_INTERVAL: Duration = Duration::from_secs(300);
-const LOCAL_MODEL_PROBE_BACKOFF_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
 /// Compat shim removed in Wave 6 Ticket 10.
 #[derive(Debug, Error)]
@@ -84,175 +88,6 @@ pub enum StateError {
     Busy(String),
 }
 
-/// Persisted UI preferences stored at `<data_dir>/config/ui_prefs.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiPrefs {
-    #[serde(default = "default_true")]
-    pub tray_enabled: bool,
-    #[serde(default = "default_true")]
-    pub catch_up_on_start: bool,
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    #[serde(default = "default_locale_pref")]
-    pub locale: String,
-    #[serde(default = "default_schedule_label")]
-    pub schedule_time_label: String,
-    #[serde(default)]
-    pub desktop_widget_enabled: bool,
-    #[serde(default)]
-    pub widget_x: Option<f64>,
-    #[serde(default)]
-    pub widget_y: Option<f64>,
-    #[serde(default = "default_widget_width")]
-    pub widget_width: f64,
-    #[serde(default = "default_widget_height")]
-    pub widget_height: f64,
-    #[serde(default)]
-    pub ui_font_family: String,
-    #[serde(default = "default_ui_font_size")]
-    pub ui_font_size: f64,
-    #[serde(default)]
-    pub widget_font_family: String,
-    #[serde(default = "default_widget_font_size")]
-    pub widget_font_size: f64,
-    #[serde(default = "default_widget_feed_mode")]
-    pub widget_feed_mode: String,
-    #[serde(default = "default_widget_page_interval_secs")]
-    pub widget_page_interval_secs: u32,
-    #[serde(default)]
-    pub last_chrome_disconnect_prompt_date: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_theme() -> String {
-    "light".to_owned()
-}
-
-fn default_locale_pref() -> String {
-    "auto".to_owned()
-}
-
-fn default_schedule_label() -> String {
-    "每日 07:00".to_owned()
-}
-
-fn default_widget_width() -> f64 {
-    crate::widget::DEFAULT_WIDGET_WIDTH
-}
-
-fn default_widget_height() -> f64 {
-    crate::widget::DEFAULT_WIDGET_HEIGHT
-}
-
-fn default_ui_font_size() -> f64 {
-    crate::widget::DEFAULT_UI_FONT_SIZE
-}
-
-fn default_widget_font_size() -> f64 {
-    crate::widget::DEFAULT_WIDGET_FONT_SIZE
-}
-
-fn default_widget_feed_mode() -> String {
-    "all".to_owned()
-}
-
-fn default_widget_page_interval_secs() -> u32 {
-    crate::widget::DEFAULT_WIDGET_PAGE_INTERVAL_SECS
-}
-
-impl UiPrefs {
-    /// Clamps typography and widget geometry values to valid ranges.
-    pub fn normalize(&mut self) {
-        self.theme = crate::commands::ThemeMode::from_preference(&self.theme).preference();
-        self.locale = crate::i18n::LocaleMode::from_preference(&self.locale).preference();
-        self.ui_font_family = self.ui_font_family.trim().to_owned();
-        self.widget_font_family = self.widget_font_family.trim().to_owned();
-        self.ui_font_size = if self.ui_font_size.is_finite() {
-            self.ui_font_size.clamp(11.0, 18.0)
-        } else {
-            default_ui_font_size()
-        };
-        self.widget_font_size = if self.widget_font_size.is_finite() {
-            self.widget_font_size.clamp(11.0, 24.0)
-        } else {
-            default_widget_font_size()
-        };
-        let (min_w, min_h) = crate::widget::widget_min_size(self.widget_font_size);
-        self.widget_width = if self.widget_width.is_finite() {
-            self.widget_width.max(min_w)
-        } else {
-            default_widget_width().max(min_w)
-        };
-        self.widget_height = if self.widget_height.is_finite() {
-            self.widget_height.max(min_h)
-        } else {
-            default_widget_height().max(min_h)
-        };
-        if self.widget_x.is_some_and(|v| !v.is_finite()) {
-            self.widget_x = None;
-        }
-        if self.widget_y.is_some_and(|v| !v.is_finite()) {
-            self.widget_y = None;
-        }
-        self.widget_feed_mode = if self
-            .widget_feed_mode
-            .trim()
-            .eq_ignore_ascii_case("recommended")
-        {
-            "recommended".to_owned()
-        } else {
-            "all".to_owned()
-        };
-        self.widget_page_interval_secs = self.widget_page_interval_secs.clamp(2, 300);
-    }
-}
-
-impl Default for UiPrefs {
-    fn default() -> Self {
-        Self {
-            tray_enabled: true,
-            catch_up_on_start: true,
-            theme: default_theme(),
-            locale: default_locale_pref(),
-            schedule_time_label: default_schedule_label(),
-            desktop_widget_enabled: false,
-            widget_x: None,
-            widget_y: None,
-            widget_width: default_widget_width(),
-            widget_height: default_widget_height(),
-            ui_font_family: String::new(),
-            ui_font_size: default_ui_font_size(),
-            widget_font_family: String::new(),
-            widget_font_size: default_widget_font_size(),
-            widget_feed_mode: default_widget_feed_mode(),
-            widget_page_interval_secs: default_widget_page_interval_secs(),
-            last_chrome_disconnect_prompt_date: None,
-        }
-    }
-}
-
-/// In-memory & persisted summary of a Pi Agent chat/studio session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PiSessionRecord {
-    pub session_id: String,
-    pub title: String,
-    pub mode: String,
-    pub updated_at: String,
-    pub message_count: u32,
-    pub active_skill: Option<String>,
-}
-
-/// Sidecar metadata for Studio PPTX projects stored under `<data_dir>/exports/studio-<id>/meta.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct StudioPptxMeta {
-    pub pptx_phase: Option<String>,
-    pub pptx_outline: Vec<crate::commands::SlideOutlineItemDto>,
-    pub pptx_path: Option<String>,
-    pub pptx_slide_summaries: Vec<String>,
-}
 
 /// Shared Tauri managed state owning all IdeaDig services and delegating background
 /// multi-track orchestration to [`TaskCoordinator`].
@@ -1672,14 +1507,6 @@ impl AppState {
     }
 
     /// Probes every configured local model slot currently marked unavailable once.
-    pub async fn probe_unhealthy_local_models_once(&self) -> usize {
-        probe_unhealthy_local_models_once_with(
-            &self.paths,
-            &self.secrets,
-            &self.local_model_health,
-        )
-        .await
-    }
 
     /// Stops scheduler and corpus directory watcher.
     pub fn stop_scheduler_and_watcher(&self) {
@@ -1845,71 +1672,6 @@ impl AppState {
                 });
                 Err(msg)
             }
-        }
-    }
-
-    /// Atomically mutates, normalizes, and persists `ui_prefs.json` while holding the mutex,
-    /// writing to disk only when `f` returns `true`.
-    pub fn update_ui_prefs_if(
-        &self,
-        f: impl FnOnce(&mut UiPrefs) -> bool,
-    ) -> Result<Option<UiPrefs>, StateError> {
-        let mut guard = self
-            .ui_prefs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut next = guard.clone();
-        if !f(&mut next) {
-            return Ok(None);
-        }
-        next.normalize();
-        let encoded = serde_json::to_string_pretty(&next)?;
-        write_file_atomic(&self.paths().config_dir().join("ui_prefs.json"), &encoded)?;
-        *guard = next.clone();
-        Ok(Some(next))
-    }
-
-    /// Atomically mutates, normalizes, and persists `ui_prefs.json` while holding the mutex.
-    pub fn update_ui_prefs(
-        &self,
-        f: impl FnOnce(&mut UiPrefs),
-    ) -> Result<UiPrefs, StateError> {
-        self.update_ui_prefs_if(|prefs| {
-            f(prefs);
-            true
-        })
-        .map(|opt| opt.expect("closure always returns true"))
-    }
-
-    pub fn save_ui_prefs(&self, prefs: &UiPrefs) -> Result<(), StateError> {
-        let candidate = prefs.clone();
-        self.update_ui_prefs(|cur| *cur = candidate).map(|_| ())
-    }
-
-    pub fn record_pi_session(&self, rec: PiSessionRecord) {
-        let mut guard = self
-            .pi_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.insert(rec.session_id.clone(), rec);
-        let list: Vec<PiSessionRecord> = guard.values().cloned().collect();
-        if let Ok(encoded) = serde_json::to_string_pretty(&list) {
-            let _ = write_file_atomic(&self.paths().sessions_dir().join("index.json"), &encoded);
-        }
-    }
-
-    pub fn save_studio_pptx_meta(&self, project_id: &str, meta: StudioPptxMeta) {
-        {
-            let mut guard = self
-                .studio_pptx_meta
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.insert(project_id.to_owned(), meta.clone());
-        }
-        let dir = self.paths().exports_dir().join(format!("studio-{project_id}"));
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(encoded) = serde_json::to_string_pretty(&meta) {
-            let _ = write_file_atomic(&dir.join("meta.json"), &encoded);
         }
     }
 }
@@ -2158,159 +1920,6 @@ fn build_local_asr_config(
     }))
 }
 
-fn has_unhealthy_configured_local_models(
-    paths: &Arc<RwLock<AppPaths>>,
-    health: &LocalModelHealthRegistry,
-) -> bool {
-    let current_paths = paths.read().unwrap_or_else(|p| p.into_inner()).clone();
-    let Ok(settings) = load_settings(&current_paths) else {
-        return false;
-    };
-    (settings.has_local_llm() && !health.llm.is_available())
-        || (settings.has_local_asr() && !health.asr.is_available())
-}
-
-fn spawn_local_model_probe_thread(
-    paths: Arc<RwLock<AppPaths>>,
-    secrets: Arc<RwLock<SecretStore>>,
-    health: LocalModelHealthRegistry,
-    stop: Arc<AtomicBool>,
-    stop_notify: Arc<Notify>,
-) {
-    let spawn_res = std::thread::Builder::new()
-        .name("ideadig-local-model-probe".to_owned())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                warn!("failed to build Tokio runtime for local model probe thread");
-                return;
-            };
-            rt.block_on(async move {
-                let unhealthy_notify = health.unhealthy_notify();
-                let mut backoff_idx = 0usize;
-                loop {
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let notified = unhealthy_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if !has_unhealthy_configured_local_models(&paths, &health) {
-                        backoff_idx = 0;
-                        tokio::select! {
-                            _ = &mut notified => {}
-                            _ = stop_notify.notified() => break,
-                        }
-                        continue;
-                    }
-                    let wait = Duration::from_secs(
-                        LOCAL_MODEL_PROBE_BACKOFF_SECS
-                            [backoff_idx.min(LOCAL_MODEL_PROBE_BACKOFF_SECS.len() - 1)],
-                    )
-                    .min(LOCAL_MODEL_PROBE_INTERVAL);
-                    tokio::select! {
-                        _ = tokio::time::sleep(wait) => {}
-                        _ = stop_notify.notified() => break,
-                    }
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let recovered =
-                        probe_unhealthy_local_models_once_with(&paths, &secrets, &health).await;
-                    if recovered > 0 {
-                        backoff_idx = 0;
-                    } else {
-                        backoff_idx =
-                            (backoff_idx + 1).min(LOCAL_MODEL_PROBE_BACKOFF_SECS.len() - 1);
-                    }
-                }
-            });
-        });
-    if let Err(err) = spawn_res {
-        warn!("failed to spawn local model probe thread: {err}");
-    }
-}
-
-async fn probe_unhealthy_local_models_once_with(
-    paths: &Arc<RwLock<AppPaths>>,
-    secrets: &Arc<RwLock<SecretStore>>,
-    health: &LocalModelHealthRegistry,
-) -> usize {
-    let current_paths = paths
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let current_secrets = secrets
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let Ok(settings) = load_settings(&current_paths) else {
-        return 0;
-    };
-
-    let mut recovered = 0usize;
-
-    if settings.has_local_llm() && !health.llm.is_available() {
-        let key = current_secrets.get_local_llm_api_key().unwrap_or_default();
-        if let Ok(client) = LlmClient::with_timeout(
-            settings.local_llm_base_url.clone(),
-            key,
-            settings.local_llm_model.clone(),
-            Duration::from_secs(15),
-        ) {
-            let client = client.without_total_failure_reporting();
-            match client
-                .chat_text("Reply with a single word OK.", "Ping")
-                .await
-            {
-                Ok(_) => {
-                    info!(model = %settings.local_llm_model, "local LLM recovered and rejoined service");
-                    health.llm.mark_available();
-                    recovered += 1;
-                }
-                Err(err) => {
-                    warn!(model = %settings.local_llm_model, "local LLM probe still failing: {err}");
-                }
-            }
-        }
-    }
-
-    if settings.has_local_asr() && !health.asr.is_available() {
-        let key = resolve_local_asr_api_key(&settings, &current_secrets)
-            .ok()
-            .and_then(|(k, _)| k);
-        let base = settings.local_asr_base_url.trim().trim_end_matches('/');
-        let root = base.strip_suffix("/audio/transcriptions").unwrap_or(base);
-        let probe_url = format!("{root}/models");
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-        if is_loopback_url(&probe_url) {
-            builder = builder.no_proxy();
-        }
-        if let Ok(http) = builder.build() {
-            let mut req = http.get(&probe_url);
-            if let Some(api_key) = key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.bearer_auth(api_key);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    info!(model = %settings.local_asr_model, "local ASR recovered and rejoined service");
-                    health.asr.mark_available();
-                    recovered += 1;
-                }
-                Ok(resp) => {
-                    warn!(status = resp.status().as_u16(), "local ASR probe returned non-2xx");
-                }
-                Err(err) => {
-                    warn!("local ASR probe still failing: {err}");
-                }
-            }
-        }
-    }
-
-    recovered
-}
 
 fn build_approval_callback(
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
@@ -2359,47 +1968,3 @@ fn build_approval_callback(
     })
 }
 
-fn load_ui_prefs(paths: &AppPaths) -> UiPrefs {
-    let path = paths.config_dir().join("ui_prefs.json");
-    let mut prefs = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<UiPrefs>(&raw).ok())
-        .unwrap_or_default();
-    prefs.normalize();
-    prefs
-}
-
-fn load_pi_sessions(paths: &AppPaths) -> HashMap<String, PiSessionRecord> {
-    let path = paths.sessions_dir().join("index.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let Ok(list) = serde_json::from_str::<Vec<PiSessionRecord>>(&raw) else {
-        return HashMap::new();
-    };
-    list.into_iter()
-        .map(|rec| (rec.session_id.clone(), rec))
-        .collect()
-}
-
-fn load_all_studio_pptx_meta(paths: &AppPaths) -> HashMap<String, StudioPptxMeta> {
-    let mut map = HashMap::new();
-    let Ok(entries) = fs::read_dir(paths.exports_dir()) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(project_id) = name_str.strip_prefix("studio-") {
-            let meta_path = entry.path().join("meta.json");
-            if let Ok(raw) = fs::read_to_string(meta_path)
-                && let Ok(meta) = serde_json::from_str::<StudioPptxMeta>(&raw)
-            {
-                map.insert(project_id.to_owned(), meta);
-            }
-        }
-    }
-    map
-}
