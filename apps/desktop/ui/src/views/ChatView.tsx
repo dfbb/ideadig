@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   AtSign,
   BookOpen,
@@ -25,21 +25,19 @@ import type {
   CorpusHit,
   PiChatEvent,
   PiReferenceContext,
-  PiSessionSummary,
   PiSkillSummary,
   WikiSearchHit,
 } from "../lib/types";
 import { useI18n, type TranslationKey } from "../i18n";
 import {
+  NEW_SESSION_DRAFT_KEY,
   PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
-  applyCrossViewSeedDraft,
   buildArticleStarterPrompts,
   buildConfirmEvolutionPayload,
+  createInitialChatSessionState,
   getSkillDisplay,
-  resolveInitialActiveSessionId,
-  splitThinkContent,
+  reduceChatSession,
   withEvolutionTimeout,
-  type ChatDraftState,
 } from "./chatSessionState";
 import { ChatComposer } from "./chat/ChatComposer";
 import { ChatMessageItem, type ChatMessage } from "./chat/ChatMessageItem";
@@ -98,7 +96,7 @@ interface ChatViewProps {
   onNotify: NotifyFn;
 }
 
-const NEW_SESSION_DRAFT_KEY = "__new__";
+const EMPTY_REFERENCES: PiReferenceContext[] = [];
 
 export function ChatView({
   onDirtyChange,
@@ -190,56 +188,48 @@ export function ChatView({
     [lookupWikiEntry, wikiIndexReady, onJumpToWiki, onNotify, t]
   );
   const hasInitialSeed = Boolean(seedReference || seedPrompt);
-  const [sessions, setSessions] = useState<PiSessionSummary[]>([]);
+  const [state, dispatch] = useReducer(
+    reduceChatSession,
+    hasInitialSeed,
+    createInitialChatSessionState
+  );
+  const {
+    sessions,
+    loadingSessions,
+    activeSessionId,
+    explicitNewSession,
+    messagesBySession,
+    sessionRefsBySession,
+    draftsBySession,
+    sending,
+    streamingSessionId,
+    evolvingByTurnId,
+  } = state;
   const [sessionFilter, setSessionFilter] = useState("");
-  const [loadingSessions, setLoadingSessions] = useState(true);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [explicitNewSession, setExplicitNewSession] = useState(hasInitialSeed);
-  const preferNewSessionRef = useRef(hasInitialSeed);
   const lastSeedSeqRef = useRef(0);
-  const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>({});
-  const [sessionRefsBySession, setSessionRefsBySession] = useState<
-    Record<string, PiReferenceContext[]>
-  >({});
   const [historyError, setHistoryError] = useState("");
   const [retryHistory, setRetryHistory] = useState(0);
   const needsHistory = !!activeSessionId && !messagesBySession[activeSessionId];
   const waitingInitialSession = loadingSessions && activeSessionId === null && !explicitNewSession;
 
   const [skills, setSkills] = useState<PiSkillSummary[]>([]);
-  const [draftsBySession, setDraftsBySession] = useState<Record<string, ChatDraftState>>({});
   const draftKey = activeSessionId ?? NEW_SESSION_DRAFT_KEY;
   const input = draftsBySession[draftKey]?.input ?? "";
-  const references = draftsBySession[draftKey]?.references ?? [];
-  const setInput = useCallback(
-    (updater: string | ((prev: string) => string)) => {
-      setDraftsBySession((prev) => {
-        const cur = prev[draftKey] ?? { input: "", references: [] };
-        const nextVal = typeof updater === "function" ? updater(cur.input) : updater;
-        return { ...prev, [draftKey]: { ...cur, input: nextVal } };
-      });
-    },
-    [draftKey]
-  );
-  const setReferences = useCallback(
-    (
-      updater:
-        | PiReferenceContext[]
-        | ((prev: PiReferenceContext[]) => PiReferenceContext[])
-    ) => {
-      setDraftsBySession((prev) => {
-        const cur = prev[draftKey] ?? { input: "", references: [] };
-        const nextRefs = typeof updater === "function" ? updater(cur.references) : updater;
-        return { ...prev, [draftKey]: { ...cur, references: nextRefs } };
-      });
-    },
-    [draftKey]
-  );
+  const references = draftsBySession[draftKey]?.references ?? EMPTY_REFERENCES;
+  const setInput = useCallback((val: string) => {
+    dispatch({ type: "set_draft_input", input: val });
+  }, []);
 
-  const [streaming, setStreaming] = useState(false);
-  const [streamingSessionId, setStreamingSessionId] = useState<string | null>(null);
-  const [evolvingIds, setEvolvingIds] = useState<Set<string>>(new Set());
-  const [evolvingStartedAt, setEvolvingStartedAt] = useState<Record<string, number>>({});
+  const streaming = sending || streamingSessionId !== null;
+  const { evolvingIds, evolvingStartedAt } = useMemo(() => {
+    const ids = new Set<string>();
+    const started: Record<string, number> = {};
+    for (const [turnId, entry] of Object.entries(evolvingByTurnId)) {
+      ids.add(turnId);
+      started[turnId] = entry.startedAtMs;
+    }
+    return { evolvingIds: ids, evolvingStartedAt: started };
+  }, [evolvingByTurnId]);
   const [evolvingNow, setEvolvingNow] = useState<number>(() => Date.now());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
@@ -250,8 +240,13 @@ export function ChatView({
 
   useEffect(() => {
     if (evolvingIds.size === 0) return;
-    setEvolvingNow(Date.now());
-    const id = window.setInterval(() => setEvolvingNow(Date.now()), 1000);
+    const tick = () => {
+      const now = Date.now();
+      setEvolvingNow(now);
+      dispatch({ type: "evolution_timeout_tick", nowMs: now });
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
   }, [evolvingIds.size]);
 
@@ -278,18 +273,11 @@ export function ChatView({
     piListSessions(activeSessionId)
       .then(([session]) => {
         if (cancelled) return;
-        const history: ChatMessage[] = (session?.messages ?? []).map((m) => {
-          const parsed = m.role === "user" ? { thinking: "", content: m.content } : splitThinkContent(m.content);
-          return {
-            id: m.id,
-            role: m.role === "user" ? "user" : "assistant",
-            content: parsed.content,
-            thinking: parsed.thinking || undefined,
-            tools: [],
-            citations: [],
-          };
+        dispatch({
+          type: "history_loaded",
+          sessionId: activeSessionId,
+          messages: session?.messages ?? [],
         });
-        setMessagesBySession((prev) => prev[activeSessionId] ? prev : { ...prev, [activeSessionId]: history });
       })
       .catch((err) => { if (!cancelled) setHistoryError(String(err)); });
     return () => { cancelled = true; };
@@ -298,7 +286,6 @@ export function ChatView({
   // Load skills and historical sessions independently so the chat shell renders immediately.
   useEffect(() => {
     let cancelled = false;
-    setLoadingSessions(true);
 
     piListSkills()
       .then((skillList) => {
@@ -310,17 +297,13 @@ export function ChatView({
 
     piListSessions()
       .then((sessList) => {
-        if (cancelled) return;
-        setSessions(sessList);
-        setActiveSessionId((id) =>
-          resolveInitialActiveSessionId(id, sessList, preferNewSessionRef.current)
-        );
+        if (!cancelled) dispatch({ type: "sessions_loaded", sessions: sessList });
       })
       .catch((err) => {
-        if (!cancelled) onNotify(tRef.current("chat.error.loadSessions", { error: String(err) }));
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSessions(false);
+        if (!cancelled) {
+          dispatch({ type: "sessions_loaded", sessions: [] });
+          onNotify(tRef.current("chat.error.loadSessions", { error: String(err) }));
+        }
       });
 
     return () => {
@@ -332,9 +315,7 @@ export function ChatView({
   useEffect(() => {
     if (newSessionSeq === lastNewSeqRef.current) return;
     lastNewSeqRef.current = newSessionSeq;
-    preferNewSessionRef.current = true;
-    setExplicitNewSession(true);
-    setActiveSessionId(null);
+    dispatch({ type: "start_new_session" });
     window.setTimeout(() => composer.current?.focus(), 0);
   }, [newSessionSeq]);
 
@@ -344,12 +325,11 @@ export function ChatView({
     if (!hasSeed && seedSeq === lastSeedSeqRef.current) return;
     if (seedSeq > 0) lastSeedSeqRef.current = seedSeq;
     if (!hasSeed) return;
-    preferNewSessionRef.current = true;
-    setExplicitNewSession(true);
-    setActiveSessionId(null);
-    setDraftsBySession((prev) =>
-      applyCrossViewSeedDraft(prev, NEW_SESSION_DRAFT_KEY, seedReference ?? null, seedPrompt ?? "")
-    );
+    dispatch({
+      type: "apply_cross_view_seed",
+      reference: seedReference ?? null,
+      prompt: seedPrompt ?? "",
+    });
     onConsumeSeed();
     window.setTimeout(() => composer.current?.focus(), 30);
   }, [seedSeq, seedReference, seedPrompt, onConsumeSeed]);
@@ -357,60 +337,10 @@ export function ChatView({
   // Subscribe to streaming pi_chat_event
   useEffect(() => {
     const subscription = onPiChatEvent((ev: PiChatEvent) => {
-      if (ev.kind === "thinking") return;
-      if (ev.kind === "done" || ev.kind === "error") {
-        setStreaming(false);
-        setStreamingSessionId(null);
-      }
-      setMessagesBySession((prev) => {
-        const list = [...(prev[ev.session_id] ?? [])];
-        let idx = list.findIndex((m) => m.id === ev.turn_id);
-        if (idx === -1) {
-          list.push({
-            id: ev.turn_id,
-            role: "assistant",
-            content: "",
-            tools: [],
-            citations: [],
-          });
-          idx = list.length - 1;
-        }
-        const msg = { ...list[idx], tools: [...list[idx].tools], citations: [...list[idx].citations] };
-
-        if (ev.kind === "delta" && ev.text) {
-          msg.streamingText = (msg.streamingText ?? msg.content) + ev.text;
-          const parsed = splitThinkContent(msg.streamingText);
-          msg.content = parsed.content;
-          if (parsed.thinking) msg.thinking = parsed.thinking;
-        } else if (ev.kind === "tool_start" && ev.tool_name) {
-          msg.tools.push({ name: ev.tool_name, args: ev.tool_args ?? "{}", done: false });
-        } else if (ev.kind === "tool_end" && ev.tool_name) {
-          const tIdx = [...msg.tools].reverse().findIndex((t) => t.name === ev.tool_name && !t.done);
-          if (tIdx >= 0) {
-            const realIdx = msg.tools.length - 1 - tIdx;
-            msg.tools[realIdx] = { ...msg.tools[realIdx], output: ev.tool_output, done: true };
-          }
-        } else if (ev.kind === "citation" && ev.citation) {
-          if (!msg.citations.some((c) => c.code === ev.citation!.code)) {
-            msg.citations.push(ev.citation);
-          }
-        } else if (ev.kind === "evolution_proposal" && ev.proposal_summary) {
-          msg.proposalSummary = ev.proposal_summary;
-        } else if (ev.kind === "error" && ev.error) {
-          msg.isError = true;
-          msg.content += `\n\n> ${tRef.current("chat.error.message", { error: ev.error })}`;
-          delete msg.streamingText;
-        } else if (ev.kind === "done") {
-          if (ev.text?.trim()) {
-            const parsed = splitThinkContent(ev.text);
-            msg.content = parsed.content;
-            if (parsed.thinking) msg.thinking = parsed.thinking;
-          }
-          delete msg.streamingText;
-        }
-
-        list[idx] = msg;
-        return { ...prev, [ev.session_id]: list };
+      dispatch({
+        type: "pi_event",
+        event: ev,
+        formatError: (error) => tRef.current("chat.error.message", { error }),
       });
     });
     return () => {
@@ -476,10 +406,8 @@ export function ChatView({
   };
 
   const handlePickReference = (ref: PiReferenceContext) => {
-    setReferences((prev) =>
-      prev.some((r) => r.id === ref.id && r.kind === ref.kind) ? prev : [...prev, ref]
-    );
-    setInput((prev) => prev.replace(/@([^\s@]*)$/, ""));
+    dispatch({ type: "add_draft_reference", reference: ref });
+    setInput(input.replace(/@([^\s@]*)$/, ""));
     setAtOpen(false);
     composer.current?.focus();
   };
@@ -488,68 +416,42 @@ export function ChatView({
     async (overrideText?: string) => {
       const text = (overrideText ?? input).trim();
       if (!text || streaming || waitingInitialSession || needsHistory) return;
+      const sendDraftKey = draftKey;
+      const sendSessionId = activeSessionId;
+      const sentReferences = [...references];
       followOutput.current = true;
-      setStreaming(true);
+      dispatch({ type: "send_preparing" });
       setSlashOpen(false);
       setAtOpen(false);
       if (overrideText === undefined) {
         setInput("");
       }
 
-      const sentReferences = [...references];
       try {
         const res = await piSendMessage({
-          session_id: activeSessionId,
+          session_id: sendSessionId,
           mode: "wiki_chat",
           message: text,
           references: sentReferences,
         });
 
-        const sid = res.session_id;
-        preferNewSessionRef.current = false;
-        setExplicitNewSession(false);
-        setStreamingSessionId(sid);
-        setActiveSessionId(sid);
-        if (sentReferences.length > 0) {
-          setSessionRefsBySession((prev) => {
-            const existing = prev[sid] ?? [];
-            const merged = [...existing];
-            for (const r of sentReferences) {
-              if (!merged.some((item) => item.id === r.id && item.kind === r.kind)) {
-                merged.push(r);
-              }
-            }
-            return { ...prev, [sid]: merged };
-          });
-        }
-        setDraftsBySession((prev) => ({
-          ...prev,
-          [draftKey]: { input: "", references: [] },
-        }));
-        setMessagesBySession((prev) => {
-          const messages = prev[sid] ?? [];
-          const reply: ChatMessage = messages.find((m) => m.id === res.turn_id) ?? {
-            id: res.turn_id, role: "assistant", content: "", tools: [], citations: [],
-          };
-          return {
-            ...prev,
-            [sid]: [
-              ...messages.filter((m) => m.id !== res.turn_id),
-              { id: `u-${res.turn_id}`, role: "user", content: text, tools: [], citations: [] },
-              reply,
-            ],
-          };
+        dispatch({
+          type: "send_started",
+          sessionId: res.session_id,
+          turnId: res.turn_id,
+          userText: text,
+          references: sentReferences,
         });
 
         void piListSessions()
-          .then(setSessions)
+          .then((sessList) => dispatch({ type: "sessions_loaded", sessions: sessList }))
           .catch(() => onNotify(t("chat.error.refreshSessions"), true));
       } catch (err) {
-        setStreaming(false);
-        setStreamingSessionId(null);
-        if (overrideText === undefined) {
-          setInput((draft) => (draft ? `${text}\n${draft}` : text));
-        }
+        dispatch({
+          type: "send_failed",
+          draftKey: sendDraftKey,
+          restoredText: overrideText === undefined ? text : undefined,
+        });
         onNotify(t("chat.error.sendMessage", { error: String(err) }), {
           isError: true,
           actionLabel: onJumpSettings ? t("chat.error.checkModelConfig") : undefined,
@@ -565,16 +467,7 @@ export function ChatView({
     if (!targetSid) return;
     try {
       await piAbortSession({ session_id: targetSid });
-      setStreaming(false);
-      setStreamingSessionId(null);
-      setMessagesBySession((prev) => ({
-        ...prev,
-        [targetSid]: (prev[targetSid] ?? []).map((m, idx, arr) =>
-          idx === arr.length - 1 && m.role === "assistant" && !m.content
-            ? { ...m, aborted: true }
-            : m
-        ),
-      }));
+      dispatch({ type: "abort_succeeded", sessionId: targetSid });
       onNotify(t("chat.notice.aborted"));
     } catch (err) {
       onNotify(t("chat.error.abortFailed", { error: String(err) }), true);
@@ -583,15 +476,15 @@ export function ChatView({
 
   const handleConfirmEvolution = async (msg: ChatMessage) => {
     const targetSessionId = activeSessionId;
-    if (!targetSessionId || evolvingIds.has(msg.id)) return;
+    if (!targetSessionId || evolvingByTurnId[msg.id]) return;
     const startedAt = Date.now();
     setEvolvingNow(startedAt);
-    setEvolvingIds((prev) => {
-      const next = new Set(prev);
-      next.add(msg.id);
-      return next;
+    dispatch({
+      type: "evolution_started",
+      sessionId: targetSessionId,
+      turnId: msg.id,
+      startedAtMs: startedAt,
     });
-    setEvolvingStartedAt((prev) => ({ ...prev, [msg.id]: startedAt }));
     try {
       const payload = buildConfirmEvolutionPayload(msg, attachedFeedRef);
       const res = await withEvolutionTimeout(
@@ -604,26 +497,16 @@ export function ChatView({
         PI_CONFIRM_EVOLUTION_TIMEOUT_MS,
         t
       );
-      setMessagesBySession((prev) => ({
-        ...prev,
-        [targetSessionId]: (prev[targetSessionId] ?? []).map((m) =>
-          m.id === msg.id ? { ...m, evolvedCommit: res.commit_oid } : m
-        ),
-      }));
+      dispatch({
+        type: "evolution_succeeded",
+        sessionId: targetSessionId,
+        turnId: msg.id,
+        commitOid: res.commit_oid,
+      });
       onNotify(t("chat.notice.evolved", { commit: res.commit_oid.slice(0, 7) }));
     } catch (err) {
+      dispatch({ type: "evolution_failed", turnId: msg.id });
       onNotify(t("chat.error.evolutionFailed", { error: String(err) }), true);
-    } finally {
-      setEvolvingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(msg.id);
-        return next;
-      });
-      setEvolvingStartedAt((prev) => {
-        const next = { ...prev };
-        delete next[msg.id];
-        return next;
-      });
     }
   };
 
@@ -742,15 +625,11 @@ export function ChatView({
           streaming={streaming}
           streamingSessionId={streamingSessionId}
           onNewSession={() => {
-            preferNewSessionRef.current = true;
-            setExplicitNewSession(true);
-            setActiveSessionId(null);
+            dispatch({ type: "start_new_session" });
             composer.current?.focus();
           }}
           onSelectSession={(sessionId) => {
-            preferNewSessionRef.current = false;
-            setExplicitNewSession(false);
-            setActiveSessionId(sessionId);
+            dispatch({ type: "select_session", sessionId });
           }}
           t={t}
         />
@@ -976,7 +855,7 @@ export function ChatView({
             setAtOpen(false);
           }}
           onRemoveReference={(ref) =>
-            setReferences((prev) => prev.filter((r) => !(r.id === ref.id && r.kind === ref.kind)))
+            dispatch({ type: "remove_draft_reference", kind: ref.kind, id: ref.id })
           }
           onSend={() => void handleSend()}
           onAbort={() => void handleAbort()}

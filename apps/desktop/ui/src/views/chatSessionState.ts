@@ -1,5 +1,12 @@
 import { defaultZhTranslator, type TranslateFn, type TranslationKey } from "../i18n/core";
-import type { PiReferenceContext, PiSessionSummary, PiSkillSummary } from "../lib/types";
+import type {
+  PiChatEvent,
+  PiReferenceContext,
+  PiSessionMessageDto,
+  PiSessionSummary,
+  PiSkillSummary,
+} from "../lib/types";
+import type { ChatMessage } from "./chat/ChatMessageItem";
 
 const SKILL_META_KEYS: Record<string, { titleKey: TranslationKey; summaryKey: TranslationKey }> = {
   "contradiction-audit": {
@@ -45,7 +52,7 @@ export function getSkillTitle(
  * Splits reasoning blocks (`<think>...</think>`, orphan `...</think>` from servers that
  * inject `<think>` in the prompt template, or unclosed `<think>...`) out of visible text.
  */
-export function splitThinkContent(raw: string): { thinking: string; content: string } {
+function splitThinkContent(raw: string): { thinking: string; content: string } {
   const thoughtParts: string[] = [];
   let text = raw;
 
@@ -88,39 +95,6 @@ export interface ArticleStarterPrompt {
   title: string;
   summary: string;
   prompt: string;
-}
-
-/**
- * Resolves the active session after the initial session list finishes loading.
- * Never hijacks an explicit new session (e.g. triggered by Reading View "AI 追问" or Mod+N).
- */
-export function resolveInitialActiveSessionId(
-  currentSessionId: string | null,
-  sessions: ReadonlyArray<Pick<PiSessionSummary, "session_id">>,
-  preferNewSession: boolean
-): string | null {
-  if (currentSessionId) return currentSessionId;
-  if (preferNewSession) return null;
-  return sessions[0]?.session_id ?? null;
-}
-
-/**
- * Replaces the clean new-session draft with a cross-view seed (e.g. Feed or Wiki "AI 追问")
- * so stale unsent references from a previous article never leak into the new discussion.
- */
-export function applyCrossViewSeedDraft(
-  prevDrafts: Record<string, ChatDraftState>,
-  newSessionDraftKey: string,
-  seedReference: PiReferenceContext | null,
-  seedPrompt: string | null
-): Record<string, ChatDraftState> {
-  return {
-    ...prevDrafts,
-    [newSessionDraftKey]: {
-      input: seedPrompt ?? "",
-      references: seedReference ? [seedReference] : [],
-    },
-  };
 }
 
 /**
@@ -217,4 +191,395 @@ export function buildArticleStarterPrompts(
       prompt: t("chat.articleStarter.counterview.prompt", { title }),
     },
   ];
+}
+
+export const NEW_SESSION_DRAFT_KEY = "__new__";
+
+export interface EvolvingTurnState {
+  sessionId: string;
+  startedAtMs: number;
+}
+
+export interface ChatSessionState {
+  sessions: PiSessionSummary[];
+  loadingSessions: boolean;
+  activeSessionId: string | null;
+  explicitNewSession: boolean;
+  messagesBySession: Record<string, ChatMessage[]>;
+  sessionRefsBySession: Record<string, PiReferenceContext[]>;
+  draftsBySession: Record<string, ChatDraftState>;
+  sending: boolean;
+  streamingSessionId: string | null;
+  settledTurnIds: Record<string, true>;
+  evolvingByTurnId: Record<string, EvolvingTurnState>;
+}
+
+export type ChatSessionAction =
+  | { type: "sessions_loaded"; sessions: PiSessionSummary[] }
+  | { type: "select_session"; sessionId: string }
+  | { type: "history_loaded"; sessionId: string; messages: PiSessionMessageDto[] }
+  | { type: "start_new_session" }
+  | { type: "apply_cross_view_seed"; reference: PiReferenceContext | null; prompt: string }
+  | { type: "set_draft_input"; input: string }
+  | { type: "add_draft_reference"; reference: PiReferenceContext }
+  | { type: "remove_draft_reference"; kind: PiReferenceContext["kind"]; id: string }
+  | { type: "send_preparing" }
+  | {
+      type: "send_started";
+      sessionId: string;
+      turnId: string;
+      userText: string;
+      references: PiReferenceContext[];
+    }
+  | { type: "send_failed"; draftKey: string; restoredText?: string }
+  | { type: "pi_event"; event: PiChatEvent; formatError: (error: string) => string }
+  | { type: "abort_succeeded"; sessionId: string }
+  | { type: "evolution_started"; sessionId: string; turnId: string; startedAtMs: number }
+  | { type: "evolution_succeeded"; sessionId: string; turnId: string; commitOid: string }
+  | { type: "evolution_failed"; turnId: string }
+  | { type: "evolution_timeout_tick"; nowMs: number; timeoutMs?: number };
+
+export function createInitialChatSessionState(hasInitialSeed: boolean): ChatSessionState {
+  return {
+    sessions: [],
+    loadingSessions: true,
+    activeSessionId: null,
+    explicitNewSession: hasInitialSeed,
+    messagesBySession: {},
+    sessionRefsBySession: {},
+    draftsBySession: {},
+    sending: false,
+    streamingSessionId: null,
+    settledTurnIds: {},
+    evolvingByTurnId: {},
+  };
+}
+
+function getDraftKey(state: ChatSessionState): string {
+  return state.activeSessionId ?? NEW_SESSION_DRAFT_KEY;
+}
+
+function mergeReferences(
+  existing: ReadonlyArray<PiReferenceContext>,
+  incoming: ReadonlyArray<PiReferenceContext>
+): PiReferenceContext[] {
+  const merged = [...existing];
+  for (const ref of incoming) {
+    if (!merged.some((item) => item.id === ref.id && item.kind === ref.kind)) {
+      merged.push(ref);
+    }
+  }
+  return merged;
+}
+
+function reducePiEvent(
+  state: ChatSessionState,
+  event: PiChatEvent,
+  formatError: (error: string) => string
+): ChatSessionState {
+  if (event.kind === "thinking") return state;
+
+  const list = [...(state.messagesBySession[event.session_id] ?? [])];
+  let idx = list.findIndex((m) => m.id === event.turn_id);
+  if (idx === -1) {
+    list.push({
+      id: event.turn_id,
+      role: "assistant",
+      content: "",
+      tools: [],
+      citations: [],
+    });
+    idx = list.length - 1;
+  }
+  const msg: ChatMessage = {
+    ...list[idx],
+    tools: [...list[idx].tools],
+    citations: [...list[idx].citations],
+  };
+
+  let settledTurnIds = state.settledTurnIds;
+  let streamingSessionId = state.streamingSessionId;
+
+  if (event.kind === "delta" && event.text) {
+    msg.streamingText = (msg.streamingText ?? msg.content) + event.text;
+    const parsed = splitThinkContent(msg.streamingText);
+    msg.content = parsed.content;
+    if (parsed.thinking) msg.thinking = parsed.thinking;
+  } else if (event.kind === "tool_start" && event.tool_name) {
+    msg.tools.push({ name: event.tool_name, args: event.tool_args ?? "{}", done: false });
+  } else if (event.kind === "tool_end" && event.tool_name) {
+    const revIdx = [...msg.tools].reverse().findIndex((t) => t.name === event.tool_name && !t.done);
+    if (revIdx >= 0) {
+      const realIdx = msg.tools.length - 1 - revIdx;
+      msg.tools[realIdx] = { ...msg.tools[realIdx], output: event.tool_output, done: true };
+    }
+  } else if (event.kind === "citation" && event.citation) {
+    if (!msg.citations.some((c) => c.code === event.citation!.code)) {
+      msg.citations.push(event.citation);
+    }
+  } else if (event.kind === "evolution_proposal" && event.proposal_summary) {
+    msg.proposalSummary = event.proposal_summary;
+  } else if (event.kind === "error") {
+    if (event.error) {
+      msg.isError = true;
+      msg.content += `\n\n> ${formatError(event.error)}`;
+    }
+    delete msg.streamingText;
+    settledTurnIds = { ...state.settledTurnIds, [event.turn_id]: true };
+    if (streamingSessionId === event.session_id) streamingSessionId = null;
+  } else if (event.kind === "done") {
+    if (event.text?.trim()) {
+      const parsed = splitThinkContent(event.text);
+      msg.content = parsed.content;
+      if (parsed.thinking) msg.thinking = parsed.thinking;
+    }
+    delete msg.streamingText;
+    settledTurnIds = { ...state.settledTurnIds, [event.turn_id]: true };
+    if (streamingSessionId === event.session_id) streamingSessionId = null;
+  }
+
+  list[idx] = msg;
+  return {
+    ...state,
+    streamingSessionId,
+    settledTurnIds,
+    messagesBySession: { ...state.messagesBySession, [event.session_id]: list },
+  };
+}
+
+export function reduceChatSession(
+  state: ChatSessionState,
+  action: ChatSessionAction
+): ChatSessionState {
+  switch (action.type) {
+    case "sessions_loaded": {
+      const nextActiveSessionId =
+        state.activeSessionId ??
+        (state.explicitNewSession ? null : action.sessions[0]?.session_id ?? null);
+      return {
+        ...state,
+        sessions: action.sessions,
+        loadingSessions: false,
+        activeSessionId: nextActiveSessionId,
+      };
+    }
+    case "select_session":
+      return {
+        ...state,
+        explicitNewSession: false,
+        activeSessionId: action.sessionId,
+      };
+    case "history_loaded": {
+      if (state.messagesBySession[action.sessionId]) return state;
+      const history: ChatMessage[] = action.messages.map((m) => {
+        const parsed =
+          m.role === "user" ? { thinking: "", content: m.content } : splitThinkContent(m.content);
+        return {
+          id: m.id,
+          role: m.role === "user" ? "user" : "assistant",
+          content: parsed.content,
+          thinking: parsed.thinking || undefined,
+          tools: [],
+          citations: [],
+        };
+      });
+      return {
+        ...state,
+        messagesBySession: { ...state.messagesBySession, [action.sessionId]: history },
+      };
+    }
+    case "start_new_session":
+      return {
+        ...state,
+        explicitNewSession: true,
+        activeSessionId: null,
+      };
+    case "apply_cross_view_seed":
+      return {
+        ...state,
+        explicitNewSession: true,
+        activeSessionId: null,
+        draftsBySession: {
+          ...state.draftsBySession,
+          [NEW_SESSION_DRAFT_KEY]: {
+            input: action.prompt,
+            references: action.reference ? [action.reference] : [],
+          },
+        },
+      };
+    case "set_draft_input": {
+      const key = getDraftKey(state);
+      const cur = state.draftsBySession[key] ?? { input: "", references: [] };
+      if (cur.input === action.input) return state;
+      return {
+        ...state,
+        draftsBySession: { ...state.draftsBySession, [key]: { ...cur, input: action.input } },
+      };
+    }
+    case "add_draft_reference": {
+      const key = getDraftKey(state);
+      const cur = state.draftsBySession[key] ?? { input: "", references: [] };
+      if (cur.references.some((r) => r.id === action.reference.id && r.kind === action.reference.kind)) {
+        return state;
+      }
+      return {
+        ...state,
+        draftsBySession: {
+          ...state.draftsBySession,
+          [key]: { ...cur, references: [...cur.references, action.reference] },
+        },
+      };
+    }
+    case "remove_draft_reference": {
+      const key = getDraftKey(state);
+      const cur = state.draftsBySession[key];
+      if (!cur) return state;
+      const nextRefs = cur.references.filter(
+        (r) => !(r.kind === action.kind && r.id === action.id)
+      );
+      if (nextRefs.length === cur.references.length) return state;
+      return {
+        ...state,
+        draftsBySession: {
+          ...state.draftsBySession,
+          [key]: { ...cur, references: nextRefs },
+        },
+      };
+    }
+    case "send_preparing":
+      return state.sending ? state : { ...state, sending: true };
+    case "send_started": {
+      const draftKey = getDraftKey(state);
+      const existing = state.messagesBySession[action.sessionId] ?? [];
+      const reply: ChatMessage = existing.find((m) => m.id === action.turnId) ?? {
+        id: action.turnId,
+        role: "assistant",
+        content: "",
+        tools: [],
+        citations: [],
+      };
+      const sessionRefsBySession =
+        action.references.length > 0
+          ? {
+              ...state.sessionRefsBySession,
+              [action.sessionId]: mergeReferences(
+                state.sessionRefsBySession[action.sessionId] ?? [],
+                action.references
+              ),
+            }
+          : state.sessionRefsBySession;
+      return {
+        ...state,
+        sending: false,
+        explicitNewSession: false,
+        activeSessionId: action.sessionId,
+        streamingSessionId: state.settledTurnIds[action.turnId]
+          ? state.streamingSessionId
+          : action.sessionId,
+        sessionRefsBySession,
+        draftsBySession: {
+          ...state.draftsBySession,
+          [draftKey]: { input: "", references: [] },
+        },
+        messagesBySession: {
+          ...state.messagesBySession,
+          [action.sessionId]: [
+            ...existing.filter((m) => m.id !== action.turnId),
+            { id: `u-${action.turnId}`, role: "user", content: action.userText, tools: [], citations: [] },
+            reply,
+          ],
+        },
+      };
+    }
+    case "send_failed": {
+      const cur = state.draftsBySession[action.draftKey] ?? { input: "", references: [] };
+      const restored =
+        action.restoredText !== undefined
+          ? cur.input
+            ? `${action.restoredText}\n${cur.input}`
+            : action.restoredText
+          : cur.input;
+      return {
+        ...state,
+        sending: false,
+        streamingSessionId: null,
+        draftsBySession:
+          action.restoredText !== undefined
+            ? { ...state.draftsBySession, [action.draftKey]: { ...cur, input: restored } }
+            : state.draftsBySession,
+      };
+    }
+    case "pi_event":
+      return reducePiEvent(state, action.event, action.formatError);
+    case "abort_succeeded": {
+      const existing = state.messagesBySession[action.sessionId];
+      const nextMessagesBySession = existing
+        ? {
+            ...state.messagesBySession,
+            [action.sessionId]: existing.map((m, idx, arr) =>
+              idx === arr.length - 1 && m.role === "assistant" && !m.content
+                ? { ...m, aborted: true }
+                : m
+            ),
+          }
+        : state.messagesBySession;
+      return {
+        ...state,
+        sending: false,
+        streamingSessionId:
+          state.streamingSessionId === action.sessionId ? null : state.streamingSessionId,
+        messagesBySession: nextMessagesBySession,
+      };
+    }
+    case "evolution_started": {
+      if (state.evolvingByTurnId[action.turnId]) return state;
+      return {
+        ...state,
+        evolvingByTurnId: {
+          ...state.evolvingByTurnId,
+          [action.turnId]: {
+            sessionId: action.sessionId,
+            startedAtMs: action.startedAtMs,
+          },
+        },
+      };
+    }
+    case "evolution_succeeded": {
+      const nextEvolving = { ...state.evolvingByTurnId };
+      delete nextEvolving[action.turnId];
+      const existing = state.messagesBySession[action.sessionId];
+      const nextMessagesBySession = existing
+        ? {
+            ...state.messagesBySession,
+            [action.sessionId]: existing.map((m) =>
+              m.id === action.turnId ? { ...m, evolvedCommit: action.commitOid } : m
+            ),
+          }
+        : state.messagesBySession;
+      return {
+        ...state,
+        evolvingByTurnId: nextEvolving,
+        messagesBySession: nextMessagesBySession,
+      };
+    }
+    case "evolution_failed": {
+      if (!state.evolvingByTurnId[action.turnId]) return state;
+      const nextEvolving = { ...state.evolvingByTurnId };
+      delete nextEvolving[action.turnId];
+      return { ...state, evolvingByTurnId: nextEvolving };
+    }
+    case "evolution_timeout_tick": {
+      const timeoutMs = action.timeoutMs ?? PI_CONFIRM_EVOLUTION_TIMEOUT_MS;
+      let changed = false;
+      const nextEvolving: Record<string, EvolvingTurnState> = {};
+      for (const [turnId, entry] of Object.entries(state.evolvingByTurnId)) {
+        if (action.nowMs - entry.startedAtMs >= timeoutMs) {
+          changed = true;
+        } else {
+          nextEvolving[turnId] = entry;
+        }
+      }
+      return changed ? { ...state, evolvingByTurnId: nextEvolving } : state;
+    }
+  }
 }
