@@ -679,7 +679,7 @@ fn combine_dual_streams(
     }
 }
 
-pub(crate) fn parse_skipped_unsupported(warnings: &[String], data: &Value) -> usize {
+fn parse_skipped_unsupported(warnings: &[String], data: &Value) -> usize {
     let mut total = 0usize;
 
     for w in warnings {

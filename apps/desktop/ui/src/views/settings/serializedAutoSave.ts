@@ -10,6 +10,7 @@ export interface SerializedAutoSavePendingState {
 
 export interface SerializedAutoSaveOptions<T> {
   debounceMs: number;
+  getDraft?: () => T | null;
   validate: (value: T) => boolean;
   normalize?: (value: T) => T;
   persist: (payload: T) => Promise<T>;
@@ -50,6 +51,7 @@ export function createSerializedAutoSave<T>(
   };
 
   const toPayload = (value: T): T => (options.normalize ? options.normalize(value) : value);
+  const readLatestDraft = (): T | null => (options.getDraft ? options.getDraft() : latestDraft);
 
   const commit = async (next: T, meta?: AutoSaveMeta): Promise<boolean> => {
     clearTimer();
@@ -105,25 +107,37 @@ export function createSerializedAutoSave<T>(
     emitPending();
     timer = setTimeout(() => {
       timer = null;
-      if (!debouncing || latestDraft === null) return;
-      void commit(latestDraft);
+      if (!debouncing) return;
+      const draft = readLatestDraft();
+      if (draft === null) {
+        debouncing = false;
+        emitPending();
+        return;
+      }
+      void commit(draft);
     }, options.debounceMs);
   };
 
   const flush = (): Promise<boolean> => {
     clearTimer();
-    if (debouncing && latestDraft !== null) {
-      return commit(latestDraft);
+    if (debouncing) {
+      const draft = readLatestDraft();
+      if (draft !== null) {
+        return commit(draft);
+      }
+      debouncing = false;
+      emitPending();
     }
     return queue;
   };
 
   const dispose = (): void => {
     clearTimer();
-    if (debouncing && latestDraft !== null) {
+    if (debouncing) {
       debouncing = false;
-      if (options.validate(latestDraft)) {
-        options.onDisposeFlush?.(toPayload(latestDraft));
+      const draft = readLatestDraft();
+      if (draft !== null && options.validate(draft)) {
+        options.onDisposeFlush?.(toPayload(draft));
       }
     }
   };

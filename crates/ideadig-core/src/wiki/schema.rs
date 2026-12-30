@@ -228,7 +228,7 @@ pub(super) fn has_section_heading(body_md: &str, section_header: &str) -> bool {
         .any(|(level, title)| level == target_level && title.eq_ignore_ascii_case(target_title))
 }
 
-pub(crate) fn extract_section_body<'a>(body_md: &'a str, section_header: &str) -> &'a str {
+pub(super) fn extract_section_body<'a>(body_md: &'a str, section_header: &str) -> &'a str {
     let Some((target_level, target_title)) = parse_markdown_heading(section_header) else {
         return "";
     };

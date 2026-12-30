@@ -207,3 +207,64 @@ test("error callback receives isLatest and meta so caller can choose sync or asy
   assert.equal(await p3, false);
   assert.equal(errors.at(-1)?.isLatest, false);
 });
+
+test("getDraft supplies live state on timer fire, flush, and dispose; null skips saving", async () => {
+  const persisted = [];
+  const disposed = [];
+  let live = { value: "initial", merged: false };
+
+  const queue = createSerializedAutoSave({
+    debounceMs: 25,
+    getDraft: () => live,
+    validate: () => true,
+    persist: async (payload) => {
+      persisted.push(payload);
+      return payload;
+    },
+    onDraftChange: (next) => {
+      live = next;
+    },
+    onSuccess: () => {},
+    onError: () => {},
+    onDisposeFlush: (payload) => {
+      disposed.push(payload);
+    },
+  });
+
+  // 1. Timer fire uses live merged draft
+  queue.schedule({ value: "edit-1", merged: false });
+  live = { value: "edit-1", merged: true };
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(persisted, [{ value: "edit-1", merged: true }]);
+
+  // 2. flush() uses live merged draft
+  queue.schedule({ value: "edit-2", merged: false });
+  live = { value: "edit-2", merged: true };
+  assert.equal(await queue.flush(), true);
+  assert.deepEqual(persisted, [
+    { value: "edit-1", merged: true },
+    { value: "edit-2", merged: true },
+  ]);
+
+  // 3. dispose() uses live merged draft
+  queue.schedule({ value: "edit-3", merged: false });
+  live = { value: "edit-3", merged: true };
+  queue.dispose();
+  assert.deepEqual(disposed, [{ value: "edit-3", merged: true }]);
+
+  // 4. getDraft() returning null skips timer fire, flush(), and dispose()
+  queue.schedule({ value: "edit-4", merged: false });
+  live = null;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(persisted.length, 2);
+
+  queue.schedule({ value: "edit-5", merged: false });
+  live = null;
+  assert.equal(await queue.flush(), true);
+  assert.equal(persisted.length, 2);
+
+  queue.schedule({ value: "edit-6", merged: false });
+  live = null;
+  queue.dispose();
+  assert.equal(disposed.length, 1);
+});

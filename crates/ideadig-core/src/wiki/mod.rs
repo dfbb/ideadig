@@ -8,8 +8,6 @@ mod updater;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub(crate) use schema::extract_section_body;
 pub use store::{
     WikiGraphSnapshot, WikiHistoryCommit, WikiPage, WikiPageSummary, WikiSearchHit, WikiStore,
 };

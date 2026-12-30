@@ -272,6 +272,7 @@ export function SettingsView({
   if (!settingsQueueRef.current) {
     settingsQueueRef.current = createSerializedAutoSave<SettingsConfig>({
       debounceMs: AUTO_SAVE_DEBOUNCE_MS,
+      getDraft: () => settingsRef.current,
       validate: (next) => validateRecommendationConfig(next.recommendation, tRef.current).valid,
       normalize: (next) => ({
         ...next,
@@ -325,6 +326,7 @@ export function SettingsView({
   if (!cpQueueRef.current) {
     cpQueueRef.current = createSerializedAutoSave<ContentProfilesStateDto>({
       debounceMs: AUTO_SAVE_DEBOUNCE_MS,
+      getDraft: () => contentProfilesRef.current,
       validate: (next) => validateContentProfilesRules(next, tRef.current).valid,
       persist: (payload) => saveContentProfilesConfig(payload),
       onDraftChange: (next) => {

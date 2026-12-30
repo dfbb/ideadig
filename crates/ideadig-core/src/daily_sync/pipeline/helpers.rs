@@ -54,7 +54,7 @@ pub(super) fn is_source_blocked(source_id: Option<&str>, blocked: &HashSet<Strin
     blocked.contains(&sid.to_ascii_lowercase())
 }
 
-pub(crate) fn compute_age_hours(published_at: Option<&str>, now: DateTime<Utc>) -> f64 {
+pub(super) fn compute_age_hours(published_at: Option<&str>, now: DateTime<Utc>) -> f64 {
     let Some(raw) = published_at.map(str::trim).filter(|s| !s.is_empty()) else {
         return 0.0;
     };

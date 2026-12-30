@@ -4,8 +4,6 @@ mod data_loaders;
 mod deep_analyze;
 mod helpers;
 
-#[allow(unused_imports)]
-pub(crate) use helpers::compute_age_hours;
 pub(crate) use helpers::run_llm_queue;
 
 use std::collections::{HashMap, HashSet};
@@ -19,7 +17,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use self::helpers::{
-    compute_age_hours as age_hours_fn, feed_cache_entry, first_blocked_topic, is_source_blocked,
+    compute_age_hours, feed_cache_entry, first_blocked_topic, is_source_blocked,
     quota_rows_to_existing_members, quota_source_key, upsert_id,
 };
 use crate::config::{GlobalRankWeights, RecommendationConfig, load_settings};
@@ -326,7 +324,7 @@ impl RecommenderPipeline {
                 &cand.raw.platform,
                 cand.raw.author.as_deref(),
             );
-            let age_hours = age_hours_fn(cand.raw.published_at.as_deref(), input.now);
+            let age_hours = compute_age_hours(cand.raw.published_at.as_deref(), input.now);
             let half_life_days = self
                 .profile_catalog
                 .half_life_days(cand.static_route_profile_id.as_deref());

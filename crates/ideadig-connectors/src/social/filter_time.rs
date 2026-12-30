@@ -30,7 +30,7 @@ fn is_iso8601_prefix(s: &str) -> bool {
         && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
-pub(crate) fn normalize_timestamp(raw: Option<String>) -> Option<String> {
+pub(super) fn normalize_timestamp(raw: Option<String>) -> Option<String> {
     let trimmed = raw?.trim().to_string();
     if trimmed.is_empty() {
         return None;
