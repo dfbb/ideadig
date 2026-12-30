@@ -2,10 +2,14 @@
 
 pub mod backend_impl;
 pub mod commands;
+pub(crate) mod connectivity;
 pub mod host_event;
 pub mod i18n;
 pub mod notify_os;
+pub(crate) mod pi_context;
+pub(crate) mod profile_suggestion;
 pub mod state;
+pub(crate) mod storage_migration;
 pub mod task_coordinator;
 pub mod tray;
 pub mod watcher;
