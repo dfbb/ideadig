@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 
 use super::Database;
@@ -26,34 +26,30 @@ pub struct SourceRow {
 impl Database {
     pub fn upsert_source(&self, source: &SourceRow) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO sources (
-                id, kind, platform, config_json, cursor, etag, last_modified, enabled, last_sync_at, last_error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                kind = excluded.kind,
-                platform = excluded.platform,
-                config_json = excluded.config_json,
-                cursor = COALESCE(excluded.cursor, sources.cursor),
-                etag = COALESCE(excluded.etag, sources.etag),
-                last_modified = COALESCE(excluded.last_modified, sources.last_modified),
-                enabled = excluded.enabled,
-                last_sync_at = COALESCE(excluded.last_sync_at, sources.last_sync_at),
-                last_error = COALESCE(excluded.last_error, sources.last_error)",
-            params![
-                source.id,
-                source.kind,
-                source.platform,
-                source.config_json,
-                source.cursor,
-                source.etag,
-                source.last_modified,
-                i64::from(source.enabled),
-                source.last_sync_at,
-                source.last_error,
-            ],
-        )?;
-        Ok(())
+        upsert_source_on_conn(&conn, source)
+    }
+
+    /// Atomically replaces the set of RSS sources inside a single SQLite transaction,
+    /// preserving DB runtime sync state (`cursor`, `etag`, `last_modified`, `last_sync_at`,
+    /// `last_error`) for kept rows and returning the number of deleted RSS rows.
+    pub fn replace_rss_sources(&self, sources: &[SourceRow]) -> Result<usize> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let mut keep_ids = HashSet::with_capacity(sources.len());
+        for source in sources {
+            keep_ids.insert(source.id.clone());
+            upsert_source_on_conn(&tx, source)?;
+        }
+        let deleted = if keep_ids.is_empty() {
+            tx.execute("DELETE FROM sources WHERE kind = 'rss'", [])?
+        } else {
+            let placeholders = vec!["?"; keep_ids.len()].join(", ");
+            let sql = format!("DELETE FROM sources WHERE kind = 'rss' AND id NOT IN ({placeholders})");
+            let sql_params: Vec<Value> = keep_ids.into_iter().map(Value::Text).collect();
+            tx.execute(&sql, rusqlite::params_from_iter(sql_params))?
+        };
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn list_sources(&self, kind: Option<&str>) -> Result<Vec<SourceRow>> {
@@ -237,6 +233,37 @@ impl Database {
         )?;
         Ok(count.max(0) as u32)
     }
+}
+
+fn upsert_source_on_conn(conn: &Connection, source: &SourceRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sources (
+            id, kind, platform, config_json, cursor, etag, last_modified, enabled, last_sync_at, last_error
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            platform = excluded.platform,
+            config_json = excluded.config_json,
+            cursor = COALESCE(excluded.cursor, sources.cursor),
+            etag = COALESCE(excluded.etag, sources.etag),
+            last_modified = COALESCE(excluded.last_modified, sources.last_modified),
+            enabled = excluded.enabled,
+            last_sync_at = COALESCE(excluded.last_sync_at, sources.last_sync_at),
+            last_error = COALESCE(excluded.last_error, sources.last_error)",
+        params![
+            source.id,
+            source.kind,
+            source.platform,
+            source.config_json,
+            source.cursor,
+            source.etag,
+            source.last_modified,
+            i64::from(source.enabled),
+            source.last_sync_at,
+            source.last_error,
+        ],
+    )?;
+    Ok(())
 }
 
 fn map_source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRow> {

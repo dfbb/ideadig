@@ -14,7 +14,7 @@ mod tests;
 pub use bookmarks::BookmarkSyncSummary;
 pub use checkpoint::ColdStartCheckpoint;
 pub use classify::RssClassifySummary;
-pub use corpus::ReconcileCorpusReport;
+pub use corpus::{ReconcileCorpusReport, reconcile_watched_dirs};
 pub use interest_domain::*;
 pub use merge::merge_preserved_interests;
 pub use pipeline::ColdStartResult;

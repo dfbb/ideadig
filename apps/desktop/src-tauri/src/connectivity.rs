@@ -9,29 +9,16 @@ use free_translate::{
     FreeTranslator, LangCode, Priority, Tier1Config, Tier1Mode, Tier2Config, Tier3Config, TierKind,
     TranslateRequest, WaterfallConfig,
 };
-use ideadig_core::{LlmClient, LocalEmbedder, load_settings, same_url_origin};
+use ideadig_core::{
+    LlmClient, LocalEmbedder, all_urls_share_origin_with, load_settings, same_url_origin,
+    split_deeplx_urls,
+};
 
 use crate::commands::{
     ApiConnectivityResult, FreeServicesTestResult, TestApiConnectivityRequest,
     TestFreeServicesRequest,
 };
 use crate::state::AppState;
-
-pub(crate) fn split_deeplx_urls(raw: &[String]) -> Vec<String> {
-    raw.iter()
-        .flat_map(|s| s.split([',', '\n']))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-pub(crate) fn all_urls_share_origin_with(candidates: &[String], saved: &[String]) -> bool {
-    !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|cand| saved.iter().any(|prev| same_url_origin(cand, prev)))
-}
 
 /// Runs primary LLM, translation LLM, OpenRouter ASR (when key is configured), and local embedder
 /// connectivity probes concurrently using optional unsaved draft overrides

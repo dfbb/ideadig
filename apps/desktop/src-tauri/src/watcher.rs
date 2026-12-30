@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ideadig_core::{AppPaths, ColdStartService, CorpusDocRow, Database, LlmClient};
+use ideadig_core::{AppPaths, CorpusDocRow, Database, reconcile_watched_dirs};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -37,7 +37,7 @@ impl Drop for CorpusWatcherHandle {
 /// the callback is invoked with the newly ingested document rows so the app can incrementally
 /// enqueue them into `WikiUpdater` (or trigger icebreaker when interests are not ready yet).
 pub fn start_corpus_watcher(
-    paths: AppPaths,
+    _paths: AppPaths,
     db: Arc<Database>,
     watched_dirs: Vec<PathBuf>,
     on_docs_ingested: Option<Arc<dyn Fn(Vec<CorpusDocRow>) + Send + Sync>>,
@@ -114,20 +114,11 @@ pub fn start_corpus_watcher(
                 }
                 () = &mut sleep, if dirty => {
                     dirty = false;
-                    let reconcile_paths = paths.clone();
                     let reconcile_db = Arc::clone(&db);
                     let dirs = existing_dirs.clone();
 
                     let res = tokio::task::spawn_blocking(move || {
-                        let dummy_llm = LlmClient::new("", "", "")?;
-                        let svc = ColdStartService::new(
-                            reconcile_paths,
-                            reconcile_db,
-                            dummy_llm,
-                            None,
-                            None,
-                        );
-                        svc.reconcile_watched_dirs(&dirs)
+                        reconcile_watched_dirs(&reconcile_db, &dirs)
                     })
                     .await;
 

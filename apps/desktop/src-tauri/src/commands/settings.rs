@@ -1,6 +1,6 @@
 //! Settings, appearance, desktop widget, diagnostics, external paths, job runs, and storage commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,11 +10,13 @@ use std::time::Duration;
 use chrono::Utc;
 use ideadig_connectors::parse_opml;
 use ideadig_core::{
-    AppPaths, DEFAULT_LLM_INITIAL_CONCURRENCY, LlmClient, LlmConcurrencyLimiter,
-    LocalGpuPriorityLimiter, MAX_BOOKMARKS_HARD_CAP, PoolFeedbackEvent, RecommendationConfig,
-    SourceRow, SyncTrigger, load_settings, normalize_search_platform, same_url_origin,
-    save_settings as core_save_settings,
+    ALL_BOOKMARK_PLATFORMS, ALL_SEARCH_PLATFORMS, AppPaths, DEFAULT_LLM_INITIAL_CONCURRENCY,
+    LlmConcurrencyLimiter, LocalGpuPriorityLimiter, PlatformToggleDraft, PoolFeedbackEvent,
+    RecommendationConfig, RssFeedDraft, RssSourceConfig, SettingsCommitDraft, SourceRow,
+    SyncTrigger, commit_settings, encode_rss_source_config, load_settings,
+    normalize_search_platform, parse_rss_source_config, reconcile_watched_dirs, same_dir_path,
 };
+pub(super) use ideadig_core::dedup_dir_paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
@@ -35,10 +37,7 @@ use super::dto::{
     ThemeMode, TriggerPlatformLoginRequest, TriggerPlatformLoginResult, UiAppearanceUpdateRequest,
     UiPrefsDto, UpdateStorageDirectoryRequest, UpdateStorageDirectoryResult, WidgetFeedMode,
 };
-use crate::connectivity::{
-    all_urls_share_origin_with, run_api_connectivity_test, run_free_services_test,
-    split_deeplx_urls,
-};
+use crate::connectivity::{run_api_connectivity_test, run_free_services_test};
 use crate::i18n::LocaleMode;
 use crate::state::AppState;
 use crate::storage_migration::{apply_storage_directory_update, build_storage_directories_status};
@@ -404,266 +403,112 @@ pub async fn apply_settings(
     let paths = state.paths();
     let secrets = state.secrets();
     let db = state.db();
-    let mut core_settings = load_settings(&paths).map_err(|e| e.to_string())?;
     let catalog = state.task_coordinator().profile_catalog();
-    for feed in &settings.rss_feeds {
-        if let Some(ref route_id) = feed.profile_route {
-            catalog
-                .validate_route(Some(route_id.as_str()))
-                .map_err(|e| format!("RSS 源「{}」的内容 Profile 路由无效：{e}", feed.title))?;
-        }
-    }
-    let mut next_search_platform_profiles = BTreeMap::new();
-    for plat in &settings.active_search_platforms {
-        if let Some(ref route_id) = plat.profile_route {
-            catalog
-                .validate_route(Some(route_id.as_str()))
-                .map_err(|e| format!("搜索平台「{}」的内容 Profile 路由无效：{e}", plat.platform))?;
-            next_search_platform_profiles
-                .insert(normalize_search_platform(&plat.platform), route_id.trim().to_owned());
-        }
-    }
-    core_settings.search_platform_profiles = next_search_platform_profiles;
-    core_settings.schedule_cron = settings.schedule_cron.clone();
-    if let Some(hhmm) = extract_hhmm(&settings.schedule_time_label) {
-        core_settings.daily_time = hhmm;
-    }
-    core_settings.rss_interval_mins = settings.rss_interval_mins;
-    core_settings.bookmark_interval_mins = settings.bookmark_interval_mins;
-    core_settings.active_search_schedule_mins = settings.active_search_schedule_mins;
-    core_settings.diting_auto_update = settings.diting_auto_update;
-    core_settings.debug_recommendation_log = settings.debug_recommendation_log;
-    let prev_llm_base_url = core_settings.llm_base_url.clone();
-    let prev_llm_model = core_settings.llm_model.clone();
-    let prev_asr_base_url = core_settings.asr_base_url.clone();
-    let prev_local_llm_base_url = core_settings.local_llm_base_url.clone();
-    let prev_local_llm_model = core_settings.local_llm_model.clone();
-    let prev_local_asr_base_url = core_settings.local_asr_base_url.clone();
-    let prev_local_asr_model = core_settings.local_asr_model.clone();
-    let prev_deeplx_urls = split_deeplx_urls(&core_settings.deeplx_urls);
-    let prev_free_llm_fallback_enabled = core_settings.free_llm_fallback_enabled;
-    let prev_free_llm_auto_discover = core_settings.free_llm_auto_discover;
-    let deeplx_token_provided = settings
-        .deeplx_token_input
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    core_settings.llm_base_url = settings.llm_base_url.clone();
-    core_settings.llm_model = settings.llm_model.clone();
-    core_settings.asr_base_url = settings.asr_base_url.clone();
-    core_settings.asr_model = settings.asr_model.clone();
-    core_settings.local_llm_base_url = settings.local_llm_base_url.clone();
-    core_settings.local_llm_model = settings.local_llm_model.clone();
-    core_settings.local_asr_base_url = settings.local_asr_base_url.clone();
-    core_settings.local_asr_model = settings.local_asr_model.clone();
-    core_settings.free_llm_fallback_enabled = settings.free_llm_fallback_enabled;
-    core_settings.free_llm_auto_discover = settings.free_llm_auto_discover;
-    core_settings.deeplx_urls = split_deeplx_urls(&settings.deeplx_urls);
-    core_settings.recommendation = RecommendationConfig::from(settings.recommendation.clone());
-    core_settings.max_bookmarks_per_platform =
-        (settings.max_bookmarks_per_platform as usize).clamp(1, MAX_BOOKMARKS_HARD_CAP);
-    core_settings.active_search_max_per_hour = settings.active_search_max_per_hour.clamp(1, 500);
-    core_settings.active_search_interval_mins = settings.active_search_interval_mins.min(60);
-    core_settings.enabled_search_platforms = settings
-        .active_search_platforms
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.platform.clone())
-        .collect();
-    core_settings.enabled_bookmark_platforms = settings
-        .bookmark_platforms
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.platform.clone())
-        .collect();
-    let prev_corpus_dirs = core_settings.corpus_dirs.clone();
-    core_settings.corpus_dirs = dedup_dir_paths(&settings.corpus_dirs);
-    core_settings.extra_skill_dirs =
-        normalize_extra_skill_dirs(&paths.skills_dir(), &settings.skill_dirs);
+    let draft = SettingsCommitDraft {
+        schedule_cron: settings.schedule_cron.clone(),
+        daily_time: extract_hhmm(&settings.schedule_time_label),
+        rss_interval_mins: settings.rss_interval_mins,
+        bookmark_interval_mins: settings.bookmark_interval_mins,
+        active_search_schedule_mins: settings.active_search_schedule_mins,
+        diting_auto_update: settings.diting_auto_update,
+        debug_recommendation_log: settings.debug_recommendation_log,
+        llm_base_url: settings.llm_base_url.clone(),
+        llm_model: settings.llm_model.clone(),
+        asr_base_url: settings.asr_base_url.clone(),
+        asr_model: settings.asr_model.clone(),
+        local_llm_base_url: settings.local_llm_base_url.clone(),
+        local_llm_model: settings.local_llm_model.clone(),
+        local_asr_base_url: settings.local_asr_base_url.clone(),
+        local_asr_model: settings.local_asr_model.clone(),
+        free_llm_fallback_enabled: settings.free_llm_fallback_enabled,
+        free_llm_auto_discover: settings.free_llm_auto_discover,
+        deeplx_urls: settings.deeplx_urls.clone(),
+        recommendation: RecommendationConfig::from(settings.recommendation.clone()),
+        max_bookmarks_per_platform: settings.max_bookmarks_per_platform as usize,
+        active_search_max_per_hour: settings.active_search_max_per_hour,
+        active_search_interval_mins: settings.active_search_interval_mins,
+        active_search_platforms: settings
+            .active_search_platforms
+            .iter()
+            .map(|p| PlatformToggleDraft {
+                platform: p.platform.clone(),
+                enabled: p.enabled,
+                profile_route: p.profile_route.clone(),
+            })
+            .collect(),
+        bookmark_platforms: settings
+            .bookmark_platforms
+            .iter()
+            .map(|p| PlatformToggleDraft {
+                platform: p.platform.clone(),
+                enabled: p.enabled,
+                profile_route: p.profile_route.clone(),
+            })
+            .collect(),
+        corpus_dirs: settings.corpus_dirs.clone(),
+        skill_dirs: settings.skill_dirs.clone(),
+        rss_feeds: settings
+            .rss_feeds
+            .iter()
+            .map(|feed| RssFeedDraft {
+                id: feed.id.clone(),
+                title: feed.title.clone(),
+                xml_url: feed.xml_url.clone(),
+                category: feed.category.clone(),
+                enabled: feed.enabled,
+                profile_route: feed.profile_route.clone(),
+            })
+            .collect(),
+        llm_api_key_input: settings.llm_api_key_input.clone(),
+        deeplx_token_input: settings.deeplx_token_input.clone(),
+        asr_api_key_input: settings.asr_api_key_input.clone(),
+        local_llm_api_key_input: settings.local_llm_api_key_input.clone(),
+        local_asr_api_key_input: settings.local_asr_api_key_input.clone(),
+    };
 
-    core_settings.normalize();
-    core_save_settings(&paths, &core_settings).map_err(|e| e.to_string())?;
+    let outcome = commit_settings(&paths, &secrets, &db, &catalog, draft)
+        .map_err(|e| e.to_string())?;
+    let changes = outcome.changes;
     state
         .social()
-        .set_diting_auto_update(core_settings.diting_auto_update);
+        .set_diting_auto_update(outcome.saved.diting_auto_update);
 
-    // Persist secrets in local AES-256-GCM encrypted file (never in settings.toml or models.json).
-    secrets
-        .purge_legacy_translate_keys()
-        .map_err(|e| e.to_string())?;
-    if let Some(token) = settings
-        .llm_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_openrouter_token(token)
-            .map_err(|e| e.to_string())?;
-    } else if !same_url_origin(&prev_llm_base_url, &core_settings.llm_base_url) {
-        secrets
-            .delete_openrouter_token()
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(deeplx_token) = settings
-        .deeplx_token_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_deeplx_token(deeplx_token)
-            .map_err(|e| e.to_string())?;
-    } else if core_settings.deeplx_urls.is_empty()
-        || !all_urls_share_origin_with(&core_settings.deeplx_urls, &prev_deeplx_urls)
-    {
-        secrets
-            .delete_deeplx_token()
-            .map_err(|e| e.to_string())?;
-    }
-    if let Some(asr_key) = settings
-        .asr_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_asr_api_key(asr_key)
-            .map_err(|e| e.to_string())?;
-    } else if !same_url_origin(&prev_asr_base_url, &core_settings.asr_base_url) {
-        secrets
-            .delete_asr_api_key()
-            .map_err(|e| e.to_string())?;
-    }
-
-    let mut local_llm_key_changed = false;
-    if let Some(token) = settings
-        .local_llm_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_local_llm_api_key(token)
-            .map_err(|e| e.to_string())?;
-        local_llm_key_changed = true;
-    } else if core_settings.local_llm_base_url.trim().is_empty()
-        || !same_url_origin(&prev_local_llm_base_url, &core_settings.local_llm_base_url)
-    {
-        secrets
-            .delete_local_llm_api_key()
-            .map_err(|e| e.to_string())?;
-    }
-    let mut local_asr_key_changed = false;
-    if let Some(asr_key) = settings
-        .local_asr_api_key_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        secrets
-            .set_local_asr_api_key(asr_key)
-            .map_err(|e| e.to_string())?;
-        local_asr_key_changed = true;
-    } else if core_settings.local_asr_base_url.trim().is_empty()
-        || !same_url_origin(&prev_local_asr_base_url, &core_settings.local_asr_base_url)
-    {
-        secrets
-            .delete_local_asr_api_key()
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Reset health state for any local slot whose endpoint, model, or key changed.
-    if prev_local_llm_base_url.trim() != core_settings.local_llm_base_url.trim()
-        || prev_local_llm_model.trim() != core_settings.local_llm_model.trim()
-        || local_llm_key_changed
-    {
+    if changes.reset_local_llm_health {
         state.local_model_health.llm.mark_available();
     }
-    if prev_local_asr_base_url.trim() != core_settings.local_asr_base_url.trim()
-        || prev_local_asr_model.trim() != core_settings.local_asr_model.trim()
-        || local_asr_key_changed
-    {
+    if changes.reset_local_asr_health {
         state.local_model_health.asr.mark_available();
     }
-
-    // Persist RSS feed enabled flags, entries, and deletions into SQLite sources table.
-    // Pass None for last_sync_at/last_error so ON CONFLICT atomically preserves DB runtime state.
-    let mut keep_ids: HashSet<String> = HashSet::with_capacity(settings.rss_feeds.len());
-    for feed in &settings.rss_feeds {
-        keep_ids.insert(feed.id.clone());
-        let mut cfg_obj = serde_json::Map::new();
-        cfg_obj.insert("title".to_owned(), json!(feed.title));
-        cfg_obj.insert("xml_url".to_owned(), json!(feed.xml_url));
-        cfg_obj.insert("category".to_owned(), json!(feed.category));
-        if let Some(ref route_id) = feed.profile_route {
-            cfg_obj.insert("profile_route".to_owned(), json!(route_id.trim()));
-        }
-        let cfg_json = Value::Object(cfg_obj).to_string();
-        let _ = db.upsert_source(&SourceRow {
-            id: feed.id.clone(),
-            kind: "rss".to_owned(),
-            platform: "rss".to_owned(),
-            config_json: cfg_json,
-            cursor: None,
-            etag: None,
-            last_modified: None,
-            enabled: feed.enabled,
-            last_sync_at: None,
-            last_error: None,
-        });
-    }
-    db.delete_rss_sources_except(&keep_ids)
-        .map_err(|e| e.to_string())?;
-
     state
         .update_ui_prefs(|prefs| {
             prefs.catch_up_on_start = settings.catch_up_on_start;
             prefs.schedule_time_label = settings.schedule_time_label.clone();
         })
         .map_err(|e| e.to_string())?;
-    if prev_llm_base_url.trim() != core_settings.llm_base_url.trim()
-        || prev_llm_model.trim() != core_settings.llm_model.trim()
-        || prev_local_llm_base_url.trim() != core_settings.local_llm_base_url.trim()
-        || prev_local_llm_model.trim() != core_settings.local_llm_model.trim()
-    {
+    if changes.reset_llm_concurrency_limiters {
         LlmConcurrencyLimiter::global().reset(DEFAULT_LLM_INITIAL_CONCURRENCY);
         LocalGpuPriorityLimiter::global().reset(DEFAULT_LLM_INITIAL_CONCURRENCY);
     }
     state.refresh_clients().await.map_err(|e| e.to_string())?;
-    state.restart_watcher(core_settings.corpus_dirs.clone());
+    state.restart_watcher(outcome.saved.corpus_dirs.clone());
     state.task_coordinator().restart_scheduler();
 
-    let added_corpus_dirs: Vec<PathBuf> = core_settings
-        .corpus_dirs
-        .iter()
-        .filter(|dir| {
-            dir.is_dir()
-                && !prev_corpus_dirs
-                    .iter()
-                    .any(|old| same_dir_path(old, dir))
-        })
-        .cloned()
-        .collect();
     if !state.task_coordinator().has_interests_ready() {
         let _ = state.db().set_interest_inputs_dirty(true);
-        state.task_coordinator()
+        state
+            .task_coordinator()
             .try_trigger_immediate_icebreaker_if_needed("保存设置")
             .await;
-    } else if !added_corpus_dirs.is_empty() {
+    } else if !changes.added_corpus_dirs.is_empty() {
         let st_bg = Arc::clone(state);
+        let added_corpus_dirs = changes.added_corpus_dirs;
         tokio::spawn(async move {
-            let paths = st_bg.paths();
             let db = st_bg.db();
             let count = added_corpus_dirs.len();
             let dirs_for_task = added_corpus_dirs.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let dummy_llm = LlmClient::new("", "", "")?;
-                let svc =
-                    ideadig_core::ColdStartService::new(paths, db, dummy_llm, None, None);
-                svc.reconcile_watched_dirs(&dirs_for_task)
-            })
-            .await;
+            let res =
+                tokio::task::spawn_blocking(move || reconcile_watched_dirs(&db, &dirs_for_task))
+                    .await;
             match res {
                 Ok(Ok(report)) if !report.newly_ingested_docs.is_empty() => {
                     st_bg.handle_newly_ingested_personal_docs(
@@ -683,14 +528,11 @@ pub async fn apply_settings(
     }
 
     let _ = state.refresh_free_service_health().await;
-    let free_translation_config_changed = core_settings.deeplx_urls != prev_deeplx_urls
-        || deeplx_token_provided
-        || core_settings.free_llm_fallback_enabled != prev_free_llm_fallback_enabled
-        || core_settings.free_llm_auto_discover != prev_free_llm_auto_discover;
-    if free_translation_config_changed {
+    if changes.free_translation_config_changed {
         let state_tq = Arc::clone(state);
         tokio::spawn(async move {
-            let _ = state_tq.task_coordinator()
+            let _ = state_tq
+                .task_coordinator()
                 .submit_translation(
                     crate::task_coordinator::TranslationTrigger::FreeServiceRecovered,
                 )
@@ -730,23 +572,28 @@ pub async fn import_opml(
         .map_err(|e| e.to_string())?;
     let mut existing_urls: HashSet<String> = existing
         .iter()
-        .filter_map(|s| {
-            serde_json::from_str::<Value>(&s.config_json)
-                .ok()
-                .and_then(|v| v.get("xml_url").and_then(Value::as_str).map(str::to_owned))
-        })
+        .map(|s| parse_rss_source_config(&s.config_json).xml_url)
+        .filter(|u| !u.is_empty())
         .collect();
 
     let mut imported_count = 0u32;
     for feed in feeds {
         if existing_urls.insert(feed.xml_url.clone()) {
-            let cfg_json = json!({
-                "title": feed.title,
-                "xml_url": feed.xml_url,
-                "html_url": feed.html_url,
-                "category": feed.category,
-            })
-            .to_string();
+            let encoded = encode_rss_source_config(&RssSourceConfig {
+                title: feed.title,
+                xml_url: feed.xml_url,
+                category: feed.category,
+                profile_route: None,
+            });
+            let cfg_json = if let Some(html_url) = feed.html_url {
+                let mut val: Value = serde_json::from_str(&encoded).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("html_url".to_owned(), json!(html_url));
+                }
+                val.to_string()
+            } else {
+                encoded
+            };
             db.upsert_source(&SourceRow {
                     id: format!("rss_{}", Uuid::new_v4().simple()),
                     kind: "rss".to_owned(),
@@ -1311,29 +1158,14 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
     let rss_feeds: Vec<RssFeedSource> = rss_sources
         .into_iter()
         .map(|s| {
-            let parsed: Value = serde_json::from_str(&s.config_json).unwrap_or(Value::Null);
-            let xml_url = parsed
-                .get("xml_url")
-                .or_else(|| parsed.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let title = parsed
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| xml_url.clone());
-            let category = parsed
-                .get("category")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let profile_route = catalog.resolve_route(parsed.get("profile_route"));
+            let parsed = parse_rss_source_config(&s.config_json);
+            let route_val = parsed.profile_route.map(Value::String);
+            let profile_route = catalog.resolve_route(route_val.as_ref());
             RssFeedSource {
                 id: s.id,
-                title,
-                xml_url,
-                category,
+                title: parsed.title,
+                xml_url: parsed.xml_url,
+                category: parsed.category,
                 enabled: s.enabled,
                 last_sync_at: s.last_sync_at,
                 last_error: s.last_error,
@@ -1342,8 +1174,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         })
         .collect();
 
-    let all_search = ["twitter", "zhihu", "reddit", "hn", "arxiv", "youtube"];
-    let active_search_platforms = all_search
+    let active_search_platforms = ALL_SEARCH_PLATFORMS
         .iter()
         .map(|p| {
             let norm = normalize_search_platform(p);
@@ -1360,8 +1191,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         })
         .collect();
 
-    let all_bm = ["twitter", "zhihu", "weibo", "reddit"];
-    let bookmark_platforms = all_bm
+    let bookmark_platforms = ALL_BOOKMARK_PLATFORMS
         .iter()
         .map(|p| PlatformToggleConfig {
             platform: (*p).to_owned(),
@@ -1371,7 +1201,7 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
         .collect();
     let fetched_bm_counts = db.count_bookmarks_by_platform().unwrap_or_default();
     let remote_bm_totals = db.list_bookmark_remote_totals().unwrap_or_default();
-    let bookmark_platform_stats = all_bm
+    let bookmark_platform_stats = ALL_BOOKMARK_PLATFORMS
         .iter()
         .map(|p| {
             let fetched = fetched_bm_counts.get(*p).copied().unwrap_or(0) as u32;
@@ -1497,49 +1327,6 @@ fn extract_hhmm(label: &str) -> Option<String> {
     None
 }
 
-fn same_dir_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-pub(super) fn dedup_dir_paths(raw_dirs: &[String]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for raw in raw_dirs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(trimmed);
-        if !out.iter().any(|existing| same_dir_path(existing, &path)) {
-            out.push(path);
-        }
-    }
-    out
-}
-
-fn normalize_extra_skill_dirs(builtin_skills_dir: &Path, raw_dirs: &[String]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for raw in raw_dirs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains("<data_dir>") {
-            continue;
-        }
-        let path = PathBuf::from(trimmed);
-        if same_dir_path(&path, builtin_skills_dir)
-            || out.iter().any(|existing| same_dir_path(existing, &path))
-        {
-            continue;
-        }
-        out.push(path);
-    }
-    out
-}
-
 fn collect_skill_dirs(builtin_skills_dir: &Path, extra_skill_dirs: &[PathBuf]) -> Vec<String> {
     let mut paths = vec![builtin_skills_dir.to_path_buf()];
     for extra in extra_skill_dirs {
@@ -1556,6 +1343,7 @@ fn collect_skill_dirs(builtin_skills_dir: &Path, extra_skill_dirs: &[PathBuf]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ideadig_core::normalize_extra_skill_dirs;
 
     #[test]
     fn skill_dirs_roundtrip_excludes_builtin_and_deduplicates() {

@@ -23,6 +23,9 @@ pub const DEFAULT_ASR_MODEL: &str = "cohere/transcribe-2-nano:floor";
 pub const CUSTOM_KEYWORDS_DIRECTION_ID: &str = "__custom_keywords__";
 pub const CUSTOM_KEYWORDS_DIRECTION_NAME: &str = "自定义关键词";
 pub const MAX_BOOKMARKS_HARD_CAP: usize = 500;
+pub const ALL_SEARCH_PLATFORMS: [&str; 6] =
+    ["twitter", "zhihu", "reddit", "hn", "arxiv", "youtube"];
+pub const ALL_BOOKMARK_PLATFORMS: [&str; 4] = ["twitter", "zhihu", "weibo", "reddit"];
 pub const DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR: u32 = 15;
 pub const DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS: u32 = 2;
 pub const ALLOWED_SCHEDULE_INTERVAL_MINS: [u32; 8] = [0, 30, 60, 120, 240, 360, 720, 1440];
@@ -114,23 +117,17 @@ fn default_max_bookmarks() -> usize {
 }
 
 fn default_search_platforms() -> Vec<String> {
-    vec![
-        "twitter".to_owned(),
-        "zhihu".to_owned(),
-        "reddit".to_owned(),
-        "hn".to_owned(),
-        "arxiv".to_owned(),
-        "youtube".to_owned(),
-    ]
+    ALL_SEARCH_PLATFORMS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 fn default_bookmark_platforms() -> Vec<String> {
-    vec![
-        "twitter".to_owned(),
-        "zhihu".to_owned(),
-        "weibo".to_owned(),
-        "reddit".to_owned(),
-    ]
+    ALL_BOOKMARK_PLATFORMS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 fn default_fetch_timeout_secs() -> u64 {
@@ -1237,6 +1234,88 @@ impl SecretStore {
         }
         default_openrouter_base_url()
     }
+}
+
+/// Authoritative schema for RSS rows in `sources.config_json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RssSourceConfig {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub xml_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_route: Option<String>,
+}
+
+/// Parses an RSS `sources.config_json` payload, falling back to legacy `url` for `xml_url`
+/// and to `xml_url` when `title` is empty.
+pub fn parse_rss_source_config(raw: &str) -> RssSourceConfig {
+    let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    let xml_url = parsed
+        .get("xml_url")
+        .or_else(|| parsed.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let title = parsed
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| xml_url.clone());
+    let category = parsed
+        .get("category")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let profile_route = parsed
+        .get("profile_route")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    RssSourceConfig {
+        title,
+        xml_url,
+        category,
+        profile_route,
+    }
+}
+
+/// Encodes an [`RssSourceConfig`] into canonical `sources.config_json` format.
+pub fn encode_rss_source_config(cfg: &RssSourceConfig) -> String {
+    let normalized = RssSourceConfig {
+        title: cfg.title.clone(),
+        xml_url: cfg.xml_url.clone(),
+        category: cfg.category.clone(),
+        profile_route: cfg
+            .profile_route
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    serde_json::to_string(&normalized).expect("RssSourceConfig JSON serialization is infallible")
+}
+
+/// Splits comma- or newline-delimited DeepLX endpoint lists and drops empty entries.
+pub fn split_deeplx_urls(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .flat_map(|s| s.split([',', '\n']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns `true` iff `candidates` is non-empty and every URL shares `(scheme, host, port)`
+/// with at least one URL in `saved`.
+pub fn all_urls_share_origin_with(candidates: &[String], saved: &[String]) -> bool {
+    !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|cand| saved.iter().any(|prev| same_url_origin(cand, prev)))
 }
 
 /// Compares the `(scheme, host, port)` origin of two URLs without falling back to substring checks.

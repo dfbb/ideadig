@@ -20,6 +20,7 @@ pub mod paths;
 pub mod prompts;
 pub mod ranking;
 pub mod scheduler;
+pub mod settings_commit;
 pub mod studio;
 pub mod translation;
 pub mod translation_queue;
@@ -30,10 +31,11 @@ pub use cold_start::{
     ColdStartService, DiffLineKind, DirectionSkeleton, InterestDomain, InterestNodeSkeleton,
     InterestsSkeleton, PERSONA_EVOLVE_MIN_INTERACTIONS, PendingCandidateSkeleton,
     PersonaEvolutionReport, ReconcileCorpusReport, RssClassifySummary, TextDiffLine, VersionDiff,
-    merge_preserved_interests,
+    merge_preserved_interests, reconcile_watched_dirs,
 };
 pub use config::{
-    ALLOWED_SCHEDULE_INTERVAL_MINS, CUSTOM_KEYWORDS_DIRECTION_ID, CUSTOM_KEYWORDS_DIRECTION_NAME,
+    ALL_BOOKMARK_PLATFORMS, ALL_SEARCH_PLATFORMS, ALLOWED_SCHEDULE_INTERVAL_MINS,
+    CUSTOM_KEYWORDS_DIRECTION_ID, CUSTOM_KEYWORDS_DIRECTION_NAME,
     CriterionItem, DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS, DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
     DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS, DEFAULT_ASR_BASE_MODEL, DEFAULT_ASR_MODEL,
     DEFAULT_BOOKMARK_INTERVAL_MINS, DEFAULT_LLM_BASE_MODEL, DEFAULT_LLM_MODEL,
@@ -41,13 +43,14 @@ pub use config::{
     DEFAULT_RERANK_BUDGET_M, DEFAULT_RSS_INTERVAL_MINS, Direction,
     FeedbackSignalWeights, GlobalRankWeights, InterestNode, InterestsConfig,
     MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, PendingInterestCandidate, ProfileConfig,
-    RecommendationConfig, SecretStore, Settings, StanceItem, WorldviewItem, WritingSample,
-    WritingStyle, default_openrouter_base_url, ensure_default_configs,
+    RecommendationConfig, RssSourceConfig, SecretStore, Settings, StanceItem, WorldviewItem,
+    WritingSample, WritingStyle, all_urls_share_origin_with, default_openrouter_base_url,
+    encode_rss_source_config, ensure_default_configs,
     ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model, is_openrouter_origin,
     load_interests, load_methodology, load_profile, load_settings, normalize_search_platform,
-    resolve_asr_api_key, resolve_local_asr_api_key, same_url_origin, save_interests,
-    save_methodology, save_profile,
-    save_settings, update_interests, write_file_atomic,
+    parse_rss_source_config, resolve_asr_api_key, resolve_local_asr_api_key, same_url_origin,
+    save_interests, save_methodology, save_profile,
+    save_settings, split_deeplx_urls, update_interests, write_file_atomic,
 };
 pub use content_profile::{
     ContentProfileBlock, ContentProfileCatalog, ContentProfileCatalogConfig,
@@ -139,6 +142,11 @@ pub use scheduler::{
     OrchestratorSnapshot, SLEEP_WAKE_JUMP_THRESHOLD, STARTUP_WAKE_QUIET_DELAY, SchedulerHandle,
     compute_next_scheduled_run, daily_time_to_cron, evaluate_orchestrator_tick, most_recent_slot,
     needs_catch_up, next_run_after, parse_schedule,
+};
+pub use settings_commit::{
+    PlatformToggleDraft, RssFeedDraft, SettingsChangeSummary, SettingsCommitDraft,
+    SettingsCommitOutcome, commit_settings, dedup_dir_paths, normalize_extra_skill_dirs,
+    same_dir_path,
 };
 pub use studio::{
     BlueprintCounterargument, BlueprintReference, BlueprintRequest, BlueprintSection,

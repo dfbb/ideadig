@@ -3582,3 +3582,318 @@ fn v2_recommender_daily_metrics_recompute_and_window_summary() {
     assert_eq!(s30.exposures, 10);
     assert_eq!(s30.likes, 4);
 }
+
+#[test]
+fn rss_source_config_codec_and_platform_constants_round_trip() {
+    use ideadig_core::{
+        ALL_BOOKMARK_PLATFORMS, ALL_SEARCH_PLATFORMS, RssSourceConfig, encode_rss_source_config,
+        parse_rss_source_config,
+    };
+
+    assert_eq!(
+        ALL_SEARCH_PLATFORMS,
+        ["twitter", "zhihu", "reddit", "hn", "arxiv", "youtube"]
+    );
+    assert_eq!(ALL_BOOKMARK_PLATFORMS, ["twitter", "zhihu", "weibo", "reddit"]);
+
+    let cfg = RssSourceConfig {
+        title: "Rust Blog".to_owned(),
+        xml_url: "https://blog.rust-lang.org/feed.xml".to_owned(),
+        category: Some("tech".to_owned()),
+        profile_route: Some("  engineering  ".to_owned()),
+    };
+    let encoded = encode_rss_source_config(&cfg);
+    let parsed = parse_rss_source_config(&encoded);
+    assert_eq!(parsed.title, "Rust Blog");
+    assert_eq!(parsed.xml_url, "https://blog.rust-lang.org/feed.xml");
+    assert_eq!(parsed.category.as_deref(), Some("tech"));
+    assert_eq!(parsed.profile_route.as_deref(), Some("engineering"));
+
+    let legacy = parse_rss_source_config(r#"{"url":"https://legacy.example/rss.xml","title":""}"#);
+    assert_eq!(legacy.xml_url, "https://legacy.example/rss.xml");
+    assert_eq!(legacy.title, "https://legacy.example/rss.xml");
+    assert_eq!(legacy.category, None);
+    assert_eq!(legacy.profile_route, None);
+}
+
+#[test]
+fn standalone_reconcile_watched_dirs_ingests_and_marks_missing_without_llm() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let watched = tmp.path().join("notes");
+    std::fs::create_dir_all(&watched).expect("create notes");
+    let note_path = watched.join("idea.md");
+    std::fs::write(&note_path, "# Local-first Idea\n\nDeep module design notes.").expect("write");
+
+    let db = Database::open(&paths.db_path()).expect("open db");
+    let first = ideadig_core::reconcile_watched_dirs(&db, std::slice::from_ref(&watched))
+        .expect("reconcile add");
+    assert_eq!(first.newly_ingested, 1);
+    assert_eq!(first.marked_missing, 0);
+    assert_eq!(first.newly_ingested_docs.len(), 1);
+
+    std::fs::remove_file(&note_path).expect("remove note");
+    let second = ideadig_core::reconcile_watched_dirs(&db, std::slice::from_ref(&watched))
+        .expect("reconcile delete");
+    assert_eq!(second.newly_ingested, 0);
+    assert_eq!(second.marked_missing, 1);
+}
+
+#[test]
+fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
+    use ideadig_core::{
+        ContentProfileCatalog, PlatformToggleDraft, RssFeedDraft, SettingsCommitDraft,
+        commit_settings,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    let db = Database::open(&paths.db_path()).expect("open db");
+    let catalog = ContentProfileCatalog::load(paths.clone(), None).expect("catalog");
+
+    let mut initial = Settings::default();
+    initial.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
+    save_settings(&paths, &initial).expect("save initial settings");
+    secrets.set_openrouter_token("orig-or-key").expect("set key");
+    db.upsert_source(&SourceRow {
+        id: "rss_keep".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"Keep","xml_url":"https://keep.example/feed.xml"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("seed source");
+
+    let settings_before = std::fs::read(paths.settings_path()).expect("settings bytes");
+    let secrets_before = std::fs::read(paths.secrets_path()).expect("secrets bytes");
+    let sources_before = db.list_sources(Some("rss")).expect("sources before");
+
+    let base_draft = |rss_route: Option<&str>, search_route: Option<&str>| SettingsCommitDraft {
+        schedule_cron: "0 7 * * *".to_owned(),
+        daily_time: Some("07:00".to_owned()),
+        rss_interval_mins: 60,
+        bookmark_interval_mins: 240,
+        active_search_schedule_mins: 720,
+        diting_auto_update: true,
+        debug_recommendation_log: false,
+        llm_base_url: "https://evil.example/v1".to_owned(),
+        llm_model: "changed-model".to_owned(),
+        asr_base_url: "https://openrouter.ai/api/v1".to_owned(),
+        asr_model: initial.asr_model.clone(),
+        local_llm_base_url: String::new(),
+        local_llm_model: String::new(),
+        local_asr_base_url: String::new(),
+        local_asr_model: String::new(),
+        free_llm_fallback_enabled: true,
+        free_llm_auto_discover: true,
+        deeplx_urls: Vec::new(),
+        recommendation: initial.recommendation.clone(),
+        max_bookmarks_per_platform: 999,
+        active_search_max_per_hour: 0,
+        active_search_interval_mins: 90,
+        active_search_platforms: vec![PlatformToggleDraft {
+            platform: "hn".to_owned(),
+            enabled: true,
+            profile_route: search_route.map(str::to_owned),
+        }],
+        bookmark_platforms: vec![PlatformToggleDraft {
+            platform: "twitter".to_owned(),
+            enabled: true,
+            profile_route: None,
+        }],
+        corpus_dirs: Vec::new(),
+        skill_dirs: Vec::new(),
+        rss_feeds: vec![RssFeedDraft {
+            id: "rss_new".to_owned(),
+            title: "New".to_owned(),
+            xml_url: "https://new.example/feed.xml".to_owned(),
+            category: None,
+            enabled: true,
+            profile_route: rss_route.map(str::to_owned),
+        }],
+        llm_api_key_input: Some("should-not-write".to_owned()),
+        deeplx_token_input: None,
+        asr_api_key_input: None,
+        local_llm_api_key_input: None,
+        local_asr_api_key_input: None,
+    };
+
+    assert!(commit_settings(&paths, &secrets, &db, &catalog, base_draft(Some("no_such_route"), None)).is_err());
+    assert!(commit_settings(&paths, &secrets, &db, &catalog, base_draft(None, Some("no_such_route"))).is_err());
+
+    let mut bad_rec = base_draft(None, None);
+    bad_rec.recommendation.rerank_budget_m = 0;
+    assert!(commit_settings(&paths, &secrets, &db, &catalog, bad_rec).is_err());
+
+    assert_eq!(std::fs::read(paths.settings_path()).expect("settings after"), settings_before);
+    assert_eq!(std::fs::read(paths.secrets_path()).expect("secrets after"), secrets_before);
+    assert_eq!(db.list_sources(Some("rss")).expect("sources after"), sources_before);
+}
+
+#[test]
+fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
+    use ideadig_core::{
+        ContentProfileCatalog, PlatformToggleDraft, RssFeedDraft, SettingsChangeSummary,
+        SettingsCommitDraft, all_urls_share_origin_with, commit_settings, split_deeplx_urls,
+    };
+
+    assert_eq!(
+        split_deeplx_urls(&[" https://a.example/x , https://b.example/y\n ".to_owned()]),
+        vec!["https://a.example/x", "https://b.example/y"]
+    );
+    assert!(all_urls_share_origin_with(
+        &["https://a.example/v2".to_owned()],
+        &["https://a.example/v1".to_owned()],
+    ));
+    assert!(!all_urls_share_origin_with(
+        &[],
+        &["https://a.example/v1".to_owned()],
+    ));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let watched = tmp.path().join("corpus_a");
+    std::fs::create_dir_all(&watched).expect("create corpus_a");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    let db = Database::open(&paths.db_path()).expect("open db");
+    let catalog = ContentProfileCatalog::load(paths.clone(), None).expect("catalog");
+
+    let mut initial = Settings::default();
+    initial.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
+    initial.asr_base_url = "https://asr-a.example/v1".to_owned();
+    initial.deeplx_urls = vec!["https://dlx-a.example/translate".to_owned()];
+    initial.local_llm_base_url = "http://127.0.0.1:8080/v1".to_owned();
+    initial.local_llm_model = "local-m".to_owned();
+    initial.local_asr_base_url = "http://127.0.0.1:8090/v1".to_owned();
+    initial.local_asr_model = "local-asr".to_owned();
+    save_settings(&paths, &initial).expect("save initial");
+
+    secrets.set_openrouter_token("or-old").unwrap();
+    secrets.set_deeplx_token("dlx-old").unwrap();
+    secrets.set_asr_api_key("asr-old").unwrap();
+    secrets.set_local_llm_api_key("lllm-old").unwrap();
+    secrets.set_local_asr_api_key("lasr-old").unwrap();
+
+    // Pass 1: same-origin keeps existing secrets for OpenRouter/DeepLX/LocalAsr;
+    // new input sets CloudAsr; cross-origin deletes LocalLlm.
+    let draft1 = SettingsCommitDraft {
+        schedule_cron: "0 8 * * *".to_owned(),
+        daily_time: Some("08:00".to_owned()),
+        rss_interval_mins: 60,
+        bookmark_interval_mins: 240,
+        active_search_schedule_mins: 720,
+        diting_auto_update: false,
+        debug_recommendation_log: false,
+        llm_base_url: "https://openrouter.ai/api/v2".to_owned(),
+        llm_model: initial.llm_model.clone(),
+        asr_base_url: "https://asr-b.example/v1".to_owned(),
+        asr_model: initial.asr_model.clone(),
+        local_llm_base_url: "http://127.0.0.1:9999/v1".to_owned(),
+        local_llm_model: "local-m".to_owned(),
+        local_asr_base_url: "http://127.0.0.1:8090/v2".to_owned(),
+        local_asr_model: "local-asr".to_owned(),
+        free_llm_fallback_enabled: true,
+        free_llm_auto_discover: true,
+        deeplx_urls: vec!["https://dlx-a.example/v2/translate".to_owned()],
+        recommendation: initial.recommendation.clone(),
+        max_bookmarks_per_platform: 999,
+        active_search_max_per_hour: 0,
+        active_search_interval_mins: 90,
+        active_search_platforms: vec![PlatformToggleDraft {
+            platform: "hn".to_owned(),
+            enabled: true,
+            profile_route: None,
+        }],
+        bookmark_platforms: vec![],
+        corpus_dirs: vec![watched.display().to_string(), watched.display().to_string()],
+        skill_dirs: vec![],
+        rss_feeds: vec![RssFeedDraft {
+            id: "rss_1".to_owned(),
+            title: "Feed 1".to_owned(),
+            xml_url: "https://feed1.example/rss.xml".to_owned(),
+            category: Some("ai".to_owned()),
+            enabled: true,
+            profile_route: None,
+        }],
+        llm_api_key_input: Some("  ".to_owned()),
+        deeplx_token_input: None,
+        asr_api_key_input: Some("asr-new".to_owned()),
+        local_llm_api_key_input: None,
+        local_asr_api_key_input: None,
+    };
+    let out1 = commit_settings(&paths, &secrets, &db, &catalog, draft1).expect("commit 1");
+    assert_eq!(out1.saved.max_bookmarks_per_platform, 500);
+    assert_eq!(out1.saved.active_search_max_per_hour, 1);
+    assert_eq!(out1.saved.active_search_interval_mins, 60);
+    assert_eq!(out1.saved.corpus_dirs.len(), 1);
+    assert_eq!(
+        out1.changes,
+        SettingsChangeSummary {
+            reset_llm_concurrency_limiters: true,
+            reset_local_llm_health: true,
+            reset_local_asr_health: true,
+            free_translation_config_changed: true,
+            added_corpus_dirs: vec![watched.clone()],
+        }
+    );
+    assert_eq!(secrets.get_openrouter_token().as_deref(), Some("or-old"));
+    assert_eq!(secrets.get_deeplx_token().as_deref(), Some("dlx-old"));
+    assert_eq!(secrets.get_asr_api_key().as_deref(), Some("asr-new"));
+    assert_eq!(secrets.get_local_llm_api_key(), None);
+    assert_eq!(secrets.get_local_asr_api_key().as_deref(), Some("lasr-old"));
+    assert_eq!(db.list_sources(Some("rss")).unwrap().len(), 1);
+
+    // Pass 2: empty DeepLX & empty LocalAsr & cross-origin CloudAsr/OpenRouter delete secrets.
+    let draft2 = SettingsCommitDraft {
+        schedule_cron: "0 8 * * *".to_owned(),
+        daily_time: None,
+        rss_interval_mins: 60,
+        bookmark_interval_mins: 240,
+        active_search_schedule_mins: 720,
+        diting_auto_update: false,
+        debug_recommendation_log: false,
+        llm_base_url: "https://other.example/v1".to_owned(),
+        llm_model: initial.llm_model.clone(),
+        asr_base_url: "https://asr-c.example/v1".to_owned(),
+        asr_model: initial.asr_model.clone(),
+        local_llm_base_url: String::new(),
+        local_llm_model: String::new(),
+        local_asr_base_url: String::new(),
+        local_asr_model: String::new(),
+        free_llm_fallback_enabled: true,
+        free_llm_auto_discover: true,
+        deeplx_urls: vec![],
+        recommendation: initial.recommendation.clone(),
+        max_bookmarks_per_platform: 0,
+        active_search_max_per_hour: 999,
+        active_search_interval_mins: 15,
+        active_search_platforms: vec![],
+        bookmark_platforms: vec![],
+        corpus_dirs: vec![watched.display().to_string()],
+        skill_dirs: vec![],
+        rss_feeds: vec![],
+        llm_api_key_input: None,
+        deeplx_token_input: None,
+        asr_api_key_input: None,
+        local_llm_api_key_input: None,
+        local_asr_api_key_input: None,
+    };
+    let out2 = commit_settings(&paths, &secrets, &db, &catalog, draft2).expect("commit 2");
+    assert_eq!(out2.saved.max_bookmarks_per_platform, 1);
+    assert_eq!(out2.saved.active_search_max_per_hour, 500);
+    assert_eq!(out2.saved.active_search_interval_mins, 15);
+    assert_eq!(secrets.get_openrouter_token(), None);
+    assert_eq!(secrets.get_deeplx_token(), None);
+    assert_eq!(secrets.get_asr_api_key(), None);
+    assert_eq!(secrets.get_local_asr_api_key(), None);
+    assert!(db.list_sources(Some("rss")).unwrap().is_empty());
+}

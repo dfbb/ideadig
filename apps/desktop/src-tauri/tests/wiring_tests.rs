@@ -6442,3 +6442,44 @@ async fn runtime_env_reinit_wiki_and_reload_storage_rejects_active_translation_q
     state.shutdown_background_tasks();
     srv.abort();
 }
+
+#[tokio::test]
+async fn apply_settings_propagates_key_rotation_asr_and_recommendation_to_runtime_env() {
+    use std::sync::Arc;
+    use ideadig_desktop_lib::commands::{apply_settings, build_settings_dto};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let secrets = SecretStore::encrypted_file(paths.secrets_path());
+    let state = Arc::new(
+        AppState::bootstrap(paths, secrets, tokio::runtime::Handle::current())
+            .expect("bootstrap"),
+    );
+
+    let env_before = state.env_snapshot();
+    let mut dto = build_settings_dto(&state).expect("initial dto");
+    dto.llm_api_key_input = Some("rotated-or-key".to_owned());
+    dto.asr_api_key_input = Some("rotated-asr-key".to_owned());
+    dto.asr_model = "custom/asr-model:floor".to_owned();
+    dto.recommendation.rerank_budget_m = 42;
+    let saved = apply_settings(&state, dto).await.expect("apply_settings");
+    assert!(saved.llm_api_key_configured);
+    assert!(saved.asr_api_key_configured);
+    assert_eq!(saved.recommendation.rerank_budget_m, 42);
+
+    let env_after = state.env_snapshot();
+    assert!(env_after.generation > env_before.generation);
+    assert_eq!(
+        env_after.secrets.get_openrouter_token().as_deref(),
+        Some("rotated-or-key")
+    );
+    assert_eq!(
+        env_after.secrets.get_asr_api_key().as_deref(),
+        Some("rotated-asr-key")
+    );
+    assert_eq!(env_after.settings.asr_model, "custom/asr-model:floor");
+    assert_eq!(env_after.settings.recommendation.rerank_budget_m, 42);
+    assert_eq!(env_after.routing.cloud_endpoint().api_key, "rotated-or-key");
+    state.shutdown_background_tasks();
+}
