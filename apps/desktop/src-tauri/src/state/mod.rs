@@ -26,18 +26,18 @@ use ideadig_connectors::{
     LocalAsrFallbackConfig, OpenRouterAsrConfig, RssConnector, SocialConnector,
 };
 use ideadig_core::config::{
-    ensure_openrouter_floor_asr_model, ensure_openrouter_floor_model, is_openrouter_origin,
-    resolve_asr_api_key, resolve_local_asr_api_key,
+    ensure_openrouter_floor_asr_model, is_openrouter_origin, resolve_asr_api_key,
+    resolve_local_asr_api_key,
 };
 use ideadig_core::{
-    AppPaths, ColdStartService, ContentProfileCatalog, ContentTranslator,
-    CorpusDocRow, DailySyncService, Database, DocStudioService, FeedPoolAndFeedback,
-    FeedbackService, InterestDomain, InterestsConfig, LlmClient, LlmPriority, LocalHealthSlot,
-    LocalInterestModel, LocalModelHealthRegistry, NO_INTERESTS_ERROR, OrchestratorSnapshot,
-    ProfileConfig, RecommenderPipeline, SecretStore, Settings, SyncProgress, SyncTrigger,
-    WikiEvolveJob, WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater,
-    ensure_default_configs, is_loopback_url, load_interests, load_settings, same_url_origin,
-    save_interests, save_profile, with_llm_priority,
+    AgentFreeRoute, AgentTierEndpoint, AppPaths, ColdStartService, ContentProfileCatalog,
+    ContentTranslator, CorpusDocRow, DailySyncService, Database, DocStudioService,
+    FeedPoolAndFeedback, FeedbackService, InterestDomain, InterestsConfig, LlmClient,
+    LlmPriority, LlmRoutingPlan, LocalHealthSlot, LocalInterestModel, LocalModelHealthRegistry,
+    NO_INTERESTS_ERROR, OrchestratorSnapshot, ProfileConfig, RecommenderPipeline, SecretStore,
+    Settings, SyncProgress, SyncTrigger, WikiEvolveJob, WikiSourcePayload, WikiStore,
+    WikiTriggerKind, WikiUpdater, ensure_default_configs, load_interests, load_settings,
+    same_url_origin, save_interests, save_profile, with_llm_priority,
 };
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
@@ -165,8 +165,9 @@ impl AppState {
 
         let settings = load_settings(&paths)?;
         social.set_diting_auto_update(settings.diting_auto_update);
+        let routing = LlmRoutingPlan::resolve(&settings, &secrets, local_model_health.llm.clone());
         let synced_free_models = Mutex::new(HashMap::new());
-        sync_active_pi_models_manifest(&paths, &settings, &secrets, &synced_free_models)?;
+        sync_active_pi_models_manifest(&paths, &routing, &synced_free_models)?;
 
         let free_llm = Arc::new(
             FreeLlmClient::builder()
@@ -184,12 +185,7 @@ impl AppState {
                 .build()?,
         );
 
-        let llm = build_llm_client(
-            &settings,
-            &secrets,
-            &local_model_health,
-            Arc::clone(&free_llm),
-        )?;
+        let llm = routing.build_general_client(Arc::clone(&free_llm))?;
         social.set_asr_config(build_asr_config(&settings, &secrets)?);
         social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -299,11 +295,10 @@ impl AppState {
             let s = secrets_for_llm.read().unwrap_or_else(|e| e.into_inner()).clone();
             load_settings(&p)
                 .ok()
-                .and_then(|cfg| {
-                    build_llm_client(&cfg, &s, &health_for_llm, Arc::clone(&free_llm_for_check))
-                        .ok()
+                .map(|cfg| {
+                    LlmRoutingPlan::resolve(&cfg, &s, health_for_llm.llm.clone())
+                        .is_usable(free_llm_for_check.is_enabled())
                 })
-                .map(|c| c.is_usable())
                 .unwrap_or(false)
         });
 
@@ -415,13 +410,9 @@ impl AppState {
         let paths = self.paths();
         let secrets = self.secrets();
         let settings = load_settings(&paths)?;
-        let primary_only = build_llm_client(
-            &settings,
-            &secrets,
-            &self.local_model_health,
-            Arc::clone(&self.free_llm),
-        )?
-        .without_free_fallback();
+        let primary_only =
+            LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone())
+                .build_primary_only_client()?;
         Ok(ContentTranslator::with_free_translator(
             Arc::clone(&self.free_translator),
             primary_only,
@@ -554,19 +545,14 @@ impl AppState {
             .rebind_cache_dir(new_paths.cache_dir())
             .await;
         self.reconfigure_free_services(&new_paths, &settings, &new_secrets);
-        sync_active_pi_models_manifest(
-            &new_paths,
+        let routing = LlmRoutingPlan::resolve(
             &settings,
             &new_secrets,
-            &self.synced_free_models,
-        )?;
+            self.local_model_health.llm.clone(),
+        );
+        sync_active_pi_models_manifest(&new_paths, &routing, &self.synced_free_models)?;
 
-        let llm = build_llm_client(
-            &settings,
-            &new_secrets,
-            &self.local_model_health,
-            Arc::clone(&self.free_llm),
-        )?;
+        let llm = routing.build_general_client(Arc::clone(&self.free_llm))?;
         new_social.set_asr_config(build_asr_config(&settings, &new_secrets)?);
         new_social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -746,14 +732,11 @@ impl AppState {
 
         let settings = load_settings(&paths)?;
         self.reconfigure_free_services(&paths, &settings, &secrets);
-        sync_active_pi_models_manifest(&paths, &settings, &secrets, &self.synced_free_models)?;
+        let routing =
+            LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone());
+        sync_active_pi_models_manifest(&paths, &routing, &self.synced_free_models)?;
 
-        let llm = build_llm_client(
-            &settings,
-            &secrets,
-            &self.local_model_health,
-            Arc::clone(&self.free_llm),
-        )?;
+        let llm = routing.build_general_client(Arc::clone(&self.free_llm))?;
         social.set_asr_config(build_asr_config(&settings, &secrets)?);
         social.set_local_asr_config(build_local_asr_config(
             &settings,
@@ -832,34 +815,13 @@ impl AppState {
         let paths = self.paths();
         let secrets = self.secrets();
         let settings = load_settings(&paths)?;
-        let saved_base_url = settings.llm_base_url;
-        let base_url_override = base_url.map(str::trim).filter(|s| !s.is_empty());
-        let resolved_base_url = base_url_override
-            .map(str::to_owned)
-            .unwrap_or_else(|| saved_base_url.clone());
-        let resolved_model = model
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(settings.llm_model);
-        let allow_saved_secret =
-            base_url_override.is_none() || same_url_origin(&resolved_base_url, &saved_base_url);
-        let resolved_api_key = api_key_input
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                allow_saved_secret
-                    .then(|| secrets.get_openrouter_token())
-                    .flatten()
-            })
-            .unwrap_or_default();
-        Ok(LlmClient::new(
-            resolved_base_url,
-            resolved_api_key,
-            resolved_model,
-        )?
-        .without_free_fallback()
-        .without_total_failure_reporting())
+        Ok(LlmRoutingPlan::build_cloud_probe_client(
+            &settings,
+            &secrets,
+            base_url,
+            model,
+            api_key_input,
+        )?)
     }
 
     /// Resolves an OpenRouter ASR config applying optional unsaved form overrides without persisting them.
@@ -998,12 +960,8 @@ impl AppState {
         let db = self.db();
         let social = self.social();
         let settings = load_settings(&paths)?;
-        let llm = build_llm_client(
-            &settings,
-            &secrets,
-            &self.local_model_health,
-            Arc::clone(&self.free_llm),
-        )?;
+        let llm = LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone())
+            .build_general_client(Arc::clone(&self.free_llm))?;
 
         let new_wiki_store = Arc::new(WikiStore::open(&paths)?);
         let new_updater = WikiUpdater::spawn(
@@ -1120,41 +1078,10 @@ impl AppState {
         let paths = self.paths();
         let settings = load_settings(&paths)?;
         let secrets = self.secrets();
-        let ext_api_key = secrets.get_openrouter_token().unwrap_or_default();
-        let ext_model_id =
-            ensure_openrouter_floor_model(&settings.llm_base_url, &settings.llm_model);
-        let cloud_configured =
-            !ext_api_key.trim().is_empty() || is_loopback_url(&settings.llm_base_url);
-        let cloud_provider = PiProviderConfig {
-            provider_id: OPENROUTER_PROVIDER_ID.to_owned(),
-            base_url: settings.llm_base_url.clone(),
-            model_id: ext_model_id,
-            api_key: ext_api_key,
-            auth_header: true,
-        };
+        let routing =
+            LlmRoutingPlan::resolve(&settings, &secrets, self.local_model_health.llm.clone());
 
-        let configured_local = settings.has_local_llm().then(|| {
-            let local_api_key = secrets.get_local_llm_api_key().unwrap_or_default();
-            let local_model_id = ensure_openrouter_floor_model(
-                &settings.local_llm_base_url,
-                &settings.local_llm_model,
-            );
-            PiProviderConfig {
-                provider_id: LOCAL_PROVIDER_ID.to_owned(),
-                base_url: settings.local_llm_base_url.clone(),
-                model_id: local_model_id,
-                auth_header: !local_api_key.trim().is_empty(),
-                api_key: local_api_key,
-            }
-        });
-        let local_provider = self
-            .local_model_health
-            .llm
-            .is_available()
-            .then(|| configured_local.clone())
-            .flatten();
-
-        let free_routes = if settings.free_llm_fallback_enabled {
+        let free_routes = if routing.free_fallback_enabled() {
             self.free_llm.select_agent_routes().await
         } else {
             Vec::new()
@@ -1175,50 +1102,42 @@ impl AppState {
                 }
             }
             if expanded {
-                let _ = sync_active_pi_models_manifest(
-                    &paths,
-                    &settings,
-                    &secrets,
-                    &self.synced_free_models,
-                );
+                let _ = sync_active_pi_models_manifest(&paths, &routing, &self.synced_free_models);
             }
         }
-        let free_primary = free_routes.first().map(|r| PiProviderConfig {
-            provider_id: free_provider_id(&r.provider_id),
-            base_url: r.base_url.clone(),
-            model_id: r.model_id.clone(),
-            api_key: String::new(),
-            auth_header: false,
-        });
-        let free_secondary = free_routes.first().and_then(|first| {
-            free_routes
-                .iter()
-                .skip(1)
-                .find(|r| r.provider_id != first.provider_id)
-                .or_else(|| free_routes.get(1))
-                .map(|r| PiProviderConfig {
-                    provider_id: free_provider_id(&r.provider_id),
-                    base_url: r.base_url.clone(),
-                    model_id: r.model_id.clone(),
-                    api_key: String::new(),
-                    auth_header: false,
-                })
-        });
-
-        match (local_provider, cloud_configured) {
-            (Some(local), true) => Ok((local, Some(cloud_provider))),
-            (Some(local), false) => Ok((local, free_primary)),
-            (None, true) => Ok((cloud_provider, free_primary)),
-            (None, false) => {
-                if settings.free_llm_fallback_enabled
-                    && let Some(primary) = free_primary
-                {
-                    Ok((primary, configured_local.or(free_secondary)))
-                } else {
-                    Ok((cloud_provider, None))
-                }
-            }
-        }
+        let agent_free_routes: Vec<AgentFreeRoute> = free_routes
+            .into_iter()
+            .map(|r| AgentFreeRoute {
+                provider_id: r.provider_id.to_string(),
+                base_url: r.base_url,
+                model_id: r.model_id,
+            })
+            .collect();
+        let decision = routing.resolve_agent_tiers(&agent_free_routes);
+        let to_pi = |tier: AgentTierEndpoint| match tier {
+            AgentTierEndpoint::Local(ep) => PiProviderConfig {
+                provider_id: LOCAL_PROVIDER_ID.to_owned(),
+                base_url: ep.base_url,
+                model_id: ep.model,
+                api_key: ep.api_key,
+                auth_header: ep.auth_header,
+            },
+            AgentTierEndpoint::Cloud(ep) => PiProviderConfig {
+                provider_id: OPENROUTER_PROVIDER_ID.to_owned(),
+                base_url: ep.base_url,
+                model_id: ep.model,
+                api_key: ep.api_key,
+                auth_header: ep.auth_header,
+            },
+            AgentTierEndpoint::Free(r) => PiProviderConfig {
+                provider_id: free_provider_id(&r.provider_id),
+                base_url: r.base_url,
+                model_id: r.model_id,
+                api_key: String::new(),
+                auth_header: false,
+            },
+        };
+        Ok((to_pi(decision.primary), decision.fallback.map(to_pi)))
     }
 
     /// Builds an in-memory `PiProviderConfig` for a Pi Agent turn (never persisted to disk).
@@ -1602,26 +1521,20 @@ fn build_waterfall_config(
 
 fn sync_active_pi_models_manifest(
     paths: &AppPaths,
-    settings: &Settings,
-    secrets: &SecretStore,
+    routing: &LlmRoutingPlan,
     synced_free_models: &Mutex<HashMap<String, Vec<String>>>,
 ) -> Result<(), StateError> {
     let mut free_map = synced_free_models
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let mut custom_providers = Vec::new();
-    if settings.has_local_llm() {
-        let local_key = secrets.get_local_llm_api_key().unwrap_or_default();
-        let local_model_id = ensure_openrouter_floor_model(
-            &settings.local_llm_base_url,
-            &settings.local_llm_model,
-        );
+    if let Some(local) = routing.local_endpoint() {
         custom_providers.push(PiStaticProviderEntry {
             provider_id: LOCAL_PROVIDER_ID.to_owned(),
-            base_url: settings.local_llm_base_url.clone(),
+            base_url: local.base_url.clone(),
             api: OPENAI_COMPLETIONS_API.to_owned(),
-            auth_header: !local_key.trim().is_empty(),
-            models: vec![local_model_id],
+            auth_header: local.auth_header,
+            models: vec![local.model.clone()],
         });
     }
     for spec in builtin_providers() {
@@ -1644,40 +1557,14 @@ fn sync_active_pi_models_manifest(
             models: entry.clone(),
         });
     }
-    let ext_model_id =
-        ensure_openrouter_floor_model(&settings.llm_base_url, &settings.llm_model);
+    let cloud = routing.cloud_endpoint();
     sync_pi_models_manifest(
         &paths.pi_agent_dir(),
-        &settings.llm_base_url,
-        &ext_model_id,
+        &cloud.base_url,
+        &cloud.model,
         &custom_providers,
     )?;
     Ok(())
-}
-
-fn build_llm_client(
-    settings: &Settings,
-    secrets: &SecretStore,
-    health: &LocalModelHealthRegistry,
-    free_llm: Arc<FreeLlmClient>,
-) -> Result<LlmClient, StateError> {
-    let api_key = secrets.get_openrouter_token().unwrap_or_default();
-    let client = LlmClient::new(
-        settings.llm_base_url.clone(),
-        api_key,
-        settings.llm_model.clone(),
-    )?
-    .with_free_llm(free_llm);
-    if settings.has_local_llm() {
-        let local_key = secrets.get_local_llm_api_key().unwrap_or_default();
-        return Ok(client.with_local_primary(
-            &settings.local_llm_base_url,
-            local_key,
-            &settings.local_llm_model,
-            health.llm.clone(),
-        )?);
-    }
-    Ok(client)
 }
 
 fn build_asr_config(

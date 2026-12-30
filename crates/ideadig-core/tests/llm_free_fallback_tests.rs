@@ -20,8 +20,9 @@ use free_llm::{
 };
 use futures_util::stream;
 use ideadig_core::{
-    ChatMessage, ConcurrencyBackoff, DEFAULT_OPENROUTER_BASE_URL, DEGRADED_LLM_NOTICE_KEY,
-    LlmClient, LlmConcurrencyLimiter, LocalGpuPriorityLimiter, LocalModelHealthRegistry,
+    AgentFreeRoute, AgentTierEndpoint, ChatMessage, ConcurrencyBackoff,
+    DEFAULT_OPENROUTER_BASE_URL, DEGRADED_LLM_NOTICE_KEY, LlmClient, LlmConcurrencyLimiter,
+    LlmRoutingPlan, LocalGpuPriorityLimiter, LocalModelHealthRegistry, SecretStore, Settings,
     take_degraded_llm_notice, take_total_llm_failure,
 };
 use serde_json::{Value, json};
@@ -807,7 +808,6 @@ async fn chat_stream_fails_over_before_first_chunk_and_returns_error_after_first
 
     srv.abort();
 }
-
 #[tokio::test]
 async fn free_llm_failure_immediately_recovers_to_configured_primary_and_caps_fallback_timeout() {
     let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
@@ -1062,4 +1062,410 @@ async fn free_llm_failure_immediately_recovers_to_configured_primary_and_caps_fa
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn llm_routing_plan_table_covers_usability_general_primary_only_and_agent_tiers() {
+    let local_routes = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "LOCAL_OK" } }]
+            }))
+        }),
+    );
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local");
+    let local_addr = local_listener.local_addr().expect("local addr");
+    let local_srv = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, local_routes).await;
+    });
+    let local_url = format!("http://{local_addr}/v1");
+
+    let free_routes = vec![
+        AgentFreeRoute {
+            provider_id: "prov-a".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            model_id: "a-1".to_owned(),
+        },
+        AgentFreeRoute {
+            provider_id: "prov-a".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            model_id: "a-2".to_owned(),
+        },
+        AgentFreeRoute {
+            provider_id: "prov-b".to_owned(),
+            base_url: "https://b.example/v1".to_owned(),
+            model_id: "b-1".to_owned(),
+        },
+    ];
+
+    for local_configured in [false, true] {
+        for local_healthy in [false, true] {
+            for cloud_mode in ["none", "key", "loopback"] {
+                for free_fallback_enabled in [false, true] {
+                    let mut settings = Settings::default();
+                    settings.free_llm_fallback_enabled = free_fallback_enabled;
+                    let secrets = SecretStore::in_memory();
+                    match cloud_mode {
+                        "none" => {
+                            settings.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
+                            settings.llm_model = "openai/gpt-4o-mini".to_owned();
+                        }
+                        "key" => {
+                            settings.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
+                            settings.llm_model = "openai/gpt-4o-mini".to_owned();
+                            secrets
+                                .set_openrouter_token("sk-cloud-test")
+                                .expect("set cloud token");
+                        }
+                        "loopback" => {
+                            settings.llm_base_url = "http://127.0.0.1:11434/v1".to_owned();
+                            settings.llm_model = "qwen-loopback".to_owned();
+                        }
+                        _ => unreachable!(),
+                    }
+                    if local_configured {
+                        settings.local_llm_base_url = local_url.clone();
+                        settings.local_llm_model = "local-model".to_owned();
+                        secrets
+                            .set_local_llm_api_key("sk-local")
+                            .expect("set local key");
+                    } else {
+                        settings.local_llm_base_url.clear();
+                        settings.local_llm_model.clear();
+                    }
+
+                    let reg = LocalModelHealthRegistry::new();
+                    if !local_healthy {
+                        reg.llm.mark_unavailable("down");
+                    }
+                    let plan = LlmRoutingPlan::resolve(&settings, &secrets, reg.llm.clone());
+                    let local_active = local_configured && local_healthy;
+                    let cloud_configured = cloud_mode != "none";
+
+                    for free_llm_enabled in [false, true] {
+                        let expected_usable = local_active
+                            || cloud_configured
+                            || (free_fallback_enabled && free_llm_enabled);
+                        assert_eq!(
+                            plan.is_usable(free_llm_enabled),
+                            expected_usable,
+                            "is_usable mismatch: local_configured={local_configured} local_healthy={local_healthy} cloud={cloud_mode} free_cfg={free_fallback_enabled} free_rt={free_llm_enabled}"
+                        );
+
+                        let free_client = build_free_client(
+                            RecordingTransport::ok("FREE_OK"),
+                            RecordingTransport::ok("DISC"),
+                            Vec::new(),
+                            free_llm_enabled,
+                        );
+                        let general = plan
+                            .build_general_client(free_client)
+                            .expect("general client");
+                        assert_eq!(general.is_usable(), expected_usable);
+                        assert_eq!(
+                            format!("{general:?}").contains("has_free_llm: true"),
+                            free_fallback_enabled
+                        );
+                    }
+
+                    let primary_only = plan.build_primary_only_client().expect("primary only");
+                    assert!(
+                        format!("{primary_only:?}").contains("has_free_llm: false"),
+                        "primary_only must never attach free_llm"
+                    );
+                    assert_eq!(
+                        format!("{primary_only:?}").contains("has_local_primary: true"),
+                        local_configured,
+                        "primary_only must retain local_primary when configured"
+                    );
+                    assert_eq!(primary_only.is_usable(), local_active || cloud_configured);
+
+                    let decision = plan.resolve_agent_tiers(&free_routes);
+                    assert_eq!(decision.primary_is_local, local_active);
+                    match (local_active, cloud_configured) {
+                        (true, true) => {
+                            assert!(matches!(decision.primary, AgentTierEndpoint::Local(_)));
+                            assert!(matches!(
+                                decision.fallback,
+                                Some(AgentTierEndpoint::Cloud(_))
+                            ));
+                        }
+                        (true, false) => {
+                            assert!(matches!(decision.primary, AgentTierEndpoint::Local(_)));
+                            if free_fallback_enabled {
+                                assert!(matches!(
+                                    decision.fallback,
+                                    Some(AgentTierEndpoint::Free(ref r)) if r.model_id == "a-1"
+                                ));
+                            } else {
+                                assert!(decision.fallback.is_none());
+                            }
+                        }
+                        (false, true) => {
+                            assert!(matches!(decision.primary, AgentTierEndpoint::Cloud(_)));
+                            if free_fallback_enabled {
+                                assert!(matches!(
+                                    decision.fallback,
+                                    Some(AgentTierEndpoint::Free(ref r)) if r.model_id == "a-1"
+                                ));
+                            } else {
+                                assert!(decision.fallback.is_none());
+                            }
+                        }
+                        (false, false) => {
+                            if free_fallback_enabled {
+                                assert!(matches!(
+                                    decision.primary,
+                                    AgentTierEndpoint::Free(ref r) if r.model_id == "a-1"
+                                ));
+                                if local_configured {
+                                    assert!(matches!(
+                                        decision.fallback,
+                                        Some(AgentTierEndpoint::Local(_))
+                                    ));
+                                } else {
+                                    assert!(matches!(
+                                        decision.fallback,
+                                        Some(AgentTierEndpoint::Free(ref r)) if r.model_id == "b-1"
+                                    ));
+                                }
+                            } else {
+                                assert!(matches!(decision.primary, AgentTierEndpoint::Cloud(_)));
+                                assert!(decision.fallback.is_none());
+                            }
+                        }
+                    }
+
+                    assert_eq!(plan.free_fallback_enabled(), free_fallback_enabled);
+                    assert_eq!(plan.local_endpoint().is_some(), local_configured);
+                    assert!(!plan.cloud_endpoint().base_url.is_empty());
+                }
+            }
+        }
+    }
+
+    // Same-provider fallback when no distinct secondary provider exists.
+    let mut settings = Settings::default();
+    settings.local_llm_base_url.clear();
+    settings.local_llm_model.clear();
+    settings.free_llm_fallback_enabled = true;
+    let plan = LlmRoutingPlan::resolve(
+        &settings,
+        &SecretStore::default(),
+        LocalModelHealthRegistry::new().llm,
+    );
+    let same_provider_routes = vec![
+        AgentFreeRoute {
+            provider_id: "prov-a".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            model_id: "a-1".to_owned(),
+        },
+        AgentFreeRoute {
+            provider_id: "prov-a".to_owned(),
+            base_url: "https://a.example/v1".to_owned(),
+            model_id: "a-2".to_owned(),
+        },
+    ];
+    let dec = plan.resolve_agent_tiers(&same_provider_routes);
+    assert!(matches!(
+        dec.fallback,
+        Some(AgentTierEndpoint::Free(ref r)) if r.model_id == "a-2"
+    ));
+
+    // When local is active and configured, primary_only still calls local.
+    let mut local_settings = Settings::default();
+    local_settings.local_llm_base_url = local_url;
+    local_settings.local_llm_model = "local-model".to_owned();
+    let local_plan = LlmRoutingPlan::resolve(
+        &local_settings,
+        &SecretStore::default(),
+        LocalModelHealthRegistry::new().llm,
+    );
+    let reply = local_plan
+        .build_primary_only_client()
+        .expect("primary_only")
+        .chat_text("sys", "usr")
+        .await
+        .expect("local ok");
+    assert_eq!(reply, "LOCAL_OK");
+
+    local_srv.abort();
+}
+
+#[tokio::test]
+async fn llm_routing_plan_cloud_probe_isolates_local_free_failure_and_origin_secret() {
+    let _guard = GLOBAL_NOTICE_TEST_LOCK.lock().await;
+    let _ = take_total_llm_failure();
+
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let local_hits_srv = Arc::clone(&local_hits);
+    let local_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let local_hits_srv = Arc::clone(&local_hits_srv);
+            async move {
+                local_hits_srv.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "WRONG_LOCAL" } }]
+                }))
+            }
+        }),
+    );
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local");
+    let local_addr = local_listener.local_addr().expect("local addr");
+    let local_srv = tokio::spawn(async move {
+        let _ = axum::serve(local_listener, local_app).await;
+    });
+
+    let auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let auth_headers_srv = Arc::clone(&auth_headers);
+    let fail_cloud = Arc::new(AtomicBool::new(false));
+    let fail_cloud_srv = Arc::clone(&fail_cloud);
+    let cloud_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap| {
+            let auth_headers_srv = Arc::clone(&auth_headers_srv);
+            let fail_cloud_srv = Arc::clone(&fail_cloud_srv);
+            async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                auth_headers_srv.lock().expect("lock").push(auth);
+                if fail_cloud_srv.load(Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(Body::from("boom"))
+                        .expect("resp");
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "choices": [{ "message": { "role": "assistant", "content": "CLOUD_OK" } }]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("resp")
+            }
+        }),
+    );
+    let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind cloud");
+    let cloud_addr = cloud_listener.local_addr().expect("cloud addr");
+    let cloud_srv = tokio::spawn(async move {
+        let _ = axum::serve(cloud_listener, cloud_app).await;
+    });
+
+    let other_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let other_auth_srv = Arc::clone(&other_auth);
+    let other_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap| {
+            let other_auth_srv = Arc::clone(&other_auth_srv);
+            async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                other_auth_srv.lock().expect("lock").push(auth);
+                Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "OTHER_OK" } }]
+                }))
+            }
+        }),
+    );
+    let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind other");
+    let other_addr = other_listener.local_addr().expect("other addr");
+    let other_srv = tokio::spawn(async move {
+        let _ = axum::serve(other_listener, other_app).await;
+    });
+
+    let mut settings = Settings::default();
+    settings.llm_base_url = format!("http://{cloud_addr}/v1");
+    settings.llm_model = "cloud-model".to_owned();
+    settings.local_llm_base_url = format!("http://{local_addr}/v1");
+    settings.local_llm_model = "local-model".to_owned();
+    settings.free_llm_fallback_enabled = true;
+    let secrets = SecretStore::in_memory();
+    secrets
+        .set_openrouter_token("sk-saved-cloud")
+        .expect("set cloud token");
+
+    // 1. Same-origin override preserves saved secret, ignores healthy local primary, strips free_llm.
+    let same_origin_probe = LlmRoutingPlan::build_cloud_probe_client(
+        &settings,
+        &secrets,
+        Some(&format!("http://{cloud_addr}/v1")),
+        None,
+        None,
+    )
+    .expect("same origin probe");
+    assert!(format!("{same_origin_probe:?}").contains("has_local_primary: false"));
+    assert!(format!("{same_origin_probe:?}").contains("has_free_llm: false"));
+    assert!(format!("{same_origin_probe:?}").contains("report_total_failure: false"));
+    assert_eq!(
+        same_origin_probe.chat_text("s", "u").await.expect("cloud"),
+        "CLOUD_OK"
+    );
+    assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        auth_headers.lock().expect("lock").last().cloned().flatten(),
+        Some("Bearer sk-saved-cloud".to_owned())
+    );
+
+    // 2. Cross-origin override drops saved secret.
+    let cross_origin_probe = LlmRoutingPlan::build_cloud_probe_client(
+        &settings,
+        &secrets,
+        Some(&format!("http://{other_addr}/v1")),
+        Some("other-model"),
+        None,
+    )
+    .expect("cross origin probe");
+    assert_eq!(
+        cross_origin_probe.chat_text("s", "u").await.expect("other"),
+        "OTHER_OK"
+    );
+    assert_eq!(
+        other_auth.lock().expect("lock").last().cloned().flatten(),
+        None
+    );
+
+    // 3. Explicit API key wins over cross-origin drop.
+    let explicit_key_probe = LlmRoutingPlan::build_cloud_probe_client(
+        &settings,
+        &secrets,
+        Some(&format!("http://{other_addr}/v1")),
+        None,
+        Some("sk-draft-key"),
+    )
+    .expect("explicit key probe");
+    assert_eq!(
+        explicit_key_probe.chat_text("s", "u").await.expect("other"),
+        "OTHER_OK"
+    );
+    assert_eq!(
+        other_auth.lock().expect("lock").last().cloned().flatten(),
+        Some("Bearer sk-draft-key".to_owned())
+    );
+
+    // 4. Failed cloud probe does not record global total LLM failure.
+    fail_cloud.store(true, Ordering::SeqCst);
+    let err = same_origin_probe.chat_text("s", "u").await;
+    assert!(err.is_err());
+    assert_eq!(take_total_llm_failure(), None);
+
+    local_srv.abort();
+    cloud_srv.abort();
+    other_srv.abort();
 }

@@ -98,10 +98,11 @@ pub use filter_log::{
 };
 pub use gpu::{CachedGpuSampler, GpuSampler, sample_local_gpu_utilization_pct};
 pub use llm::{
-    ChatMessage, ConcurrencyBackoff, DEFAULT_LLM_INITIAL_CONCURRENCY, DEGRADED_LLM_NOTICE_KEY,
-    LLM_CONCURRENCY_BACKOFF_STEP, LlmClient, LlmConcurrencyLimiter, LlmConcurrencyPermit,
-    LlmPriority, LocalGpuPriorityLimiter, LocalHealthSlot, LocalModelHealthRegistry,
-    MIN_LLM_CONCURRENCY, ModelSlotKind, current_llm_priority, extract_json_payload,
+    AgentFreeRoute, AgentRoutingDecision, AgentTierEndpoint, ChatMessage, ConcurrencyBackoff,
+    DEFAULT_LLM_INITIAL_CONCURRENCY, DEGRADED_LLM_NOTICE_KEY, LLM_CONCURRENCY_BACKOFF_STEP,
+    LlmClient, LlmConcurrencyLimiter, LlmConcurrencyPermit, LlmPriority, LlmRoutingPlan,
+    LocalGpuPriorityLimiter, LocalHealthSlot, LocalModelHealthRegistry, MIN_LLM_CONCURRENCY,
+    ModelSlotKind, ResolvedLlmEndpoint, current_llm_priority, extract_json_payload,
     is_loopback_url, record_degraded_llm_notice, record_total_llm_failure,
     step_down_llm_concurrency, strip_think_tags, take_degraded_llm_notice, take_total_llm_failure,
     with_llm_priority,

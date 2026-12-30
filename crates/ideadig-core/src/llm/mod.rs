@@ -4,6 +4,7 @@
 mod client;
 mod health;
 mod limiter;
+mod routing;
 mod sanitize;
 #[cfg(test)]
 mod tests;
@@ -21,5 +22,8 @@ pub use limiter::{
     LlmConcurrencyLimiter, LlmConcurrencyPermit, LlmPriority, LocalGpuPriorityLimiter,
     MIN_LLM_CONCURRENCY, current_llm_priority, has_held_local_gpu_permit,
     step_down_llm_concurrency, with_llm_priority,
+};
+pub use routing::{
+    AgentFreeRoute, AgentRoutingDecision, AgentTierEndpoint, LlmRoutingPlan, ResolvedLlmEndpoint,
 };
 pub use sanitize::{extract_json_payload, strip_think_tags};
