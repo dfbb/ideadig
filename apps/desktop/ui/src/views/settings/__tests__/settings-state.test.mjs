@@ -22,6 +22,10 @@ test("Slice 1: 5 subviews cover all 7 legacy SettingsSection routes and merge pe
     subview: "collection",
     collectionTab: "sources",
   });
+  assert.deepEqual(state.resolveInitialSubview("rss"), {
+    subview: "collection",
+    collectionTab: "rss",
+  });
   assert.deepEqual(state.resolveInitialSubview("progress"), {
     subview: "collection",
     collectionTab: "progress",

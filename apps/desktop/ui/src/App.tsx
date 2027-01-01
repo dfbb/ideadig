@@ -46,6 +46,7 @@ import {
   onPersonaEvolved,
   onPiApprovalRequest,
   onRssFeedCleared,
+  onRssSourcesChanged,
   onSyncProgress,
   onUiPrefsUpdated,
   onWidgetOpenFeedItem,
@@ -568,6 +569,11 @@ export function App() {
 
     onRssFeedCleared(() => {
       dispatchDomainEvent({ type: "rss_feed_cleared" });
+      refreshStatus();
+    }).then(register);
+
+    onRssSourcesChanged(() => {
+      dispatchDomainEvent({ type: "rss_sources_changed" });
       refreshStatus();
     }).then(register);
 

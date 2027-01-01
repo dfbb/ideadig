@@ -1,18 +1,12 @@
-import { type KeyboardEvent, type MouseEvent, useState } from "react";
+import { type KeyboardEvent, type MouseEvent } from "react";
 import {
-  AlertTriangle,
   Bookmark,
   CheckCircle2,
   Chrome,
   ExternalLink,
   RefreshCw,
-  Rss,
-  Search,
-  Trash2,
-  Upload,
   XCircle,
 } from "lucide-react";
-import { Modal } from "../../../components/Modal";
 import { localizeBackendMessage, useI18n } from "../../../i18n";
 import { resolveContentProfileDisplayName } from "../../../lib/contentProfiles";
 import { openExternalPath } from "../../../lib/ipc";
@@ -44,7 +38,6 @@ export interface SourcesPanelProps {
   ) => Promise<boolean>;
   onScheduleSettingsSave: (next: SettingsConfig) => void;
   onFlushSettingsSave: () => void;
-  onOpmlFile: (file: File) => void;
   onRefreshChrome: () => void;
   onCheckDitingUpdate: () => void;
   onPlatformLogin: (platform: string) => void;
@@ -65,7 +58,6 @@ export function SourcesPanel({
   onCommitSettings,
   onScheduleSettingsSave,
   onFlushSettingsSave,
-  onOpmlFile,
   onRefreshChrome,
   onCheckDitingUpdate,
   onPlatformLogin,
@@ -74,39 +66,12 @@ export function SourcesPanel({
   onNotify,
 }: SourcesPanelProps) {
   const { locale, t, formatNumber } = useI18n();
-  const [rssFilter, setRssFilter] = useState("");
-  const [rssExpanded, setRssExpanded] = useState(false);
-  const [pendingDeleteFeed, setPendingDeleteFeed] = useState<
-    SettingsConfig["rss_feeds"][number] | null
-  >(null);
-  const [deletingFeed, setDeletingFeed] = useState(false);
 
   const handleNumberKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
       onFlushSettingsSave();
       e.currentTarget.blur();
-    }
-  };
-
-  const handleConfirmDeleteFeed = async () => {
-    if (!settings || !pendingDeleteFeed || deletingFeed) return;
-    setDeletingFeed(true);
-    try {
-      const target = pendingDeleteFeed;
-      const ok = await onCommitSettings(
-        {
-          ...settings,
-          rss_feeds: settings.rss_feeds.filter((f) => f.id !== target.id),
-        },
-        {
-          successMessage: t("settingsSub.collection.deleteFeed.success", { title: target.title }),
-          errorMessage: t("settingsSub.collection.deleteFeed.error"),
-        }
-      );
-      if (ok) setPendingDeleteFeed(null);
-    } finally {
-      setDeletingFeed(false);
     }
   };
 
@@ -134,219 +99,7 @@ export function SourcesPanel({
       )}
       {settings && (
         <>
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-[14px] font-semibold">{t("settingsSub.collection.rss.title")}</h2>
-                <p className="text-[12px]" style={{ color: "var(--ink-secondary)" }}>
-                  {t("settingsSub.collection.rss.summary", {
-                    total: settings.rss_feeds.length,
-                    enabled: settings.rss_feeds.filter((f) => f.enabled).length,
-                  })}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {settings.rss_feeds.length > 6 && (
-                  <div className="search-field relative flex items-center">
-                    <Search
-                      size={12}
-                      className="pointer-events-none absolute left-2.5"
-                      style={{ color: "var(--ink-muted)" }}
-                    />
-                    <input
-                      type="text"
-                      value={rssFilter}
-                      onChange={(e) => setRssFilter(e.target.value)}
-                      placeholder={t("settingsSub.collection.rss.filterPlaceholder")}
-                      aria-label={t("settingsSub.collection.rss.filterAriaLabel")}
-                      className="input-desktop w-[184px] text-[12px]"
-                      style={{ height: "26px" }}
-                    />
-                  </div>
-                )}
-                <label className="btn-base btn-secondary">
-                  <Upload size={12} />
-                  <span>{t("settingsSub.collection.rss.importOpml")}</span>
-                  <input
-                    type="file"
-                    accept=".opml,.xml"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) onOpmlFile(file);
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
-
-            {(() => {
-              const q = rssFilter.trim().toLowerCase();
-              const indexed = settings.rss_feeds
-                .map((feed, idx) => ({ feed, idx }))
-                .filter(
-                  ({ feed }) =>
-                    !q ||
-                    feed.title.toLowerCase().includes(q) ||
-                    feed.xml_url.toLowerCase().includes(q)
-                );
-              const DEFAULT_VISIBLE = 8;
-              const visibleFeeds =
-                q || rssExpanded ? indexed : indexed.slice(0, DEFAULT_VISIBLE);
-              const hiddenCount = indexed.length - visibleFeeds.length;
-              return (
-                <div
-                  className="overflow-hidden rounded-[6px] border"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  {visibleFeeds.length > 0 && (
-                    <div
-                      className="flex items-center justify-between border-b px-3 py-1 text-[11px] font-medium"
-                      style={{
-                        borderColor: "var(--border)",
-                        backgroundColor: "var(--bg-canvas)",
-                        color: "var(--ink-muted)",
-                      }}
-                    >
-                      <span>{t("settingsSub.collection.rss.headerSource")}</span>
-                      <span className="pr-7">{t("settingsSub.collection.rss.headerRoute")}</span>
-                    </div>
-                  )}
-                  <div className="max-h-[300px] overflow-auto">
-                  {visibleFeeds.length === 0 ? (
-                    <div className="px-3 py-4 text-center text-[12px]" style={{ color: "var(--ink-muted)" }}>
-                      {q
-                        ? t("settingsSub.collection.rss.emptyFiltered")
-                        : t("settingsSub.collection.rss.emptyNone")}
-                    </div>
-                  ) : (
-                    visibleFeeds.map(({ feed, idx }) => {
-                      const currentRoute = feed.profile_route ?? "";
-                      const enabledProfiles = contentProfilesList.filter((p) => p.rules.enabled);
-                      const currentProfile = currentRoute
-                        ? contentProfilesList.find((p) => p.id === currentRoute)
-                        : undefined;
-                      const isDisabledRoute = Boolean(
-                        currentProfile && !currentProfile.rules.enabled
-                      );
-                      const hostLabel = (() => {
-                        try {
-                          return new URL(feed.xml_url).hostname.replace(/^www\./, "");
-                        } catch {
-                          return feed.xml_url;
-                        }
-                      })();
-                      return (
-                        <div
-                          key={feed.id}
-                          className="group flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[12.5px] last:border-b-0"
-                          style={{ borderColor: "var(--border)" }}
-                        >
-                          <label className="flex min-w-0 flex-1 items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={feed.enabled}
-                              onChange={(e) => {
-                                const next = [...settings.rss_feeds];
-                                next[idx] = { ...feed, enabled: e.target.checked };
-                                void onCommitSettings({ ...settings, rss_feeds: next });
-                              }}
-                            />
-                            <Rss size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                            <span className="truncate font-medium">{feed.title}</span>
-                            <span
-                              className="truncate text-[11px]"
-                              style={{ color: "var(--ink-muted)" }}
-                              title={feed.xml_url}
-                            >
-                              {hostLabel}
-                            </span>
-                          </label>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <select
-                              aria-label={t("settingsSub.collection.rss.routeAriaLabel", {
-                                name: feed.title,
-                              })}
-                              title={t("settingsSub.collection.rss.routeTitle")}
-                              value={currentRoute}
-                              onChange={(e) => {
-                                const next = [...settings.rss_feeds];
-                                next[idx] = { ...feed, profile_route: e.target.value || null };
-                                void onCommitSettings({ ...settings, rss_feeds: next });
-                              }}
-                              className="input-desktop h-[22px] w-[124px] py-0 text-[11.5px]"
-                            >
-                              <option value="">{t("settingsSub.collection.rss.routeAuto")}</option>
-                              {isDisabledRoute && currentProfile && (
-                                <option value={currentProfile.id} disabled>
-                                  {t("settingsSub.collection.rss.routeDisabled", {
-                                    name: resolveContentProfileDisplayName(currentProfile, locale),
-                                  })}
-                                </option>
-                              )}
-                              {enabledProfiles.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {resolveContentProfileDisplayName(p, locale)}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => setPendingDeleteFeed(feed)}
-                              className="btn-base btn-ghost btn-sm px-1 opacity-45 transition-opacity group-hover:opacity-100 focus:opacity-100"
-                              title={t("settingsSub.collection.rss.deleteTitle")}
-                              aria-label={t("settingsSub.collection.rss.deleteAriaLabel")}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                  </div>
-                  {hiddenCount > 0 && (
-                    <div
-                      className="border-t px-3 py-1.5 text-center"
-                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setRssExpanded(true)}
-                        className="btn-base btn-ghost btn-sm text-[12px]"
-                        style={{ color: "var(--accent)" }}
-                      >
-                        {t("settingsSub.collection.rss.expandMore", {
-                          hidden: hiddenCount,
-                          total: indexed.length,
-                        })}
-                      </button>
-                    </div>
-                  )}
-                  {!q && rssExpanded && indexed.length > DEFAULT_VISIBLE && (
-                    <div
-                      className="border-t px-3 py-1.5 text-center"
-                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setRssExpanded(false)}
-                        className="btn-base btn-ghost btn-sm text-[12px]"
-                        style={{ color: "var(--ink-muted)" }}
-                      >
-                        {t("settingsSub.collection.rss.collapse")}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </section>
-
-          <section
-            className="grid grid-cols-1 gap-5 border-t pt-5 md:grid-cols-2"
-            style={{ borderColor: "var(--border)" }}
-          >
+          <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
             <div>
               <div className="mb-2 flex items-center justify-between gap-2">
                 <h3 className="text-[13px] font-semibold">{t("settingsSub.collection.search.title")}</h3>
@@ -758,64 +511,6 @@ export function SourcesPanel({
             })()}
           </section>
         </>
-      )}
-      {/* RSS Feed Delete Confirmation Modal */}
-      {pendingDeleteFeed && (
-        <Modal
-          labelledBy="delete-rss-feed-modal-title"
-          dismissOnBackdrop
-          onDismiss={() => {
-            if (!deletingFeed) setPendingDeleteFeed(null);
-          }}
-        >
-          <div
-            className="w-full max-w-[440px] rounded-[8px] border p-4 shadow-lg"
-            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
-          >
-            <div className="mb-2 flex items-center gap-2">
-              <AlertTriangle size={16} style={{ color: "var(--warning)" }} />
-              <h2 id="delete-rss-feed-modal-title" className="text-[14px] font-semibold">
-                {t("settingsSub.collection.deleteFeed.title")}
-              </h2>
-            </div>
-            <p className="mb-2 text-[12.5px]" style={{ color: "var(--ink-secondary)" }}>
-              {t("settingsSub.collection.deleteFeed.confirmBefore")}
-              <strong style={{ color: "var(--ink)" }}>{pendingDeleteFeed.title}</strong>
-              {t("settingsSub.collection.deleteFeed.confirmAfter")}
-            </p>
-            <div
-              className="selectable mb-4 truncate rounded-[5px] border px-2.5 py-1.5 font-mono text-[11.5px]"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--bg-canvas)",
-                color: "var(--ink-muted)",
-              }}
-              title={pendingDeleteFeed.xml_url}
-            >
-              {pendingDeleteFeed.xml_url}
-            </div>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={deletingFeed}
-                onClick={() => setPendingDeleteFeed(null)}
-                className="btn-base btn-secondary btn-sm"
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="button"
-                disabled={deletingFeed}
-                onClick={() => void handleConfirmDeleteFeed()}
-                className="btn-base btn-danger btn-sm"
-              >
-                {deletingFeed
-                  ? t("settingsSub.collection.deleteFeed.deleting")
-                  : t("settingsSub.collection.deleteFeed.confirm")}
-              </button>
-            </div>
-          </div>
-        </Modal>
       )}
     </>
   );

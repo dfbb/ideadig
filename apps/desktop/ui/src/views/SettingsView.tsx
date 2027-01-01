@@ -17,7 +17,6 @@ import {
   getStorageDirectories,
   getUiAppearance,
   importContentProfile,
-  importOpml,
   listContentProfiles,
   listJobRuns,
   pauseContentTranslation,
@@ -128,7 +127,7 @@ const SETTINGS_SEARCH_SPECS: Array<{
   storageTab?: StorageAppearanceTab;
   keywordsKey: TranslationKey;
 }> = [
-  { id: "q-rss", labelKey: "settingsCore.search.rss.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.rss.keywords" },
+  { id: "q-rss", labelKey: "settingsCore.search.rss.label", subview: "collection", collectionTab: "rss", keywordsKey: "settingsCore.search.rss.keywords" },
   { id: "q-search", labelKey: "settingsCore.search.search.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.search.keywords" },
   { id: "q-browser", labelKey: "settingsCore.search.browser.label", subview: "collection", collectionTab: "sources", keywordsKey: "settingsCore.search.browser.keywords" },
   { id: "q-progress", labelKey: "settingsCore.search.progress.label", subview: "collection", collectionTab: "progress", keywordsKey: "settingsCore.search.progress.keywords" },
@@ -702,23 +701,6 @@ export function SettingsView({
     };
   }, [subview, collectionTab, jobsLoaded]);
 
-  const handleOpmlFile = async (file: File) => {
-    try {
-      const xml = await file.text();
-      const res = await importOpml({ opml_xml: xml });
-      const fresh = await getSettings();
-      controller.patchSettings((prev) => ({ ...prev, rss_feeds: fresh.rss_feeds }));
-      onNotify(
-        tRef.current("settingsCore.notify.opmlImported", {
-          imported: res.imported_count,
-          total: res.total_feeds,
-        })
-      );
-    } catch (err) {
-      onNotify(tRef.current("settingsCore.notify.opmlImportFailed", { error: String(err) }));
-    }
-  };
-
   const handleCheckDitingUpdate = async () => {
     if (checkingDitingUpdate) return;
     setCheckingDitingUpdate(true);
@@ -891,14 +873,6 @@ export function SettingsView({
       setClearingFetched(true);
       try {
         const res = await clearFetchedFeed();
-        controller.patchSettings((prev) => ({
-          ...prev,
-          rss_feeds: prev.rss_feeds.map((f) => ({
-            ...f,
-            last_sync_at: null,
-            last_error: null,
-          })),
-        }));
         onFetchedFeedCleared?.();
         onNotify(
           tRef.current("settingsCore.notify.rssCleared", {
@@ -1189,16 +1163,16 @@ export function SettingsView({
       },
       {
         id: "rss",
-        done: Boolean(settings && settings.rss_feeds.some((f) => f.enabled)),
+        done: (status?.rss_enabled_count ?? 0) > 0,
         label:
-          settings && settings.rss_feeds.length > 0
+          (status?.rss_enabled_count ?? 0) > 0
             ? t("settingsCore.readiness.rssConfigured", {
-                count: settings.rss_feeds.filter((f) => f.enabled).length,
+                count: status?.rss_enabled_count ?? 0,
               })
             : t("settingsCore.readiness.rssPending"),
         jump: () => {
           setSubview("collection");
-          setCollectionTab("sources");
+          setCollectionTab("rss");
         },
       },
       {
@@ -1445,6 +1419,7 @@ export function SettingsView({
               <CollectionScheduleSubview
                 activeTab={collectionTab}
                 onTabChange={setCollectionTab}
+                refreshToken={refreshToken}
                 settings={settings}
                 loadingSettings={loadingSettings}
                 contentProfilesList={contentProfilesList}
@@ -1475,7 +1450,6 @@ export function SettingsView({
                 onCommitSettings={commitSettings}
                 onScheduleSettingsSave={scheduleSettingsSave}
                 onFlushSettingsSave={flushSettingsSave}
-                onOpmlFile={(file) => void handleOpmlFile(file)}
                 onRefreshChrome={() => void runChromeCheck()}
                 onCheckDitingUpdate={() => void handleCheckDitingUpdate()}
                 onPlatformLogin={(platform) => void handlePlatformLogin(platform)}

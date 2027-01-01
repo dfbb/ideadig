@@ -147,9 +147,9 @@
   "chrome.palette.act.shortcuts.title": "Keyboard Shortcuts",
   "chrome.palette.act.shortcuts.subtitle": "View all shortcuts for reading, navigation, and writing",
   "chrome.palette.act.shortcuts.keywords": "shortcut hotkey help",
-  "chrome.palette.set.sources.title": "Settings · Sources & Browser Diagnostics",
-  "chrome.palette.set.sources.subtitle": "Import OPML, manage RSS feeds, active search, and browser bridge",
-  "chrome.palette.set.sources.keywords": "opml rss chrome diting browser sources auth",
+  "chrome.palette.set.sources.title": "Settings · Search, Social & Browser Diagnostics",
+  "chrome.palette.set.sources.subtitle": "Configure active search, external bookmarks, and browser bridge",
+  "chrome.palette.set.sources.keywords": "chrome diting browser search social bookmarks auth diagnostics",
   "chrome.palette.set.progress.title": "Settings · Sync Progress & Live Logs",
   "chrome.palette.set.progress.subtitle": "View interest generation, RSS, search, bookmark, and translation progress",
   "chrome.palette.set.progress.keywords": "progress log translate coldstart",
@@ -213,5 +213,8 @@
   "chrome.approval.deny": "Deny",
   "chrome.approval.allow": "Allow Once",
   "chrome.search.clear": "Clear search",
-  "chrome.split.resizeAria": "Drag to resize split pane, double-click to reset"
+  "chrome.split.resizeAria": "Drag to resize split pane, double-click to reset",
+  "chrome.palette.set.rss.title": "Settings · RSS / OPML Sources",
+  "chrome.palette.set.rss.subtitle": "Manage built-in bundles, tag allow/block rules, and OPML imports",
+  "chrome.palette.set.rss.keywords": "rss opml feed sources bundle tag block import route"
 }

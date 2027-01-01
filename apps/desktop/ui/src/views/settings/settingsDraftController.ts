@@ -86,25 +86,15 @@ function pruneStaleRoutesFromSettings(
 ): SettingsConfig | null {
   if (!prev) return prev;
   const knownIds = new Set(profiles.map((p) => p.id));
-  const hasStaleRss = prev.rss_feeds.some(
-    (f) => f.profile_route && !knownIds.has(f.profile_route)
-  );
   const hasStaleSearch = prev.active_search_platforms.some(
     (p) => p.profile_route && !knownIds.has(p.profile_route)
   );
-  if (!hasStaleRss && !hasStaleSearch) return prev;
+  if (!hasStaleSearch) return prev;
   return {
     ...prev,
-    rss_feeds: hasStaleRss
-      ? prev.rss_feeds.map((f) =>
-          f.profile_route && !knownIds.has(f.profile_route) ? { ...f, profile_route: null } : f
-        )
-      : prev.rss_feeds,
-    active_search_platforms: hasStaleSearch
-      ? prev.active_search_platforms.map((p) =>
-          p.profile_route && !knownIds.has(p.profile_route) ? { ...p, profile_route: null } : p
-        )
-      : prev.active_search_platforms,
+    active_search_platforms: prev.active_search_platforms.map((p) =>
+      p.profile_route && !knownIds.has(p.profile_route) ? { ...p, profile_route: null } : p
+    ),
   };
 }
 
@@ -647,8 +637,6 @@ export function createSettingsDraftController(
       emit();
       return;
     }
-    const freshFeeds = new Map(fresh.rss_feeds.map((f) => [f.id, f]));
-    const dirty = isSettingsDirty();
     settings = {
       ...settings,
       bookmark_platform_stats: fresh.bookmark_platform_stats,
@@ -657,17 +645,6 @@ export function createSettingsDraftController(
       local_asr_available: fresh.local_asr_available,
       local_asr_last_error: fresh.local_asr_last_error,
       free_service_health: fresh.free_service_health,
-      rss_feeds: settings.rss_feeds.map((f) => {
-        const updated = freshFeeds.get(f.id);
-        return updated
-          ? {
-              ...f,
-              last_sync_at: updated.last_sync_at,
-              last_error: updated.last_error,
-              profile_route: dirty ? (f.profile_route ?? updated.profile_route) : updated.profile_route,
-            }
-          : f;
-      }),
     };
     emit();
   };

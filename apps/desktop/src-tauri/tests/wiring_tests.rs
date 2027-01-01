@@ -286,7 +286,14 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
         "save_content_profiles_config",
         "trigger_content_translation",
         "pause_content_translation",
+        "get_rss_overview",
+        "list_rss_sources",
+        "set_rss_tag_rule",
+        "set_rss_source_override",
+        "set_rss_source_route",
+        "delete_rss_source",
     ];
+    assert_eq!(expected_commands.len(), 96);
     for cmd in expected_commands {
         assert!(
             content.contains(&format!("\"{cmd}\"")),
@@ -1799,7 +1806,6 @@ async fn feed_bookmark_isolation_and_clear_fetched_guards() {
             cursor: None,
             etag: Some("\"etag-iso\"".to_owned()),
             last_modified: Some("Sat, 20 Dec 2026 08:00:00 GMT".to_owned()),
-            enabled: true,
             last_sync_at: Some("2026-12-20T08:30:00Z".to_owned()),
             last_error: Some("503".to_owned()),
         })
@@ -3539,7 +3545,6 @@ async fn widget_clicked_is_isolated_from_gui_read_state() {
             cursor: None,
             etag: None,
             last_modified: None,
-            enabled: true,
             last_sync_at: None,
             last_error: None,
         })
@@ -3905,7 +3910,6 @@ async fn active_search_tab_and_widget_open_in_main_routing_work() {
             cursor: None,
             etag: None,
             last_modified: None,
-            enabled: true,
             last_sync_at: None,
             last_error: None,
         })
@@ -4240,9 +4244,13 @@ fn tauri_conf_bundles_all_builtin_content_profile_files() {
 #[tokio::test]
 async fn content_profile_commands_crud_and_route_purge() {
     use std::sync::Arc;
-    use ideadig_core::{ContentProfileCatalogConfig, ContentProfilePolicy, load_settings, parse_profile_route};
+    use ideadig_core::{
+        ContentProfileCatalogConfig, ContentProfilePolicy, SourceRow, load_settings,
+        parse_profile_route,
+    };
     use ideadig_desktop_lib::commands::{
-        RssFeedSource, apply_settings, build_settings_dto, content_profiles_state_dto,
+        ListRssSourcesRequest, RssSourceFilterDto, apply_rss_source_route, apply_settings,
+        build_settings_dto, content_profiles_state_dto, query_rss_sources,
     };
 
     let tmp = tempdir().expect("tempdir");
@@ -4307,18 +4315,31 @@ async fn content_profile_commands_crud_and_route_purge() {
             .any(|p| p.id == "custom-brief" && p.origin == "custom")
     );
 
-    // Route both RSS and active search platform to custom profile.
+    // Route both RSS (via set_rss_source_route) and active search platform to custom profile.
+    state
+        .db()
+        .upsert_source(&SourceRow {
+            id: "rss_custom_1".to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: r#"{"title":"测试源","xml_url":"https://example.com/feed.xml"}"#
+                .to_owned(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .expect("upsert rss source");
+    apply_rss_source_route(
+        &state,
+        "rss_custom_1".to_owned(),
+        Some("custom-brief".to_owned()),
+    )
+    .await
+    .expect("set valid rss route");
+
     let mut dto = build_settings_dto(&state).expect("settings dto");
-    dto.rss_feeds.push(RssFeedSource {
-        id: "rss_custom_1".to_owned(),
-        title: "测试源".to_owned(),
-        xml_url: "https://example.com/feed.xml".to_owned(),
-        category: None,
-        enabled: true,
-        last_sync_at: None,
-        last_error: None,
-        profile_route: Some("custom-brief".to_owned()),
-    });
     if let Some(p) = dto
         .active_search_platforms
         .iter_mut()
@@ -4326,10 +4347,9 @@ async fn content_profile_commands_crud_and_route_purge() {
     {
         p.profile_route = Some("custom-brief".to_owned());
     }
-    let saved = apply_settings(&state, dto.clone())
+    let saved = apply_settings(&state, dto)
         .await
-        .expect("apply settings with valid route");
-    assert_eq!(saved.rss_feeds[0].profile_route.as_deref(), Some("custom-brief"));
+        .expect("apply settings with valid active search route");
     assert_eq!(
         saved
             .active_search_platforms
@@ -4339,10 +4359,51 @@ async fn content_profile_commands_crud_and_route_purge() {
         Some("custom-brief")
     );
 
+    let list_req = ListRssSourcesRequest {
+        filter: RssSourceFilterDto {
+            query: Some("feed.xml".to_owned()),
+            tags: Vec::new(),
+            status: None,
+        },
+        offset: 0,
+        limit: 20,
+    };
+    let page = query_rss_sources(&state, list_req.clone())
+        .await
+        .expect("list rss sources");
+    assert_eq!(
+        page.items[0].profile_route.as_deref(),
+        Some("custom-brief")
+    );
+
     // Reject unknown profile_route.
-    let mut bad_dto = saved;
-    bad_dto.rss_feeds[0].profile_route = Some("does-not-exist".to_owned());
-    assert!(apply_settings(&state, bad_dto).await.is_err());
+    assert!(
+        apply_rss_source_route(
+            &state,
+            "rss_custom_1".to_owned(),
+            Some("does-not-exist".to_owned()),
+        )
+        .await
+        .is_err()
+    );
+
+    // Disabling custom-brief keeps its route visible in list_rss_sources (`catalog.get(id).is_some()`).
+    let mut cfg_with_disabled = catalog.config();
+    cfg_with_disabled
+        .profiles
+        .get_mut("custom-brief")
+        .expect("custom-brief policy")
+        .enabled = false;
+    catalog
+        .save_config(cfg_with_disabled)
+        .expect("disable custom-brief");
+    let page_disabled = query_rss_sources(&state, list_req.clone())
+        .await
+        .expect("list rss sources with disabled route");
+    assert_eq!(
+        page_disabled.items[0].profile_route.as_deref(),
+        Some("custom-brief")
+    );
 
     // Delete custom profile and verify dangling routes are purged.
     catalog
@@ -4369,6 +4430,10 @@ async fn content_profile_commands_crud_and_route_purge() {
     let cfg_val: serde_json::Value =
         serde_json::from_str(&rss_sources[0].config_json).expect("parse rss config_json");
     assert_eq!(parse_profile_route(cfg_val.get("profile_route")), None);
+    let page_after_del = query_rss_sources(&state, list_req)
+        .await
+        .expect("list rss sources after profile delete");
+    assert_eq!(page_after_del.items[0].profile_route, None);
 
     state.shutdown_background_tasks();
 }
@@ -6539,4 +6604,401 @@ async fn domain_events_route_through_host_event_and_headless_approval_fails_clos
     clear_rss_feed(&state).await.expect("clear_rss_feed");
     assert!(events.events().contains(&HostEventMessage::RssFeedCleared));
     state.shutdown_background_tasks();
+}
+
+#[test]
+fn rss_source_target_dto_serializes_snake_case() {
+    use ideadig_desktop_lib::commands::{RssSourceFilterDto, RssSourceTargetDto};
+
+    let ids_json = serde_json::to_value(RssSourceTargetDto::Ids(vec!["rss_1".to_owned()]))
+        .expect("serialize ids");
+    assert_eq!(ids_json, serde_json::json!({ "ids": ["rss_1"] }));
+
+    let filter_json = serde_json::to_value(RssSourceTargetDto::Filter {
+        filter: RssSourceFilterDto {
+            query: Some("ai".to_owned()),
+            tags: vec!["主题/人工智能".to_owned()],
+            status: None,
+        },
+        expected_count: 3,
+    })
+    .expect("serialize filter");
+    assert_eq!(
+        filter_json,
+        serde_json::json!({
+            "filter": {
+                "filter": {
+                    "query": "ai",
+                    "tags": ["主题/人工智能"],
+                    "status": null
+                },
+                "expected_count": 3
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn rss_commands_and_block_rules_emit_invalidations_and_keep_settings_decoupled() {
+    use std::sync::Arc;
+    use ideadig_core::{STARTER_BUNDLE_TAG, USER_UPLOADED_TAG};
+    use ideadig_desktop_lib::commands::{
+        AddBlockRuleRequest, BlockRuleKindDto, ImportOpmlRequest, ListRssSourcesRequest,
+        RssDeleteOutcomeDto, RssOverrideDto, RssSourceFilterDto, RssSourceStatusDto,
+        RssSourceTargetDto, RssTagEffectDto, SetRssSourceOverrideRequest, SetRssTagRuleRequest,
+        apply_add_block_rule, apply_remove_block_rule, apply_rss_source_override,
+        apply_rss_source_route, apply_rss_tag_rule, apply_settings, build_app_status,
+        build_settings_dto, import_opml_from_request, load_rss_overview, query_rss_sources,
+        remove_rss_source,
+    };
+    use ideadig_desktop_lib::host_event::{HostEventMessage, MemoryHostEventAdapter};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path());
+    paths.ensure_dirs().expect("ensure_dirs");
+    let events = Arc::new(MemoryHostEventAdapter::new());
+    let state = Arc::new(
+        AppState::bootstrap_with_host_event(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&events) as Arc<dyn ideadig_desktop_lib::host_event::HostEvent>,
+        )
+        .expect("bootstrap"),
+    );
+
+    // Seed 2 built-in sources (1 starter enabled, 1 silent).
+    let builtin_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="Starter Builtin" type="rss" xmlUrl="https://example.com/starter.xml" category="{STARTER_BUNDLE_TAG}"/>
+  <outline text="Silent Builtin" type="rss" xmlUrl="https://example.com/silent.xml" category="主题/人工智能"/>
+</body></opml>"#
+    );
+    state
+        .db()
+        .sync_builtin_opml(&builtin_xml)
+        .expect("sync builtin opml");
+
+    // 1. import_opml adds 1 pure upload and merges 1 with the silent built-in source.
+    events.clear();
+    let user_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="My Pure Feed" type="rss" xmlUrl="https://example.com/pure.xml" category="Tech"/>
+  <outline text="My Fused Title" type="rss" xmlUrl="https://example.com/silent.xml/" category="Work"/>
+</body></opml>"#;
+    let imported = import_opml_from_request(
+        &state,
+        ImportOpmlRequest {
+            opml_xml: Some(user_xml.to_owned()),
+            file_path: None,
+        },
+    )
+    .await
+    .expect("import_opml");
+    assert_eq!(imported.added, 1);
+    assert_eq!(imported.merged, 1);
+    assert_eq!(imported.already_uploaded, 0);
+    assert_eq!(imported.total_sources, 3);
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    let overview = load_rss_overview(&state).await.expect("overview");
+    assert_eq!(overview.total, 3);
+    assert_eq!(overview.enabled, 3);
+    assert_eq!(overview.user_uploaded, 2);
+    assert!(overview.tags.iter().any(|t| t.tag == USER_UPLOADED_TAG));
+
+    let status = build_app_status(&state).await.expect("status");
+    assert_eq!(status.rss_enabled_count, 3);
+
+    // 2. save_settings / apply_settings leaves `sources` rows untouched row-for-row.
+    let before_sources = state.db().list_sources(Some("rss")).expect("sources before");
+    let mut settings_dto = build_settings_dto(&state).expect("settings dto");
+    settings_dto.rss_interval_mins = settings_dto.rss_interval_mins.saturating_add(15);
+    apply_settings(&state, settings_dto)
+        .await
+        .expect("apply_settings");
+    let after_sources = state.db().list_sources(Some("rss")).expect("sources after");
+    assert_eq!(before_sources, after_sources);
+
+    let all_page = query_rss_sources(
+        &state,
+        ListRssSourcesRequest {
+            filter: RssSourceFilterDto {
+                query: None,
+                tags: Vec::new(),
+                status: None,
+            },
+            offset: 0,
+            limit: 50,
+        },
+    )
+    .await
+    .expect("list all sources");
+    let pure_id = all_page
+        .items
+        .iter()
+        .find(|s| s.xml_url == "https://example.com/pure.xml")
+        .expect("pure source")
+        .id
+        .clone();
+    let fused_id = all_page
+        .items
+        .iter()
+        .find(|s| s.is_builtin && s.is_user_uploaded)
+        .expect("fused source")
+        .id
+        .clone();
+    let starter_id = all_page
+        .items
+        .iter()
+        .find(|s| s.is_builtin && !s.is_user_uploaded)
+        .expect("starter source")
+        .id
+        .clone();
+
+    // 3. set_rss_tag_rule emits RssSourcesChanged.
+    events.clear();
+    apply_rss_tag_rule(
+        &state,
+        SetRssTagRuleRequest {
+            tag: "自定义/Tech".to_owned(),
+            effect: RssTagEffectDto::Blocked,
+        },
+    )
+    .await
+    .expect("block tag");
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+    assert_eq!(build_app_status(&state).await.expect("status").rss_enabled_count, 2);
+
+    // 4. set_rss_source_override: Filter expected_count mismatch aborts with no event/write.
+    events.clear();
+    let err = apply_rss_source_override(
+        &state,
+        SetRssSourceOverrideRequest {
+            target: RssSourceTargetDto::Filter {
+                filter: RssSourceFilterDto {
+                    query: None,
+                    tags: Vec::new(),
+                    status: Some(RssSourceStatusDto::Enabled),
+                },
+                expected_count: 99,
+            },
+            action: RssOverrideDto::Block,
+        },
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(events.events().is_empty());
+
+    // Exact Filter count succeeds and emits RssSourcesChanged.
+    events.clear();
+    let bulk_res = apply_rss_source_override(
+        &state,
+        SetRssSourceOverrideRequest {
+            target: RssSourceTargetDto::Filter {
+                filter: RssSourceFilterDto {
+                    query: None,
+                    tags: Vec::new(),
+                    status: Some(RssSourceStatusDto::Enabled),
+                },
+                expected_count: 2,
+            },
+            action: RssOverrideDto::Block,
+        },
+    )
+    .await
+    .expect("bulk block");
+    assert_eq!(bulk_res.affected, 2);
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+    assert_eq!(build_app_status(&state).await.expect("status").rss_enabled_count, 0);
+
+    // Ids override restores starter source.
+    events.clear();
+    let ids_res = apply_rss_source_override(
+        &state,
+        SetRssSourceOverrideRequest {
+            target: RssSourceTargetDto::Ids(vec![starter_id.clone()]),
+            action: RssOverrideDto::Allow,
+        },
+    )
+    .await
+    .expect("allow starter");
+    assert_eq!(ids_res.affected, 1);
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    // 5. set_rss_source_route emits RssSourcesChanged.
+    events.clear();
+    apply_rss_source_route(&state, starter_id.clone(), Some("tech-news".to_owned()))
+        .await
+        .expect("set route");
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    // 6. add_block_rule emits; remove_block_rule emits only when returning true.
+    events.clear();
+    let rule = apply_add_block_rule(
+        &state,
+        AddBlockRuleRequest {
+            kind: BlockRuleKindDto::Source,
+            value: starter_id.clone(),
+            label: Some("Starter Builtin".to_owned()),
+        },
+    )
+    .await
+    .expect("add_block_rule");
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    events.clear();
+    assert!(
+        !apply_remove_block_rule(&state, "nonexistent-rule-id".to_owned())
+            .await
+            .expect("remove missing rule")
+    );
+    assert!(events.events().is_empty());
+
+    events.clear();
+    assert!(
+        apply_remove_block_rule(&state, rule.id)
+            .await
+            .expect("remove existing rule")
+    );
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    // 7. delete_rss_source: pure builtin errors (no event), fused reverts, pure upload deletes.
+    events.clear();
+    assert!(remove_rss_source(&state, starter_id).await.is_err());
+    assert!(events.events().is_empty());
+
+    events.clear();
+    let reverted = remove_rss_source(&state, fused_id)
+        .await
+        .expect("revert fused");
+    assert_eq!(reverted.outcome, RssDeleteOutcomeDto::Reverted);
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    events.clear();
+    let deleted = remove_rss_source(&state, pure_id)
+        .await
+        .expect("delete pure upload");
+    assert_eq!(deleted.outcome, RssDeleteOutcomeDto::Deleted);
+    assert_eq!(events.events(), vec![HostEventMessage::RssSourcesChanged]);
+
+    state.shutdown_background_tasks();
+}
+
+#[tokio::test]
+async fn runtime_startup_syncs_builtin_opml_and_warns_gracefully_on_missing_or_corrupt() {
+    use std::sync::Arc;
+    use ideadig_core::STARTER_BUNDLE_TAG;
+    use ideadig_desktop_lib::commands::{build_app_status, load_rss_overview};
+
+    let valid_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><body>
+  <outline text="Starter" type="rss" xmlUrl="https://example.com/s1.xml" category="{STARTER_BUNDLE_TAG}"/>
+  <outline text="Other" type="rss" xmlUrl="https://example.com/s2.xml" category="主题/编程技术"/>
+</body></opml>"#
+    );
+
+    // A. Valid bundled OPML syncs on boot.
+    let tmp_ok = tempdir().expect("tempdir ok");
+    let paths_ok = AppPaths::new(tmp_ok.path());
+    paths_ok.ensure_dirs().expect("ensure_dirs");
+    let res_ok = tempdir().expect("resource dir ok");
+    let opml_dir = res_ok.path().join("opml");
+    fs::create_dir_all(&opml_dir).expect("mkdir opml");
+    fs::write(opml_dir.join("bestblogs.opml"), &valid_xml).expect("write opml");
+    let state_ok = Arc::new(
+        AppState::bootstrap_with_resources(
+            paths_ok,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Some(res_ok.path().to_path_buf()),
+        )
+        .expect("bootstrap with valid opml"),
+    );
+    let ov_ok = load_rss_overview(&state_ok).await.expect("overview ok");
+    assert_eq!(ov_ok.total, 2);
+    assert_eq!(ov_ok.enabled, 1);
+    assert_eq!(ov_ok.silent, 1);
+    assert_eq!(
+        build_app_status(&state_ok)
+            .await
+            .expect("status ok")
+            .rss_enabled_count,
+        1
+    );
+    state_ok.shutdown_background_tasks();
+
+    // B. Missing file warns and continues startup with 0 sources.
+    let tmp_missing = tempdir().expect("tempdir missing");
+    let paths_missing = AppPaths::new(tmp_missing.path());
+    paths_missing.ensure_dirs().expect("ensure_dirs");
+    let res_missing = tempdir().expect("resource dir missing");
+    let state_missing = Arc::new(
+        AppState::bootstrap_with_resources(
+            paths_missing,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Some(res_missing.path().to_path_buf()),
+        )
+        .expect("bootstrap with missing opml"),
+    );
+    assert_eq!(
+        load_rss_overview(&state_missing)
+            .await
+            .expect("overview missing")
+            .total,
+        0
+    );
+    state_missing.shutdown_background_tasks();
+
+    // C. Corrupt/truncated file warns without persisting hash; next valid boot retries and syncs.
+    let tmp_corrupt = tempdir().expect("tempdir corrupt");
+    let paths_corrupt = AppPaths::new(tmp_corrupt.path());
+    paths_corrupt.ensure_dirs().expect("ensure_dirs");
+    let res_corrupt = tempdir().expect("resource dir corrupt");
+    let opml_corrupt_dir = res_corrupt.path().join("opml");
+    fs::create_dir_all(&opml_corrupt_dir).expect("mkdir opml");
+    fs::write(
+        opml_corrupt_dir.join("bestblogs.opml"),
+        r#"<opml version="2.0"><body><outline text="Cut" xmlUrl="https://example.com/c.xml"/>"#,
+    )
+    .expect("write corrupt opml");
+    let state_corrupt = Arc::new(
+        AppState::bootstrap_with_resources(
+            paths_corrupt.clone(),
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Some(res_corrupt.path().to_path_buf()),
+        )
+        .expect("bootstrap with corrupt opml"),
+    );
+    assert_eq!(
+        load_rss_overview(&state_corrupt)
+            .await
+            .expect("overview corrupt")
+            .total,
+        0
+    );
+    state_corrupt.shutdown_background_tasks();
+
+    fs::write(opml_corrupt_dir.join("bestblogs.opml"), &valid_xml).expect("repair opml");
+    let state_retry = Arc::new(
+        AppState::bootstrap_with_resources(
+            paths_corrupt,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Some(res_corrupt.path().to_path_buf()),
+        )
+        .expect("bootstrap retry with valid opml"),
+    );
+    assert_eq!(
+        load_rss_overview(&state_retry)
+            .await
+            .expect("overview retry")
+            .total,
+        2
+    );
+    state_retry.shutdown_background_tasks();
 }

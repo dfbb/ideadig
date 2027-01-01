@@ -19,6 +19,7 @@ import type {
 
 export type SettingsSection =
   | "sources"
+  | "rss"
   | "content_profiles"
   | "recommendation"
   | "progress"
@@ -34,7 +35,7 @@ export type SettingsSubviewId =
   | "recommendation"
   | "storage_appearance";
 
-export type CollectionTab = "sources" | "progress" | "schedule";
+export type CollectionTab = "sources" | "rss" | "progress" | "schedule";
 export type StorageAppearanceTab = "corpus" | "appearance";
 
 export interface SettingsSubviewMeta {
@@ -66,6 +67,8 @@ export function resolveInitialSubview(
   section: SettingsSection | null | undefined
 ): ResolvedSubviewRoute {
   switch (section) {
+    case "rss":
+      return { subview: "collection", collectionTab: "rss" };
     case "progress":
       return { subview: "collection", collectionTab: "progress" };
     case "schedule":

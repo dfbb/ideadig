@@ -178,6 +178,7 @@ pub enum HostEventMessage {
     ContentTranslation(ContentTranslationEvent),
     PiChat(PiChatEvent),
     RssFeedCleared,
+    RssSourcesChanged,
     UiPrefsUpdated(UiPrefsDto),
     WidgetItemRead {
         item_id: String,
@@ -367,6 +368,11 @@ impl HostEvent for TauriHostEventAdapter {
             HostEventMessage::RssFeedCleared => {
                 if let Some(app) = maybe_app {
                     let _ = app.emit("rss_feed_cleared", ());
+                }
+            }
+            HostEventMessage::RssSourcesChanged => {
+                if let Some(app) = maybe_app {
+                    let _ = app.emit("rss_sources_changed", ());
                 }
             }
             HostEventMessage::UiPrefsUpdated(prefs) => {

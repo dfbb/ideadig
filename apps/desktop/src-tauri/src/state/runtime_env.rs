@@ -121,6 +121,28 @@ impl RuntimeEnv {
             match mode {
                 BuildMode::Fresh { paths, secrets } => {
                     let db = Arc::new(Database::open(&paths.db_path())?);
+                    if let Some(dir) = ctx.resource_dir {
+                        let opml_path = dir.join("opml/bestblogs.opml");
+                        match std::fs::read_to_string(&opml_path) {
+                            Ok(xml) => match db.sync_builtin_opml(&xml) {
+                                Ok(outcome) => {
+                                    tracing::info!(?outcome, "builtin OPML sync finished");
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        path = %opml_path.display(),
+                                        "builtin OPML sync failed: {err}"
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                tracing::warn!(
+                                    path = %opml_path.display(),
+                                    "builtin OPML file unavailable: {err}"
+                                );
+                            }
+                        }
+                    }
                     let wiki_store = Arc::new(WikiStore::open(&paths)?);
                     let social = Arc::new(
                         SocialConnector::new(paths.cache_dir().join("webcli"), paths.adapters_dir())?

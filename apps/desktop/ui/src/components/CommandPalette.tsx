@@ -307,12 +307,21 @@ export function CommandPalette({
       },
       // Direct settings jumps
       {
+        id: "set-rss",
+        group: "settings",
+        title: t("chrome.palette.set.rss.title"),
+        subtitle: t("chrome.palette.set.rss.subtitle"),
+        keywords: t("chrome.palette.set.rss.keywords"),
+        icon: Rss,
+        run: () => onJumpSettings("rss"),
+      },
+      {
         id: "set-sources",
         group: "settings",
         title: t("chrome.palette.set.sources.title"),
         subtitle: t("chrome.palette.set.sources.subtitle"),
         keywords: t("chrome.palette.set.sources.keywords"),
-        icon: Rss,
+        icon: Search,
         run: () => onJumpSettings("sources"),
       },
       {

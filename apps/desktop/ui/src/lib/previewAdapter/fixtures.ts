@@ -12,6 +12,8 @@ import type {
   PiSkillSummary,
   ProfileConfigDto_Serialize,
   ProfileScoringRuleVersionDto,
+  RssSourceDto_Serialize,
+  RssTagEffectDto,
   SettingsConfig_Serialize,
   StorageDirectoriesStatus,
   StudioProject_Serialize,
@@ -610,6 +612,8 @@ export interface PreviewStateData {
   previewProfileRuleVersions: Record<string, ProfileScoringRuleVersionDto[]>;
   previewMethodology: MethodologyDoc;
   previewSettings: SettingsConfig_Serialize;
+  previewRssSources: RssSourceDto_Serialize[];
+  previewRssTagRules: Record<string, RssTagEffectDto>;
   previewLocale: LocaleMode;
   previewWidgetBounds: { x: number | null; y: number | null; width: number; height: number };
   previewDragAnchor: { seq: number; x: number; y: number } | null;
@@ -754,29 +758,56 @@ export function createInitialPreviewState(today: string): PreviewStateData {
     updated_at: `${today}T07:00:00Z`,
   };
 
+  let previewRssSources: RssSourceDto_Serialize[] = [
+    {
+      id: "src-rss-systems",
+      title: "Systems Weekly",
+      xml_url: "https://systems.example.com/feed.xml",
+      tags: ["合集/精选入门包", "主题/编程技术"],
+      status: "enabled",
+      reason: "enabled_tag",
+      matched_tags: ["合集/精选入门包"],
+      is_builtin: true,
+      is_user_uploaded: false,
+      profile_route: null,
+      last_sync_at: `${today}T07:01:00Z`,
+      last_error: null,
+    },
+    {
+      id: "rss-1",
+      title: "Hacker News Frontpage",
+      xml_url: "https://hnrss.org/frontpage",
+      tags: ["合集/精选入门包", "主题/商业科技"],
+      status: "enabled",
+      reason: "enabled_tag",
+      matched_tags: ["合集/精选入门包"],
+      is_builtin: true,
+      is_user_uploaded: false,
+      profile_route: null,
+      last_sync_at: `${today}T07:01:00Z`,
+      last_error: null,
+    },
+    {
+      id: "rss-2",
+      title: "arXiv cs.AI Recent",
+      xml_url: "https://export.arxiv.org/rss/cs.AI",
+      tags: ["主题/人工智能", "语言/英文"],
+      status: "silent",
+      reason: "default_silent",
+      matched_tags: [],
+      is_builtin: true,
+      is_user_uploaded: false,
+      profile_route: null,
+      last_sync_at: null,
+      last_error: null,
+    },
+  ];
+
+  const previewRssTagRules: Record<string, RssTagEffectDto> = {
+    "合集/精选入门包": "enabled",
+  };
+
   let previewSettings: SettingsConfig_Serialize = {
-    rss_feeds: [
-      {
-        id: "rss-1",
-        title: "Hacker News Frontpage",
-        xml_url: "https://hnrss.org/frontpage",
-        category: "Tech",
-        enabled: true,
-        last_sync_at: `${today}T07:01:00Z`,
-        last_error: null,
-        profile_route: null,
-      },
-      {
-        id: "rss-2",
-        title: "arXiv cs.AI Recent",
-        xml_url: "https://export.arxiv.org/rss/cs.AI",
-        category: "Research",
-        enabled: true,
-        last_sync_at: `${today}T07:01:30Z`,
-        last_error: null,
-        profile_route: null,
-      },
-    ],
     active_search_platforms: [
       { platform: "twitter", enabled: true, profile_route: null },
       { platform: "zhihu", enabled: true, profile_route: null },
@@ -1014,6 +1045,8 @@ export function createInitialPreviewState(today: string): PreviewStateData {
     previewProfileRuleVersions,
     previewMethodology,
     previewSettings,
+    previewRssSources,
+    previewRssTagRules,
     previewLocale,
     previewWidgetBounds,
     previewDragAnchor,

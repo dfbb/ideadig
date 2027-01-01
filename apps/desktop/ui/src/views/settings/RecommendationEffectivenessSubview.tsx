@@ -146,6 +146,7 @@ export function RecommendationEffectivenessSubview({
 
   const [blockRules, setBlockRules] = useState<BlockRuleDto[]>([]);
   const [loadingBlocks, setLoadingBlocks] = useState(false);
+  const [visibleSourceRules, setVisibleSourceRules] = useState(100);
   const [newBlockKind, setNewBlockKind] = useState<BlockRuleKindDto>("source");
   const [newBlockValue, setNewBlockValue] = useState("");
   const [newBlockLabel, setNewBlockLabel] = useState("");
@@ -946,7 +947,7 @@ export function RecommendationEffectivenessSubview({
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {items.map((rule) => (
+                  {(key === "sources" ? items.slice(0, visibleSourceRules) : items).map((rule) => (
                     <div
                       key={rule.id}
                       className="flex items-center justify-between gap-2 rounded-[4px] border px-2.5 py-1.5 text-[12px]"
@@ -979,6 +980,17 @@ export function RecommendationEffectivenessSubview({
                       </button>
                     </div>
                   ))}
+                  {key === "sources" && items.length > visibleSourceRules && (
+                    <button
+                      type="button"
+                      onClick={() => setVisibleSourceRules((prev) => prev + 100)}
+                      className="btn-base btn-secondary btn-sm w-full"
+                    >
+                      {t("settingsSub.metrics.block.showMore", {
+                        remaining: formatNumber(items.length - visibleSourceRules),
+                      })}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

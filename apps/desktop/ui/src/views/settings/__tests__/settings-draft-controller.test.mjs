@@ -29,17 +29,6 @@ function makeSettings(overrides = {}) {
       { platform: "zhihu", enabled: false },
     ],
     bookmark_platform_stats: [],
-    rss_feeds: [
-      {
-        id: "rss-1",
-        title: "Feed 1",
-        url: "https://a.example/rss",
-        enabled: true,
-        last_sync_at: "2026-12-01 10:00",
-        last_error: null,
-        profile_route: "tech-news",
-      },
-    ],
     active_search_platforms: [
       {
         platform: "hn",
@@ -366,12 +355,11 @@ test("syncRemotePrefs and syncRemoteSettings preserve unsaved user edits while u
   assert.equal(ctrl.getSnapshot().appearance?.ui_font_size, 12);
   assert.equal(ctrl.getSnapshot().widgetIntervalDraft, "22");
 
-  // Dirty settings keep local edits (profile_route, max_bookmarks) while taking server stats/health/timestamps
+  // Dirty settings keep local edits (max_bookmarks) while taking server stats and health
   ctrl.patchSettings(
     (prev) => ({
       ...prev,
       max_bookmarks_per_platform: 77,
-      rss_feeds: [{ ...prev.rss_feeds[0], profile_route: "user-route" }],
     }),
     "schedule"
   );
@@ -381,26 +369,12 @@ test("syncRemotePrefs and syncRemoteSettings preserve unsaved user edits while u
       local_llm_available: true,
       local_llm_last_error: "none",
       bookmark_platform_stats: [{ platform: "twitter", count: 99, last_synced_at: "2026-12-30" }],
-      rss_feeds: [
-        {
-          id: "rss-1",
-          title: "Feed 1",
-          url: "https://a.example/rss",
-          enabled: true,
-          last_sync_at: "2026-12-30 12:00",
-          last_error: "timeout",
-          profile_route: "server-route",
-        },
-      ],
     })
   );
   const snap = ctrl.getSnapshot().settings;
   assert.equal(snap?.max_bookmarks_per_platform, 77);
   assert.equal(snap?.local_llm_available, true);
   assert.equal(snap?.bookmark_platform_stats.length, 1);
-  assert.equal(snap?.rss_feeds[0].last_sync_at, "2026-12-30 12:00");
-  assert.equal(snap?.rss_feeds[0].last_error, "timeout");
-  assert.equal(snap?.rss_feeds[0].profile_route, "user-route");
   ctrl.dispose();
 });
 

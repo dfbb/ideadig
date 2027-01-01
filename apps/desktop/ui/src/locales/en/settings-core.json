@@ -4,13 +4,11 @@
   "settingsCore.subview.content_profiles": "Content Profiles",
   "settingsCore.subview.recommendation": "Ranking & Metrics",
   "settingsCore.subview.storage_appearance": "Storage & Appearance",
-
   "settingsCore.validation.rec.prefilterK": "Daily Vector Prefilter budget K must be blank (defaults to daily_max × 5) or >= 1.",
   "settingsCore.validation.rec.rerankM": "Daily LLM Rerank cap M must be >= 1.",
   "settingsCore.validation.rec.rankWeightNonNegative": "Ranking weight {key} must be a non-negative number.",
   "settingsCore.validation.rec.rankWeightSumPositive": "The sum of the five global ranking weights must be > 0.",
   "settingsCore.validation.rec.feedbackWeightNonNegative": "Feedback signal weight {key} must be a non-negative number.",
-
   "settingsCore.validation.cp.dailyMaxItems": "Daily total cap must be an integer between 1 and 500",
   "settingsCore.validation.cp.maxTopicRatio": "Max single-topic ratio must be between 0.05 and 1",
   "settingsCore.validation.cp.minScore": "Min passing score for {label} must be between 0 and 10",
@@ -19,7 +17,6 @@
   "settingsCore.validation.cp.quotaMaxDaily": "Daily cap for {label} must be an integer between 1 and 500",
   "settingsCore.validation.cp.quotaMaxTopicRatio": "Single-topic ratio for {label} must be between 0.05 and 1",
   "settingsCore.validation.cp.quotaMaxPerSource": "Per-source cap for {label} must be an integer between 1 and 500",
-
   "settingsCore.metrics.likeRate": "Like Rate",
   "settingsCore.metrics.dislikeRate": "Dislike Rate",
   "settingsCore.metrics.effectiveReadRate": "Effective Read Rate",
@@ -28,7 +25,6 @@
   "settingsCore.metrics.exposureRatio": "{count} / {exposures} impressions",
   "settingsCore.metrics.poolSize": "{count, plural, one {Selected Pool: # item} other {Selected Pool: # items}}",
   "settingsCore.metrics.diversityHint": "Higher means a more diverse Selected Pool",
-
   "settingsCore.version.diffFailed": "Failed to diff versions: {error}",
   "settingsCore.version.rolledBack": "Rolled back to v{target} (active: v{active})",
   "settingsCore.version.rollbackFailed": "Rollback failed: {error}",
@@ -48,7 +44,6 @@
   "settingsCore.version.diffToAria": "Diff target version",
   "settingsCore.version.comparing": "Comparing…",
   "settingsCore.version.compare": "Compare",
-
   "settingsCore.profiles.loadPersonaFailed": "Failed to load Interest Profile history: {error}",
   "settingsCore.profiles.loadRuleHistoryFailed": "Failed to load Personalized Scoring Rules history: {error}",
   "settingsCore.profiles.evolved": "Profile evolved: Interest Profile v{version} and {count, plural, one {# personalized scoring rule} other {# personalized scoring rules}}",
@@ -69,7 +64,6 @@
   "settingsCore.profiles.personaHistoryTitle": "Natural-Language Interest Profile Versions",
   "settingsCore.profiles.personaHistorySubtitle": "Periodically evolved by external LLM from your behavior (triggered every 10+ new effective interactions). Keeps last 30 versions with line diff and one-click rollback.",
   "settingsCore.profiles.personaHistoryEmpty": "No Interest Profile versions yet. Complete cold start or click \"Evolve Profile Now\" to generate v1.",
-
   "settingsCore.storage.tabsAria": "Storage & Appearance sub-tabs",
   "settingsCore.storage.tabCorpus": "Directories",
   "settingsCore.storage.tabAppearance": "Appearance",
@@ -115,7 +109,6 @@
   "settingsCore.storage.mountPath": "Mount Path",
   "settingsCore.storage.builtinDefault": "Built-in Default",
   "settingsCore.storage.removeSkillsAria": "Remove Skills directory",
-
   "settingsCore.appearance.loading": "Loading appearance & widget settings…",
   "settingsCore.appearance.title": "Appearance & Window Behavior",
   "settingsCore.appearance.desc": "All changes take effect immediately and auto-save.",
@@ -156,7 +149,6 @@
   "settingsCore.appearance.widgetMinSizeHint": "Min size locked at {width}×{height}px (fits at least 2 items × 20 chars/line)",
   "settingsCore.appearance.customWidgetFontAria": "Custom widget font name",
   "settingsCore.appearance.customWidgetFontPlaceholder": "Enter installed system font, e.g., LXGW WenKai or PingFang SC",
-
   "settingsCore.search.rss.label": "RSS Feeds & OPML Import",
   "settingsCore.search.rss.keywords": "rss opml feed subscribe import route",
   "settingsCore.search.search.label": "6-Platform Active Search Quotas",
@@ -188,7 +180,6 @@
   "settingsCore.nav.tabsAria": "Settings sections",
   "settingsCore.nav.invalidParams": "Invalid parameters",
   "settingsCore.nav.pendingCommit": "Pending save",
-
   "settingsCore.readiness.title": "Setup Checklist",
   "settingsCore.readiness.modelReady": "AI Model / Fallback Ready",
   "settingsCore.readiness.modelPending": "Configure AI Model",
@@ -198,13 +189,11 @@
   "settingsCore.readiness.rssPending": "Import RSS Feeds",
   "settingsCore.readiness.engineOnline": "Engine Online",
   "settingsCore.readiness.engineOffline": "Engine Offline",
-
   "settingsCore.autoSave.saving": "Saving…",
   "settingsCore.autoSave.invalid": "Fix invalid parameters to auto-save",
   "settingsCore.autoSave.failed": "Auto-save failed; check configuration",
   "settingsCore.autoSave.saved": "Saved",
   "settingsCore.autoSave.idle": "All changes auto-save · Destructive actions confirm",
-
   "settingsCore.notify.loadProfilesFailed": "Failed to load Content Profiles: {error}",
   "settingsCore.notify.loadSettingsFailed": "Failed to load settings: {error}",
   "settingsCore.notify.updateAppearanceFailed": "Failed to update appearance: {error}",
@@ -227,8 +216,6 @@
   "settingsCore.notify.profileImportFailed": "Failed to import Content Profile: {error}",
   "settingsCore.notify.autoSaveSettingsFailed": "Failed to auto-save settings",
   "settingsCore.notify.errorWithDetail": "{message}: {error}",
-  "settingsCore.notify.opmlImported": "OPML imported: {imported} new feeds, {total} total",
-  "settingsCore.notify.opmlImportFailed": "Failed to import OPML: {error}",
   "settingsCore.notify.ditingUpdateFailed": "Failed to check Diting update: {error}",
   "settingsCore.notify.refreshJobsFailed": "Failed to refresh job logs: {error}",
   "settingsCore.notify.platformLoginFailed": "Failed to open login: {error}",
@@ -265,7 +252,6 @@
   "settingsCore.notify.skillDirRemoved": "Removed Skills directory: {path}",
   "settingsCore.notify.skillDirRemoveFailed": "Failed to remove Skills directory",
   "settingsCore.notify.pickSkillDirTitle": "Select Pi Agent Skills Directory",
-
   "settingsCore.modal.storageSwitch.title": "Switch Data Root Directory",
   "settingsCore.modal.storageSwitch.bodyDefault": "Restoring data root to the default path. All subdirectories will follow automatically. Choose whether to migrate existing data to the new location.",
   "settingsCore.modal.storageSwitch.bodyCustom": "Switching data root. All subdirectories (config, database, wiki, cache, social media, uploads, exports, sessions) will follow automatically. Choose whether to migrate existing data.",
@@ -278,7 +264,6 @@
   "settingsCore.modal.storageSwitch.switchOnly": "Switch Only (Keep Files in Place)",
   "settingsCore.modal.storageSwitch.movingAndSwitching": "Migrating & Switching…",
   "settingsCore.modal.storageSwitch.moveAndSwitch": "Move Files & Switch",
-
   "settingsCore.modal.reset.bookmarksTitle": "Clear & Re-Sync Social Bookmarks",
   "settingsCore.modal.reset.feedTitle": "Clear Fetched RSS Content",
   "settingsCore.modal.reset.activeSearchTitle": "Clear Active Search Content",

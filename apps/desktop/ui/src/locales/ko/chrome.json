@@ -147,9 +147,9 @@
   "chrome.palette.act.shortcuts.title": "키보드 단축키 보기",
   "chrome.palette.act.shortcuts.subtitle": "읽기, 탐색 및 집필의 모든 단축키 빠르게 익히기",
   "chrome.palette.act.shortcuts.keywords": "shortcut hotkey help 단축키 도움말",
-  "chrome.palette.set.sources.title": "설정 · 수집원 및 브라우저 진단",
-  "chrome.palette.set.sources.subtitle": "OPML 가져오기, RSS 구독원 관리, 능동 검색 및 브라우저 연결",
-  "chrome.palette.set.sources.keywords": "opml rss chrome diting browser 수집원 브라우저 진단 로그인",
+  "chrome.palette.set.sources.title": "설정 · 검색 및 소셜 및 브라우저 진단",
+  "chrome.palette.set.sources.subtitle": "능동 검색, 외부 즐겨찾기 및 브라우저 연결 진단 구성",
+  "chrome.palette.set.sources.keywords": "chrome diting browser 검색 소셜 즐겨찾기 브라우저 진단 로그인",
   "chrome.palette.set.progress.title": "설정 · 수집 진행률 및 실시간 로그",
   "chrome.palette.set.progress.subtitle": "관심 포인트 생성, RSS, 검색, 북마크 및 번역 진행률 보기",
   "chrome.palette.set.progress.keywords": "progress log translate coldstart 진행률 로그 번역 콜드스타트",
@@ -213,5 +213,8 @@
   "chrome.approval.deny": "실행 거부",
   "chrome.approval.allow": "이번 실행 허용",
   "chrome.search.clear": "검색 지우기",
-  "chrome.split.resizeAria": "드래그하여 분할 너비 조절, 더블 클릭하여 초기화"
+  "chrome.split.resizeAria": "드래그하여 분할 너비 조절, 더블 클릭하여 초기화",
+  "chrome.palette.set.rss.title": "설정 · RSS / OPML 구독원",
+  "chrome.palette.set.rss.subtitle": "기본 구독 팩, 태그 활성화/차단 규칙 및 OPML 가져오기 관리",
+  "chrome.palette.set.rss.keywords": "rss opml feed 구독원 팩 태그 차단 가져오기 라우팅"
 }

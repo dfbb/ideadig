@@ -603,6 +603,14 @@ test("Source code coverage scan: 0 unextracted hardcoded CJK UI literals remain 
         /ev\.detail\.includes\("(?:失败|降级|未连接|上限|跳过|不存在)"\)/,
       ],
     ],
+    [
+      "views/settings/rssSourcesController.ts",
+      [
+        /^\s*"(?:合集|优先级|主题|平台|类型|语言|来源|自定义|其他)",$/,
+        /^\s*(?:合集|优先级|主题|平台|类型|语言|来源|自定义|其他):\s*"settingsSub\.rss\.dim\.\w+",$/,
+        /^\s*"(?:合集|优先级|主题|平台|类型|语言|来源)\/[^"]+":\s*"settingsSub\.rss\.tag\.\w+",$/,
+      ],
+    ],
   ]);
 
   const sourceFiles = walkFiles(UI_SRC_DIR, (fullPath, name) => {

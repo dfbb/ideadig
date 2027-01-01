@@ -43,6 +43,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         corpus_count,
         wiki_page_count,
         unread_feed_count,
+        rss_enabled_count,
         runtime,
         active_search_runtime,
         bookmark_sync_runtime,
@@ -56,6 +57,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         let wiki_store = st.wiki_store();
         let interests_ready = st.task_coordinator().has_interests_ready();
         let (corpus_count, unread_feed_count) = db.sidebar_counts().map_err(|e| e.to_string())?;
+        let rss_enabled_count = db.count_enabled_rss_sources().map_err(|e| e.to_string())?;
         let wiki_page_count = wiki_store.page_count().map_err(|e| e.to_string())?;
         let runtime = st.task_coordinator().rss_status_snapshot();
         let active_search_runtime = st.task_coordinator().active_search_status_snapshot();
@@ -79,6 +81,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
             corpus_count,
             wiki_page_count,
             unread_feed_count,
+            rss_enabled_count,
             runtime,
             active_search_runtime,
             bookmark_sync_runtime,
@@ -116,6 +119,7 @@ pub async fn build_app_status(state: &Arc<AppState>) -> Result<AppStatus, String
         corpus_count,
         wiki_page_count,
         unread_feed_count,
+        rss_enabled_count,
         syncing: runtime.syncing,
         sync_stage: runtime.sync_stage,
         sync_progress_pct: runtime.sync_progress_pct,
@@ -594,13 +598,12 @@ pub async fn list_block_rules(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn add_block_rule(
+pub async fn apply_add_block_rule(
+    state: &Arc<AppState>,
     req: AddBlockRuleRequest,
-    state: State<'_, Arc<AppState>>,
 ) -> Result<BlockRuleDto, String> {
     let db = state.db();
-    tokio::task::spawn_blocking(move || {
+    let rule = tokio::task::spawn_blocking(move || {
         ideadig_core::FeedPoolAndFeedback::add_block_rule(
             &db,
             block_rule_kind_to_core(req.kind),
@@ -611,7 +614,36 @@ pub async fn add_block_rule(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    Ok(rule)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn add_block_rule(
+    req: AddBlockRuleRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BlockRuleDto, String> {
+    apply_add_block_rule(state.inner(), req).await
+}
+
+pub async fn apply_remove_block_rule(
+    state: &Arc<AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let db = state.db();
+    let removed = tokio::task::spawn_blocking(move || {
+        ideadig_core::FeedPoolAndFeedback::remove_block_rule(&db, &id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if removed {
+        state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    }
+    Ok(removed)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -619,13 +651,7 @@ pub async fn remove_block_rule(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
-    let db = state.db();
-    tokio::task::spawn_blocking(move || {
-        ideadig_core::FeedPoolAndFeedback::remove_block_rule(&db, &id)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    apply_remove_block_rule(state.inner(), id).await
 }
 
 pub async fn hydrate_feed_item(
@@ -1019,7 +1045,6 @@ pub async fn query_rss_directory_tree(
                 id: row.id,
                 source_id: row.source_id,
                 source_title: row.source_title,
-                source_category: row.source_category,
                 feed_date: row.feed_date,
                 title: row.title,
                 translated_title: row.translated_title,

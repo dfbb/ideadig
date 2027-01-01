@@ -4,13 +4,11 @@
   "settingsCore.subview.content_profiles": "コンテンツ設定",
   "settingsCore.subview.recommendation": "推薦戦略と推薦効果",
   "settingsCore.subview.storage_appearance": "ストレージと外観",
-
   "settingsCore.validation.rec.prefilterK": "1 日のベクトル事前スクリーニング予算 K は空欄（デフォルト daily_max × 5 を使用）または 1 以上である必要があります。",
   "settingsCore.validation.rec.rerankM": "1 日の精密ランキング上限 M は 1 以上である必要があります。",
   "settingsCore.validation.rec.rankWeightNonNegative": "推薦スコア重み {key} は負でない数値である必要があります。",
   "settingsCore.validation.rec.rankWeightSumPositive": "5 つのグローバル推薦スコア重みの合計は 0 より大きい必要があります。",
   "settingsCore.validation.rec.feedbackWeightNonNegative": "フィードバック信号重み {key} は負でない数値である必要があります。",
-
   "settingsCore.validation.cp.dailyMaxItems": "1 日の総上限は 1–500 の整数である必要があります",
   "settingsCore.validation.cp.maxTopicRatio": "単一トピック比率上限は 0.05–1 の間である必要があります",
   "settingsCore.validation.cp.minScore": "{label} の最低通過スコアは 0–10 の間である必要があります",
@@ -19,7 +17,6 @@
   "settingsCore.validation.cp.quotaMaxDaily": "{label} の 1 日上限は 1–500 の整数である必要があります",
   "settingsCore.validation.cp.quotaMaxTopicRatio": "{label} の単一トピック比率は 0.05–1 の間である必要があります",
   "settingsCore.validation.cp.quotaMaxPerSource": "{label} の単一ソース上限は 1–500 の整数である必要があります",
-
   "settingsCore.metrics.likeRate": "いいね率",
   "settingsCore.metrics.dislikeRate": "低評価率",
   "settingsCore.metrics.effectiveReadRate": "有効閲覧率",
@@ -28,7 +25,6 @@
   "settingsCore.metrics.exposureRatio": "{count} / {exposures} 回表示",
   "settingsCore.metrics.poolSize": "{count, plural, other {選定プール計 # 件}}",
   "settingsCore.metrics.diversityHint": "高いほど選定プールの多様性が高いことを示します",
-
   "settingsCore.version.diffFailed": "バージョン差分の比較に失敗しました：{error}",
   "settingsCore.version.rolledBack": "v{target} にロールバックしました（現在有効なバージョン v{active}）",
   "settingsCore.version.rollbackFailed": "ロールバックに失敗しました：{error}",
@@ -48,7 +44,6 @@
   "settingsCore.version.diffToAria": "差分比較の対象バージョン",
   "settingsCore.version.comparing": "比較中…",
   "settingsCore.version.compare": "比較",
-
   "settingsCore.profiles.loadPersonaFailed": "興味プロファイル履歴の読み込みに失敗しました：{error}",
   "settingsCore.profiles.loadRuleHistoryFailed": "パーソナライズ評価ルール履歴の読み込みに失敗しました：{error}",
   "settingsCore.profiles.evolved": "プロファイル更新が完了しました：興味プロファイル v{version} と {count} 件のパーソナライズ評価ルールを生成しました",
@@ -69,7 +64,6 @@
   "settingsCore.profiles.personaHistoryTitle": "自然言語興味プロファイル履歴",
   "settingsCore.profiles.personaHistorySubtitle": "外部 LLM がユーザー行動に基づき周期的に更新します（新規有効操作 10 件以上でトリガー）。最新 30 バージョンを保持し、行単位の差分比較とワンクリックのロールバックに対応しています。",
   "settingsCore.profiles.personaHistoryEmpty": "興味プロファイルバージョンがまだ生成されていません。コールドスタートを完了するか、「今すぐプロファイルを更新」をクリックすると v1 が生成されます。",
-
   "settingsCore.storage.tabsAria": "ストレージ・ディレクトリ・外観サブタブ",
   "settingsCore.storage.tabCorpus": "ディレクトリ設定",
   "settingsCore.storage.tabAppearance": "外観設定",
@@ -115,7 +109,6 @@
   "settingsCore.storage.mountPath": "パスをマウント",
   "settingsCore.storage.builtinDefault": "内蔵デフォルト",
   "settingsCore.storage.removeSkillsAria": "Skills ディレクトリを削除",
-
   "settingsCore.appearance.loading": "外観とウィジェット設定を読み込み中…",
   "settingsCore.appearance.title": "外観とウインドウ動作",
   "settingsCore.appearance.desc": "すべての変更は即座に反映され、自動保存されます。",
@@ -156,7 +149,6 @@
   "settingsCore.appearance.widgetMinSizeHint": "最小サイズ固定 {width}×{height}px（最低 2 件 × 1 行 20 文字を保証）",
   "settingsCore.appearance.customWidgetFontAria": "カスタムウィジェットフォント名",
   "settingsCore.appearance.customWidgetFontPlaceholder": "システムにインストール済みのフォント名を入力（例：Hiragino Sans や PingFang SC）",
-
   "settingsCore.search.rss.label": "RSS 購読ソースと OPML インポート",
   "settingsCore.search.rss.keywords": "rss opml feed 購読 インポート ルーティング",
   "settingsCore.search.search.label": "6 プラットフォーム検索クォータ",
@@ -188,7 +180,6 @@
   "settingsCore.nav.tabsAria": "設定セクション",
   "settingsCore.nav.invalidParams": "修正が必要なパラメータがあります",
   "settingsCore.nav.pendingCommit": "確定待ち",
-
   "settingsCore.readiness.title": "初期化チェックリスト",
   "settingsCore.readiness.modelReady": "AI モデル / フォールバック準備完了",
   "settingsCore.readiness.modelPending": "AI モデル未設定",
@@ -198,13 +189,11 @@
   "settingsCore.readiness.rssPending": "RSS 購読未インポート",
   "settingsCore.readiness.engineOnline": "収集エンジンオンライン",
   "settingsCore.readiness.engineOffline": "収集エンジン未準備",
-
   "settingsCore.autoSave.saving": "自動保存中…",
   "settingsCore.autoSave.invalid": "修正が必要なパラメータがあります。有効になると自動保存されます",
   "settingsCore.autoSave.failed": "自動保存に失敗しました。設定を確認してください",
   "settingsCore.autoSave.saved": "自動保存済み",
   "settingsCore.autoSave.idle": "すべての変更は自動保存されます · 重要な操作には確認が必要です",
-
   "settingsCore.notify.loadProfilesFailed": "コンテンツ設定の読み込みに失敗しました：{error}",
   "settingsCore.notify.loadSettingsFailed": "設定の読み込みに失敗しました：{error}",
   "settingsCore.notify.updateAppearanceFailed": "外観設定の更新に失敗しました：{error}",
@@ -227,8 +216,6 @@
   "settingsCore.notify.profileImportFailed": "コンテンツ設定のインポートに失敗しました：{error}",
   "settingsCore.notify.autoSaveSettingsFailed": "設定の自動保存に失敗しました",
   "settingsCore.notify.errorWithDetail": "{message}：{error}",
-  "settingsCore.notify.opmlImported": "OPML インポート完了：{imported} 件のソースを追加、合計 {total} 件の購読ソース",
-  "settingsCore.notify.opmlImportFailed": "OPML のインポートに失敗しました：{error}",
   "settingsCore.notify.ditingUpdateFailed": "Diting の更新チェックに失敗しました：{error}",
   "settingsCore.notify.refreshJobsFailed": "ジョブログの更新に失敗しました：{error}",
   "settingsCore.notify.platformLoginFailed": "ログインの呼び出しに失敗しました：{error}",
@@ -265,7 +252,6 @@
   "settingsCore.notify.skillDirRemoved": "Skills ディレクトリを削除しました：{path}",
   "settingsCore.notify.skillDirRemoveFailed": "Skills ディレクトリの削除に失敗しました",
   "settingsCore.notify.pickSkillDirTitle": "Pi Agent Skills ディレクトリを選択",
-
   "settingsCore.modal.storageSwitch.title": "データルートディレクトリを切り替え",
   "settingsCore.modal.storageSwitch.bodyDefault": "データルートディレクトリをデフォルトパスに戻します。すべてのサブディレクトリが自動で追従します。元のディレクトリの既存コンテンツを新しいディレクトリへ移行するか選択してください。",
   "settingsCore.modal.storageSwitch.bodyCustom": "データルートディレクトリを切り替えます。すべてのサブディレクトリ（設定・データベース・Wiki・キャッシュ・SNS 画像・アップロード・エクスポート・セッション）が自動で追従します。元のディレクトリの既存コンテンツを新しいディレクトリへ移行するか選択してください。",
@@ -278,7 +264,6 @@
   "settingsCore.modal.storageSwitch.switchOnly": "ディレクトリのみ切り替え（データを移動しない）",
   "settingsCore.modal.storageSwitch.movingAndSwitching": "移行して切り替え中…",
   "settingsCore.modal.storageSwitch.moveAndSwitch": "元ディレクトリの内容を移動して切り替え",
-
   "settingsCore.modal.reset.bookmarksTitle": "取得済み SNS ブックマークをクリアして再取得",
   "settingsCore.modal.reset.feedTitle": "取得済み RSS コンテンツをクリア",
   "settingsCore.modal.reset.activeSearchTitle": "取得済みアクティブ検索コンテンツをクリア",

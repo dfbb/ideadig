@@ -24,6 +24,7 @@ import {
 import { ExternalBookmarksCard } from "./collection/ExternalBookmarksCard";
 import { LiveSyncLogPanel } from "./collection/LiveSyncLogPanel";
 import { PipelineTrackCard } from "./collection/PipelineTrackCard";
+import { RssSourcesPanel } from "./collection/RssSourcesPanel";
 import { ScheduleJobLogsPanel } from "./collection/ScheduleJobLogsPanel";
 import { BACKEND_SYNC_DONE_STAGE, type PendingResetAction } from "./collection/shared";
 import { SourcesPanel } from "./collection/SourcesPanel";
@@ -34,6 +35,7 @@ export type { PendingResetAction };
 interface CollectionScheduleSubviewProps {
   activeTab: CollectionTab;
   onTabChange: (tab: CollectionTab) => void;
+  refreshToken?: number;
   settings: SettingsConfig | null;
   loadingSettings: boolean;
   contentProfilesList: ContentProfileDto[];
@@ -67,7 +69,6 @@ interface CollectionScheduleSubviewProps {
   ) => Promise<boolean>;
   onScheduleSettingsSave: (next: SettingsConfig) => void;
   onFlushSettingsSave: () => void;
-  onOpmlFile: (file: File) => void;
   onRefreshChrome: () => void;
   onCheckDitingUpdate: () => void;
   onPlatformLogin: (platform: string) => void;
@@ -89,6 +90,7 @@ interface CollectionScheduleSubviewProps {
 export function CollectionScheduleSubview({
   activeTab,
   onTabChange,
+  refreshToken = 0,
   settings,
   loadingSettings,
   contentProfilesList,
@@ -119,7 +121,6 @@ export function CollectionScheduleSubview({
   onCommitSettings,
   onScheduleSettingsSave,
   onFlushSettingsSave,
-  onOpmlFile,
   onRefreshChrome,
   onCheckDitingUpdate,
   onPlatformLogin,
@@ -309,6 +310,7 @@ export function CollectionScheduleSubview({
         <div className="segmented" role="tablist" aria-label={t("settingsSub.collection.tabs.ariaLabel")}>
           {(
             [
+              ["rss", t("settingsSub.collection.tabs.rss")],
               ["sources", t("settingsSub.collection.tabs.sources")],
               ["progress", t("settingsSub.collection.tabs.progress")],
               ["schedule", t("settingsSub.collection.tabs.schedule")],
@@ -328,6 +330,14 @@ export function CollectionScheduleSubview({
         </div>
       </div>
 
+      {activeTab === "rss" && (
+        <RssSourcesPanel
+          contentProfilesList={contentProfilesList}
+          refreshToken={refreshToken}
+          onNotify={onNotify}
+        />
+      )}
+
       {activeTab === "sources" && (
         <SourcesPanel
           settings={settings}
@@ -341,7 +351,6 @@ export function CollectionScheduleSubview({
           onCommitSettings={onCommitSettings}
           onScheduleSettingsSave={onScheduleSettingsSave}
           onFlushSettingsSave={onFlushSettingsSave}
-          onOpmlFile={onOpmlFile}
           onRefreshChrome={onRefreshChrome}
           onCheckDitingUpdate={onCheckDitingUpdate}
           onPlatformLogin={onPlatformLogin}

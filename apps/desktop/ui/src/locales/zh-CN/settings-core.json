@@ -4,13 +4,11 @@
   "settingsCore.subview.content_profiles": "内容配置",
   "settingsCore.subview.recommendation": "推荐策略与推荐效果",
   "settingsCore.subview.storage_appearance": "存储、目录与界面",
-
   "settingsCore.validation.rec.prefilterK": "单日向量初筛预算 K 必须为空（使用默认 daily_max × 5）或大于等于 1。",
   "settingsCore.validation.rec.rerankM": "单日精排上限 M 必须大于等于 1。",
   "settingsCore.validation.rec.rankWeightNonNegative": "推荐分权重 {key} 必须为非负数字。",
   "settingsCore.validation.rec.rankWeightSumPositive": "五项全局推荐分权重之和必须大于 0。",
   "settingsCore.validation.rec.feedbackWeightNonNegative": "反馈信号权重 {key} 必须为非负数字。",
-
   "settingsCore.validation.cp.dailyMaxItems": "每日总上限须为 1–500 的整数",
   "settingsCore.validation.cp.maxTopicRatio": "单话题占比上限须在 0.05–1 之间",
   "settingsCore.validation.cp.minScore": "{label} 的最低通过分须在 0–10 之间",
@@ -19,7 +17,6 @@
   "settingsCore.validation.cp.quotaMaxDaily": "{label} 的每日上限须为 1–500 的整数",
   "settingsCore.validation.cp.quotaMaxTopicRatio": "{label} 的单话题占比须在 0.05–1 之间",
   "settingsCore.validation.cp.quotaMaxPerSource": "{label} 的单来源上限须为 1–500 的整数",
-
   "settingsCore.metrics.likeRate": "点赞率",
   "settingsCore.metrics.dislikeRate": "点踩率",
   "settingsCore.metrics.effectiveReadRate": "有效阅读率",
@@ -28,7 +25,6 @@
   "settingsCore.metrics.exposureRatio": "{count} / {exposures} 次曝光",
   "settingsCore.metrics.poolSize": "{count, plural, other {入选池共 # 篇}}",
   "settingsCore.metrics.diversityHint": "越高代表入选池越多样",
-
   "settingsCore.version.diffFailed": "对比版本差异失败：{error}",
   "settingsCore.version.rolledBack": "已回滚至 v{target}（当前生效版本 v{active}）",
   "settingsCore.version.rollbackFailed": "回滚失败：{error}",
@@ -48,7 +44,6 @@
   "settingsCore.version.diffToAria": "差异对比目标版本",
   "settingsCore.version.comparing": "对比中…",
   "settingsCore.version.compare": "对比",
-
   "settingsCore.profiles.loadPersonaFailed": "加载兴趣画像历史失败：{error}",
   "settingsCore.profiles.loadRuleHistoryFailed": "加载个性化评分规则历史失败：{error}",
   "settingsCore.profiles.evolved": "已完成画像演化：生成兴趣画像 v{version} 与 {count} 份个性化评分规则",
@@ -69,7 +64,6 @@
   "settingsCore.profiles.personaHistoryTitle": "自然语言兴趣画像版本",
   "settingsCore.profiles.personaHistorySubtitle": "外部 LLM 根据用户行为周期性演化（每新增 ≥ 10 篇有效交互触发），保留最近 30 个版本，支持行级差异对比与一键回滚。",
   "settingsCore.profiles.personaHistoryEmpty": "尚未生成兴趣画像版本。完成冷启动或点击「立即演化画像」即可生成 v1。",
-
   "settingsCore.storage.tabsAria": "存储、目录与界面子页签",
   "settingsCore.storage.tabCorpus": "目录设置",
   "settingsCore.storage.tabAppearance": "界面设置",
@@ -115,7 +109,6 @@
   "settingsCore.storage.mountPath": "挂载路径",
   "settingsCore.storage.builtinDefault": "内置默认",
   "settingsCore.storage.removeSkillsAria": "移除 Skills 目录",
-
   "settingsCore.appearance.loading": "正在读取界面与 Widget 设置…",
   "settingsCore.appearance.title": "外观与窗口行为",
   "settingsCore.appearance.desc": "所有改动立即生效并自动保存。",
@@ -156,7 +149,6 @@
   "settingsCore.appearance.widgetMinSizeHint": "最小尺寸锁定 {width}×{height}px（保证至少 2 条 × 每行 20 字）",
   "settingsCore.appearance.customWidgetFontAria": "自定义 Widget 字体名称",
   "settingsCore.appearance.customWidgetFontPlaceholder": "输入系统已安装字体名，如 LXGW WenKai 或 PingFang SC",
-
   "settingsCore.search.rss.label": "RSS 订阅源与 OPML 导入",
   "settingsCore.search.rss.keywords": "rss opml feed 订阅 导入 路由",
   "settingsCore.search.search.label": "6 平台主动搜索配额",
@@ -188,7 +180,6 @@
   "settingsCore.nav.tabsAria": "设置分区",
   "settingsCore.nav.invalidParams": "存在待修正参数",
   "settingsCore.nav.pendingCommit": "等待提交",
-
   "settingsCore.readiness.title": "初始化检查清单",
   "settingsCore.readiness.modelReady": "AI 模型 / 兜底已就绪",
   "settingsCore.readiness.modelPending": "待配置 AI 模型",
@@ -198,13 +189,11 @@
   "settingsCore.readiness.rssPending": "待导入 RSS 订阅",
   "settingsCore.readiness.engineOnline": "采集引擎在线",
   "settingsCore.readiness.engineOffline": "采集引擎未就绪",
-
   "settingsCore.autoSave.saving": "正在自动保存…",
   "settingsCore.autoSave.invalid": "存在待修正参数，合法后将自动保存",
   "settingsCore.autoSave.failed": "自动保存失败，请检查配置",
   "settingsCore.autoSave.saved": "已自动保存",
   "settingsCore.autoSave.idle": "所有更改自动保存 · 敏感操作需确认",
-
   "settingsCore.notify.loadProfilesFailed": "加载内容配置失败：{error}",
   "settingsCore.notify.loadSettingsFailed": "加载设置失败：{error}",
   "settingsCore.notify.updateAppearanceFailed": "更新界面设置失败：{error}",
@@ -227,8 +216,6 @@
   "settingsCore.notify.profileImportFailed": "导入内容配置失败：{error}",
   "settingsCore.notify.autoSaveSettingsFailed": "自动保存设置失败",
   "settingsCore.notify.errorWithDetail": "{message}：{error}",
-  "settingsCore.notify.opmlImported": "OPML 导入完成：新增 {imported} 个源，共 {total} 个订阅源",
-  "settingsCore.notify.opmlImportFailed": "导入 OPML 失败：{error}",
   "settingsCore.notify.ditingUpdateFailed": "检查 Diting 更新失败：{error}",
   "settingsCore.notify.refreshJobsFailed": "刷新任务日志失败：{error}",
   "settingsCore.notify.platformLoginFailed": "唤起登录失败：{error}",
@@ -265,7 +252,6 @@
   "settingsCore.notify.skillDirRemoved": "已移除 Skills 目录：{path}",
   "settingsCore.notify.skillDirRemoveFailed": "移除 Skills 目录失败",
   "settingsCore.notify.pickSkillDirTitle": "选择 Pi Agent Skills 目录",
-
   "settingsCore.modal.storageSwitch.title": "切换数据主目录",
   "settingsCore.modal.storageSwitch.bodyDefault": "即将将数据主目录恢复为默认路径，所有子目录将自动跟随。请选择是否将原目录已有内容一并迁移到新目录。",
   "settingsCore.modal.storageSwitch.bodyCustom": "即将切换数据主目录，所有子目录（配置、数据库、Wiki、缓存、社媒图片、上传、导出、会话）将自动跟随。请选择是否将原目录已有内容一并迁移到新目录。",
@@ -278,7 +264,6 @@
   "settingsCore.modal.storageSwitch.switchOnly": "仅切换目录（不移动内容）",
   "settingsCore.modal.storageSwitch.movingAndSwitching": "迁移并切换中…",
   "settingsCore.modal.storageSwitch.moveAndSwitch": "移动原目录内容并切换",
-
   "settingsCore.modal.reset.bookmarksTitle": "清空已抓取社媒收藏并重新抓取",
   "settingsCore.modal.reset.feedTitle": "清空已抓取的 RSS 内容",
   "settingsCore.modal.reset.activeSearchTitle": "清空已抓取的主动搜索内容",

@@ -147,9 +147,9 @@
   "chrome.palette.act.shortcuts.title": "查看鍵盤快速鍵一覽",
   "chrome.palette.act.shortcuts.subtitle": "快速掌握閱讀、導覽與創作的全部快速鍵",
   "chrome.palette.act.shortcuts.keywords": "shortcut hotkey help 快速鍵 說明",
-  "chrome.palette.set.sources.title": "設定 · 擷取來源與瀏覽器診斷",
-  "chrome.palette.set.sources.subtitle": "匯入 OPML、管理 RSS 訂閱來源、主動搜尋與瀏覽器連線",
-  "chrome.palette.set.sources.keywords": "opml rss chrome diting browser 擷取來源 瀏覽器 診斷 登入",
+  "chrome.palette.set.sources.title": "設定 · 搜尋與社群及瀏覽器診斷",
+  "chrome.palette.set.sources.subtitle": "設定主動搜尋、外部收藏與瀏覽器連線診斷",
+  "chrome.palette.set.sources.keywords": "chrome diting browser 搜尋 社群 收藏 瀏覽器 診斷 登入",
   "chrome.palette.set.progress.title": "設定 · 擷取進度與即時日誌",
   "chrome.palette.set.progress.subtitle": "查看關注點生成、RSS、搜尋、收藏與翻譯進度",
   "chrome.palette.set.progress.keywords": "progress log translate coldstart 進度 日誌 翻譯 冷啟動",
@@ -213,5 +213,8 @@
   "chrome.approval.deny": "拒絕執行",
   "chrome.approval.allow": "允許本次執行",
   "chrome.search.clear": "清空搜尋",
-  "chrome.split.resizeAria": "拖曳調整分欄寬度，雙擊重設"
+  "chrome.split.resizeAria": "拖曳調整分欄寬度，雙擊重設",
+  "chrome.palette.set.rss.title": "設定 · RSS / OPML 訂閱來源",
+  "chrome.palette.set.rss.subtitle": "管理內建訂閱包、標籤啟用／封鎖規則與 OPML 匯入",
+  "chrome.palette.set.rss.keywords": "rss opml feed 訂閱來源 訂閱包 標籤 封鎖 匯入 路由"
 }

@@ -63,6 +63,12 @@ export const commands = {
 	markFeedItemReadQuiet: (itemId: string, widgetOnly: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("mark_feed_item_read_quiet", { item_id: itemId, widget_only: widgetOnly }, options),
 	saveSettings: (settings: SettingsConfig_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SettingsConfig_Serialize>("save_settings", { settings }, options),
 	importOpml: (req: ImportOpmlRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImportOpmlResult>("import_opml", { req }, options),
+	getRssOverview: (options?: InvokeOptions) => __TAURI_INVOKE<RssOverviewDto>("get_rss_overview", undefined, options),
+	listRssSources: (req: ListRssSourcesRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<RssSourcePageDto_Serialize>("list_rss_sources", { req }, options),
+	setRssTagRule: (req: SetRssTagRuleRequest, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_rss_tag_rule", { req }, options),
+	setRssSourceOverride: (req: SetRssSourceOverrideRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SetRssSourceOverrideResult>("set_rss_source_override", { req }, options),
+	setRssSourceRoute: (id: string, profileRoute: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_rss_source_route", { id, profile_route: profileRoute }, options),
+	deleteRssSource: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<DeleteRssSourceResult>("delete_rss_source", { id }, options),
 	testApiConnectivity: (req: TestApiConnectivityRequest_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<ApiConnectivityResult_Serialize>("test_api_connectivity", { req }, options),
 	testFreeServices: (req: TestFreeServicesRequest_Deserialize | null, options?: InvokeOptions) => __TAURI_INVOKE<FreeServicesTestResult_Serialize>("test_free_services", { req }, options),
 	discoverFreeLlmEndpoints: (options?: InvokeOptions) => __TAURI_INVOKE<DiscoverFreeLlmResult>("discover_free_llm_endpoints", undefined, options),
@@ -203,6 +209,7 @@ export type AppStatus_Deserialize = {
 	corpus_count: number,
 	wiki_page_count: number,
 	unread_feed_count: number,
+	rss_enabled_count: number,
 	syncing: boolean,
 	sync_stage?: string | null,
 	sync_progress_pct?: number | null,
@@ -237,6 +244,7 @@ export type AppStatus_Serialize = {
 	corpus_count: number,
 	wiki_page_count: number,
 	unread_feed_count: number,
+	rss_enabled_count: number,
 	syncing: boolean,
 	sync_stage: string | null,
 	sync_progress_pct: number | null,
@@ -596,6 +604,10 @@ export type DailySyncResultDto = {
 	fetched_total: number,
 	clustered_total: number,
 	new_bookmarks: number,
+};
+
+export type DeleteRssSourceResult = {
+	outcome: RssDeleteOutcomeDto,
 };
 
 export type DiffLineKindDto = "unchanged" | "added" | "removed";
@@ -1013,8 +1025,14 @@ export type ImportOpmlRequest_Serialize = {
 };
 
 export type ImportOpmlResult = {
-	imported_count: number,
-	total_feeds: number,
+	added: number,
+	merged: number,
+	already_uploaded: number,
+	invalid: number,
+	auto_allowed: number,
+	still_blocked: number,
+	silent: number,
+	total_sources: number,
 };
 
 export type InterestDirectionDto = {
@@ -1111,6 +1129,20 @@ export type JobRunRecord_Serialize = {
 };
 
 export type JobStatus = "running" | "succeeded" | "failed" | "cancelled";
+
+export type ListRssSourcesRequest = ListRssSourcesRequest_Serialize | ListRssSourcesRequest_Deserialize;
+
+export type ListRssSourcesRequest_Deserialize = {
+	filter: RssSourceFilterDto_Deserialize,
+	offset: number,
+	limit: number,
+};
+
+export type ListRssSourcesRequest_Serialize = {
+	filter: RssSourceFilterDto_Serialize,
+	offset: number,
+	limit: number,
+};
 
 export type LoadCommentsRequest = LoadCommentsRequest_Serialize | LoadCommentsRequest_Deserialize;
 
@@ -1542,13 +1574,14 @@ export type ResolvedFilterStepDto_Serialize = {
 	recorded_at: string,
 };
 
+export type RssDeleteOutcomeDto = "deleted" | "reverted";
+
 export type RssDirectoryEntryDto = RssDirectoryEntryDto_Serialize | RssDirectoryEntryDto_Deserialize;
 
 export type RssDirectoryEntryDto_Deserialize = {
 	id: string,
 	source_id?: string | null,
 	source_title: string,
-	source_category?: string | null,
 	feed_date: string,
 	title: string,
 	translated_title?: string | null,
@@ -1566,7 +1599,6 @@ export type RssDirectoryEntryDto_Serialize = {
 	id: string,
 	source_id: string | null,
 	source_title: string,
-	source_category: string | null,
 	feed_date: string,
 	title: string,
 	translated_title: string | null,
@@ -1592,29 +1624,98 @@ export type RssDirectoryRequest_Serialize = {
 	query: string | null,
 };
 
-export type RssFeedSource = RssFeedSource_Serialize | RssFeedSource_Deserialize;
+export type RssOverrideDto = "follow" | "allow" | "block";
 
-export type RssFeedSource_Deserialize = {
+export type RssOverviewDto = {
+	total: number,
+	enabled: number,
+	blocked: number,
+	silent: number,
+	user_uploaded: number,
+	tags: RssTagDto[],
+};
+
+export type RssSourceDto = RssSourceDto_Serialize | RssSourceDto_Deserialize;
+
+export type RssSourceDto_Deserialize = {
 	id: string,
 	title: string,
 	xml_url: string,
-	category?: string | null,
-	enabled: boolean,
+	tags: string[],
+	status: RssSourceStatusDto,
+	reason: RssSourceReasonDto,
+	matched_tags: string[],
+	is_builtin: boolean,
+	is_user_uploaded: boolean,
+	profile_route?: string | null,
 	last_sync_at?: string | null,
 	last_error?: string | null,
-	profile_route?: string | null,
 };
 
-export type RssFeedSource_Serialize = {
+export type RssSourceDto_Serialize = {
 	id: string,
 	title: string,
 	xml_url: string,
-	category: string | null,
-	enabled: boolean,
+	tags: string[],
+	status: RssSourceStatusDto,
+	reason: RssSourceReasonDto,
+	matched_tags: string[],
+	is_builtin: boolean,
+	is_user_uploaded: boolean,
+	profile_route: string | null,
 	last_sync_at: string | null,
 	last_error: string | null,
-	profile_route: string | null,
 };
+
+export type RssSourceFilterDto = RssSourceFilterDto_Serialize | RssSourceFilterDto_Deserialize;
+
+export type RssSourceFilterDto_Deserialize = {
+	query?: string | null,
+	tags: string[],
+	status?: RssSourceStatusDto | null,
+};
+
+export type RssSourceFilterDto_Serialize = {
+	query: string | null,
+	tags: string[],
+	status: RssSourceStatusDto | null,
+};
+
+export type RssSourcePageDto = RssSourcePageDto_Serialize | RssSourcePageDto_Deserialize;
+
+export type RssSourcePageDto_Deserialize = {
+	total: number,
+	items: RssSourceDto_Deserialize[],
+};
+
+export type RssSourcePageDto_Serialize = {
+	total: number,
+	items: RssSourceDto_Serialize[],
+};
+
+export type RssSourceReasonDto = "single_block" | "single_allow" | "upload_allow" | "blocked_tag" | "enabled_tag" | "default_silent";
+
+export type RssSourceStatusDto = "enabled" | "blocked" | "silent";
+
+export type RssSourceTargetDto = RssSourceTargetDto_Serialize | RssSourceTargetDto_Deserialize;
+
+export type RssSourceTargetDto_Deserialize = ({ ids: string[] }) & { filter?: never } | ({ filter: {
+	filter: RssSourceFilterDto_Deserialize,
+	expected_count: number,
+} }) & { ids?: never };
+
+export type RssSourceTargetDto_Serialize = ({ ids: string[] }) & { filter?: never } | ({ filter: {
+	filter: RssSourceFilterDto_Serialize,
+	expected_count: number,
+} }) & { ids?: never };
+
+export type RssTagDto = {
+	tag: string,
+	total: number,
+	effect: RssTagEffectDto,
+};
+
+export type RssTagEffectDto = "neutral" | "enabled" | "blocked";
 
 export type RunColdStartRequest = RunColdStartRequest_Serialize | RunColdStartRequest_Deserialize;
 
@@ -1641,10 +1742,30 @@ export type SaveContentProfileRequest = {
 	enrichment_md: string,
 };
 
+export type SetRssSourceOverrideRequest = SetRssSourceOverrideRequest_Serialize | SetRssSourceOverrideRequest_Deserialize;
+
+export type SetRssSourceOverrideRequest_Deserialize = {
+	target: RssSourceTargetDto_Deserialize,
+	action: RssOverrideDto,
+};
+
+export type SetRssSourceOverrideRequest_Serialize = {
+	target: RssSourceTargetDto_Serialize,
+	action: RssOverrideDto,
+};
+
+export type SetRssSourceOverrideResult = {
+	affected: number,
+};
+
+export type SetRssTagRuleRequest = {
+	tag: string,
+	effect: RssTagEffectDto,
+};
+
 export type SettingsConfig = SettingsConfig_Serialize | SettingsConfig_Deserialize;
 
 export type SettingsConfig_Deserialize = {
-	rss_feeds: RssFeedSource_Deserialize[],
 	active_search_platforms: PlatformToggleConfig_Deserialize[],
 	active_search_max_per_hour?: number,
 	active_search_interval_mins?: number,
@@ -1700,7 +1821,6 @@ export type SettingsConfig_Deserialize = {
 };
 
 export type SettingsConfig_Serialize = {
-	rss_feeds: RssFeedSource_Serialize[],
 	active_search_platforms: PlatformToggleConfig_Serialize[],
 	active_search_max_per_hour: number,
 	active_search_interval_mins: number,

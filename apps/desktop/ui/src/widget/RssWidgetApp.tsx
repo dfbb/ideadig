@@ -19,7 +19,6 @@ import { emitWidgetShowMain } from "../lib/hostEvents";
 import { findLatestAvailableDate } from "../lib/readingFlowSession";
 import { isTrackRefreshStage } from "../lib/runtimeEventStore";
 import {
-  getSettings,
   getTodayLocalDate,
   getUiAppearance,
   listFeed,
@@ -28,6 +27,7 @@ import {
   onFeedTitlesTranslated,
   onGuiFeedReadState,
   onRssFeedCleared,
+  onRssSourcesChanged,
   onSyncProgress,
   onUiPrefsUpdated,
   openExternalPath,
@@ -118,7 +118,6 @@ export default function RssWidgetApp() {
   const measureOneLineRef = useRef<HTMLDivElement | null>(null);
   const measureRowsRef = useRef<HTMLDivElement | null>(null);
   const widgetFeedModeRef = useRef<WidgetFeedMode>("all");
-  const rssSourceTitlesRef = useRef<Map<string, string> | null>(null);
   const lastLoadedDateRef = useRef<string>(getTodayLocalDate());
   const fetchSeqRef = useRef(0);
   const dismissedIdsRef = useRef<Set<string>>(new Set());
@@ -358,7 +357,6 @@ export default function RssWidgetApp() {
     const dayRolledOver = today !== lastLoadedDateRef.current;
     if (dayRolledOver) {
       dismissedIdsRef.current.clear();
-      rssSourceTitlesRef.current = null;
     }
     if (clearFirst || dayRolledOver) {
       pendingFlushIdsRef.current.clear();
@@ -375,13 +373,6 @@ export default function RssWidgetApp() {
     try {
       const loadForDate = async (targetDate: string): Promise<WidgetEntry[]> => {
         if (targetMode === "recommended") {
-          let rssMap = rssSourceTitlesRef.current;
-          if (!rssMap) {
-            rssMap = await getSettings()
-              .then((cfg) => new Map(cfg.rss_feeds.map((f) => [f.id, f.title])))
-              .catch(() => new Map<string, string>());
-            rssSourceTitlesRef.current = rssMap;
-          }
           const rows = await listFeed({
             tab: "recommended",
             date: targetDate,
@@ -403,7 +394,7 @@ export default function RssWidgetApp() {
               translated_title: r.translated_title,
               source_title: "",
               platform: r.platform,
-              rss_source_title: rssMap.get(r.source_id),
+              rss_source_title: r.source_title,
               author: r.author,
               url: r.canonical_url,
               read_state: r.read_state,
@@ -601,7 +592,6 @@ export default function RssWidgetApp() {
 
     void onSyncProgress((ev) => {
       if (active && isTrackRefreshStage("rss", ev)) {
-        rssSourceTitlesRef.current = null;
         void fetchWidgetItems();
       }
     }).then(register);
@@ -619,9 +609,13 @@ export default function RssWidgetApp() {
     void onRssFeedCleared(() => {
       if (!active) return;
       dismissedIdsRef.current.clear();
-      rssSourceTitlesRef.current = null;
       setPageIndex(0);
       void fetchWidgetItems(undefined, true);
+    }).then(register);
+
+    void onRssSourcesChanged(() => {
+      if (!active) return;
+      void fetchWidgetItems();
     }).then(register);
 
     void onGuiFeedReadState(({ item_id, read_state }) => {

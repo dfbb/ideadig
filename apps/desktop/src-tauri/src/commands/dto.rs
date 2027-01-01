@@ -279,6 +279,7 @@ pub struct AppStatus {
     pub corpus_count: u32,
     pub wiki_page_count: u32,
     pub unread_feed_count: u32,
+    pub rss_enabled_count: u32,
     pub syncing: bool,
     pub sync_stage: Option<String>,
     pub sync_progress_pct: Option<u32>,
@@ -539,7 +540,6 @@ pub struct RssDirectoryEntryDto {
     pub id: String,
     pub source_id: Option<String>,
     pub source_title: String,
-    pub source_category: Option<String>,
     pub feed_date: String,
     pub title: String,
     pub translated_title: Option<String>,
@@ -1413,19 +1413,6 @@ pub struct SaveContentProfileRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
-pub struct RssFeedSource {
-    pub id: String,
-    pub title: String,
-    pub xml_url: String,
-    pub category: Option<String>,
-    pub enabled: bool,
-    pub last_sync_at: Option<String>,
-    pub last_error: Option<String>,
-    #[serde(default)]
-    pub profile_route: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct PlatformToggleConfig {
     pub platform: String,
     pub enabled: bool,
@@ -1668,7 +1655,6 @@ impl From<RecommendationConfigDto> for RecommendationConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SettingsConfig {
-    pub rss_feeds: Vec<RssFeedSource>,
     pub active_search_platforms: Vec<PlatformToggleConfig>,
     #[serde(default = "default_active_search_max_per_hour_u32")]
     pub active_search_max_per_hour: u32,
@@ -1769,8 +1755,141 @@ pub struct ImportOpmlRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ImportOpmlResult {
-    pub imported_count: u32,
-    pub total_feeds: u32,
+    pub added: u32,
+    pub merged: u32,
+    pub already_uploaded: u32,
+    pub invalid: u32,
+    pub auto_allowed: u32,
+    pub still_blocked: u32,
+    pub silent: u32,
+    pub total_sources: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssSourceStatusDto {
+    Enabled,
+    Blocked,
+    Silent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssSourceReasonDto {
+    SingleBlock,
+    SingleAllow,
+    UploadAllow,
+    BlockedTag,
+    EnabledTag,
+    DefaultSilent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssTagEffectDto {
+    Neutral,
+    Enabled,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssOverrideDto {
+    Follow,
+    Allow,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssDeleteOutcomeDto {
+    Deleted,
+    Reverted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RssTagDto {
+    pub tag: String,
+    pub total: u32,
+    pub effect: RssTagEffectDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RssOverviewDto {
+    pub total: u32,
+    pub enabled: u32,
+    pub blocked: u32,
+    pub silent: u32,
+    pub user_uploaded: u32,
+    pub tags: Vec<RssTagDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RssSourceFilterDto {
+    pub query: Option<String>,
+    pub tags: Vec<String>,
+    pub status: Option<RssSourceStatusDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ListRssSourcesRequest {
+    pub filter: RssSourceFilterDto,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RssSourceDto {
+    pub id: String,
+    pub title: String,
+    pub xml_url: String,
+    pub tags: Vec<String>,
+    pub status: RssSourceStatusDto,
+    pub reason: RssSourceReasonDto,
+    pub matched_tags: Vec<String>,
+    pub is_builtin: bool,
+    pub is_user_uploaded: bool,
+    pub profile_route: Option<String>,
+    pub last_sync_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RssSourcePageDto {
+    pub total: u32,
+    pub items: Vec<RssSourceDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SetRssTagRuleRequest {
+    pub tag: String,
+    pub effect: RssTagEffectDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RssSourceTargetDto {
+    Ids(Vec<String>),
+    Filter {
+        filter: RssSourceFilterDto,
+        expected_count: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SetRssSourceOverrideRequest {
+    pub target: RssSourceTargetDto,
+    pub action: RssOverrideDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SetRssSourceOverrideResult {
+    pub affected: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DeleteRssSourceResult {
+    pub outcome: RssDeleteOutcomeDto,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]

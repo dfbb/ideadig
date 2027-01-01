@@ -46,6 +46,7 @@ export type PreviewEventMap = {
   interest_generation_event: InterestGenerationEvent;
   ui_prefs_updated: UiPrefsDto_Serialize;
   rss_feed_cleared: null;
+  rss_sources_changed: null;
   widget_item_read: string;
   gui_feed_read_state: GuiFeedReadStateEvent;
   widget_open_feed_item: WidgetOpenItemEvent;
@@ -95,6 +96,7 @@ export interface PreviewStore extends PreviewStateData {
   emitLocalEvent: PreviewEventEmitter;
   currentUiPrefs(): UiPrefsDto_Serialize;
   isBlocked(item: FeedItemDto_Serialize): boolean;
+  syncSourceBlockRule(sourceId: string, blocked: boolean): void;
   getPoolOrdered(feedDate: string | null): FeedItemDto_Serialize[];
   applyFeedbackAdjustmentAndReorder(item: FeedItemDto_Serialize): FeedItemDto_Serialize[];
   buildFeedbackResult(
@@ -135,15 +137,31 @@ export function createPreviewStore(emitLocalEvent: PreviewEventEmitter): Preview
     },
     isBlocked(item) {
       if (store.previewBlockRules.length === 0) return false;
-      const sourceValues = [item.source_id, item.source_title ?? "", item.platform].map((s) =>
-        s.toLowerCase()
-      );
       const topicValues = item.topics.map((t) => t.toLowerCase());
       return store.previewBlockRules.some((rule) => {
-        const target = rule.value.toLowerCase();
-        if (rule.kind === "source") return sourceValues.includes(target);
-        return topicValues.includes(target);
+        if (rule.kind === "source") return rule.value === item.source_id;
+        return topicValues.includes(rule.value.toLowerCase());
       });
+    },
+    syncSourceBlockRule(sourceId, blocked) {
+      if (blocked) {
+        if (!store.previewBlockRules.some((r) => r.kind === "source" && r.value === sourceId)) {
+          store.previewBlockRules = [
+            ...store.previewBlockRules,
+            {
+              id: `blk-${Date.now()}-${store.previewBlockRules.length + 1}`,
+              kind: "source",
+              value: sourceId,
+              label: null,
+              created_at: new Date().toISOString(),
+            },
+          ];
+        }
+      } else {
+        store.previewBlockRules = store.previewBlockRules.filter(
+          (r) => !(r.kind === "source" && r.value === sourceId)
+        );
+      }
     },
     getPoolOrdered(feedDate) {
       return store.previewFeed
@@ -227,11 +245,11 @@ export function createPreviewStore(emitLocalEvent: PreviewEventEmitter): Preview
     return "unread";
     },
     filterFeed(filter) {
-      let items = store.previewFeed.filter((i) => !store.isBlocked(i));
+      let items: FeedItemDto_Serialize[];
     if (filter.tab === "bookmarks") {
-      items = items.filter((i) => i.is_bookmark || i.bookmarked_in_app);
+      items = store.previewFeed.filter((i) => i.is_bookmark || i.bookmarked_in_app);
     } else {
-      items = items.filter((i) => !i.is_bookmark);
+      items = store.previewFeed.filter((i) => !i.is_bookmark && !store.isBlocked(i));
       if (filter.date) {
         items = items.filter((i) => !i.feed_date || i.feed_date === filter.date);
       }

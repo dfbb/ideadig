@@ -18,15 +18,17 @@ use tauri_specta::{Builder as SpectaBuilder, collect_commands};
 pub use content_profiles::content_profiles_state_dto;
 pub use dto::*;
 pub use feed::{
-    apply_pool_feedback, build_app_status, clear_active_search_feed, clear_rss_feed,
-    hydrate_feed_item, load_feed_item_detail, query_bookmark_tree, query_feed_items,
-    query_rss_directory_tree, resolve_item_filter_log,
+    apply_add_block_rule, apply_pool_feedback, apply_remove_block_rule, build_app_status,
+    clear_active_search_feed, clear_rss_feed, hydrate_feed_item, load_feed_item_detail,
+    query_bookmark_tree, query_feed_items, query_rss_directory_tree, resolve_item_filter_log,
 };
 pub use pi::list_pi_sessions;
 pub use profile::dto_to_skeleton_interests;
 pub use settings::{
-    WidgetOpenItemEvent, apply_settings, apply_ui_appearance, build_settings_dto,
-    mark_item_read_quiet, read_ui_appearance, resolve_widget_open_item,
+    WidgetOpenItemEvent, apply_rss_source_override, apply_rss_source_route, apply_rss_tag_rule,
+    apply_settings, apply_ui_appearance, build_settings_dto, import_opml_from_request,
+    load_rss_overview, mark_item_read_quiet, query_rss_sources, read_ui_appearance,
+    remove_rss_source, resolve_widget_open_item,
 };
 pub use studio::list_studio_projects;
 pub use translation::{
@@ -115,6 +117,12 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         settings::mark_feed_item_read_quiet,
         settings::save_settings,
         settings::import_opml,
+        settings::get_rss_overview,
+        settings::list_rss_sources,
+        settings::set_rss_tag_rule,
+        settings::set_rss_source_override,
+        settings::set_rss_source_route,
+        settings::delete_rss_source,
         settings::test_api_connectivity,
         settings::test_free_services,
         settings::discover_free_llm_endpoints,

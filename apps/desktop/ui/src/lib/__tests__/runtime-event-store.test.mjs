@@ -242,6 +242,15 @@ test("4-domain invalidation isolates feed, wiki, profile, and settings accuratel
   state = reduceRuntimeEvent(state, { type: "rss_feed_cleared" }, ctx).next;
   assert.deepEqual(state.versions, { feed: 4, wiki: 1, profile: 1, settings: 2 });
 
+  // rss_sources_changed -> feed + settings + refreshStatus
+  const rssSourcesRes = reduceRuntimeEvent(state, { type: "rss_sources_changed" }, ctx);
+  state = rssSourcesRes.next;
+  assert.deepEqual(rssSourcesRes.effects, {
+    invalidated: ["feed", "settings"],
+    refreshStatus: true,
+  });
+  assert.deepEqual(state.versions, { feed: 5, wiki: 1, profile: 1, settings: 3 });
+
   // terminal bookmark_sync_progress -> feed + settings
   state = reduceRuntimeEvent(
     state,
@@ -251,11 +260,11 @@ test("4-domain invalidation isolates feed, wiki, profile, and settings accuratel
     },
     ctx
   ).next;
-  assert.deepEqual(state.versions, { feed: 5, wiki: 1, profile: 1, settings: 3 });
+  assert.deepEqual(state.versions, { feed: 6, wiki: 1, profile: 1, settings: 4 });
 
   // local_model_health_changed -> settings only
   state = reduceRuntimeEvent(state, { type: "local_model_health_changed" }, ctx).next;
-  assert.deepEqual(state.versions, { feed: 5, wiki: 1, profile: 1, settings: 4 });
+  assert.deepEqual(state.versions, { feed: 6, wiki: 1, profile: 1, settings: 5 });
 
   // persona_evolved -> profile only
   state = reduceRuntimeEvent(
@@ -266,7 +275,7 @@ test("4-domain invalidation isolates feed, wiki, profile, and settings accuratel
     },
     ctx
   ).next;
-  assert.deepEqual(state.versions, { feed: 5, wiki: 1, profile: 2, settings: 4 });
+  assert.deepEqual(state.versions, { feed: 6, wiki: 1, profile: 2, settings: 5 });
 
   // interest_generation_event completed/cancelled -> profile + feed + wiki (not settings)
   state = reduceRuntimeEvent(
@@ -287,7 +296,7 @@ test("4-domain invalidation isolates feed, wiki, profile, and settings accuratel
     },
     ctx
   ).next;
-  assert.deepEqual(state.versions, { feed: 6, wiki: 2, profile: 3, settings: 4 });
+  assert.deepEqual(state.versions, { feed: 7, wiki: 2, profile: 3, settings: 5 });
 
   // interest_generation_event failed -> no domain bump
   state = reduceRuntimeEvent(
@@ -309,11 +318,11 @@ test("4-domain invalidation isolates feed, wiki, profile, and settings accuratel
     },
     ctx
   ).next;
-  assert.deepEqual(state.versions, { feed: 6, wiki: 2, profile: 3, settings: 4 });
+  assert.deepEqual(state.versions, { feed: 7, wiki: 2, profile: 3, settings: 5 });
 
   // storage_directory_switched -> all 4 domains
   state = reduceRuntimeEvent(state, { type: "storage_directory_switched" }, ctx).next;
-  assert.deepEqual(state.versions, { feed: 7, wiki: 3, profile: 4, settings: 5 });
+  assert.deepEqual(state.versions, { feed: 8, wiki: 3, profile: 4, settings: 6 });
 });
 
 test("hostEvents hub deduplicates native listen per event per window and cleans up on last unsubscribe", async () => {

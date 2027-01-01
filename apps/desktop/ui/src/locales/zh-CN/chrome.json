@@ -25,7 +25,6 @@
   "chrome.sidebar.shortcutsTooltip": "键盘快捷键一览 (?)",
   "chrome.sidebar.toggleThemeTooltip": "切换浅色/深色外观",
   "chrome.sidebar.toggleThemeAria": "切换浅色或深色主题",
-
   "chrome.syncPill.stage.rss": "RSS 拉取",
   "chrome.syncPill.stage.bookmarks": "平台收藏",
   "chrome.syncPill.stage.dedupe": "去重聚类",
@@ -76,7 +75,6 @@
   "chrome.syncPill.syncDisabledTooltip": "请先生成关注点后再开始抓取",
   "chrome.syncPill.syncTooltip": "并行启动 RSS、6 平台主动搜索与社媒收藏独立抓取线程",
   "chrome.syncPill.syncingAll": "全部同步中",
-
   "chrome.activity.regionAria": "实时采集与后台活动",
   "chrome.activity.title": "后台采集与任务中心",
   "chrome.activity.fullProgress": "完整进度",
@@ -97,7 +95,6 @@
   "chrome.activity.run": "运行",
   "chrome.activity.startTrackTooltip": "启动{label}",
   "chrome.activity.recentLogs": "最近动态",
-
   "chrome.palette.modalTitle": "全局命令面板",
   "chrome.palette.inputPlaceholder": "跳转工作区、搜索设置项、执行同步或检索知识库与文章…",
   "chrome.palette.inputAria": "全局命令与检索",
@@ -150,9 +147,9 @@
   "chrome.palette.act.shortcuts.title": "查看键盘快捷键一览",
   "chrome.palette.act.shortcuts.subtitle": "快速掌握阅读、导航与创作的全部快捷键",
   "chrome.palette.act.shortcuts.keywords": "shortcut hotkey help 快捷键 帮助",
-  "chrome.palette.set.sources.title": "设置 · 采集源与浏览器诊断",
-  "chrome.palette.set.sources.subtitle": "导入 OPML、管理 RSS 订阅源、主动搜索与浏览器连接",
-  "chrome.palette.set.sources.keywords": "opml rss chrome diting browser 采集源 浏览器 诊断 登录",
+  "chrome.palette.set.sources.title": "设置 · 搜索与社媒及浏览器诊断",
+  "chrome.palette.set.sources.subtitle": "配置主动搜索、外部收藏与浏览器连接诊断",
+  "chrome.palette.set.sources.keywords": "chrome diting browser 搜索 社媒 收藏 浏览器 诊断 登录",
   "chrome.palette.set.progress.title": "设置 · 采集进度与实时日志",
   "chrome.palette.set.progress.subtitle": "查看关注点生成、RSS、搜索、收藏与翻译进度",
   "chrome.palette.set.progress.keywords": "progress log translate coldstart 进度 日志 翻译 冷启动",
@@ -174,7 +171,6 @@
   "chrome.palette.set.appearance.title": "设置 · 主题外观、字体与桌面组件",
   "chrome.palette.set.appearance.subtitle": "切换 13 款配色主题、调整字号与桌面 RSS 悬浮组件",
   "chrome.palette.set.appearance.keywords": "appearance theme font widget tray 主题 字体 桌面组件 托盘",
-
   "chrome.shortcuts.subtitle": "全键盘高效操作，在输入框内打字时单键快捷键自动停用",
   "chrome.shortcuts.closeAria": "关闭快捷键一览",
   "chrome.shortcuts.group.global": "全局导航",
@@ -212,13 +208,13 @@
   "chrome.shortcuts.item.submitInline": "提交行内关键词 / PPT 微调指令",
   "chrome.shortcuts.item.submitStance": "提交个人立场编辑 / 上传新写作",
   "chrome.shortcuts.item.cancelInline": "取消当前行内编辑",
-
   "chrome.approval.title": "Pi Agent 工具执行确认",
   "chrome.approval.requestTool": "会话请求调用工具 {tool}。",
   "chrome.approval.deny": "拒绝执行",
   "chrome.approval.allow": "允许本次执行",
-
   "chrome.search.clear": "清空搜索",
-
-  "chrome.split.resizeAria": "拖动调整分栏宽度，双击重置"
+  "chrome.split.resizeAria": "拖动调整分栏宽度，双击重置",
+  "chrome.palette.set.rss.title": "设置 · RSS / OPML 订阅源",
+  "chrome.palette.set.rss.subtitle": "管理内置订阅包、标签启用/屏蔽规则与 OPML 导入",
+  "chrome.palette.set.rss.keywords": "rss opml feed 订阅源 订阅包 标签 屏蔽 导入 路由"
 }

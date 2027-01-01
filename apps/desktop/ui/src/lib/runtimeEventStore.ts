@@ -34,6 +34,7 @@ export type RuntimeDomainEvent =
   | { type: "active_search_progress"; payload: SyncProgressEvent }
   | { type: "bookmark_sync_progress"; payload: SyncProgressEvent }
   | { type: "rss_feed_cleared" }
+  | { type: "rss_sources_changed" }
   | { type: "feed_titles_translated" }
   | { type: "content_translation_progress"; payload: ContentTranslationEvent }
   | { type: "wiki_evolved"; payload: WikiEvolvedEvent }
@@ -230,7 +231,8 @@ export function reduceRuntimeEvent(
       return reduceTrackProgress(state, "active_search", event.payload, ctx);
     case "bookmark_sync_progress":
       return reduceTrackProgress(state, "bookmarks", event.payload, ctx);
-    case "rss_feed_cleared": {
+    case "rss_feed_cleared":
+    case "rss_sources_changed": {
       const invalidated: InvalidationDomain[] = ["feed", "settings"];
       return {
         next: { ...state, versions: bumpVersions(state.versions, invalidated) },

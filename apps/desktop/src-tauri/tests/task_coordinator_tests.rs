@@ -737,11 +737,15 @@ async fn bookmark_sync_and_active_search_do_not_block_or_wait_for_slow_rss_sync(
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    h.db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["src_rss_slow".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable src_rss_slow");
 
     // Resident shared module pointers remain identical across accesses.
     assert!(Arc::ptr_eq(
@@ -845,11 +849,15 @@ async fn cancelling_slow_rss_sync_releases_lock_records_cancelled_event_and_allo
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    h.db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["src_rss_cancel".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable src_rss_cancel");
 
     let (idle_cancelled, _) = h.coordinator.cancel_task(CoordinatorTaskKind::RssSync);
     assert!(!idle_cancelled);
@@ -1110,11 +1118,15 @@ async fn dual_track_sync_and_manual_trigger_share_single_flight_persona_evolutio
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    h.db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["src_rss_mf5".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable src_rss_mf5");
     h.stub_state.block_p27();
 
     h.db.save_interest_persona_version("persona v1", None, 0, "bootstrap_v1")

@@ -319,7 +319,7 @@ test("Slice 3: previewAdapter retains 30 persona/rule versions, computes diffs/r
   assert.deepEqual(jevKeys, []);
 });
 
-test("Slice 4: ipc exposes and dispatches all 90 bindings.ts commands with exact Rust invoke names", async () => {
+test("Slice 4: ipc exposes and dispatches all 96 bindings.ts commands with exact Rust invoke names", async () => {
   const bindingsSrc = fs.readFileSync(path.join(libDir, "bindings.ts"), "utf8");
   const start = bindingsSrc.indexOf("export const commands = {");
   const end = bindingsSrc.indexOf("\n};", start);
@@ -327,7 +327,7 @@ test("Slice 4: ipc exposes and dispatches all 90 bindings.ts commands with exact
   const entries = [...block.matchAll(/^\t(\w+): .*?__TAURI_INVOKE<[^>]+>\("([^"]+)"/gm)].map(
     (m) => ({ fnName: m[1], rustCmd: m[2] })
   );
-  assert.equal(entries.length, 90);
+  assert.equal(entries.length, 96);
   assert.equal("markWidgetItemClicked" in ipc, false);
 
   await withTauriMock(async (calls) => {
@@ -596,6 +596,7 @@ test("Slice 9: ipc routes all host event subscriptions including persona/chrome/
     ["onPersonaEvolved", "persona_evolved", { version: 2, trigger_reason: "auto", effective_n_baseline: 10 }],
     ["onChromeDisconnectPrompt", "chrome_disconnect_prompt", null],
     ["onLocalModelHealthChanged", "local_model_health_changed", null],
+    ["onRssSourcesChanged", "rss_sources_changed", null],
   ];
 
   const { emitPreviewHostEvent } = await import(
@@ -629,4 +630,166 @@ test("Slice 9: ipc routes all host event subscriptions including persona/chrome/
     .filter((rel) => rel !== "lib/hostEvents.ts" && rel !== "lib/bindings.ts")
     .filter((rel) => fs.readFileSync(path.join(uiSrcRoot, rel), "utf8").includes("@tauri-apps/api/event"));
   assert.deepEqual(offending, []);
+});
+
+test("Slice 10: previewAdapter aligns block semantics, bookmark exemptions, directory filtering, rss_sources_changed events, and RSS commands", async () => {
+  const emitted = [];
+  const adapter = createPreviewAdapter((event, payload) => emitted.push({ event, payload }));
+  const countRssChanged = () => emitted.filter((e) => e.event === "rss_sources_changed").length;
+
+  // SettingsConfig omits rss_feeds; AppStatus reports rss_enabled_count
+  const settings = await adapter.getSettings();
+  assert.equal("rss_feeds" in settings, false);
+  const status = await adapter.getAppStatus();
+  assert.equal(typeof status.rss_enabled_count, "number");
+  assert.ok(status.rss_enabled_count > 0);
+
+  // Source blocking matches ONLY exact case-sensitive source_id (not title, platform, or other case)
+  const wrongCase = await adapter.addBlockRule({ kind: "source", value: "SRC-HN", label: null });
+  const byTitle = await adapter.addBlockRule({ kind: "source", value: "Hacker News", label: null });
+  const byPlatform = await adapter.addBlockRule({ kind: "source", value: "hn", label: null });
+  assert.equal(countRssChanged(), 3);
+  assert.equal((await adapter.listFeed({ tab: "all" })).length, 3);
+  assert.equal((await adapter.listBlockRules("source")).length, 3);
+
+  // Dedupe: source is exact case-sensitive; topic is case-insensitive
+  const exactDup = await adapter.addBlockRule({ kind: "source", value: "SRC-HN", label: null });
+  assert.equal(exactDup.id, wrongCase.id);
+  const topicA = await adapter.addBlockRule({ kind: "topic", value: "Crypto", label: null });
+  const topicB = await adapter.addBlockRule({ kind: "topic", value: "crypto", label: null });
+  assert.equal(topicB.id, topicA.id);
+  assert.equal((await adapter.listBlockRules("topic")).length, 1);
+
+  assert.equal(await adapter.removeBlockRule(wrongCase.id), true);
+  assert.equal(await adapter.removeBlockRule(byTitle.id), true);
+  assert.equal(await adapter.removeBlockRule(byPlatform.id), true);
+  assert.equal(await adapter.removeBlockRule(topicA.id), true);
+  const beforeNoopRemove = countRssChanged();
+  assert.equal(await adapter.removeBlockRule("does-not-exist"), false);
+  assert.equal(countRssChanged(), beforeNoopRemove);
+
+  // Blocking an RSS source hides it from listFeed, listRssDirectoryTree, and non-bookmark getFeedItemDetail
+  const rssRule = await adapter.addBlockRule({ kind: "source", value: "src-rss-systems", label: null });
+  assert.equal((await adapter.listFeed({ tab: "all" })).some((i) => i.id === "feed-3"), false);
+  const dirAfterBlock = await adapter.listRssDirectoryTree({ date: "2026-12-25" });
+  assert.equal(dirAfterBlock.some((e) => e.id === "feed-3"), false);
+  await assert.rejects(() => adapter.getFeedItemDetail({ item_id: "feed-3" }), /未找到对应条目/);
+  assert.equal(await adapter.removeBlockRule(rssRule.id), true);
+  const dirAfterUnblock = await adapter.listRssDirectoryTree({ date: "2026-12-25" });
+  assert.ok(dirAfterUnblock.some((e) => e.id === "feed-3"));
+  assert.ok(dirAfterUnblock.every((e) => !("source_category" in e)));
+
+  // Blocking a bookmark's source does NOT hide it from bookmarks tab or getFeedItemDetail
+  const bmRule = await adapter.addBlockRule({ kind: "source", value: "src-twitter-bm", label: null });
+  assert.equal((await adapter.listFeed({ tab: "bookmarks" })).length, 1);
+  assert.equal((await adapter.getFeedItemDetail({ item_id: "feed-bm-1" })).id, "feed-bm-1");
+  await adapter.removeBlockRule(bmRule.id);
+
+  // RSS overview, list, tag rule, override (lowercase ids / filter + expected_count), route, importOpml, delete/revert
+  const overview = await adapter.getRssOverview();
+  assert.equal(overview.total, 3);
+  assert.ok(overview.tags.some((t) => t.tag === "来源/用户上传"));
+  const page = await adapter.listRssSources({ filter: { query: null, tags: [], status: null }, offset: 0, limit: 50 });
+  assert.equal(page.total, 3);
+
+  const beforeWrites = countRssChanged();
+  await adapter.setRssTagRule({ tag: "主题/人工智能", effect: "blocked" });
+  assert.equal(countRssChanged(), beforeWrites + 1);
+
+  const byIds = await adapter.setRssSourceOverride({
+    target: { ids: ["rss-1"] },
+    action: "block",
+  });
+  assert.equal(byIds.affected, 1);
+  assert.equal(countRssChanged(), beforeWrites + 2);
+  const blockedList = await adapter.listRssSources({
+    filter: { query: null, tags: [], status: "blocked" },
+    offset: 0,
+    limit: 50,
+  });
+  assert.equal(blockedList.items[0].id, "rss-1");
+  assert.equal(blockedList.items[0].reason, "single_block");
+
+  await assert.rejects(() =>
+    adapter.setRssSourceOverride({
+      target: { filter: { filter: { query: null, tags: [], status: "blocked" }, expected_count: 99 } },
+      action: "follow",
+    })
+  );
+  const byFilter = await adapter.setRssSourceOverride({
+    target: { filter: { filter: { query: null, tags: [], status: "blocked" }, expected_count: 1 } },
+    action: "allow",
+  });
+  assert.equal(byFilter.affected, 1);
+
+  await adapter.setRssSourceRoute("rss-1", "tech-news");
+  const routed = await adapter.listRssSources({
+    filter: { query: "Hacker News", tags: [], status: null },
+    offset: 0,
+    limit: 10,
+  });
+  assert.equal(routed.items[0].profile_route, "tech-news");
+
+  const imported = await adapter.importOpml({
+    opml_xml:
+      '<opml><body><outline text="User Feed" xmlUrl="https://user.example/rss.xml"/><outline text="HN" xmlUrl="https://hnrss.org/frontpage"/></body></opml>',
+  });
+  assert.equal(imported.added, 1);
+  assert.equal(imported.merged, 1);
+  assert.equal(imported.total_sources, 4);
+
+  const reverted = await adapter.deleteRssSource("rss-1");
+  assert.equal(reverted.outcome, "reverted");
+  const userFeed = (
+    await adapter.listRssSources({
+      filter: { query: "user.example", tags: [], status: null },
+      offset: 0,
+      limit: 10,
+    })
+  ).items[0];
+  const deleted = await adapter.deleteRssSource(userFeed.id);
+  assert.equal(deleted.outcome, "deleted");
+
+  // S11: preview single-source block/unblock stays unified across previewRssSources, previewBlockRules, directory, and unread_feed_count
+  await adapter.setRssSourceOverride({
+    target: { ids: ["src-rss-systems"] },
+    action: "allow",
+  });
+  const statusBeforeBlock = await adapter.getAppStatus();
+  await adapter.setRssSourceOverride({
+    target: { ids: ["src-rss-systems"] },
+    action: "block",
+  });
+  assert.equal(
+    (await adapter.listBlockRules("source")).some((r) => r.value === "src-rss-systems"),
+    true
+  );
+  assert.equal(
+    (await adapter.listRssDirectoryTree({ date: "2026-12-25" })).some((e) => e.id === "feed-3"),
+    false
+  );
+  const statusAfterSettingsBlock = await adapter.getAppStatus();
+  assert.equal(statusAfterSettingsBlock.unread_feed_count, statusBeforeBlock.unread_feed_count - 1);
+  assert.equal(statusAfterSettingsBlock.rss_enabled_count, statusBeforeBlock.rss_enabled_count - 1);
+
+  const srcRuleToClear = (await adapter.listBlockRules("source")).find(
+    (r) => r.value === "src-rss-systems"
+  );
+  assert.ok(srcRuleToClear);
+  assert.equal(await adapter.removeBlockRule(srcRuleToClear.id), true);
+  const afterReaderUnblock = (
+    await adapter.listRssSources({
+      filter: { query: "Systems Weekly", tags: [], status: null },
+      offset: 0,
+      limit: 10,
+    })
+  ).items[0];
+  assert.notEqual(afterReaderUnblock.status, "blocked");
+  assert.equal(
+    (await adapter.getAppStatus()).unread_feed_count,
+    statusBeforeBlock.unread_feed_count
+  );
+
+  const cleared = await adapter.clearFetchedFeed();
+  assert.equal(cleared.reset_rss_sources, 3);
 });

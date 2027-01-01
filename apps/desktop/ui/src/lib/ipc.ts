@@ -31,6 +31,7 @@ import type {
   CorpusSearchRequest,
   CreateDocBlueprintRequest,
   DailySyncResult,
+  DeleteRssSourceResult,
   DiscoverFreeLlmResult,
   DitingUpdateResult,
   ExportDocRequest,
@@ -54,6 +55,7 @@ import type {
   ItemFilterLogResponse,
   JobErrorEvent,
   JobRunRecord,
+  ListRssSourcesRequest,
   LoadCommentsRequest,
   MethodologyDoc,
   MoveDesktopWidgetRequest,
@@ -81,8 +83,13 @@ import type {
   ResolveProfileSuggestionRequest,
   RssDirectoryEntry,
   RssDirectoryRequest,
+  RssOverviewDto,
+  RssSourcePageDto,
   RunColdStartRequest,
   SaveContentProfileRequest,
+  SetRssSourceOverrideRequest,
+  SetRssSourceOverrideResult,
+  SetRssTagRuleRequest,
   SettingsConfig,
   StartPptxRequest,
   StartPptxResult,
@@ -136,7 +143,7 @@ function transport(): TransportAdapter {
 const toVoid = (p: Promise<null>): Promise<void> => p.then(() => undefined);
 
 // ---------------------------------------------------------------------------
-// 90 commands aligned 1:1 with tauri-specta generated bindings.ts
+// 96 commands aligned 1:1 with tauri-specta generated bindings.ts
 // ---------------------------------------------------------------------------
 
 export const getAppStatus = (): Promise<AppStatus> => transport().getAppStatus();
@@ -269,6 +276,18 @@ export const saveSettings = (settings: SettingsConfig): Promise<SettingsConfig> 
   });
 export const importOpml = (req: ImportOpmlRequest): Promise<ImportOpmlResult> =>
   transport().importOpml(req);
+export const getRssOverview = (): Promise<RssOverviewDto> => transport().getRssOverview();
+export const listRssSources = (req: ListRssSourcesRequest): Promise<RssSourcePageDto> =>
+  transport().listRssSources(req);
+export const setRssTagRule = (req: SetRssTagRuleRequest): Promise<void> =>
+  toVoid(transport().setRssTagRule(req));
+export const setRssSourceOverride = (
+  req: SetRssSourceOverrideRequest
+): Promise<SetRssSourceOverrideResult> => transport().setRssSourceOverride(req);
+export const setRssSourceRoute = (id: string, profileRoute: string | null): Promise<void> =>
+  toVoid(transport().setRssSourceRoute(id, profileRoute));
+export const deleteRssSource = (id: string): Promise<DeleteRssSourceResult> =>
+  transport().deleteRssSource(id);
 export const testApiConnectivity = (
   req?: TestApiConnectivityRequest
 ): Promise<ApiConnectivityResult> => transport().testApiConnectivity(req ?? null);
@@ -380,6 +399,8 @@ export const onUiPrefsUpdated = (h: (e: UiPrefsConfig) => void) =>
   subscribeHostEvent("ui_prefs_updated", h);
 export const onRssFeedCleared = (h: () => void) =>
   subscribeHostEvent("rss_feed_cleared", () => h());
+export const onRssSourcesChanged = (h: () => void) =>
+  subscribeHostEvent("rss_sources_changed", () => h());
 export const onGuiFeedReadState = (h: (ev: GuiFeedReadStateEvent) => void) =>
   subscribeHostEvent("gui_feed_read_state", h);
 export const onWidgetOpenFeedItem = (h: (ev: WidgetOpenItemEvent) => void) =>

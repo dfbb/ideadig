@@ -11,30 +11,33 @@ use chrono::Utc;
 use ideadig_connectors::parse_opml;
 use ideadig_core::{
     ALL_BOOKMARK_PLATFORMS, ALL_SEARCH_PLATFORMS, AppPaths, DEFAULT_LLM_INITIAL_CONCURRENCY,
-    LlmConcurrencyLimiter, LocalGpuPriorityLimiter, PlatformToggleDraft, PoolFeedbackEvent,
-    RecommendationConfig, RssFeedDraft, RssSourceConfig, SettingsCommitDraft, SourceRow,
-    SyncTrigger, commit_settings, encode_rss_source_config, load_settings,
-    normalize_search_platform, parse_rss_source_config, reconcile_watched_dirs, same_dir_path,
+    ListRssSourcesQuery, LlmConcurrencyLimiter, LocalGpuPriorityLimiter, PlatformToggleDraft,
+    PoolFeedbackEvent, RecommendationConfig, RssDeleteOutcome, RssOverrideAction,
+    RssSourceFilter, RssSourceReason, RssSourceStatus, RssSourceTarget, RssTagEffect,
+    SettingsCommitDraft, SyncTrigger, commit_settings, load_settings, normalize_search_platform,
+    reconcile_watched_dirs, same_dir_path,
 };
 pub(super) use ideadig_core::dedup_dir_paths;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use specta::Type;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tracing::warn;
-use uuid::Uuid;
 
 use super::dto::{
     ApiConnectivityResult, CancelCollectionTaskRequest, CancelCollectionTaskResult,
     CheckDitingUpdateRequest, ChromeBridgeDiagnostics, ClearGeneratedProfileResult,
-    DiscoverFreeLlmResult, DitingUpdateResult, FeedTabFilter, FreeServiceHealthSummary,
-    FreeServicesTestResult, ImportOpmlRequest, ImportOpmlResult, JobKind, JobRunRecord, JobStatus,
-    MoveDesktopWidgetRequest, OpenExternalPathRequest, PickDirectoryRequest, PlatformAuthStatus,
-    PlatformBookmarkStat, PlatformToggleConfig, RecommendationConfigDto,
-    ResizeDesktopWidgetRequest, RssFeedSource, SettingsConfig, StorageDirectoriesStatus,
-    SyncBookmarksRequest, SyncBookmarksResult, TestApiConnectivityRequest, TestFreeServicesRequest,
-    ThemeMode, TriggerPlatformLoginRequest, TriggerPlatformLoginResult, UiAppearanceUpdateRequest,
+    DeleteRssSourceResult, DiscoverFreeLlmResult, DitingUpdateResult, FeedTabFilter,
+    FreeServiceHealthSummary, FreeServicesTestResult, ImportOpmlRequest, ImportOpmlResult,
+    JobKind, JobRunRecord, JobStatus, ListRssSourcesRequest, MoveDesktopWidgetRequest,
+    OpenExternalPathRequest, PickDirectoryRequest, PlatformAuthStatus, PlatformBookmarkStat,
+    PlatformToggleConfig, RecommendationConfigDto, ResizeDesktopWidgetRequest,
+    RssDeleteOutcomeDto, RssOverrideDto, RssOverviewDto, RssSourceDto, RssSourceFilterDto,
+    RssSourcePageDto, RssSourceReasonDto, RssSourceStatusDto, RssSourceTargetDto, RssTagDto,
+    RssTagEffectDto, SetRssSourceOverrideRequest, SetRssSourceOverrideResult,
+    SetRssTagRuleRequest, SettingsConfig, StorageDirectoriesStatus, SyncBookmarksRequest,
+    SyncBookmarksResult, TestApiConnectivityRequest, TestFreeServicesRequest, ThemeMode,
+    TriggerPlatformLoginRequest, TriggerPlatformLoginResult, UiAppearanceUpdateRequest,
     UiPrefsDto, UpdateStorageDirectoryRequest, UpdateStorageDirectoryResult, WidgetFeedMode,
 };
 use crate::connectivity::{run_api_connectivity_test, run_free_services_test};
@@ -411,7 +414,6 @@ pub async fn apply_settings(
 ) -> Result<SettingsConfig, String> {
     let paths = state.paths();
     let secrets = state.secrets();
-    let db = state.db();
     let catalog = state.task_coordinator().profile_catalog();
     let draft = SettingsCommitDraft {
         schedule_cron: settings.schedule_cron.clone(),
@@ -456,18 +458,6 @@ pub async fn apply_settings(
             .collect(),
         corpus_dirs: settings.corpus_dirs.clone(),
         skill_dirs: settings.skill_dirs.clone(),
-        rss_feeds: settings
-            .rss_feeds
-            .iter()
-            .map(|feed| RssFeedDraft {
-                id: feed.id.clone(),
-                title: feed.title.clone(),
-                xml_url: feed.xml_url.clone(),
-                category: feed.category.clone(),
-                enabled: feed.enabled,
-                profile_route: feed.profile_route.clone(),
-            })
-            .collect(),
         llm_api_key_input: settings.llm_api_key_input.clone(),
         deeplx_token_input: settings.deeplx_token_input.clone(),
         asr_api_key_input: settings.asr_api_key_input.clone(),
@@ -475,7 +465,7 @@ pub async fn apply_settings(
         local_asr_api_key_input: settings.local_asr_api_key_input.clone(),
     };
 
-    let outcome = commit_settings(&paths, &secrets, &db, &catalog, draft)
+    let outcome = commit_settings(&paths, &secrets, &catalog, draft)
         .map_err(|e| e.to_string())?;
     let changes = outcome.changes;
     state
@@ -560,75 +550,297 @@ pub async fn save_settings(
     apply_settings(state.inner(), settings).await
 }
 
+fn rss_status_to_dto(status: RssSourceStatus) -> RssSourceStatusDto {
+    match status {
+        RssSourceStatus::Enabled => RssSourceStatusDto::Enabled,
+        RssSourceStatus::Blocked => RssSourceStatusDto::Blocked,
+        RssSourceStatus::Silent => RssSourceStatusDto::Silent,
+    }
+}
+
+fn rss_status_from_dto(status: RssSourceStatusDto) -> RssSourceStatus {
+    match status {
+        RssSourceStatusDto::Enabled => RssSourceStatus::Enabled,
+        RssSourceStatusDto::Blocked => RssSourceStatus::Blocked,
+        RssSourceStatusDto::Silent => RssSourceStatus::Silent,
+    }
+}
+
+fn rss_reason_to_dto(reason: RssSourceReason) -> RssSourceReasonDto {
+    match reason {
+        RssSourceReason::SingleBlock => RssSourceReasonDto::SingleBlock,
+        RssSourceReason::SingleAllow => RssSourceReasonDto::SingleAllow,
+        RssSourceReason::UploadAllow => RssSourceReasonDto::UploadAllow,
+        RssSourceReason::BlockedTag => RssSourceReasonDto::BlockedTag,
+        RssSourceReason::EnabledTag => RssSourceReasonDto::EnabledTag,
+        RssSourceReason::DefaultSilent => RssSourceReasonDto::DefaultSilent,
+    }
+}
+
+fn rss_tag_effect_to_dto(effect: RssTagEffect) -> RssTagEffectDto {
+    match effect {
+        RssTagEffect::Neutral => RssTagEffectDto::Neutral,
+        RssTagEffect::Enabled => RssTagEffectDto::Enabled,
+        RssTagEffect::Blocked => RssTagEffectDto::Blocked,
+    }
+}
+
+fn rss_tag_effect_from_dto(effect: RssTagEffectDto) -> RssTagEffect {
+    match effect {
+        RssTagEffectDto::Neutral => RssTagEffect::Neutral,
+        RssTagEffectDto::Enabled => RssTagEffect::Enabled,
+        RssTagEffectDto::Blocked => RssTagEffect::Blocked,
+    }
+}
+
+fn rss_override_from_dto(action: RssOverrideDto) -> RssOverrideAction {
+    match action {
+        RssOverrideDto::Follow => RssOverrideAction::Follow,
+        RssOverrideDto::Allow => RssOverrideAction::Allow,
+        RssOverrideDto::Block => RssOverrideAction::Block,
+    }
+}
+
+fn rss_filter_from_dto(filter: RssSourceFilterDto) -> RssSourceFilter {
+    RssSourceFilter {
+        query: filter.query,
+        tags: filter.tags,
+        status: filter.status.map(rss_status_from_dto),
+    }
+}
+
+pub async fn import_opml_from_request(
+    state: &Arc<AppState>,
+    req: ImportOpmlRequest,
+) -> Result<ImportOpmlResult, String> {
+    let db = state.db();
+    let summary = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let xml = if let Some(raw) = req.opml_xml.filter(|s| !s.trim().is_empty()) {
+            raw
+        } else if let Some(path) = req.file_path.filter(|s| !s.trim().is_empty()) {
+            fs::read_to_string(path).map_err(|e| e.to_string())?
+        } else {
+            return Err("Either opml_xml or file_path must be provided".to_owned());
+        };
+        let feeds = parse_opml(&xml).map_err(|e| e.to_string())?;
+        db.import_user_opml(&feeds).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    Ok(ImportOpmlResult {
+        added: summary.added,
+        merged: summary.merged,
+        already_uploaded: summary.already_uploaded,
+        invalid: summary.invalid,
+        auto_allowed: summary.auto_allowed,
+        still_blocked: summary.still_blocked,
+        silent: summary.silent,
+        total_sources: summary.total_sources,
+    })
+}
+
 // 36. import_opml
 #[tauri::command(rename_all = "snake_case")]
 pub async fn import_opml(
     req: ImportOpmlRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ImportOpmlResult, String> {
-    let xml = if let Some(raw) = req.opml_xml.filter(|s| !s.trim().is_empty()) {
-        raw
-    } else if let Some(path) = req.file_path.filter(|s| !s.trim().is_empty()) {
-        fs::read_to_string(path).map_err(|e| e.to_string())?
-    } else {
-        return Err("Either opml_xml or file_path must be provided".to_owned());
-    };
+    import_opml_from_request(state.inner(), req).await
+}
 
+pub async fn load_rss_overview(state: &Arc<AppState>) -> Result<RssOverviewDto, String> {
     let db = state.db();
-    let feeds = parse_opml(&xml).map_err(|e| e.to_string())?;
-    let existing = db
-        .list_sources(Some("rss"))
-        .map_err(|e| e.to_string())?;
-    let mut existing_urls: HashSet<String> = existing
-        .iter()
-        .map(|s| parse_rss_source_config(&s.config_json).xml_url)
-        .filter(|u| !u.is_empty())
-        .collect();
-
-    let mut imported_count = 0u32;
-    for feed in feeds {
-        if existing_urls.insert(feed.xml_url.clone()) {
-            let encoded = encode_rss_source_config(&RssSourceConfig {
-                title: feed.title,
-                xml_url: feed.xml_url,
-                category: feed.category,
-                profile_route: None,
-            });
-            let cfg_json = if let Some(html_url) = feed.html_url {
-                let mut val: Value = serde_json::from_str(&encoded).unwrap_or_else(|_| json!({}));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("html_url".to_owned(), json!(html_url));
-                }
-                val.to_string()
-            } else {
-                encoded
-            };
-            db.upsert_source(&SourceRow {
-                    id: format!("rss_{}", Uuid::new_v4().simple()),
-                    kind: "rss".to_owned(),
-                    platform: "rss".to_owned(),
-                    config_json: cfg_json,
-                    cursor: None,
-                    etag: None,
-                    last_modified: None,
-                    enabled: true,
-                    last_sync_at: None,
-                    last_error: None,
+    tokio::task::spawn_blocking(move || {
+        let ov = db.get_rss_overview().map_err(|e| e.to_string())?;
+        Ok(RssOverviewDto {
+            total: ov.total,
+            enabled: ov.enabled,
+            blocked: ov.blocked,
+            silent: ov.silent,
+            user_uploaded: ov.user_uploaded,
+            tags: ov
+                .tags
+                .into_iter()
+                .map(|t| RssTagDto {
+                    tag: t.tag,
+                    total: t.total,
+                    effect: rss_tag_effect_to_dto(t.effect),
                 })
-                .map_err(|e| e.to_string())?;
-            imported_count += 1;
-        }
-    }
-
-    let total_feeds = db
-        .list_sources(Some("rss"))
-        .map(|v| v.len() as u32)
-        .unwrap_or(imported_count);
-
-    Ok(ImportOpmlResult {
-        imported_count,
-        total_feeds,
+                .collect(),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_rss_overview(state: State<'_, Arc<AppState>>) -> Result<RssOverviewDto, String> {
+    load_rss_overview(state.inner()).await
+}
+
+pub async fn query_rss_sources(
+    state: &Arc<AppState>,
+    req: ListRssSourcesRequest,
+) -> Result<RssSourcePageDto, String> {
+    let db = state.db();
+    let catalog = state.task_coordinator().profile_catalog();
+    tokio::task::spawn_blocking(move || {
+        let page = db
+            .list_rss_sources(&ListRssSourcesQuery {
+                filter: rss_filter_from_dto(req.filter),
+                offset: req.offset,
+                limit: req.limit,
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(RssSourcePageDto {
+            total: page.total,
+            items: page
+                .items
+                .into_iter()
+                .map(|item| RssSourceDto {
+                    id: item.id,
+                    title: item.title,
+                    xml_url: item.xml_url,
+                    tags: item.tags,
+                    status: rss_status_to_dto(item.status),
+                    reason: rss_reason_to_dto(item.reason),
+                    matched_tags: item.matched_tags,
+                    is_builtin: item.is_builtin,
+                    is_user_uploaded: item.is_user_uploaded,
+                    profile_route: item.profile_route.filter(|id| catalog.get(id).is_some()),
+                    last_sync_at: item.last_sync_at,
+                    last_error: item.last_error,
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_rss_sources(
+    req: ListRssSourcesRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RssSourcePageDto, String> {
+    query_rss_sources(state.inner(), req).await
+}
+
+pub async fn apply_rss_tag_rule(
+    state: &Arc<AppState>,
+    req: SetRssTagRuleRequest,
+) -> Result<(), String> {
+    let db = state.db();
+    tokio::task::spawn_blocking(move || {
+        db.set_rss_tag_rule(&req.tag, rss_tag_effect_from_dto(req.effect))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_rss_tag_rule(
+    req: SetRssTagRuleRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    apply_rss_tag_rule(state.inner(), req).await
+}
+
+pub async fn apply_rss_source_override(
+    state: &Arc<AppState>,
+    req: SetRssSourceOverrideRequest,
+) -> Result<SetRssSourceOverrideResult, String> {
+    let db = state.db();
+    let target = match req.target {
+        RssSourceTargetDto::Ids(ids) => RssSourceTarget::Ids(ids),
+        RssSourceTargetDto::Filter {
+            filter,
+            expected_count,
+        } => RssSourceTarget::Filter {
+            filter: rss_filter_from_dto(filter),
+            expected_count,
+        },
+    };
+    let action = rss_override_from_dto(req.action);
+    let affected = tokio::task::spawn_blocking(move || {
+        db.set_rss_source_override(&target, action)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    Ok(SetRssSourceOverrideResult { affected })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_rss_source_override(
+    req: SetRssSourceOverrideRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SetRssSourceOverrideResult, String> {
+    apply_rss_source_override(state.inner(), req).await
+}
+
+pub async fn apply_rss_source_route(
+    state: &Arc<AppState>,
+    id: String,
+    profile_route: Option<String>,
+) -> Result<(), String> {
+    let db = state.db();
+    let catalog = state.task_coordinator().profile_catalog();
+    tokio::task::spawn_blocking(move || {
+        db.set_rss_source_route(&id, profile_route.as_deref(), &catalog)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_rss_source_route(
+    id: String,
+    profile_route: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    apply_rss_source_route(state.inner(), id, profile_route).await
+}
+
+pub async fn remove_rss_source(
+    state: &Arc<AppState>,
+    id: String,
+) -> Result<DeleteRssSourceResult, String> {
+    let db = state.db();
+    let outcome = tokio::task::spawn_blocking(move || {
+        db.delete_rss_source(&id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    state.host_event().emit(HostEventMessage::RssSourcesChanged);
+    let outcome_dto = match outcome {
+        RssDeleteOutcome::Deleted => RssDeleteOutcomeDto::Deleted,
+        RssDeleteOutcome::Reverted => RssDeleteOutcomeDto::Reverted,
+    };
+    Ok(DeleteRssSourceResult {
+        outcome: outcome_dto,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_rss_source(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DeleteRssSourceResult, String> {
+    remove_rss_source(state.inner(), id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1161,28 +1373,6 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
 
     let catalog = state.task_coordinator().profile_catalog();
 
-    let rss_sources = db
-        .list_sources(Some("rss"))
-        .map_err(|e| e.to_string())?;
-    let rss_feeds: Vec<RssFeedSource> = rss_sources
-        .into_iter()
-        .map(|s| {
-            let parsed = parse_rss_source_config(&s.config_json);
-            let route_val = parsed.profile_route.map(Value::String);
-            let profile_route = catalog.resolve_route(route_val.as_ref());
-            RssFeedSource {
-                id: s.id,
-                title: parsed.title,
-                xml_url: parsed.xml_url,
-                category: parsed.category,
-                enabled: s.enabled,
-                last_sync_at: s.last_sync_at,
-                last_error: s.last_error,
-                profile_route,
-            }
-        })
-        .collect();
-
     let active_search_platforms = ALL_SEARCH_PLATFORMS
         .iter()
         .map(|p| {
@@ -1240,7 +1430,6 @@ pub fn build_settings_dto(state: &AppState) -> Result<SettingsConfig, String> {
     let skill_dirs = collect_skill_dirs(&paths.skills_dir(), &settings.extra_skill_dirs);
 
     Ok(SettingsConfig {
-        rss_feeds,
         active_search_platforms,
         active_search_max_per_hour: settings.active_search_max_per_hour,
         active_search_interval_mins: settings.active_search_interval_mins,

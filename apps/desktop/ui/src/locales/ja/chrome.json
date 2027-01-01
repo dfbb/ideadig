@@ -147,9 +147,9 @@
   "chrome.palette.act.shortcuts.title": "キーボードショートカット一覧を表示",
   "chrome.palette.act.shortcuts.subtitle": "閲覧・ナビゲーション・執筆の全ショートカットを確認",
   "chrome.palette.act.shortcuts.keywords": "shortcut hotkey help ショートカット ヘルプ",
-  "chrome.palette.set.sources.title": "設定 · 収集ソースとブラウザ診断",
-  "chrome.palette.set.sources.subtitle": "OPML インポート、RSS 購読管理、アクティブ検索、ブラウザ接続",
-  "chrome.palette.set.sources.keywords": "opml rss chrome diting browser 収集 ブラウザ 診断 ログイン",
+  "chrome.palette.set.sources.title": "設定 · 検索とSNS・ブラウザ診断",
+  "chrome.palette.set.sources.subtitle": "アクティブ検索、外部ブックマーク、ブラウザ接続診断を設定",
+  "chrome.palette.set.sources.keywords": "chrome diting browser 検索 SNS ブックマーク ブラウザ 診断 ログイン",
   "chrome.palette.set.progress.title": "設定 · 収集進捗とリアルタイムログ",
   "chrome.palette.set.progress.subtitle": "関心トピック生成・RSS・検索・ブックマーク・翻訳の進捗を確認",
   "chrome.palette.set.progress.keywords": "progress log translate coldstart 進捗 ログ 翻訳 コールドスタート",
@@ -213,5 +213,8 @@
   "chrome.approval.deny": "実行を拒否",
   "chrome.approval.allow": "今回のみ許可",
   "chrome.search.clear": "検索をクリア",
-  "chrome.split.resizeAria": "ドラッグしてペイン幅を調整、ダブルクリックでリセット"
+  "chrome.split.resizeAria": "ドラッグしてペイン幅を調整、ダブルクリックでリセット",
+  "chrome.palette.set.rss.title": "設定 · RSS / OPML 購読ソース",
+  "chrome.palette.set.rss.subtitle": "内蔵パック、タグの有効化／ブロックルール、OPML インポートを管理",
+  "chrome.palette.set.rss.keywords": "rss opml feed 購読ソース パック タグ ブロック インポート ルーティング"
 }

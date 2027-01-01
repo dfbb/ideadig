@@ -1,7 +1,42 @@
-import type { SettingsConfig_Serialize } from "../bindings";
+import type {
+  RssSourceDto_Serialize,
+  RssSourceFilterDto_Deserialize,
+  SettingsConfig_Serialize,
+} from "../bindings";
 import { computeWidgetMinSize } from "../desktopShell";
 import { buildPreviewSubdirectories, createDefaultTranslationStatus } from "./fixtures";
 import type { PreviewStore, TransportAdapter } from "./store";
+
+const USER_UPLOADED_TAG = "来源/用户上传";
+
+function filterPreviewRssSources(
+  sources: RssSourceDto_Serialize[],
+  filter: RssSourceFilterDto_Deserialize
+): RssSourceDto_Serialize[] {
+  const q = filter.query?.trim().toLowerCase() ?? "";
+  const tagsByDim = new Map<string, string[]>();
+  for (const tag of filter.tags) {
+    const dim = tag.split("/")[0] ?? tag;
+    const list = tagsByDim.get(dim) ?? [];
+    list.push(tag);
+    tagsByDim.set(dim, list);
+  }
+  return sources
+    .filter((s) => {
+      if (filter.status && s.status !== filter.status) return false;
+      if (q && !s.title.toLowerCase().includes(q) && !s.xml_url.toLowerCase().includes(q)) {
+        return false;
+      }
+      for (const dimTags of tagsByDim.values()) {
+        if (!dimTags.some((t) => s.tags.includes(t))) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const cmp = a.title.toLowerCase().localeCompare(b.title.toLowerCase());
+      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+    });
+}
 
 type HandledCommands =
   | "getAppStatus"
@@ -14,6 +49,12 @@ type HandledCommands =
   | "moveDesktopWidget"
   | "saveSettings"
   | "importOpml"
+  | "getRssOverview"
+  | "listRssSources"
+  | "setRssTagRule"
+  | "setRssSourceOverride"
+  | "setRssSourceRoute"
+  | "deleteRssSource"
   | "testApiConnectivity"
   | "testFreeServices"
   | "discoverFreeLlmEndpoints"
@@ -44,7 +85,10 @@ export function createSettingsHandlers(store: PreviewStore): Pick<TransportAdapt
         data_dir: store.previewStorageDirs.current_path,
         corpus_count: 67,
         wiki_page_count: Object.keys(store.previewWikiPages).length,
-        unread_feed_count: store.previewFeed.filter((i) => !i.is_bookmark && i.read_state === "unread").length,
+        unread_feed_count: store.previewFeed.filter(
+          (i) => !i.is_bookmark && !store.isBlocked(i) && i.read_state === "unread"
+        ).length,
+        rss_enabled_count: store.previewRssSources.filter((s) => s.status === "enabled").length,
         syncing: false,
         sync_stage: null,
         sync_progress_pct: null,
@@ -187,13 +231,6 @@ export function createSettingsHandlers(store: PreviewStore): Pick<TransportAdapt
       const clamped: SettingsConfig_Serialize = {
         ...store.previewSettings,
         ...incoming,
-        rss_feeds: incoming.rss_feeds.map((f) => ({
-          ...f,
-          category: f.category ?? null,
-          last_sync_at: f.last_sync_at ?? null,
-          last_error: f.last_error ?? null,
-          profile_route: f.profile_route ?? null,
-        })),
         active_search_platforms: incoming.active_search_platforms.map((p) => ({
           ...p,
           profile_route: p.profile_route ?? null,
@@ -247,25 +284,189 @@ export function createSettingsHandlers(store: PreviewStore): Pick<TransportAdapt
     },
 
     async importOpml(req) {
-      const matches = [...(req.opml_xml ?? "").matchAll(/xmlUrl="([^"]+)"/g)];
+      const outlineRe = /<outline\b[^>]*>/gi;
       let added = 0;
-      for (const m of matches) {
-        const url = m[1];
-        if (!store.previewSettings.rss_feeds.some((f) => f.xml_url === url)) {
-          store.previewSettings.rss_feeds.push({
-            id: `rss-${Date.now()}-${added}`,
-            title: url.replace(/^https?:\/\//, "").slice(0, 36),
+      let merged = 0;
+      let already_uploaded = 0;
+      let invalid = 0;
+      let auto_allowed = 0;
+      let still_blocked = 0;
+      const silent = 0;
+
+      for (const m of (req.opml_xml ?? "").matchAll(outlineRe)) {
+        const tag = m[0];
+        const urlMatch = /xmlUrl="([^"]*)"/i.exec(tag);
+        if (!urlMatch) continue;
+        const url = urlMatch[1].trim();
+        if (!/^https?:\/\//i.test(url)) {
+          invalid += 1;
+          continue;
+        }
+        const existing = store.previewRssSources.find((s) => s.xml_url === url);
+        if (existing) {
+          if (existing.is_user_uploaded) {
+            already_uploaded += 1;
+            continue;
+          }
+          existing.is_user_uploaded = true;
+          if (!existing.tags.includes(USER_UPLOADED_TAG)) {
+            existing.tags = [...existing.tags, USER_UPLOADED_TAG];
+          }
+          merged += 1;
+          if (existing.status === "blocked") {
+            still_blocked += 1;
+          } else {
+            existing.status = "enabled";
+            existing.reason = "upload_allow";
+            existing.matched_tags = [];
+            auto_allowed += 1;
+          }
+        } else {
+          const titleMatch = /(?:title|text)="([^"]*)"/i.exec(tag);
+          const title = titleMatch?.[1]?.trim() || url.replace(/^https?:\/\//, "").slice(0, 36);
+          store.previewRssSources.push({
+            id: `rss-upload-${Date.now()}-${added}`,
+            title,
             xml_url: url,
-            category: "Imported",
-            enabled: true,
+            tags: [USER_UPLOADED_TAG],
+            status: "enabled",
+            reason: "upload_allow",
+            matched_tags: [],
+            is_builtin: false,
+            is_user_uploaded: true,
+            profile_route: null,
             last_sync_at: null,
             last_error: null,
-            profile_route: null,
           });
           added += 1;
+          auto_allowed += 1;
         }
       }
-      return { imported_count: added, total_feeds: store.previewSettings.rss_feeds.length };
+      store.emitLocalEvent("rss_sources_changed", null);
+      return {
+        added,
+        merged,
+        already_uploaded,
+        invalid,
+        auto_allowed,
+        still_blocked,
+        silent,
+        total_sources: store.previewRssSources.length,
+      };
+    },
+
+    async getRssOverview() {
+      const sources = store.previewRssSources;
+      const counts = new Map<string, number>([[USER_UPLOADED_TAG, 0]]);
+      for (const tag of Object.keys(store.previewRssTagRules)) {
+        if (!counts.has(tag)) counts.set(tag, 0);
+      }
+      let enabled = 0;
+      let blocked = 0;
+      let silent = 0;
+      let user_uploaded = 0;
+      for (const s of sources) {
+        if (s.status === "enabled") enabled += 1;
+        else if (s.status === "blocked") blocked += 1;
+        else silent += 1;
+        if (s.is_user_uploaded) user_uploaded += 1;
+        for (const tag of s.tags) {
+          counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        }
+      }
+      const tags = [...counts.entries()].map(([tag, total]) => ({
+        tag,
+        total,
+        effect: store.previewRssTagRules[tag] ?? "neutral",
+      }));
+      return { total: sources.length, enabled, blocked, silent, user_uploaded, tags };
+    },
+
+    async listRssSources(req) {
+      const matched = filterPreviewRssSources(store.previewRssSources, req.filter);
+      const limit = Math.min(200, Math.max(0, req.limit));
+      const offset = Math.max(0, req.offset);
+      return {
+        total: matched.length,
+        items: matched.slice(offset, offset + limit).map((s) => ({ ...s, tags: [...s.tags], matched_tags: [...s.matched_tags] })),
+      };
+    },
+
+    async setRssTagRule(req) {
+      if (req.effect === "neutral") {
+        delete store.previewRssTagRules[req.tag];
+      } else {
+        store.previewRssTagRules[req.tag] = req.effect;
+      }
+      store.emitLocalEvent("rss_sources_changed", null);
+      return null;
+    },
+
+    async setRssSourceOverride(req) {
+      let targets: RssSourceDto_Serialize[];
+      if ("ids" in req.target && req.target.ids) {
+        const idSet = new Set(req.target.ids);
+        targets = store.previewRssSources.filter((s) => idSet.has(s.id));
+      } else if ("filter" in req.target && req.target.filter) {
+        targets = filterPreviewRssSources(store.previewRssSources, req.target.filter.filter);
+        if (targets.length !== req.target.filter.expected_count) {
+          throw new Error(
+            `匹配数量已变化：预期 ${req.target.filter.expected_count}，当前 ${targets.length}`
+          );
+        }
+      } else {
+        targets = [];
+      }
+      for (const row of targets) {
+        if (req.action === "block") {
+          row.status = "blocked";
+          row.reason = "single_block";
+          row.matched_tags = [];
+          store.syncSourceBlockRule(row.id, true);
+        } else if (req.action === "allow") {
+          row.status = "enabled";
+          row.reason = "single_allow";
+          row.matched_tags = [];
+          store.syncSourceBlockRule(row.id, false);
+        } else {
+          row.status = row.is_user_uploaded ? "enabled" : "silent";
+          row.reason = row.is_user_uploaded ? "upload_allow" : "default_silent";
+          row.matched_tags = [];
+          store.syncSourceBlockRule(row.id, false);
+        }
+      }
+      store.emitLocalEvent("rss_sources_changed", null);
+      return { affected: targets.length };
+    },
+
+    async setRssSourceRoute(id, profileRoute) {
+      const row = store.previewRssSources.find((s) => s.id === id);
+      if (!row) throw new Error(`未找到订阅源：${id}`);
+      if (
+        profileRoute !== null &&
+        !store.previewContentProfiles.profiles.some((p) => p.id === profileRoute && p.rules.enabled)
+      ) {
+        throw new Error(`无效的内容配置路由：${profileRoute}`);
+      }
+      row.profile_route = profileRoute;
+      store.emitLocalEvent("rss_sources_changed", null);
+      return null;
+    },
+
+    async deleteRssSource(id) {
+      const idx = store.previewRssSources.findIndex((s) => s.id === id);
+      if (idx < 0) throw new Error(`未找到订阅源：${id}`);
+      const row = store.previewRssSources[idx];
+      if (row.is_builtin && row.is_user_uploaded) {
+        row.is_user_uploaded = false;
+        row.tags = row.tags.filter((t) => t !== USER_UPLOADED_TAG);
+        store.emitLocalEvent("rss_sources_changed", null);
+        return { outcome: "reverted" };
+      }
+      store.previewRssSources.splice(idx, 1);
+      store.syncSourceBlockRule(row.id, false);
+      store.emitLocalEvent("rss_sources_changed", null);
+      return { outcome: "deleted" };
     },
 
     async testApiConnectivity(req) {
@@ -455,7 +656,10 @@ export function createSettingsHandlers(store: PreviewStore): Pick<TransportAdapt
           data_dir: store.previewStorageDirs.current_path,
           corpus_count: 67,
           wiki_page_count: Object.keys(store.previewWikiPages).length,
-          unread_feed_count: store.previewFeed.filter((i) => !i.is_bookmark && i.read_state === "unread").length,
+          unread_feed_count: store.previewFeed.filter(
+            (i) => !i.is_bookmark && !store.isBlocked(i) && i.read_state === "unread"
+          ).length,
+          rss_enabled_count: store.previewRssSources.filter((s) => s.status === "enabled").length,
           syncing: false,
           sync_stage: null,
           sync_progress_pct: null,

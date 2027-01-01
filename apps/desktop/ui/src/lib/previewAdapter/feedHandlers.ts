@@ -162,10 +162,16 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
 
     async addBlockRule(req) {
       const normalized = req.value.trim();
-      const existing = store.previewBlockRules.find(
-        (r) => r.kind === req.kind && r.value.toLowerCase() === normalized.toLowerCase()
-      );
-      if (existing) return { ...existing };
+      const existing = store.previewBlockRules.find((r) => {
+        if (r.kind !== req.kind) return false;
+        return req.kind === "source"
+          ? r.value === normalized
+          : r.value.toLowerCase() === normalized.toLowerCase();
+      });
+      if (existing) {
+        store.emitLocalEvent("rss_sources_changed", null);
+        return { ...existing };
+      }
       const rule: BlockRuleDto_Serialize = {
         id: `blk-${Date.now()}-${store.previewBlockRules.length + 1}`,
         kind: req.kind,
@@ -174,13 +180,35 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
         created_at: new Date().toISOString(),
       };
       store.previewBlockRules = [...store.previewBlockRules, rule];
+      if (req.kind === "source") {
+        const src = store.previewRssSources.find((s) => s.id === normalized);
+        if (src) {
+          src.status = "blocked";
+          src.reason = "single_block";
+          src.matched_tags = [];
+        }
+      }
+      store.emitLocalEvent("rss_sources_changed", null);
       return { ...rule };
     },
 
     async removeBlockRule(id) {
+      const target = store.previewBlockRules.find((r) => r.id === id);
       const before = store.previewBlockRules.length;
       store.previewBlockRules = store.previewBlockRules.filter((r) => r.id !== id);
-      return store.previewBlockRules.length !== before;
+      const removed = store.previewBlockRules.length !== before;
+      if (removed) {
+        if (target?.kind === "source") {
+          const src = store.previewRssSources.find((s) => s.id === target.value);
+          if (src && src.reason === "single_block") {
+            src.status = src.is_user_uploaded ? "enabled" : "silent";
+            src.reason = src.is_user_uploaded ? "upload_allow" : "default_silent";
+            src.matched_tags = [];
+          }
+        }
+        store.emitLocalEvent("rss_sources_changed", null);
+      }
+      return removed;
     },
 
     async hydrateItem(req) {
@@ -272,7 +300,7 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
 
     async getFeedItemDetail(req) {
       const found = store.previewFeed.find((i) => i.id === req.item_id);
-      if (!found) {
+      if (!found || (!found.is_bookmark && store.isBlocked(found))) {
         throw new Error("未找到对应条目");
       }
       return { ...found };
@@ -334,18 +362,15 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
       const before = store.previewFeed.length;
       store.previewFeed = store.previewFeed.filter((i) => i.is_bookmark || i.platform !== "rss");
       const deleted_items = before - store.previewFeed.length;
-      store.previewSettings = {
-        ...store.previewSettings,
-        rss_feeds: store.previewSettings.rss_feeds.map((f) => ({
-          ...f,
-          last_sync_at: null,
-          last_error: null,
-        })),
-      };
+      store.previewRssSources = store.previewRssSources.map((s) => ({
+        ...s,
+        last_sync_at: null,
+        last_error: null,
+      }));
       store.emitLocalEvent("rss_feed_cleared", null);
       return {
         deleted_items,
-        reset_rss_sources: store.previewSettings.rss_feeds.length,
+        reset_rss_sources: store.previewRssSources.length,
       };
     },
 
@@ -382,7 +407,7 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
     async listRssDirectoryTree(req) {
       const q = req.query?.trim().toLowerCase() ?? "";
       return store.previewFeed
-        .filter((i) => !i.is_bookmark && i.platform === "rss")
+        .filter((i) => !i.is_bookmark && i.platform === "rss" && !store.isBlocked(i))
         .filter((i) => {
           if (!q) return true;
           return (
@@ -396,7 +421,6 @@ export function createFeedHandlers(store: PreviewStore): Pick<TransportAdapter, 
           id: i.id,
           source_id: i.source_id,
           source_title: i.source_title ?? i.author ?? "RSS 订阅",
-          source_category: null,
           feed_date: req.date,
           title: i.title,
           translated_title: i.translated_title,
