@@ -35,13 +35,15 @@ fn read_outline_attrs(e: &BytesStart<'_>) -> Result<OutlineAttrs, ConnectorError
             .map_err(|err| ConnectorError::OpmlParse(err.to_string()))?
             .trim()
             .to_string();
-        if val.is_empty() {
-            continue;
-        }
         let key = attr.key.as_ref();
         if key.eq_ignore_ascii_case(b"xmlUrl") {
             attrs.xml_url = Some(val);
-        } else if key.eq_ignore_ascii_case(b"htmlUrl") {
+            continue;
+        }
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case(b"htmlUrl") {
             attrs.html_url = Some(val);
         } else if key.eq_ignore_ascii_case(b"title") {
             attrs.title = Some(val);
@@ -65,10 +67,12 @@ pub fn parse_opml(xml: &str) -> Result<Vec<OpmlFeed>, ConnectorError> {
 
     let mut feeds = Vec::new();
     let mut category_stack: Vec<Option<String>> = Vec::new();
+    let mut depth: usize = 0;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
+                depth += 1;
                 if e.name().as_ref().eq_ignore_ascii_case(b"outline") {
                     let attrs = read_outline_attrs(e)?;
                     if let Some(xml_url) = attrs.xml_url {
@@ -114,11 +118,21 @@ pub fn parse_opml(xml: &str) -> Result<Vec<OpmlFeed>, ConnectorError> {
                 }
             }
             Ok(Event::End(ref e)) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    ConnectorError::OpmlParse("unexpected closing tag in OPML".to_string())
+                })?;
                 if e.name().as_ref().eq_ignore_ascii_case(b"outline") {
                     category_stack.pop();
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    return Err(ConnectorError::OpmlParse(format!(
+                        "truncated OPML: {depth} unclosed element(s) at EOF"
+                    )));
+                }
+                break;
+            }
             Err(err) => return Err(ConnectorError::OpmlParse(err.to_string())),
             _ => {}
         }

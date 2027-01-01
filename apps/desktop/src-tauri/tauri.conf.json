@@ -4,11 +4,11 @@
   "identifier": "com.ideadig.desktop",
   "build": {
     "beforeBuildCommand": {
-      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\"",
+      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\" && bash scripts/fetch-builtin-opml.sh",
       "cwd": "../../.."
     },
     "beforeDevCommand": {
-      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\"",
+      "script": "bash scripts/fetch-local-model.sh && bash scripts/fetch-diting.sh \"${TAURI_ENV_TARGET_TRIPLE:-}\" && bash scripts/fetch-builtin-opml.sh",
       "cwd": "../../..",
       "wait": true
     },
@@ -48,6 +48,7 @@
       "../../../data/blink-multilingual-64M-int8/config.json": "models/blink-multilingual-64M-int8/config.json",
       "../../../data/blink-multilingual-64M-int8/model.safetensors": "models/blink-multilingual-64M-int8/model.safetensors",
       "../../../data/blink-multilingual-64M-int8/tokenizer.json": "models/blink-multilingual-64M-int8/tokenizer.json",
+      "../../../data/builtin-opml/bestblogs.opml": "opml/bestblogs.opml",
       "../../../docs/profile/tech-news/profile.json": "profiles/tech-news/profile.json",
       "../../../docs/profile/tech-news/match.md": "profiles/tech-news/match.md",
       "../../../docs/profile/tech-news/analysis.md": "profiles/tech-news/analysis.md",

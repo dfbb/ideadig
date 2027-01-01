@@ -104,6 +104,11 @@ jobs:
       - name: Fetch embedded local ranker model
         run: bash scripts/fetch-local-model.sh
 
+      - name: Fetch bundled built-in OPML
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/fetch-builtin-opml.sh
+
       - name: Cache bundled diting sidecar
         uses: actions/cache@v4
         with:

@@ -179,9 +179,10 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 git clone https://github.com/dfbb/ideadig.git
 cd ideadig
 
-# 1. Fetch bundled local embedding model (~64M int8 Model2Vec) and diting sidecar
+# 1. Fetch bundled local embedding model (~64M int8 Model2Vec), diting sidecar, and built-in OPML
 bash scripts/fetch-local-model.sh
 bash scripts/fetch-diting.sh
+bash scripts/fetch-builtin-opml.sh
 
 # 2. Install frontend dependencies and build UI assets
 pnpm --dir apps/desktop/ui install --frozen-lockfile
@@ -349,6 +350,10 @@ Secrets configured in the UI are stored in `config/secrets.enc` and take precede
 ```bash
 # Rust workspace tests (all 9 workspace crates)
 cargo test --workspace
+
+# Fetch bundled runtime assets before running desktop tests on a fresh checkout
+bash scripts/fetch-local-model.sh
+bash scripts/fetch-builtin-opml.sh
 
 # Targeted crate tests
 cargo test -p ideadig-core

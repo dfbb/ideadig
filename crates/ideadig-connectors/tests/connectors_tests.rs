@@ -428,6 +428,64 @@ fn parses_real_rss_opml_119_feeds() {
     assert_eq!(nested_feeds[0].category.as_deref(), Some("Engineering"));
 }
 
+#[test]
+fn parse_opml_rejects_truncated_xml_at_eof() {
+    let missing_closing_body_and_opml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Feed A" xmlUrl="https://a.example.com/feed.xml" />
+    <outline text="Feed B" xmlUrl="https://b.example.com/feed.xml" />"#;
+    let err = parse_opml(missing_closing_body_and_opml)
+        .expect_err("truncated OPML missing closing tags must fail");
+    assert!(
+        matches!(err, ideadig_connectors::ConnectorError::OpmlParse(_)),
+        "expected OpmlParse error, got {err:?}"
+    );
+
+    let unclosed_folder = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline title="Tech">
+      <outline text="Feed C" xmlUrl="https://c.example.com/feed.xml" />
+  </body>
+</opml>"#;
+    let err = parse_opml(unclosed_folder)
+        .expect_err("truncated OPML with unclosed folder outline must fail");
+    assert!(
+        matches!(err, ideadig_connectors::ConnectorError::OpmlParse(_)),
+        "expected OpmlParse error, got {err:?}"
+    );
+}
+
+#[test]
+fn parse_opml_emits_empty_xml_url_outline_for_invalid_counting() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Folder">
+      <outline title="Empty Attr" type="rss" xmlUrl="" />
+      <outline title="Whitespace Attr" type="rss" xmlUrl="   " />
+      <outline title="Valid" type="rss" xmlUrl="https://ok.example/feed.xml" />
+    </outline>
+    <outline text="Empty Start" xmlUrl="">
+      <outline title="Nested Valid" xmlUrl="https://nested.example/feed.xml" />
+    </outline>
+  </body>
+</opml>"#;
+    let feeds = parse_opml(xml).expect("parse opml with empty xmlUrl");
+    assert_eq!(feeds.len(), 5);
+    assert_eq!(feeds[0].title, "Empty Attr");
+    assert_eq!(feeds[0].xml_url, "");
+    assert_eq!(feeds[0].category.as_deref(), Some("Folder"));
+    assert_eq!(feeds[1].title, "Whitespace Attr");
+    assert_eq!(feeds[1].xml_url, "");
+    assert_eq!(feeds[2].xml_url, "https://ok.example/feed.xml");
+    assert_eq!(feeds[3].title, "Empty Start");
+    assert_eq!(feeds[3].xml_url, "");
+    assert_eq!(feeds[4].xml_url, "https://nested.example/feed.xml");
+    assert_eq!(feeds[4].category, None);
+}
+
 #[tokio::test]
 async fn rss_connector_handles_atom_rss_and_304() {
     let long_body = "Long analytical article body ".repeat(20);
