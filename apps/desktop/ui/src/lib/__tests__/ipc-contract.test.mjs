@@ -319,7 +319,7 @@ test("Slice 3: previewAdapter retains 30 persona/rule versions, computes diffs/r
   assert.deepEqual(jevKeys, []);
 });
 
-test("Slice 4: ipc exposes and dispatches all 96 bindings.ts commands with exact Rust invoke names", async () => {
+test("Slice 4: ipc exposes and dispatches all 98 bindings.ts commands with exact Rust invoke names", async () => {
   const bindingsSrc = fs.readFileSync(path.join(libDir, "bindings.ts"), "utf8");
   const start = bindingsSrc.indexOf("export const commands = {");
   const end = bindingsSrc.indexOf("\n};", start);
@@ -327,7 +327,7 @@ test("Slice 4: ipc exposes and dispatches all 96 bindings.ts commands with exact
   const entries = [...block.matchAll(/^\t(\w+): .*?__TAURI_INVOKE<[^>]+>\("([^"]+)"/gm)].map(
     (m) => ({ fnName: m[1], rustCmd: m[2] })
   );
-  assert.equal(entries.length, 96);
+  assert.equal(entries.length, 98);
   assert.equal("markWidgetItemClicked" in ipc, false);
 
   await withTauriMock(async (calls) => {
@@ -792,4 +792,89 @@ test("Slice 10: previewAdapter aligns block semantics, bookmark exemptions, dire
 
   const cleared = await adapter.clearFetchedFeed();
   assert.equal(cleared.reset_rss_sources, 3);
+});
+
+test("Slice 11: wiki consolidation IPC, previewAdapter partial apply & link rewrite, and piConfirmEvolution.skipped", async () => {
+  const samplePlan = {
+    page_hashes: { "concepts/local-first-wiki": "abc" },
+    structural_repairs: [],
+    merge_groups: [],
+    semantic_status: "complete",
+  };
+  await withTauriMock(async (calls) => {
+    await ipc.wikiScanConsolidation();
+    await ipc.wikiApplyConsolidation(samplePlan);
+    assert.deepEqual(calls, [
+      { cmd: "wiki_scan_consolidation", args: {} },
+      { cmd: "wiki_apply_consolidation", args: { plan: samplePlan } },
+    ]);
+  });
+
+  // piConfirmEvolution exposes skipped: false in preview mode
+  const confirmRes = await createPreviewAdapter(() => {}).piConfirmEvolution({
+    session_id: "sess-1",
+    turn_id: "turn-1",
+    summary_note: "note",
+    source_refs: [],
+  });
+  assert.equal(confirmRes.skipped, false);
+
+  // Applying only structural repair leaves merge group intact
+  const eventsA = [];
+  const adapterA = createPreviewAdapter((event, payload) => eventsA.push({ event, payload }));
+  const planA = await adapterA.wikiScanConsolidation();
+  assert.equal(planA.semantic_status, "complete");
+  assert.equal(planA.structural_repairs.length, 1);
+  assert.equal(planA.structural_repairs[0].kind, "related_block");
+  assert.equal(planA.merge_groups.length, 1);
+  assert.equal(planA.merge_groups[0].reason, "semantic");
+
+  await adapterA.wikiApplyConsolidation({
+    page_hashes: planA.page_hashes,
+    structural_repairs: planA.structural_repairs,
+    merge_groups: [],
+    semantic_status: planA.semantic_status,
+  });
+  const afterRepairOnly = await adapterA.wikiScanConsolidation();
+  assert.equal(afterRepairOnly.structural_repairs.length, 0);
+  assert.equal(afterRepairOnly.merge_groups.length, 1);
+  const studioAfterRepair = await adapterA.wikiRead("opportunities/skill-driven-studio");
+  assert.equal((studioAfterRepair.markdown.match(/^###\s+关联页面/gm) ?? []).length, 1);
+  assert.equal(
+    eventsA.filter((e) => e.event === "wiki_evolved" && e.payload.trigger_kind === "consolidate")
+      .length,
+    1
+  );
+
+  // Applying only merge group leaves repair intact, removes merged page, rewrites links
+  const eventsB = [];
+  const adapterB = createPreviewAdapter((event, payload) => eventsB.push({ event, payload }));
+  const planB = await adapterB.wikiScanConsolidation();
+  const group = planB.merge_groups[0];
+  const mergedSlug = group.merge_slugs[0];
+  await adapterB.wikiApplyConsolidation({
+    page_hashes: planB.page_hashes,
+    structural_repairs: [],
+    merge_groups: planB.merge_groups,
+    semantic_status: planB.semantic_status,
+  });
+  const afterMergeOnly = await adapterB.wikiScanConsolidation();
+  assert.equal(afterMergeOnly.structural_repairs.length, 1);
+  assert.equal(afterMergeOnly.merge_groups.length, 0);
+  const pagesAfterMerge = await adapterB.wikiList({});
+  assert.equal(pagesAfterMerge.some((p) => p.id === mergedSlug), false);
+  const studioAfterMerge = await adapterB.wikiRead("opportunities/skill-driven-studio");
+  assert.equal(studioAfterMerge.markdown.includes(mergedSlug), false);
+  assert.equal(studioAfterMerge.markdown.includes(group.canonical_slug), true);
+  assert.equal(
+    eventsB.filter((e) => e.event === "wiki_evolved" && e.payload.trigger_kind === "consolidate")
+      .length,
+    1
+  );
+
+  // Applying the remaining repair empties subsequent scan
+  await adapterB.wikiApplyConsolidation(afterMergeOnly);
+  const finalScan = await adapterB.wikiScanConsolidation();
+  assert.deepEqual(finalScan.structural_repairs, []);
+  assert.deepEqual(finalScan.merge_groups, []);
 });

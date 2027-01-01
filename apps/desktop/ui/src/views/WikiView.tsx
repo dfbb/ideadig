@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  GitMerge,
   MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
@@ -17,10 +18,12 @@ import { SearchField } from "../components/SearchField";
 import {
   getInterests,
   uploadPersonalDoc,
+  wikiApplyConsolidation,
   wikiGraph,
   wikiHistory,
   wikiList,
   wikiRead,
+  wikiScanConsolidation,
   wikiSearch,
 } from "../lib/ipc";
 import type {
@@ -39,6 +42,13 @@ import {
   WikiRightDrawer,
   type DrawerTab,
 } from "./wiki/WikiRightDrawer";
+import { WikiConsolidateModal } from "./wiki/WikiConsolidateModal";
+import {
+  createWikiConsolidationController,
+  selectedPlan,
+  slugRewrites,
+  type WikiConsolidationController,
+} from "./wiki/wikiConsolidationController";
 import { WikiUploadModal } from "./wiki/WikiUploadModal";
 
 interface WikiViewProps {
@@ -115,8 +125,18 @@ export function WikiView({
   const [uploadFileName, setUploadFileName] = useState("");
   const [uploadContent, setUploadContent] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [consolidateOpen, setConsolidateOpen] = useState(false);
+  const consolidateRef = useRef<WikiConsolidationController | null>(null);
+  if (!consolidateRef.current) {
+    consolidateRef.current = createWikiConsolidationController({
+      scan: wikiScanConsolidation,
+      apply: wikiApplyConsolidation,
+    });
+  }
+  const consolidateController = consolidateRef.current;
   const hasDraft = !!uploadFileName || !!uploadContent;
   useEffect(() => { onDirtyChange(hasDraft); }, [hasDraft, onDirtyChange]);
+  useEffect(() => () => consolidateController.reset(), [consolidateController]);
 
   useEffect(() => {
     let cancelled = false;
@@ -369,6 +389,34 @@ export function WikiView({
   const tabStop = expanded.some((p) => p.id === selectedId) ? selectedId : expanded[0]?.id;
   const listRef = useListNavigation(expanded, selectedId, setSelectedId);
 
+  const handleOpenConsolidate = () => {
+    setConsolidateOpen(true);
+    void consolidateController.scan();
+  };
+
+  const handleCloseConsolidate = () => {
+    if (consolidateController.getSnapshot().phase === "applying") return;
+    consolidateController.reset();
+    setConsolidateOpen(false);
+  };
+
+  const handleApplyConsolidate = async () => {
+    const pending = selectedPlan(consolidateController.getSnapshot());
+    const rewrites = pending ? slugRewrites(pending) : new Map<string, string>();
+    const prevSelectedId = selectedId;
+    const nextSelectedId = prevSelectedId ? rewrites.get(prevSelectedId) : undefined;
+    if (nextSelectedId) {
+      setSelectedId(null);
+    }
+    const ok = await consolidateController.apply();
+    if (nextSelectedId) {
+      setSelectedId(ok ? nextSelectedId : prevSelectedId);
+    }
+    if (ok) {
+      setConsolidateOpen(false);
+    }
+  };
+
   const handleUploadSubmit = async () => {
     if (!uploadFileName.trim() || !uploadContent.trim()) {
       onNotify(t("wiki.notify.uploadMissingFields"));
@@ -573,6 +621,14 @@ export function WikiView({
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={handleOpenConsolidate}
+              className="btn-base btn-secondary btn-sm"
+            >
+              <GitMerge size={12} />
+              <span>{t("wiki.consolidate.button")}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setUploadModalOpen(true)}
               className="btn-base btn-secondary btn-sm"
             >
@@ -736,6 +792,17 @@ export function WikiView({
           onClose={() => setUploadModalOpen(false)}
           onSubmit={() => void handleUploadSubmit()}
           onNotify={onNotify}
+          t={t}
+        />
+      )}
+
+      {/* Two-stage duplicate consolidation modal */}
+      {consolidateOpen && (
+        <WikiConsolidateModal
+          controller={consolidateController}
+          pagesById={pagesById}
+          onClose={handleCloseConsolidate}
+          onApply={() => void handleApplyConsolidate()}
           t={t}
         />
       )}

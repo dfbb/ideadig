@@ -118,6 +118,7 @@ import type {
   VersionDiffDto,
   WidgetOpenItemEvent,
   WikiCommitEntry,
+  WikiConsolidationPlan,
   WikiEvolvedEvent,
   WikiGraph,
   WikiGraphRequest,
@@ -143,7 +144,7 @@ function transport(): TransportAdapter {
 const toVoid = (p: Promise<null>): Promise<void> => p.then(() => undefined);
 
 // ---------------------------------------------------------------------------
-// 96 commands aligned 1:1 with tauri-specta generated bindings.ts
+// 98 commands aligned 1:1 with tauri-specta generated bindings.ts
 // ---------------------------------------------------------------------------
 
 export const getAppStatus = (): Promise<AppStatus> => transport().getAppStatus();
@@ -185,6 +186,10 @@ export const corpusSearch = (req: CorpusSearchRequest): Promise<CorpusHit[]> =>
   transport().corpusSearch(req);
 export const uploadPersonalDoc = (req: UploadPersonalDocRequest): Promise<UploadPersonalDocResult> =>
   transport().uploadPersonalDoc(req);
+export const wikiScanConsolidation = (): Promise<WikiConsolidationPlan> =>
+  transport().wikiScanConsolidation();
+export const wikiApplyConsolidation = (plan: WikiConsolidationPlan): Promise<void> =>
+  toVoid(transport().wikiApplyConsolidation(plan));
 export const piSendMessage = (req: PiSendMessageRequest): Promise<PiSendMessageResult> =>
   transport().piSendMessage(req);
 export const piAbortSession = (req: PiAbortSessionRequest): Promise<void> =>

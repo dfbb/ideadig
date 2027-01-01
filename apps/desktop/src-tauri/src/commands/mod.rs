@@ -34,7 +34,10 @@ pub use studio::list_studio_projects;
 pub use translation::{
     run_pause_content_translation, run_trigger_content_translation, translate_feed_item,
 };
-pub use wiki::list_wiki_pages;
+pub use wiki::{
+    apply_wiki_consolidation, ingest_uploaded_personal_doc, list_wiki_pages,
+    scan_wiki_consolidation,
+};
 
 pub use crate::connectivity::{run_api_connectivity_test, run_free_services_test};
 pub use crate::pi_context::{
@@ -80,6 +83,8 @@ pub fn build_specta_builder() -> SpectaBuilder<tauri::Wry> {
         wiki::wiki_history,
         wiki::corpus_search,
         wiki::upload_personal_doc,
+        wiki::wiki_scan_consolidation,
+        wiki::wiki_apply_consolidation,
         pi::pi_send_message,
         pi::pi_abort_session,
         pi::pi_list_skills,

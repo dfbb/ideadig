@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::dto::{
     CorpusHitDto, CorpusOrigin, CorpusSearchRequest, CorpusStatus, UploadPersonalDocRequest,
-    UploadPersonalDocResult, WikiCommitEntry, WikiEdgeRelation, WikiGraph,
-    WikiGraphEdge, WikiGraphNode, WikiGraphRequest, WikiHistoryRequest, WikiLinkRef,
+    UploadPersonalDocResult, WikiCommitEntry, WikiConsolidationPlanDto, WikiEdgeRelation,
+    WikiGraph, WikiGraphEdge, WikiGraphNode, WikiGraphRequest, WikiHistoryRequest, WikiLinkRef,
     WikiListRequest, WikiPageDetail, WikiPageSummaryDto, WikiPageType, WikiSearchHitDto,
     WikiSearchRequest, WikiSourceRef,
 };
@@ -412,6 +412,13 @@ pub async fn upload_personal_doc(
     req: UploadPersonalDocRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<UploadPersonalDocResult, String> {
+    ingest_uploaded_personal_doc(state.inner(), req).await
+}
+
+pub async fn ingest_uploaded_personal_doc(
+    state: &Arc<AppState>,
+    req: UploadPersonalDocRequest,
+) -> Result<UploadPersonalDocResult, String> {
     let paths = state.paths();
     paths.ensure_dirs().map_err(|e| e.to_string())?;
     let safe_name = Path::new(&req.file_name)
@@ -432,22 +439,24 @@ pub async fn upload_personal_doc(
     };
 
     let svc = state.task_coordinator().cold_start_service();
-    let row = svc
+    let (row, report) = svc
         .ingest_uploaded_doc(&target_path)
         .await
         .map_err(|e| e.to_string())?;
 
-    state.host_event().emit(HostEventMessage::WikiEvolved {
-        commit_oid: row.id.clone(),
-        summary: format!("吸收上传写作：{}", row.title),
-        touched_pages: Vec::new(),
-        trigger_kind: "user_upload".to_owned(),
-    });
+    if let Some(report) = report.filter(|r| !r.skipped) {
+        state.host_event().emit(HostEventMessage::WikiEvolved {
+            commit_oid: report.commit_hash,
+            summary: report.commit_summary,
+            touched_pages: report.touched_slugs,
+            trigger_kind: "user_upload".to_owned(),
+        });
+    }
 
     let _ = state.db().set_interest_inputs_dirty(true);
     if !state.task_coordinator().has_interests_ready() {
         state
-            .inner().task_coordinator()
+            .task_coordinator()
             .try_trigger_immediate_icebreaker_if_needed(&format!("上传个人文档《{}》", row.title))
             .await;
     }
@@ -459,6 +468,52 @@ pub async fn upload_personal_doc(
         word_count: row.word_count as u32,
         wiki_enqueued: true,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn wiki_scan_consolidation(
+    state: State<'_, Arc<AppState>>,
+) -> Result<WikiConsolidationPlanDto, String> {
+    scan_wiki_consolidation(state.inner()).await
+}
+
+pub async fn scan_wiki_consolidation(
+    state: &Arc<AppState>,
+) -> Result<WikiConsolidationPlanDto, String> {
+    let store = state.wiki_store();
+    let db = state.db();
+    let plan = state
+        .wiki_updater()
+        .scan_consolidation(&store, &db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(plan.into())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn wiki_apply_consolidation(
+    plan: WikiConsolidationPlanDto,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    apply_wiki_consolidation(state.inner(), plan).await
+}
+
+pub async fn apply_wiki_consolidation(
+    state: &Arc<AppState>,
+    plan: WikiConsolidationPlanDto,
+) -> Result<(), String> {
+    let report = state
+        .wiki_updater()
+        .apply_consolidation(plan.into())
+        .await
+        .map_err(|e| e.to_string())?;
+    state.host_event().emit(HostEventMessage::WikiEvolved {
+        commit_oid: report.commit_hash,
+        summary: report.commit_summary,
+        touched_pages: report.touched_slugs,
+        trigger_kind: "consolidate".to_owned(),
+    });
+    Ok(())
 }
 
 fn parse_wiki_page_type(raw: &str) -> WikiPageType {

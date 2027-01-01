@@ -466,7 +466,7 @@ pub async fn apply_pool_feedback(
         let trigger_label = pending.job.trigger_kind.as_str().to_owned();
         tokio::spawn(async move {
             match feed_pool.run_pending_wiki(pending).await {
-                Ok(report) => {
+                Ok(report) if !report.skipped => {
                     host_event.emit(HostEventMessage::WikiEvolved {
                         commit_oid: report.commit_hash,
                         summary: report.commit_summary,
@@ -474,6 +474,7 @@ pub async fn apply_pool_feedback(
                         trigger_kind: trigger_label,
                     });
                 }
+                Ok(_) => {}
                 Err(err) => {
                     warn!("background WikiUpdater evolution after feedback failed: {err}");
                 }

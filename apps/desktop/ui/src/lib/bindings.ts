@@ -26,6 +26,8 @@ export const commands = {
 	wikiHistory: (req: WikiHistoryRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<WikiCommitEntry[]>("wiki_history", { req }, options),
 	corpusSearch: (req: CorpusSearchRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<CorpusHitDto[]>("corpus_search", { req }, options),
 	uploadPersonalDoc: (req: UploadPersonalDocRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<UploadPersonalDocResult>("upload_personal_doc", { req }, options),
+	wikiScanConsolidation: (options?: InvokeOptions) => __TAURI_INVOKE<WikiConsolidationPlanDto_Serialize>("wiki_scan_consolidation", undefined, options),
+	wikiApplyConsolidation: (plan: WikiConsolidationPlanDto_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<null>("wiki_apply_consolidation", { plan }, options),
 	piSendMessage: (req: PiSendMessageRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<PiSendMessageResult>("pi_send_message", { req }, options),
 	piAbortSession: (req: PiAbortSessionRequest, options?: InvokeOptions) => __TAURI_INVOKE<null>("pi_abort_session", { req }, options),
 	piListSkills: (options?: InvokeOptions) => __TAURI_INVOKE<PiSkillSummary[]>("pi_list_skills", undefined, options),
@@ -1239,6 +1241,7 @@ export type PiConfirmEvolutionRequest_Serialize = {
 export type PiConfirmEvolutionResult = {
 	commit_oid: string,
 	touched_pages: string[],
+	skipped: boolean,
 };
 
 export type PiReferenceContext = {
@@ -2289,6 +2292,22 @@ export type WikiCommitEntry = {
 	diff: string,
 };
 
+export type WikiConsolidationPlanDto = WikiConsolidationPlanDto_Serialize | WikiConsolidationPlanDto_Deserialize;
+
+export type WikiConsolidationPlanDto_Deserialize = {
+	page_hashes: { [key in string]: string },
+	structural_repairs: WikiStructuralRepairDto_Deserialize[],
+	merge_groups: WikiMergeGroupDto[],
+	semantic_status: WikiSemanticStatusDto,
+};
+
+export type WikiConsolidationPlanDto_Serialize = {
+	page_hashes: { [key in string]: string },
+	structural_repairs: WikiStructuralRepairDto_Serialize[],
+	merge_groups: WikiMergeGroupDto[],
+	semantic_status: WikiSemanticStatusDto,
+};
+
 export type WikiEdgeRelation = "related" | "builds_on" | "supports" | "contradicts" | "inspires";
 
 export type WikiGraph = WikiGraph_Serialize | WikiGraph_Deserialize;
@@ -2370,6 +2389,17 @@ export type WikiListRequest_Serialize = {
 	direction: string | null,
 };
 
+export type WikiMergeGroupDto = {
+	group_id: string,
+	reason: WikiMergeReasonDto,
+	canonical_slug: string,
+	merge_slugs: string[],
+	rationale: string,
+	preview_summary: string,
+};
+
+export type WikiMergeReasonDto = "slug_collision" | "semantic";
+
 export type WikiPageDetail = {
 	id: string,
 	path: string,
@@ -2397,6 +2427,8 @@ export type WikiPageSummaryDto = {
 
 export type WikiPageType = "direction" | "concept" | "claim" | "digest" | "contradiction" | "opportunity";
 
+export type WikiRepairKindDto = "move_slug" | "related_block" | "duplicate_locator";
+
 export type WikiSearchHitDto = {
 	id: string,
 	path: string,
@@ -2418,12 +2450,30 @@ export type WikiSearchRequest_Serialize = {
 	limit: number | null,
 };
 
+export type WikiSemanticStatusDto = "complete" | "embedder_unavailable" | "llm_failed";
+
 export type WikiSourceRef = {
 	id: string,
 	kind: string,
 	title: string,
 	locator: string,
 	captured_at: string,
+};
+
+export type WikiStructuralRepairDto = WikiStructuralRepairDto_Serialize | WikiStructuralRepairDto_Deserialize;
+
+export type WikiStructuralRepairDto_Deserialize = {
+	repair_id: string,
+	kind: WikiRepairKindDto,
+	slug: string,
+	target_slug?: string | null,
+};
+
+export type WikiStructuralRepairDto_Serialize = {
+	repair_id: string,
+	kind: WikiRepairKindDto,
+	slug: string,
+	target_slug: string | null,
 };
 
 export type WritingStyleProfile = {

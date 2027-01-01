@@ -1,6 +1,75 @@
 import type { StudioProject_Serialize } from "../bindings";
 import type { PreviewStore, TransportAdapter } from "./store";
 
+const DUPLICATE_PAIR = ["concepts/local-first-wiki", "concepts/local-first-knowledge-base"] as const;
+const RELATED_HEADING_RE = /^###\s+关联页面(?:\s|$)/;
+
+function hashPageContent(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function collapseRelatedBlocks(markdown: string): string {
+  const lines = markdown.split("\n");
+  const out: string[] = [];
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  let insertAt = -1;
+  let i = 0;
+
+  while (i < lines.length) {
+    if (RELATED_HEADING_RE.test(lines[i])) {
+      if (insertAt < 0) insertAt = out.length;
+      i += 1;
+      while (i < lines.length && !/^#{1,3}\s+/.test(lines[i])) {
+        const trimmed = lines[i].trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          collected.push(lines[i]);
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i += 1;
+  }
+
+  if (insertAt < 0) return markdown;
+  const block = ["### 关联页面", ...collected];
+  const before = out.slice(0, insertAt);
+  while (before.length > 0 && before[before.length - 1].trim() === "") before.pop();
+  const after = out.slice(insertAt);
+  while (after.length > 0 && after[0].trim() === "") after.shift();
+  const parts = [before.join("\n"), block.join("\n")];
+  if (after.length > 0) parts.push(after.join("\n"));
+  return parts.join("\n\n");
+}
+
+function rewriteWikiSlugInMarkdown(markdown: string, oldSlug: string, newSlug: string): string {
+  const pat = `(?:pages/)?${escapeRegex(oldSlug)}(?:\\.md)?`;
+  return markdown
+    .replace(
+      new RegExp(`\\[\\[${pat}(\\|[^\\]]*)?\\]\\]`, "g"),
+      (_m, label = "") => `[[${newSlug}${label}]]`
+    )
+    .replace(new RegExp(`\\[W:${pat}\\]`, "g"), `[W:${newSlug}]`)
+    .replace(new RegExp(`\\bW:${pat}(?![A-Za-z0-9_/-])`, "g"), `W:${newSlug}`)
+    .replace(new RegExp(`\\]\\((?:\\.\\/)?${pat}\\)`, "g"), `](${newSlug}.md)`);
+}
+
+function normalizeLinkTarget(target: string): string {
+  return target.replace(/^W:/, "").replace(/^pages\//, "").replace(/\.md$/, "");
+}
+
 type HandledCommands =
   | "wikiList"
   | "wikiRead"
@@ -9,6 +78,8 @@ type HandledCommands =
   | "wikiHistory"
   | "corpusSearch"
   | "uploadPersonalDoc"
+  | "wikiScanConsolidation"
+  | "wikiApplyConsolidation"
   | "piSendMessage"
   | "piAbortSession"
   | "piListSkills"
@@ -115,6 +186,112 @@ export function createKnowledgeHandlers(store: PreviewStore): Pick<TransportAdap
       };
     },
 
+    async wikiScanConsolidation() {
+      const page_hashes: Record<string, string> = {};
+      const structural_repairs: Array<{
+        repair_id: string;
+        kind: "related_block";
+        slug: string;
+        target_slug: null;
+      }> = [];
+      for (const page of Object.values(store.previewWikiPages)) {
+        page_hashes[page.id] = hashPageContent(`${page.path}|${page.title}|${page.markdown}`);
+        const count = page.markdown
+          .split("\n")
+          .filter((line) => RELATED_HEADING_RE.test(line)).length;
+        if (count >= 2) {
+          structural_repairs.push({
+            repair_id: `repair-related-${page.id}`,
+            kind: "related_block",
+            slug: page.id,
+            target_slug: null,
+          });
+        }
+      }
+      const [canonical, dup] = DUPLICATE_PAIR;
+      const merge_groups =
+        store.previewWikiPages[canonical] && store.previewWikiPages[dup]
+          ? [
+              {
+                group_id: "merge-local-first-wiki",
+                reason: "semantic" as const,
+                canonical_slug: canonical,
+                merge_slugs: [dup],
+                rationale: "两页同属 concept，主题均围绕本地优先的嵌入式 Git 知识库。",
+                preview_summary: "保留主词条并合并重复概念表述，改写全库相关引用。",
+              },
+            ]
+          : [];
+      return {
+        page_hashes,
+        structural_repairs,
+        merge_groups,
+        semantic_status: "complete",
+      };
+    },
+
+    async wikiApplyConsolidation(plan) {
+      const touched = new Set<string>();
+      for (const repair of plan.structural_repairs) {
+        if (repair.kind !== "related_block") continue;
+        const page = store.previewWikiPages[repair.slug];
+        if (!page) continue;
+        const nextMd = collapseRelatedBlocks(page.markdown);
+        if (nextMd !== page.markdown) {
+          page.markdown = nextMd;
+          page.updated_at = new Date().toISOString();
+          touched.add(page.path);
+        }
+      }
+
+      for (const group of plan.merge_groups) {
+        if (!store.previewWikiPages[group.canonical_slug]) continue;
+        for (const oldSlug of group.merge_slugs) {
+          if (oldSlug === group.canonical_slug) continue;
+          const removed = store.previewWikiPages[oldSlug];
+          if (!removed) continue;
+          delete store.previewWikiPages[oldSlug];
+          touched.add(removed.path);
+          touched.add(store.previewWikiPages[group.canonical_slug].path);
+
+          for (const page of Object.values(store.previewWikiPages)) {
+            const nextMd = rewriteWikiSlugInMarkdown(page.markdown, oldSlug, group.canonical_slug);
+            let linksChanged = false;
+            const seenLinks = new Set<string>();
+            const nextLinks = [];
+            for (const link of page.links) {
+              const target =
+                normalizeLinkTarget(link.target) === oldSlug
+                  ? group.canonical_slug
+                  : link.target;
+              if (target !== link.target) linksChanged = true;
+              if (target === page.id) continue;
+              const key = `${target}|${link.relation}`;
+              if (seenLinks.has(key)) continue;
+              seenLinks.add(key);
+              nextLinks.push({ ...link, target });
+            }
+            if (nextMd !== page.markdown || linksChanged) {
+              page.markdown = nextMd;
+              page.links = nextLinks;
+              page.updated_at = new Date().toISOString();
+              touched.add(page.path);
+            }
+          }
+        }
+      }
+
+      if (touched.size > 0) {
+        store.emitLocalEvent("wiki_evolved", {
+          commit_oid: `cons${Date.now().toString(16)}`.slice(0, 12),
+          touched_pages: [...touched],
+          summary: `consolidate ${plan.structural_repairs.length} repairs, ${plan.merge_groups.length} merges`,
+          trigger_kind: "consolidate",
+        });
+      }
+      return null;
+    },
+
     async piSendMessage(req) {
       const sessionId = req.session_id || `sess-${Date.now()}`;
       const turnId = `turn-${Date.now()}`;
@@ -168,6 +345,7 @@ export function createKnowledgeHandlers(store: PreviewStore): Pick<TransportAdap
       return {
         commit_oid: "e8c92f1",
         touched_pages: ["claims/epistemic-separation.md"],
+        skipped: false,
       };
     },
 

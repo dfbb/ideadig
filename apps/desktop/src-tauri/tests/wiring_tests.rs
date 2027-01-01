@@ -292,8 +292,10 @@ fn tauri_specta_exports_valid_typescript_and_matches_repo_bindings() {
         "set_rss_source_override",
         "set_rss_source_route",
         "delete_rss_source",
+        "wiki_scan_consolidation",
+        "wiki_apply_consolidation",
     ];
-    assert_eq!(expected_commands.len(), 96);
+    assert_eq!(expected_commands.len(), 98);
     for cmd in expected_commands {
         assert!(
             content.contains(&format!("\"{cmd}\"")),
@@ -2245,6 +2247,7 @@ async fn test_clear_generated_profile_and_wiki_hot_rebuilds() {
                         user_note: None,
                     },
                     hint_query: None,
+                    doc_sha256: None,
                 })
                 .await;
         });
@@ -6337,6 +6340,7 @@ async fn runtime_env_refresh_clients_reuses_wiki_updater_and_keeps_hot_paths_zer
             user_note: None,
         },
         hint_query: None,
+        doc_sha256: None,
     };
 
     let updater1 = env1.wiki_updater.clone();
@@ -7001,4 +7005,444 @@ async fn runtime_startup_syncs_builtin_opml_and_warns_gracefully_on_missing_or_c
         2
     );
     state_retry.shutdown_background_tasks();
+}
+
+async fn spawn_counting_wiki_patch_server(
+    slug: &'static str,
+    page_type: &'static str,
+    title: &'static str,
+    commit_summary: &'static str,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock llm");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let plan = serde_json::json!({
+                    "commit_summary": commit_summary,
+                    "methodologies_used": [],
+                    "operations": [{
+                        "action": "upsert",
+                        "slug": slug,
+                        "frontmatter": {
+                            "id": slug,
+                            "type": page_type,
+                            "title": title,
+                            "directions": [],
+                            "confidence": 0.8,
+                            "updated_at": "2026-12-30T00:00:00Z",
+                            "methodologies_applied": [],
+                            "sources": [],
+                            "links": []
+                        },
+                        "body_md": "## 客观事实 [FACT]\n- fact\n\n## 外部观点 [EXT_VIEW]\n- view\n\n## 个人立场 [MY_STANCE]\n- stance\n\n## AI 方法论推论 [AI_INFERENCE]\n- inf\n\n## 观点演化记录\n- 2026-12-30: seeded\n"
+                    }],
+                    "profile_suggestions": []
+                });
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "role": "assistant", "content": plan.to_string() } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (addr, hits, handle)
+}
+
+fn bootstrap_test_state_with_llm(
+    llm_addr: std::net::SocketAddr,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<AppState>,
+    std::sync::Arc<ideadig_desktop_lib::host_event::MemoryHostEventAdapter>,
+) {
+    use std::sync::Arc;
+    use ideadig_core::{
+        Direction, InterestNode, InterestsConfig, load_settings, save_interests, save_settings,
+    };
+    use ideadig_desktop_lib::host_event::{HostEvent, MemoryHostEventAdapter};
+
+    let tmp = tempdir().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().to_path_buf());
+    paths.ensure_dirs().expect("ensure_dirs");
+    ideadig_core::ensure_default_configs(&paths).expect("defaults");
+    let mut cfg = load_settings(&paths).expect("load_settings");
+    cfg.llm_base_url = format!("http://{llm_addr}/v1");
+    cfg.llm_model = "test-model".to_owned();
+    cfg.local_llm_base_url.clear();
+    cfg.local_llm_model.clear();
+    cfg.free_llm_fallback_enabled = false;
+    save_settings(&paths, &cfg).expect("save_settings");
+
+    let mem_events = Arc::new(MemoryHostEventAdapter::new());
+    let state = Arc::new(
+        AppState::bootstrap_with_host_event(
+            paths,
+            SecretStore::in_memory(),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&mem_events) as Arc<dyn HostEvent>,
+        )
+        .expect("bootstrap"),
+    );
+    save_interests(
+        &state.paths(),
+        &InterestsConfig {
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI Systems".to_owned(),
+                description: String::new(),
+                weight: 1.0,
+                nodes: vec![InterestNode {
+                    id: "node_agents".to_owned(),
+                    name: "Local Agents".to_owned(),
+                    description: String::new(),
+                    weight: 1.0,
+                    source: "manual".to_owned(),
+                }],
+            }],
+            custom_keywords: Vec::new(),
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save_interests");
+    (tmp, state, mem_events)
+}
+
+#[tokio::test]
+async fn duplicate_upload_skips_wiki_evolved_event_and_first_upload_uses_real_commit_oid() {
+    use std::sync::atomic::Ordering;
+    use ideadig_desktop_lib::commands::{UploadPersonalDocRequest, ingest_uploaded_personal_doc};
+    use ideadig_desktop_lib::host_event::HostEventMessage;
+
+    let (addr, llm_hits, srv) = spawn_counting_wiki_patch_server(
+        "concepts/upload-dedup",
+        "concept",
+        "Upload Dedup",
+        "wiki: upload dedup concept",
+    )
+    .await;
+    let (_tmp, state, mem_events) = bootstrap_test_state_with_llm(addr);
+
+    let body = "# Upload Dedup\n\nIdentical content for upload deduplication verification.";
+    let res1 = ingest_uploaded_personal_doc(
+        &state,
+        UploadPersonalDocRequest {
+            file_name: "note-a.md".to_owned(),
+            content_text: Some(body.to_owned()),
+            source_path: None,
+        },
+    )
+    .await
+    .expect("first upload succeeds");
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    let latest = state
+        .wiki_store()
+        .history("concepts/upload-dedup", 1)
+        .expect("wiki history")
+        .into_iter()
+        .next()
+        .expect("at least one commit");
+    let first_events: Vec<_> = mem_events
+        .drain()
+        .into_iter()
+        .filter(|ev| matches!(ev, HostEventMessage::WikiEvolved { .. }))
+        .collect();
+    assert_eq!(first_events.len(), 1, "first upload must emit exactly one WikiEvolved");
+    match &first_events[0] {
+        HostEventMessage::WikiEvolved {
+            commit_oid,
+            summary,
+            touched_pages,
+            trigger_kind,
+        } => {
+            assert_eq!(trigger_kind, "user_upload");
+            assert_ne!(commit_oid, &res1.doc_id, "must emit real commit OID, not doc_id");
+            assert_eq!(commit_oid, &latest.hash);
+            assert_eq!(summary, &latest.message);
+            assert_eq!(touched_pages, &vec!["concepts/upload-dedup".to_owned()]);
+        }
+        _ => unreachable!(),
+    }
+
+    let _res2 = ingest_uploaded_personal_doc(
+        &state,
+        UploadPersonalDocRequest {
+            file_name: "note-b.md".to_owned(),
+            content_text: Some(body.to_owned()),
+            source_path: None,
+        },
+    )
+    .await
+    .expect("duplicate upload succeeds");
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1, "duplicate upload must skip LLM");
+    let second_events: Vec<_> = mem_events
+        .drain()
+        .into_iter()
+        .filter(|ev| matches!(ev, HostEventMessage::WikiEvolved { .. }))
+        .collect();
+    assert!(second_events.is_empty(), "skipped upload must emit no WikiEvolved event");
+
+    state.shutdown_background_tasks();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn pi_confirm_evolution_skip_removes_proposal_without_emitting_wiki_evolved() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use ideadig_agent::TurnContext;
+    use ideadig_desktop_lib::commands::{
+        PiConfirmEvolutionRequest, confirm_pi_evolution_with_timeout,
+    };
+    use ideadig_desktop_lib::host_event::HostEventMessage;
+
+    let (addr, llm_hits, srv) = spawn_counting_wiki_patch_server(
+        "claims/pi-skip-topic",
+        "claim",
+        "Pi Skip Claim",
+        "wiki: confirmed pi-skip-topic",
+    )
+    .await;
+    let (_tmp, state, mem_events) = bootstrap_test_state_with_llm(addr);
+
+    let proposal = WikiProposeEvolutionParams {
+        target_slug: "claims/pi-skip-topic".to_owned(),
+        page_type: Some("claim".to_owned()),
+        title: Some("Pi Skip Claim".to_owned()),
+        layer: "MY_STANCE".to_owned(),
+        summary: "Skip summary".to_owned(),
+        content_markdown: "- Skip bullet".to_owned(),
+        sources: vec![],
+        confidence: Some(0.8),
+    };
+    state
+        .tool_backend
+        .wiki_propose_evolution(
+            TurnContext {
+                session_id: "sess_skip".to_owned(),
+                turn_id: "turn_1".to_owned(),
+            },
+            proposal.clone(),
+        )
+        .await
+        .expect("propose 1");
+    let first = confirm_pi_evolution_with_timeout(
+        &state,
+        PiConfirmEvolutionRequest {
+            session_id: "sess_skip".to_owned(),
+            turn_id: Some("turn_1".to_owned()),
+            summary_note: "确认沉淀".to_owned(),
+            source_refs: vec![],
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("first confirm succeeds");
+    assert!(!first.skipped);
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    let first_events: Vec<_> = mem_events
+        .drain()
+        .into_iter()
+        .filter(|ev| matches!(ev, HostEventMessage::WikiEvolved { .. }))
+        .collect();
+    assert_eq!(first_events.len(), 1);
+
+    state
+        .tool_backend
+        .wiki_propose_evolution(
+            TurnContext {
+                session_id: "sess_skip".to_owned(),
+                turn_id: "turn_2".to_owned(),
+            },
+            proposal,
+        )
+        .await
+        .expect("propose 2");
+    let second = confirm_pi_evolution_with_timeout(
+        &state,
+        PiConfirmEvolutionRequest {
+            session_id: "sess_skip".to_owned(),
+            turn_id: Some("turn_2".to_owned()),
+            summary_note: "确认沉淀".to_owned(),
+            source_refs: vec![],
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("skipped confirm succeeds");
+    assert!(second.skipped, "duplicate confirm must report skipped = true");
+    assert_eq!(second.commit_oid, first.commit_oid);
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1, "skipped confirm must skip LLM");
+    assert!(
+        state
+            .tool_backend
+            .peek_proposal("sess_skip", Some("turn_2"))
+            .is_none(),
+        "skipped confirm must still remove proposal"
+    );
+    let second_events: Vec<_> = mem_events
+        .drain()
+        .into_iter()
+        .filter(|ev| matches!(ev, HostEventMessage::WikiEvolved { .. }))
+        .collect();
+    assert!(second_events.is_empty(), "skipped confirm must emit no WikiEvolved event");
+
+    state.shutdown_background_tasks();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn wiki_consolidation_apply_emits_single_consolidate_event_with_real_oid() {
+    use ideadig_core::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind};
+    use ideadig_desktop_lib::commands::{
+        WikiRepairKindDto, apply_wiki_consolidation, scan_wiki_consolidation,
+    };
+    use ideadig_desktop_lib::host_event::HostEventMessage;
+
+    let (addr, _llm_hits, srv) = spawn_counting_wiki_patch_server(
+        "concepts/double-related",
+        "concept",
+        "Double Related",
+        "wiki: seed double-related",
+    )
+    .await;
+    let (_tmp, state, mem_events) = bootstrap_test_state_with_llm(addr);
+
+    state
+        .wiki_updater()
+        .enqueue(WikiEvolveJob {
+            trigger_kind: WikiTriggerKind::UserUpload,
+            source: WikiSourcePayload {
+                source_id: "seed_doc".to_owned(),
+                kind: "personal_doc".to_owned(),
+                title: "Double Related".to_owned(),
+                locator: "corpus://seed_doc".to_owned(),
+                author: None,
+                content: "Initial content for consolidation test.".to_owned(),
+                user_note: None,
+            },
+            hint_query: Some("Double Related".to_owned()),
+            doc_sha256: None,
+        })
+        .await
+        .expect("seed wiki page");
+
+    let page_path = state
+        .wiki_store()
+        .wiki_root()
+        .join("concepts/double-related.md");
+    let mut raw = fs::read_to_string(&page_path).expect("read seeded page");
+    raw.push_str("\n### 关联页面\n- [[concepts/a]]\n\n### 关联页面\n- [[concepts/b]]\n");
+    fs::write(&page_path, raw).expect("inject duplicate related blocks");
+
+    let plan = scan_wiki_consolidation(&state)
+        .await
+        .expect("scan consolidation");
+    assert!(
+        plan.structural_repairs.iter().any(|r| {
+            r.kind == WikiRepairKindDto::RelatedBlock && r.slug == "concepts/double-related"
+        }),
+        "expected related_block repair in {:?}",
+        plan.structural_repairs
+    );
+    mem_events.drain();
+
+    apply_wiki_consolidation(&state, plan)
+        .await
+        .expect("apply consolidation");
+
+    let latest = state
+        .wiki_store()
+        .history("concepts/double-related", 1)
+        .expect("history after consolidate")
+        .into_iter()
+        .next()
+        .expect("consolidate commit");
+    let events: Vec<_> = mem_events
+        .drain()
+        .into_iter()
+        .filter(|ev| matches!(ev, HostEventMessage::WikiEvolved { .. }))
+        .collect();
+    assert_eq!(events.len(), 1, "consolidation must emit exactly one WikiEvolved");
+    match &events[0] {
+        HostEventMessage::WikiEvolved {
+            commit_oid,
+            summary,
+            touched_pages,
+            trigger_kind,
+        } => {
+            assert_eq!(trigger_kind, "consolidate");
+            assert_eq!(commit_oid, &latest.hash);
+            assert!(
+                summary.starts_with("wiki(consolidate):"),
+                "unexpected summary: {summary}"
+            );
+            assert_eq!(summary, &latest.message);
+            assert!(touched_pages.contains(&"concepts/double-related".to_owned()));
+        }
+        _ => unreachable!(),
+    }
+
+    let rescan = scan_wiki_consolidation(&state)
+        .await
+        .expect("rescan after apply");
+    assert!(
+        rescan.structural_repairs.is_empty(),
+        "expected no remaining structural repairs after apply, got {:?}",
+        rescan.structural_repairs
+    );
+
+    state.shutdown_background_tasks();
+    srv.abort();
 }

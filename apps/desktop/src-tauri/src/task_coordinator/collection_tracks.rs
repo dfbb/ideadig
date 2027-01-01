@@ -813,16 +813,18 @@ impl TaskCoordinator {
                                         if let Some(pending) = outcome.pending_wiki {
                                             match pool.run_pending_wiki(pending).await {
                                                 Ok(report) => {
-                                                    wiki_committed += 1;
-                                                    coord.host_event.emit(
-                                                        HostEventMessage::WikiEvolved {
-                                                            commit_oid: report.commit_hash,
-                                                            summary: report.commit_summary,
-                                                            touched_pages: report.touched_slugs,
-                                                            trigger_kind: "external_bookmark"
-                                                                .to_owned(),
-                                                        },
-                                                    );
+                                                    if !report.skipped {
+                                                        wiki_committed += 1;
+                                                        coord.host_event.emit(
+                                                            HostEventMessage::WikiEvolved {
+                                                                commit_oid: report.commit_hash,
+                                                                summary: report.commit_summary,
+                                                                touched_pages: report.touched_slugs,
+                                                                trigger_kind: "external_bookmark"
+                                                                    .to_owned(),
+                                                            },
+                                                        );
+                                                    }
                                                 }
                                                 Err(err) => {
                                                     warn!(item_id = %item_id, "external bookmark wiki evolve failed: {err}");

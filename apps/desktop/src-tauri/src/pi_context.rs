@@ -251,6 +251,7 @@ pub fn build_pi_confirm_evolution_job(
             user_note,
         },
         hint_query,
+        doc_sha256: None,
     }
 }
 
@@ -683,16 +684,19 @@ pub async fn confirm_pi_evolution_with_timeout(
         state.tool_backend.remove_proposal(&psid, &ptid);
     }
 
-    state.host_event().emit(HostEventMessage::WikiEvolved {
-        commit_oid: report.commit_hash.clone(),
-        summary: report.commit_summary,
-        touched_pages: report.touched_slugs.clone(),
-        trigger_kind: "pi_chat_confirmed".to_owned(),
-    });
+    if !report.skipped {
+        state.host_event().emit(HostEventMessage::WikiEvolved {
+            commit_oid: report.commit_hash.clone(),
+            summary: report.commit_summary,
+            touched_pages: report.touched_slugs.clone(),
+            trigger_kind: "pi_chat_confirmed".to_owned(),
+        });
+    }
 
     Ok(PiConfirmEvolutionResult {
         commit_oid: report.commit_hash,
         touched_pages: report.touched_slugs,
+        skipped: report.skipped,
     })
 }
 

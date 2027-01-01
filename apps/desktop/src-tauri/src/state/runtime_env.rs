@@ -13,7 +13,7 @@ use ideadig_core::{
     AppPaths, ColdStartService, ContentProfileCatalog, DailySyncService, Database,
     DocStudioService, FeedPoolAndFeedback, FeedbackService, InterestDomain, LlmClient,
     LlmRoutingPlan, LocalInterestModel, LocalModelHealthRegistry, RecommenderPipeline,
-    SecretStore, Settings, WikiStore, WikiUpdater,
+    SecretStore, Settings, TextEncoder, WikiStore, WikiUpdater,
 };
 
 use super::{
@@ -165,18 +165,19 @@ impl RuntimeEnv {
                         &ctx.local_model_health.asr,
                         ctx.host_event,
                     )?);
+                    let interest_model = Arc::new(LocalInterestModel::load_bundled(
+                        &db,
+                        ctx.resource_dir.map(PathBuf::as_path),
+                        Some(&paths.root),
+                    )?);
                     let wiki_updater = spawn_wiki_updater(
                         ctx.tokio_handle,
                         Arc::clone(&wiki_store),
                         Arc::clone(&db),
                         paths.clone(),
                         llm.clone(),
+                        Some(interest_model.encoder()),
                     );
-                    let interest_model = Arc::new(LocalInterestModel::load_bundled(
-                        &db,
-                        ctx.resource_dir.map(PathBuf::as_path),
-                        Some(&paths.root),
-                    )?);
                     let profile_catalog = Arc::new(ContentProfileCatalog::load(
                         paths.clone(),
                         resource_dir_opt.clone(),
@@ -257,6 +258,7 @@ impl RuntimeEnv {
                         Arc::clone(&db),
                         paths.clone(),
                         llm.clone(),
+                        Some(prev.interest_model.encoder()),
                     );
                     let interest_model = Arc::clone(&prev.interest_model);
                     let profile_catalog = Arc::clone(&prev.profile_catalog);
@@ -373,11 +375,12 @@ fn spawn_wiki_updater(
     db: Arc<Database>,
     paths: AppPaths,
     llm: LlmClient,
+    encoder: Option<Arc<dyn TextEncoder>>,
 ) -> WikiUpdater {
     if let Some(handle) = tokio_handle {
         let _enter = handle.enter();
-        WikiUpdater::spawn(store, db, paths, llm)
+        WikiUpdater::spawn_with_encoder(store, db, paths, llm, encoder)
     } else {
-        WikiUpdater::spawn(store, db, paths, llm)
+        WikiUpdater::spawn_with_encoder(store, db, paths, llm, encoder)
     }
 }

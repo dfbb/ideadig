@@ -899,9 +899,10 @@ impl AppState {
                             user_note: None,
                         },
                         hint_query: Some(doc.title.clone()),
+                        doc_sha256: Some(doc.sha256.clone()),
                     };
                     match updater.enqueue(job).await {
-                        Ok(report) => {
+                        Ok(report) if !report.skipped => {
                             state.host_event.emit(HostEventMessage::WikiEvolved {
                                 commit_oid: report.commit_hash,
                                 summary: report.commit_summary,
@@ -909,6 +910,7 @@ impl AppState {
                                 trigger_kind: "personal_doc".to_owned(),
                             });
                         }
+                        Ok(_) => {}
                         Err(err) => {
                             warn!(doc_id = %doc.id, "incremental personal doc wiki evolve failed: {err}");
                         }

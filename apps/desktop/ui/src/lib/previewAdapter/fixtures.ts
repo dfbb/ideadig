@@ -464,6 +464,33 @@ function createInitialWikiPages(): Record<string, WikiPageDetail> {
 ## 个人立场 [MY_STANCE]
 - 个人认知资产必须以人类可读的纯文本 Markdown 存于本机目录，随时可迁移审计。`,
     },
+    "concepts/local-first-knowledge-base": {
+      id: "concepts/local-first-knowledge-base",
+      path: "concepts/local-first-knowledge-base.md",
+      page_type: "concept",
+      title: "本地优先的嵌入式 Git 知识库",
+      directions: ["AI 个人工作台"],
+      confidence: 0.72,
+      updated_at: "2026-12-16T09:20:00Z",
+      methodologies_applied: ["第一性原理"],
+      sources: [
+        {
+          id: "S1",
+          kind: "feed_item",
+          title: "Local-First Desktop Tools Are Winning Back Heavy Knowledge Workers",
+          locator: "https://news.ycombinator.com/item?id=42881012",
+          captured_at: "2026-12-16T09:00:00Z",
+        },
+      ],
+      links: [{ target: "claims/epistemic-separation", relation: "supports" }],
+      markdown: `# 本地优先的嵌入式 Git 知识库
+
+## 客观事实 [FACT]
+- 本地纯文本 Markdown 配合嵌入式 Git 仓库可保留完整演化历史 [S1]。
+
+## 个人立场 [MY_STANCE]
+- 长期知识资产应保存在本机目录并支持随时审计。`,
+    },
     "contradictions/bookmark-vs-stance": {
       id: "contradictions/bookmark-vs-stance",
       path: "contradictions/bookmark-vs-stance.md",
@@ -513,7 +540,13 @@ function createInitialWikiPages(): Record<string, WikiPageDetail> {
       markdown: `# 基于个人规范的 Skills 化研究与 PPT 生成
 
 ## 客观事实 [FACT]
-- 本地语料中包含完整的《PPT写作风格指导方针与结构规范.md》 [S1]。`,
+- 本地语料中包含完整的《PPT写作风格指导方针与结构规范.md》 [S1]。
+
+### 关联页面
+- [[claims/epistemic-separation]]
+
+### 关联页面
+- [[concepts/local-first-knowledge-base]]`,
     },
   };
 }

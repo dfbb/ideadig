@@ -503,7 +503,9 @@ export function ChatView({
         turnId: msg.id,
         commitOid: res.commit_oid,
       });
-      onNotify(t("chat.notice.evolved", { commit: res.commit_oid.slice(0, 7) }));
+      if (!res.skipped) {
+        onNotify(t("chat.notice.evolved", { commit: res.commit_oid.slice(0, 7) }));
+      }
     } catch (err) {
       dispatch({ type: "evolution_failed", turnId: msg.id });
       onNotify(t("chat.error.evolutionFailed", { error: String(err) }), true);

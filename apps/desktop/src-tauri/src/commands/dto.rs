@@ -6,7 +6,8 @@ use ideadig_core::{
     ContentProfilePolicy, DEFAULT_ACTIVE_SEARCH_INTERVAL_MINS, DEFAULT_ACTIVE_SEARCH_MAX_PER_HOUR,
     DEFAULT_ACTIVE_SEARCH_SCHEDULE_MINS, DEFAULT_BOOKMARK_INTERVAL_MINS,
     DEFAULT_RSS_INTERVAL_MINS, FeedbackSignalWeights, GlobalRankWeights, ProfileQuotaRules,
-    ProfileToolRules, RecommendationConfig,
+    ProfileToolRules, RecommendationConfig, WikiConsolidationPlan, WikiMergeGroup,
+    WikiMergeReason, WikiRepairKind, WikiSemanticStatus, WikiStructuralRepair,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -1004,6 +1005,183 @@ pub struct WikiCommitEntry {
     pub diff: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiRepairKindDto {
+    MoveSlug,
+    RelatedBlock,
+    DuplicateLocator,
+}
+
+impl From<WikiRepairKind> for WikiRepairKindDto {
+    fn from(v: WikiRepairKind) -> Self {
+        match v {
+            WikiRepairKind::MoveSlug => Self::MoveSlug,
+            WikiRepairKind::RelatedBlock => Self::RelatedBlock,
+            WikiRepairKind::DuplicateLocator => Self::DuplicateLocator,
+        }
+    }
+}
+
+impl From<WikiRepairKindDto> for WikiRepairKind {
+    fn from(v: WikiRepairKindDto) -> Self {
+        match v {
+            WikiRepairKindDto::MoveSlug => Self::MoveSlug,
+            WikiRepairKindDto::RelatedBlock => Self::RelatedBlock,
+            WikiRepairKindDto::DuplicateLocator => Self::DuplicateLocator,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiMergeReasonDto {
+    SlugCollision,
+    Semantic,
+}
+
+impl From<WikiMergeReason> for WikiMergeReasonDto {
+    fn from(v: WikiMergeReason) -> Self {
+        match v {
+            WikiMergeReason::SlugCollision => Self::SlugCollision,
+            WikiMergeReason::Semantic => Self::Semantic,
+        }
+    }
+}
+
+impl From<WikiMergeReasonDto> for WikiMergeReason {
+    fn from(v: WikiMergeReasonDto) -> Self {
+        match v {
+            WikiMergeReasonDto::SlugCollision => Self::SlugCollision,
+            WikiMergeReasonDto::Semantic => Self::Semantic,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiSemanticStatusDto {
+    Complete,
+    EmbedderUnavailable,
+    LlmFailed,
+}
+
+impl From<WikiSemanticStatus> for WikiSemanticStatusDto {
+    fn from(v: WikiSemanticStatus) -> Self {
+        match v {
+            WikiSemanticStatus::Complete => Self::Complete,
+            WikiSemanticStatus::EmbedderUnavailable => Self::EmbedderUnavailable,
+            WikiSemanticStatus::LlmFailed => Self::LlmFailed,
+        }
+    }
+}
+
+impl From<WikiSemanticStatusDto> for WikiSemanticStatus {
+    fn from(v: WikiSemanticStatusDto) -> Self {
+        match v {
+            WikiSemanticStatusDto::Complete => Self::Complete,
+            WikiSemanticStatusDto::EmbedderUnavailable => Self::EmbedderUnavailable,
+            WikiSemanticStatusDto::LlmFailed => Self::LlmFailed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WikiStructuralRepairDto {
+    pub repair_id: String,
+    pub kind: WikiRepairKindDto,
+    pub slug: String,
+    pub target_slug: Option<String>,
+}
+
+impl From<WikiStructuralRepair> for WikiStructuralRepairDto {
+    fn from(v: WikiStructuralRepair) -> Self {
+        Self {
+            repair_id: v.repair_id,
+            kind: v.kind.into(),
+            slug: v.slug,
+            target_slug: v.target_slug,
+        }
+    }
+}
+
+impl From<WikiStructuralRepairDto> for WikiStructuralRepair {
+    fn from(v: WikiStructuralRepairDto) -> Self {
+        Self {
+            repair_id: v.repair_id,
+            kind: v.kind.into(),
+            slug: v.slug,
+            target_slug: v.target_slug,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WikiMergeGroupDto {
+    pub group_id: String,
+    pub reason: WikiMergeReasonDto,
+    pub canonical_slug: String,
+    pub merge_slugs: Vec<String>,
+    pub rationale: String,
+    pub preview_summary: String,
+}
+
+impl From<WikiMergeGroup> for WikiMergeGroupDto {
+    fn from(v: WikiMergeGroup) -> Self {
+        Self {
+            group_id: v.group_id,
+            reason: v.reason.into(),
+            canonical_slug: v.canonical_slug,
+            merge_slugs: v.merge_slugs,
+            rationale: v.rationale,
+            preview_summary: v.preview_summary,
+        }
+    }
+}
+
+impl From<WikiMergeGroupDto> for WikiMergeGroup {
+    fn from(v: WikiMergeGroupDto) -> Self {
+        Self {
+            group_id: v.group_id,
+            reason: v.reason.into(),
+            canonical_slug: v.canonical_slug,
+            merge_slugs: v.merge_slugs,
+            rationale: v.rationale,
+            preview_summary: v.preview_summary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WikiConsolidationPlanDto {
+    pub page_hashes: BTreeMap<String, String>,
+    pub structural_repairs: Vec<WikiStructuralRepairDto>,
+    pub merge_groups: Vec<WikiMergeGroupDto>,
+    pub semantic_status: WikiSemanticStatusDto,
+}
+
+impl From<WikiConsolidationPlan> for WikiConsolidationPlanDto {
+    fn from(v: WikiConsolidationPlan) -> Self {
+        Self {
+            page_hashes: v.page_hashes,
+            structural_repairs: v.structural_repairs.into_iter().map(Into::into).collect(),
+            merge_groups: v.merge_groups.into_iter().map(Into::into).collect(),
+            semantic_status: v.semantic_status.into(),
+        }
+    }
+}
+
+impl From<WikiConsolidationPlanDto> for WikiConsolidationPlan {
+    fn from(v: WikiConsolidationPlanDto) -> Self {
+        Self {
+            page_hashes: v.page_hashes,
+            structural_repairs: v.structural_repairs.into_iter().map(Into::into).collect(),
+            merge_groups: v.merge_groups.into_iter().map(Into::into).collect(),
+            semantic_status: v.semantic_status.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct CorpusSearchRequest {
     pub query: String,
@@ -1114,6 +1292,7 @@ pub struct PiConfirmEvolutionRequest {
 pub struct PiConfirmEvolutionResult {
     pub commit_oid: String,
     pub touched_pages: Vec<String>,
+    pub skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
