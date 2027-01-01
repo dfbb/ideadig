@@ -119,10 +119,7 @@ impl Database {
             "SELECT (SELECT count(*) FROM corpus_docs WHERE status = 'active'),
                     (SELECT count(*) FROM feed_items
                      WHERE read_state = 'unread' AND in_pool = 1 AND is_bookmark = 0
-                       AND NOT EXISTS (
-                           SELECT 1 FROM block_rules b
-                           WHERE b.kind = 'source' AND b.value = TRIM(COALESCE(feed_items.source_id, ''))
-                       ))",
+                       AND TRIM(COALESCE(source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids))",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)

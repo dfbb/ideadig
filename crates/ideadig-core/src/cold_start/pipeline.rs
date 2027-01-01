@@ -200,6 +200,7 @@ impl ColdStartService {
                 // bounded per platform so follow-up interest generation always reflects all saved bookmarks.
                 let stored_bookmarks = self.db.query_feed(&FeedFilter {
                     is_bookmark: Some(true),
+                    exclude_blocked_sources: true,
                     limit: Some(2500),
                     ..Default::default()
                 })?;

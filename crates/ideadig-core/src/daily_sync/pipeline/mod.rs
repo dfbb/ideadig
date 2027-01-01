@@ -217,11 +217,17 @@ impl RecommenderPipeline {
             ..Default::default()
         };
 
-        // External bookmarks never enter the recommendation pipeline.
+        let blocked_sources = self.load_blocked_sources()?;
+
+        // External bookmarks and blocked sources never enter the recommendation pipeline.
         let candidates: Vec<PipelineCandidate> = input
             .candidates
             .into_iter()
-            .filter(|c| !c.raw.is_bookmark && !canonicalize_url(&c.raw.url).is_empty())
+            .filter(|c| {
+                !c.raw.is_bookmark
+                    && !canonicalize_url(&c.raw.url).is_empty()
+                    && !is_source_blocked(c.source_id.as_deref(), &blocked_sources)
+            })
             .collect();
         if candidates.is_empty() {
             return Ok(stats);
@@ -233,8 +239,6 @@ impl RecommenderPipeline {
             &input.run_id,
             &input.feed_date,
         );
-
-        let blocked_sources = self.load_blocked_sources()?;
 
         // Precompute 256-dim embeddings via canonical EmbedCacheItem::article truncation without
         // writing orphan `cand:` rows or clobbering existing `feed:{id}` entries before dedupe.
@@ -598,28 +602,12 @@ impl RecommenderPipeline {
             return Ok(stats);
         }
 
-        // Stage 2: Source hard-block + zero-LLM vector prefilter truncated to K_round.
+        // Stage 2: Zero-LLM vector prefilter truncated to K_round (blocked sources already excluded at entry).
         let mut eligible: Vec<(String, String, f64)> = Vec::new();
         for (key, article_id) in surviving_primary_ids {
             let Some(item) = prep_by_key.get(&key) else {
                 continue;
             };
-            if is_source_blocked(item.cand.source_id.as_deref(), &blocked_sources) {
-                let reason = "命中来源屏蔽规则";
-                filter_log.record_stage_step(
-                    &item.canonical_url,
-                    FilterStage::VectorPrefilter,
-                    "filtered",
-                    "block_rules(source)",
-                    None,
-                    Vec::new(),
-                    reason,
-                    None,
-                    None,
-                );
-                filter_log.set_final(&item.canonical_url, "blocked_source", reason, None, None);
-                continue;
-            }
             eligible.push((key, article_id, item.prefilter_score));
         }
         eligible.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));

@@ -27,7 +27,7 @@ use crate::config::{
     MAX_BOOKMARKS_HARD_CAP, NO_INTERESTS_ERROR, load_interests, load_settings,
     normalize_search_platform,
 };
-use crate::content_profile::{ContentProfileCatalog, parse_profile_route};
+use crate::content_profile::ContentProfileCatalog;
 use crate::db::{
     Database, JobRunRow, NewArticle, NewFeedItem, UpsertOutcome, clear_legacy_filter_logs,
 };
@@ -41,8 +41,15 @@ use crate::paths::AppPaths;
 use crate::prompts::p03_active_search_query_planner;
 use crate::wiki::WikiStore;
 
-const RSS_CONCURRENCY: usize = 6;
+const RSS_CONCURRENCY: usize = 12;
+const RSS_PER_HOST_CONCURRENCY: usize = 3;
 const P03_NODE_LIMIT: usize = 18;
+
+fn rss_host_key(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
 
 /// Trigger origin for a daily sync execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,11 +492,11 @@ impl DailySyncService {
 
         // ---- Stage 1a: RSS collection ----
         if run_rss && platform_allowed("rss") {
-            let rss_sources = self.db.list_sources(Some("rss"))?;
+            let enabled_rss = self.db.list_enabled_rss_sources()?;
             let skip_until_map = self.db.list_source_skip_until("rss")?;
             let now_rss = Utc::now();
-            let enabled_rss: Vec<_> = rss_sources.into_iter().filter(|s| s.enabled).collect();
             let rss_sem = Arc::new(Semaphore::new(RSS_CONCURRENCY));
+            let mut host_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
             let mut rss_set = tokio::task::JoinSet::new();
             let force_rss = options.force;
             let mut rss_skipped_unreachable = 0usize;
@@ -504,9 +511,7 @@ impl DailySyncService {
                 }
                 let cfg = serde_json::from_str::<Value>(&src.config_json).ok();
                 if let Some(route_id) =
-                    catalog
-                        .resolve_route(cfg.as_ref().and_then(|v| v.get("profile_route")))
-                        .or_else(|| parse_profile_route(cfg.as_ref().and_then(|v| v.get("profile_route"))))
+                    catalog.resolve_route(cfg.as_ref().and_then(|v| v.get("profile_route")))
                 {
                     route_by_source.insert(src.id.clone(), route_id);
                 }
@@ -526,11 +531,24 @@ impl DailySyncService {
                     .map(str::to_owned)
                     .unwrap_or_else(|| url.clone());
                 let sem = Arc::clone(&rss_sem);
+                let host_sem = rss_host_key(&url).map(|host| {
+                    Arc::clone(
+                        host_sems
+                            .entry(host)
+                            .or_insert_with(|| Arc::new(Semaphore::new(RSS_PER_HOST_CONCURRENCY))),
+                    )
+                });
                 let rss = self.rss.clone();
                 let etag = (!force_rss).then_some(src.etag).flatten();
                 let last_modified = (!force_rss).then_some(src.last_modified).flatten();
                 let prio = crate::llm::current_llm_priority();
                 rss_set.spawn(crate::llm::with_llm_priority(prio, async move {
+                    // Acquire per-host permit BEFORE global permit so one busy host
+                    // can never hold more than RSS_PER_HOST_CONCURRENCY global slots.
+                    let _host_permit = match host_sem {
+                        Some(h) => h.acquire_owned().await.ok(),
+                        None => None,
+                    };
                     let _permit = sem.acquire_owned().await.ok();
                     let res = rss
                         .fetch_feed(&url, etag.as_deref(), last_modified.as_deref())
@@ -639,6 +657,19 @@ impl DailySyncService {
                         }
                     }
                 }
+            }
+
+            if !rss_fetched_archive.is_empty() || collected.iter().any(|(sid, _)| sid.is_some()) {
+                let alive_rss_ids: HashSet<String> = self
+                    .db
+                    .list_sources(Some("rss"))?
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect();
+                rss_fetched_archive.retain(|(sid, _, _)| alive_rss_ids.contains(sid));
+                collected.retain(|(sid, _)| {
+                    sid.as_deref().is_none_or(|id| alive_rss_ids.contains(id))
+                });
             }
 
             let mut new_rss_archive_items: Vec<(String, String, String, RawFeedItem)> =
@@ -1760,5 +1791,23 @@ mod tests {
             .filter_map(std::result::Result::ok)
             .collect();
         assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn rss_host_key_normalizes_case_ignores_port_and_rejects_invalid_urls() {
+        assert_eq!(
+            rss_host_key("https://WeChat2RSS.BestBlogs.Dev:443/feed/1"),
+            Some("wechat2rss.bestblogs.dev".to_owned())
+        );
+        assert_eq!(
+            rss_host_key("http://API.XGO.ING:8080/rss"),
+            Some("api.xgo.ing".to_owned())
+        );
+        assert_eq!(
+            rss_host_key("http://127.0.0.1:9000/feed"),
+            Some("127.0.0.1".to_owned())
+        );
+        assert_eq!(rss_host_key("not a url"), None);
+        assert_eq!(rss_host_key("mailto:user@example.com"), None);
     }
 }

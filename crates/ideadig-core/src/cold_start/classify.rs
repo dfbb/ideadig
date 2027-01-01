@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
@@ -32,7 +32,7 @@ impl ColdStartService {
         &self,
         progress: Option<mpsc::Sender<SyncProgress>>,
     ) -> Result<RssClassifySummary> {
-        let rss_sources = self.db.list_sources(Some("rss"))?;
+        let rss_sources = self.db.list_enabled_rss_sources()?;
         if rss_sources.is_empty() {
             return Ok(RssClassifySummary::default());
         }
@@ -72,9 +72,12 @@ impl ColdStartService {
 
         struct PendingSource {
             id: String,
-            cfg_obj: serde_json::Map<String, Value>,
+            old_route: Option<String>,
             candidate: P28RssSourceCandidate,
         }
+
+        let rss_ids: Vec<String> = rss_sources.iter().map(|s| s.id.clone()).collect();
+        let tags_by_source = self.db.list_rss_source_tags_batch(&rss_ids)?;
 
         let mut summary = RssClassifySummary {
             total_rss: rss_sources.len(),
@@ -82,18 +85,21 @@ impl ColdStartService {
         };
         let mut pending: Vec<PendingSource> = Vec::new();
         for src in rss_sources {
-            let mut cfg_obj = serde_json::from_str::<Value>(&src.config_json)
+            let cfg_obj = serde_json::from_str::<Value>(&src.config_json)
                 .ok()
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default();
-            if let Some(existing_route) = parse_profile_route(cfg_obj.get("profile_route"))
-                && valid_profile_ids.contains(&existing_route.as_str())
+            let old_route = cfg_obj
+                .get("profile_route")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let parsed_route = parse_profile_route(cfg_obj.get("profile_route"));
+            if let Some(ref existing_route) = parsed_route
+                && catalog.get(existing_route).is_some()
             {
                 summary.already_classified += 1;
                 continue;
             }
-            // Drop stale/disabled route before re-classification.
-            cfg_obj.remove("profile_route");
             let xml_url = cfg_obj
                 .get("xml_url")
                 .or_else(|| cfg_obj.get("url"))
@@ -113,15 +119,17 @@ impl ColdStartService {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let category = cfg_obj
-                .get("category")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let category = tags_by_source.get(&src.id).and_then(|tags| {
+                let filtered: Vec<&str> = tags
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| !t.starts_with("来源/"))
+                    .collect();
+                (!filtered.is_empty()).then(|| filtered.join(", "))
+            });
             pending.push(PendingSource {
                 id: src.id.clone(),
-                cfg_obj,
+                old_route,
                 candidate: P28RssSourceCandidate {
                     source_id: src.id,
                     title,
@@ -221,12 +229,13 @@ impl ColdStartService {
                         for entry in classified_list {
                             if let Some(target) = slice.get_mut(entry.index) {
                                 matched_indices[entry.index] = true;
-                                target
-                                    .cfg_obj
-                                    .insert("profile_route".to_owned(), json!(entry.profile_id));
-                                let updated_json = Value::Object(target.cfg_obj.clone()).to_string();
-                                self.db.update_source_config_json(&target.id, &updated_json)?;
-                                summary.classified += 1;
+                                if self.db.update_rss_source_route_if_unchanged(
+                                    &target.id,
+                                    &entry.profile_id,
+                                    target.old_route.as_deref(),
+                                )? {
+                                    summary.classified += 1;
+                                }
                             }
                         }
                         let missed = matched_indices.iter().filter(|&&m| !m).count();

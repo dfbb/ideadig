@@ -1057,8 +1057,9 @@ fn authoritative_views_respect_blocks_and_effectiveness_metrics_aggregate_window
     assert_eq!(day_metrics.dislikes, 1);
     assert_eq!(day_metrics.effective_reads, 1);
     assert_eq!(day_metrics.bookmarks, 1);
-    // Pool has 4 items (v_1: ai, v_2: ai, v_3: rust, v_blocked: spam) -> 3 unique / 4 total = 0.75.
-    assert!((day_metrics.topic_dedup_ratio - 0.75).abs() < 1e-6);
+    // Blocked source `v_blocked` is excluded from pool/daily metrics (spec.md §7.2):
+    // visible pool has 3 items (v_1: ai, v_2: ai, v_3: rust) -> 2 unique / 3 total = 2/3.
+    assert!((day_metrics.topic_dedup_ratio - (2.0 / 3.0)).abs() < 1e-6);
     assert!(day_metrics.avg_pairwise_cosine_distance > 0.0);
 
     let s7 = svc.effectiveness(7, day_curr).expect("7d summary");
@@ -1330,13 +1331,12 @@ fn feed_article_projection_hydrates_clusters_rss_titles_tags_fallback_and_o1_que
         config_json: encode_rss_source_config(&RssSourceConfig {
             title: "Feed Alpha".to_owned(),
             xml_url: "https://alpha.example/rss.xml".to_owned(),
-            category: None,
+            html_url: None,
             profile_route: None,
         }),
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
@@ -1348,13 +1348,12 @@ fn feed_article_projection_hydrates_clusters_rss_titles_tags_fallback_and_o1_que
         config_json: encode_rss_source_config(&RssSourceConfig {
             title: "Feed Beta".to_owned(),
             xml_url: "https://beta.example/rss.xml".to_owned(),
-            category: None,
+            html_url: None,
             profile_route: None,
         }),
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
@@ -1569,4 +1568,223 @@ fn record_feedback_with_pool_falls_back_to_article_feed_date_for_historical_reor
         "pool_date=None must reorder article.feed_date ({hist_date}), not today ({today_date})"
     );
     assert!(pool.iter().any(|p| p.article.id == "h_1"));
+}
+
+#[test]
+fn downstream_effective_blocks_cover_d1_d2_d3_d7_d8() {
+    use ideadig_core::{
+        ListRssSourcesQuery, RssOverrideAction, RssSourceFilter, RssSourceTarget, RssTagEffect,
+        SourceRow,
+    };
+    use ideadig_connectors::OpmlFeed;
+
+    let (db, _model, _svc) = new_service();
+    let date = "2026-12-26";
+
+    // Seed enabled, silent, and tag-blocked RSS sources.
+    db.import_user_opml(&[
+        OpmlFeed {
+            title: "Enabled Feed".to_owned(),
+            xml_url: "https://en.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("Keep".to_owned()),
+        },
+        OpmlFeed {
+            title: "Silent Feed".to_owned(),
+            xml_url: "https://si.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("Quiet".to_owned()),
+        },
+        OpmlFeed {
+            title: "Blocked Feed".to_owned(),
+            xml_url: "https://bl.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("Mute".to_owned()),
+        },
+    ])
+    .expect("import feeds");
+    let find_id = |sub: &str| -> String {
+        db.list_rss_sources(&ListRssSourcesQuery {
+            filter: RssSourceFilter {
+                query: Some(sub.to_owned()),
+                ..Default::default()
+            },
+            offset: 0,
+            limit: 10,
+        })
+        .unwrap()
+        .items[0]
+            .id
+            .clone()
+    };
+    let en_id = find_id("en.example");
+    let si_id = find_id("si.example");
+    let bl_id = find_id("bl.example");
+
+    // Make Silent Feed silent (`Follow` + remove `来源/用户上传` enable rule, keep Enabled via single_allow).
+    db.set_rss_tag_rule(ideadig_core::USER_UPLOADED_TAG, RssTagEffect::Neutral)
+        .unwrap();
+    db.set_rss_source_override(&RssSourceTarget::Ids(vec![en_id.clone()]), RssOverrideAction::Allow)
+        .unwrap();
+    db.set_rss_tag_rule("自定义/Mute", RssTagEffect::Blocked)
+        .unwrap();
+
+    // Seed primary visible article + secondary blocked cluster article + silent + D2 NULL source_id search article + D8 bookmark.
+    seed_pool_article(&db, "art_en", &en_id, "rss", "Enabled Essay", "systems", date, &["ai"], 0.8, 8.0, 0.7, 0.9, None, 0.0);
+    seed_pool_article(&db, "art_si", &si_id, "rss", "Silent Essay", "systems", date, &["ai"], 0.7, 7.0, 0.6, 0.8, None, 0.0);
+    seed_pool_article(&db, "art_bl", &bl_id, "rss", "Blocked Essay", "spam", date, &["ai"], 0.9, 9.0, 0.8, 0.95, None, 0.0);
+    db.upsert_article(&NewArticle {
+        id: Some("art_bl_rel".to_owned()),
+        source_id: Some(bl_id.clone()),
+        external_id: "bl_rel".to_owned(),
+        canonical_url: "https://bl.example/rel".to_owned(),
+        cluster_primary_id: Some("art_en".to_owned()),
+        title: "Blocked Related".to_owned(),
+        platform: "rss".to_owned(),
+        raw_text: "blocked related body".to_owned(),
+        feed_date: Some(date.to_owned()),
+        in_pool: false,
+        ..Default::default()
+    })
+    .unwrap();
+    db.upsert_article(&NewArticle {
+        id: Some("art_hn_null".to_owned()),
+        source_id: None,
+        external_id: "hn_null".to_owned(),
+        canonical_url: "https://news.ycombinator.com/item?id=1".to_owned(),
+        title: "Active Search Null Source".to_owned(),
+        platform: "hn".to_owned(),
+        raw_text: "search body".to_owned(),
+        feed_date: Some(date.to_owned()),
+        in_pool: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.upsert_article(&NewArticle {
+        id: Some("bm_from_bl".to_owned()),
+        source_id: Some(bl_id.clone()),
+        external_id: "bm_bl".to_owned(),
+        canonical_url: "https://bl.example/bm".to_owned(),
+        title: "Bookmarked From Blocked".to_owned(),
+        platform: "twitter".to_owned(),
+        raw_text: "saved bookmark body".to_owned(),
+        feed_date: Some(date.to_owned()),
+        is_bookmark: true,
+        in_pool: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // D1 + D2: query_view, list_rss_directory, sidebar_counts, cluster related, get_projection.
+    let rec_ids: Vec<String> = FeedPoolAndFeedback::query_view(
+        &db,
+        &FeedViewQuery {
+            view: FeedView::Recommended,
+            feed_date: Some(date.to_owned()),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|p| p.article.id)
+    .collect();
+    assert!(rec_ids.contains(&"art_en".to_owned()));
+    assert!(rec_ids.contains(&"art_si".to_owned()));
+    assert!(rec_ids.contains(&"art_hn_null".to_owned()), "D2 NULL source_id must remain visible");
+    assert!(!rec_ids.contains(&"art_bl".to_owned()));
+
+    let dir_ids: Vec<String> = db
+        .list_rss_directory(date, None)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert!(dir_ids.contains(&"art_en".to_owned()));
+    assert!(dir_ids.contains(&"art_si".to_owned()));
+    assert!(!dir_ids.contains(&"art_bl".to_owned()));
+
+    assert_eq!(db.sidebar_counts().unwrap().1, 3, "en + si + hn_null unread, excluding bl");
+    assert!(
+        db.list_cluster_related_articles_batch(&["art_en".to_owned()])
+            .unwrap()
+            .get("art_en")
+            .is_none_or(|rows| rows.is_empty()),
+        "blocked secondary coverage must be filtered out"
+    );
+    assert!(FeedPoolAndFeedback::get_projection(&db, "art_bl").unwrap().is_none());
+    assert!(FeedPoolAndFeedback::get_projection(&db, "art_si").unwrap().is_some());
+
+    // D7: quota rows exclude blocked sources so remaining quota recovers.
+    let quota_before = db.list_recommended_quota_rows(date).unwrap().len();
+    assert_eq!(quota_before, 3, "en + si + hn_null counted, bl excluded");
+    db.set_rss_source_override(&RssSourceTarget::Ids(vec![en_id.clone()]), RssOverrideAction::Block)
+        .unwrap();
+    assert_eq!(db.list_recommended_quota_rows(date).unwrap().len(), 2);
+    db.set_rss_source_override(&RssSourceTarget::Ids(vec![en_id.clone()]), RssOverrideAction::Allow)
+        .unwrap();
+
+    // D8: external bookmark from blocked source stays visible in Bookmarks view and detail projection.
+    let bm_ids: Vec<String> = FeedPoolAndFeedback::query_view(
+        &db,
+        &FeedViewQuery {
+            view: FeedView::Bookmarks,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|p| p.article.id)
+    .collect();
+    assert!(bm_ids.contains(&"bm_from_bl".to_owned()));
+    assert!(FeedPoolAndFeedback::get_projection(&db, "bm_from_bl").unwrap().is_some());
+
+    // D3: >1000 newer articles from a blocked source must NOT starve older visible AllRss items.
+    db.upsert_source(&SourceRow {
+        id: "rss_flood".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"Flood","xml_url":"https://flood.example/rss.xml"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .unwrap();
+    db.set_rss_source_override(
+        &RssSourceTarget::Ids(vec!["rss_flood".to_owned()]),
+        RssOverrideAction::Block,
+    )
+    .unwrap();
+    for i in 0..1050 {
+        db.upsert_article(&NewArticle {
+            id: Some(format!("flood_{i}")),
+            source_id: Some("rss_flood".to_owned()),
+            external_id: format!("fl_{i}"),
+            canonical_url: format!("https://flood.example/{i}"),
+            title: format!("Flood {i}"),
+            platform: "rss".to_owned(),
+            raw_text: "spam".to_owned(),
+            fetched_at: Some("2026-12-31T00:00:00Z".to_owned()),
+            feed_date: Some("2026-12-31".to_owned()),
+            in_pool: false,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let all_rss_ids: Vec<String> = FeedPoolAndFeedback::query_view(
+        &db,
+        &FeedViewQuery {
+            view: FeedView::AllRss,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|p| p.article.id)
+    .collect();
+    assert!(all_rss_ids.contains(&"art_en".to_owned()), "D3 older visible RSS article must survive SQL pushdown");
 }

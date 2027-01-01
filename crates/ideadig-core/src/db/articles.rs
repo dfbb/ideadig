@@ -446,6 +446,7 @@ impl Database {
              FROM feed_items fi
              LEFT JOIN feedback_item_state fs ON fs.item_id = fi.id
              WHERE fi.feed_date = ?1 AND fi.in_pool = 1 AND fi.is_bookmark = 0
+               AND TRIM(COALESCE(fi.source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)
              ORDER BY CASE WHEN fi.read_state = 'unread' THEN 0 ELSE 1 END ASC,
                       fi.rank_score DESC,
                       fi.fetched_at DESC"
@@ -475,6 +476,12 @@ impl Database {
         }
         if filter.exclude_useless {
             clauses.push("fi.read_state != 'useless'".to_owned());
+        }
+        if filter.exclude_blocked_sources {
+            clauses.push(
+                "TRIM(COALESCE(fi.source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)"
+                    .to_owned(),
+            );
         }
         if let Some(is_bookmark) = filter.is_bookmark {
             clauses.push("fi.is_bookmark = ?".to_owned());
@@ -623,6 +630,7 @@ impl Database {
                 "SELECT {ARTICLE_SELECT_COLS}
                  FROM feed_items
                  WHERE cluster_primary_id IN ({placeholders})
+                   AND TRIM(COALESCE(source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)
                  ORDER BY fetched_at DESC"
             );
             let sql_params: Vec<Value> = chunk.iter().map(|s| Value::Text((*s).to_owned())).collect();
@@ -646,6 +654,7 @@ impl Database {
             "SELECT {ARTICLE_SELECT_COLS}
              FROM feed_items
              WHERE feed_date = ?1 AND in_pool = 1 AND is_bookmark = 0
+               AND TRIM(COALESCE(source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)
              ORDER BY CASE WHEN read_state = 'unread' THEN 0 ELSE 1 END ASC,
                       rank_score DESC,
                       fetched_at DESC"

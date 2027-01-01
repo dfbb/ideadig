@@ -344,23 +344,6 @@ fn sherman_morrison_update_f32(a_inv: &mut [f32], e: &[f32], gamma: f64) {
     }
 }
 
-fn load_block_sets(db: &Database) -> Result<(HashSet<String>, HashSet<String>)> {
-    let mut sources = HashSet::new();
-    let mut topics = HashSet::new();
-    for rule in db.list_block_rules(None)? {
-        match rule.kind.as_str() {
-            "source" => {
-                sources.insert(rule.value);
-            }
-            "topic" => {
-                topics.insert(rule.value);
-            }
-            _ => {}
-        }
-    }
-    Ok((sources, topics))
-}
-
 fn extract_article_topics(row: &ArticleRow) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(raw) = row.features_json.as_deref()
@@ -957,11 +940,7 @@ impl LocalInterestModel {
         items: Vec<T>,
         source_id_of: impl Fn(&T) -> Option<&str>,
     ) -> Result<Vec<T>> {
-        let blocked: HashSet<String> = db
-            .list_block_rules(Some("source"))?
-            .into_iter()
-            .map(|r| r.value)
-            .collect();
+        let (blocked, _) = db.load_effective_block_sets()?;
         if blocked.is_empty() {
             return Ok(items);
         }
@@ -994,7 +973,7 @@ impl LocalInterestModel {
             .into_iter()
             .next()
             .unwrap_or_else(|| vec![0.0; self.dim()]);
-        let (blocked_sources, blocked_topics) = load_block_sets(db)?;
+        let (blocked_sources, blocked_topics) = db.load_effective_block_sets()?;
         let article_topics = db
             .get_article(&article.item_id)?
             .map(|row| extract_article_topics(&row))
@@ -1094,7 +1073,7 @@ impl LocalInterestModel {
             .into_iter()
             .next()
             .unwrap_or_else(|| vec![0.0; self.dim()]);
-        let (blocked_sources, blocked_topics) = load_block_sets(db)?;
+        let (blocked_sources, blocked_topics) = db.load_effective_block_sets()?;
         let article_topics = db
             .get_article(&article.item_id)?
             .map(|row| extract_article_topics(&row))
@@ -1182,7 +1161,7 @@ impl LocalInterestModel {
 
         let dim = self.dim();
         let s0 = self.compute_prior_s0(db, interests)?;
-        let (blocked_sources, blocked_topics) = load_block_sets(db)?;
+        let (blocked_sources, blocked_topics) = db.load_effective_block_sets()?;
         let cutoff = (now - Duration::hours(UNCLICKED_EXPOSURE_HOURS)).to_rfc3339();
 
         let mut seen_ids = HashSet::new();

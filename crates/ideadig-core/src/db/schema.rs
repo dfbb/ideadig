@@ -1,16 +1,23 @@
-//! SQLite schema definitions, v1→v2 clean-slate migration, and `app_meta` lifecycle flags.
+//! SQLite schema definitions, stepwise v2/v3 migrations, and `app_meta` lifecycle flags.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::Database;
+use super::rss_sources::{
+    CUSTOM_TAG_PREFIX, STARTER_BUNDLE_TAG, USER_UPLOADED_TAG, extract_xml_url,
+    non_placeholder_title, parse_route_from_map, rss_url_key, split_custom_categories,
+};
 use crate::error::Result;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const TARGET_SCHEMA_VERSION: i32 = 2;
+pub const TARGET_SCHEMA_VERSION: i32 = 3;
 
 const META_ACTIVE_SEARCH_INITIAL_30D_DONE: &str = "active_search_initial_30d_done";
 const META_FILTER_LOGS_CLEANUP_PENDING: &str = "filter_logs_cleanup_pending";
@@ -578,7 +585,316 @@ pub(super) fn migrate_to_v2_clean_slate(conn: &mut Connection) -> Result<()> {
         )?;
     }
 
-    tx.execute_batch(&format!("PRAGMA user_version = {TARGET_SCHEMA_VERSION};"))?;
+    tx.execute_batch("PRAGMA user_version = 2;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+const V3_RSS_TABLES_DDL: &str = r#"
+CREATE UNIQUE INDEX idx_sources_rss_url_key
+    ON sources(url_key) WHERE kind = 'rss' AND url_key IS NOT NULL;
+
+CREATE TABLE rss_source_tags (
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    origin    TEXT NOT NULL CHECK(origin IN ('builtin', 'user')),
+    PRIMARY KEY (source_id, tag, origin)
+) WITHOUT ROWID;
+CREATE INDEX idx_rss_source_tags_tag ON rss_source_tags(tag, source_id);
+
+CREATE TABLE rss_tag_rules (
+    tag    TEXT PRIMARY KEY,
+    effect TEXT NOT NULL CHECK(effect IN ('enabled', 'blocked'))
+);
+
+CREATE TABLE rss_allow_overrides (
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (source_id, tag)
+) WITHOUT ROWID;
+"#;
+
+const V3_RSS_VIEWS_DDL: &str = r#"
+CREATE VIEW rss_source_state AS
+SELECT source_id, reason,
+       CASE WHEN reason IN ('single_block', 'blocked_tag') THEN 'blocked'
+            WHEN reason = 'default_silent' THEN 'silent'
+            ELSE 'enabled' END AS status
+FROM (
+  SELECT s.id AS source_id,
+    CASE
+      WHEN EXISTS (SELECT 1 FROM block_rules b
+                   WHERE b.kind = 'source' AND b.value = s.id) THEN 'single_block'
+      WHEN EXISTS (SELECT 1 FROM rss_allow_overrides a
+                   WHERE a.source_id = s.id AND a.tag = '') THEN 'single_allow'
+      WHEN EXISTS (SELECT 1 FROM rss_source_tags t JOIN rss_tag_rules r ON r.tag = t.tag
+                   WHERE t.source_id = s.id AND r.effect = 'blocked'
+                     AND NOT EXISTS (SELECT 1 FROM rss_allow_overrides a
+                                     WHERE a.source_id = s.id AND a.tag = t.tag)) THEN 'blocked_tag'
+      WHEN EXISTS (SELECT 1 FROM rss_source_tags t JOIN rss_tag_rules r ON r.tag = t.tag
+                   WHERE t.source_id = s.id AND r.effect = 'blocked') THEN 'upload_allow'
+      WHEN EXISTS (SELECT 1 FROM rss_source_tags t JOIN rss_tag_rules r ON r.tag = t.tag
+                   WHERE t.source_id = s.id AND r.effect = 'enabled') THEN 'enabled_tag'
+      ELSE 'default_silent'
+    END AS reason
+  FROM sources s
+  WHERE s.kind = 'rss'
+);
+
+CREATE VIEW blocked_source_ids AS
+SELECT value AS source_id FROM block_rules WHERE kind = 'source'
+UNION
+SELECT source_id FROM rss_source_state WHERE status = 'blocked';
+"#;
+
+pub(super) fn migrate_to_v3_rss_rules(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = Utc::now().to_rfc3339();
+
+    // Step 1: evaluate existing-user status before writing anything.
+    let is_upgrade: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE kind = 'rss')
+             OR EXISTS(SELECT 1 FROM feed_items)
+             OR EXISTS(SELECT 1 FROM platform_search_usage)",
+        [],
+        |r| r.get(0),
+    )?;
+
+    // Step 2: add v3 columns to `sources` and load legacy RSS rows.
+    tx.execute_batch(
+        "ALTER TABLE sources ADD COLUMN url_key TEXT;
+         ALTER TABLE sources ADD COLUMN builtin_title TEXT;
+         ALTER TABLE sources ADD COLUMN user_title_set INTEGER NOT NULL DEFAULT 0;",
+    )?;
+
+    struct LegacyRss {
+        id: String,
+        cfg_map: serde_json::Map<String, Value>,
+        xml_url: String,
+        url_key: Option<String>,
+        real_title: Option<String>,
+        profile_route: Option<String>,
+        categories: Vec<String>,
+        enabled: bool,
+        last_sync_at: Option<String>,
+    }
+
+    let mut legacy_rows = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, config_json, enabled, last_sync_at FROM sources WHERE kind = 'rss'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, cfg_raw, enabled, last_sync_at) = row?;
+            let cfg_map = serde_json::from_str::<Value>(&cfg_raw)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let xml_url = extract_xml_url(&cfg_map);
+            let url_key = rss_url_key(&xml_url);
+            let real_title =
+                non_placeholder_title(cfg_map.get("title").and_then(Value::as_str), &xml_url);
+            let profile_route = parse_route_from_map(&cfg_map);
+            let categories = cfg_map
+                .get("category")
+                .and_then(Value::as_str)
+                .map(split_custom_categories)
+                .unwrap_or_default();
+            legacy_rows.push(LegacyRss {
+                id,
+                cfg_map,
+                xml_url,
+                url_key,
+                real_title,
+                profile_route,
+                categories,
+                enabled,
+                last_sync_at,
+            });
+        }
+    }
+
+    // Step 3: group rows sharing a non-NULL url_key; keep NULL url_key rows untouched.
+    let mut keyed_groups: HashMap<String, Vec<LegacyRss>> = HashMap::new();
+    let mut unkeyed: Vec<LegacyRss> = Vec::new();
+    for row in legacy_rows {
+        if let Some(key) = row.url_key.clone() {
+            keyed_groups.entry(key).or_default().push(row);
+        } else {
+            unkeyed.push(row);
+        }
+    }
+
+    struct SurvivingRss {
+        id: String,
+        url_key: Option<String>,
+        cfg_json: String,
+        display_title: String,
+        user_title_set: bool,
+        categories: BTreeSet<String>,
+        enabled: bool,
+        propagate_block_rule: bool,
+    }
+
+    let mut survivors: Vec<SurvivingRss> = Vec::new();
+    for (_, mut group) in keyed_groups {
+        group.sort_by(|a, b| {
+            (!a.enabled, Reverse(a.last_sync_at.as_deref()), a.id.as_str())
+                .cmp(&(!b.enabled, Reverse(b.last_sync_at.as_deref()), b.id.as_str()))
+        });
+        let mut categories = BTreeSet::new();
+        let mut merged_title: Option<String> = None;
+        let mut merged_route: Option<String> = None;
+        for row in &group {
+            for cat in &row.categories {
+                categories.insert(cat.clone());
+            }
+            if merged_title.is_none() {
+                merged_title = row.real_title.clone();
+            }
+            if merged_route.is_none() {
+                merged_route = row.profile_route.clone();
+            }
+        }
+
+        let mut iter = group.into_iter();
+        let mut keeper = iter.next().expect("non-empty duplicate group");
+        let mut propagate_block_rule = false;
+        for dropped in iter {
+            tx.execute(
+                "UPDATE feed_items SET source_id = ?1 WHERE source_id = ?2",
+                params![keeper.id, dropped.id],
+            )?;
+            let dropped_blocked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM block_rules WHERE kind = 'source' AND value = ?1)",
+                params![dropped.id],
+                |r| r.get(0),
+            )?;
+            if dropped_blocked {
+                propagate_block_rule = true;
+            }
+            tx.execute(
+                "DELETE FROM block_rules WHERE kind = 'source' AND value = ?1",
+                params![dropped.id],
+            )?;
+            tx.execute("DELETE FROM sources WHERE id = ?1", params![dropped.id])?;
+        }
+
+        keeper.cfg_map.remove("category");
+        let user_title_set = merged_title.is_some();
+        if let Some(ref title) = merged_title {
+            keeper.cfg_map.insert("title".to_owned(), json!(title));
+        }
+        if let Some(ref route) = merged_route {
+            keeper
+                .cfg_map
+                .insert("profile_route".to_owned(), json!(route));
+        }
+        let display_title = merged_title
+            .clone()
+            .or_else(|| {
+                keeper
+                    .cfg_map
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| keeper.xml_url.clone());
+
+        survivors.push(SurvivingRss {
+            id: keeper.id,
+            url_key: keeper.url_key,
+            cfg_json: Value::Object(keeper.cfg_map).to_string(),
+            display_title,
+            user_title_set,
+            categories,
+            enabled: keeper.enabled,
+            propagate_block_rule,
+        });
+    }
+
+    for mut row in unkeyed {
+        let categories: BTreeSet<String> = row.categories.into_iter().collect();
+        row.cfg_map.remove("category");
+        let user_title_set = row.real_title.is_some();
+        let display_title = row
+            .real_title
+            .unwrap_or_else(|| row.xml_url.clone());
+        survivors.push(SurvivingRss {
+            id: row.id,
+            url_key: None,
+            cfg_json: Value::Object(row.cfg_map).to_string(),
+            display_title,
+            user_title_set,
+            categories,
+            enabled: row.enabled,
+            propagate_block_rule: false,
+        });
+    }
+
+    // Update surviving rows before creating unique index on url_key.
+    for row in &survivors {
+        tx.execute(
+            "UPDATE sources SET url_key = ?2, user_title_set = ?3, config_json = ?4 WHERE id = ?1",
+            params![row.id, row.url_key, i64::from(row.user_title_set), row.cfg_json],
+        )?;
+    }
+
+    // Step 4: create v3 tables and unique url_key index.
+    tx.execute_batch(V3_RSS_TABLES_DDL)?;
+
+    // Steps 5 & 6: assign legacy user tags and migrate disabled rows / propagated blocks.
+    for row in &survivors {
+        tx.execute(
+            "INSERT OR IGNORE INTO rss_source_tags (source_id, tag, origin) VALUES (?1, ?2, 'user')",
+            params![row.id, USER_UPLOADED_TAG],
+        )?;
+        for cat in &row.categories {
+            let scoped = format!("{CUSTOM_TAG_PREFIX}{cat}");
+            tx.execute(
+                "INSERT OR IGNORE INTO rss_source_tags (source_id, tag, origin) VALUES (?1, ?2, 'user')",
+                params![row.id, scoped],
+            )?;
+        }
+        if !row.enabled || row.propagate_block_rule {
+            let rule_id = format!("br_{}", Uuid::new_v4().simple());
+            let label = (!row.display_title.trim().is_empty()).then_some(row.display_title.as_str());
+            tx.execute(
+                "INSERT OR IGNORE INTO block_rules (id, kind, value, label, created_at)
+                 VALUES (?1, 'source', ?2, ?3, ?4)",
+                params![rule_id, row.id, label, now],
+            )?;
+        }
+    }
+
+    // Step 7: drop legacy `enabled` column and create authoritative rule views.
+    tx.execute("ALTER TABLE sources DROP COLUMN enabled", [])?;
+    tx.execute_batch(V3_RSS_VIEWS_DDL)?;
+
+    // Step 8: seed default tag rules.
+    if !is_upgrade {
+        tx.execute(
+            "INSERT INTO rss_tag_rules (tag, effect) VALUES (?1, 'enabled')",
+            params![STARTER_BUNDLE_TAG],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO rss_tag_rules (tag, effect) VALUES (?1, 'enabled')",
+        params![USER_UPLOADED_TAG],
+    )?;
+
+    // Step 9: commit v3 marker atomically.
+    tx.execute_batch("PRAGMA user_version = 3;")?;
     tx.commit()?;
     Ok(())
 }

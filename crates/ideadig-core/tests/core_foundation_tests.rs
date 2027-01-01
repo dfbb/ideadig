@@ -1,6 +1,5 @@
 //! Core foundation tests for Task 5 (`ideadig-core` Slice A).
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -463,36 +462,6 @@ fn sql_matched_nodes_filter_delete_rss_and_incomplete_job() {
         })
         .expect("query empty matched_nodes");
     assert!(empty.is_empty());
-
-    // delete_rss_sources_except must only remove unkept RSS rows and preserve non-RSS sources.
-    for (id, kind, platform) in [
-        ("rss_keep", "rss", "rss"),
-        ("rss_drop", "rss", "rss"),
-        ("social_1", "social", "twitter"),
-    ] {
-        db.upsert_source(&SourceRow {
-            id: id.to_owned(),
-            kind: kind.to_owned(),
-            platform: platform.to_owned(),
-            config_json: "{}".to_owned(),
-            cursor: None,
-            etag: None,
-            last_modified: None,
-            enabled: true,
-            last_sync_at: None,
-            last_error: None,
-        })
-        .expect("upsert source");
-    }
-    let keep: HashSet<String> = ["rss_keep".to_owned()].into_iter().collect();
-    let deleted = db
-        .delete_rss_sources_except(&keep)
-        .expect("delete_rss_sources_except");
-    assert_eq!(deleted, 1);
-    let remaining_rss = db.list_sources(Some("rss")).expect("list rss");
-    assert_eq!(remaining_rss.len(), 1);
-    assert_eq!(remaining_rss[0].id, "rss_keep");
-    assert_eq!(db.list_sources(Some("social")).expect("list social").len(), 1);
 
     // find_latest_incomplete_job ignores completed runs and returns newest incomplete run.
     for (id, started_at, status) in [
@@ -1661,18 +1630,22 @@ async fn two_concurrent_queues_share_single_global_llm_budget_and_backoff() {
             platform: "rss".to_owned(),
             config_json: serde_json::json!({
                 "title": "Test Feed",
-                "xml_url": format!("{base_url}/feed.xml"),
-                "category": "test"
+                "xml_url": format!("{base_url}/feed.xml")
             })
             .to_string(),
             cursor: None,
             etag: None,
             last_modified: None,
-            enabled: true,
             last_sync_at: None,
             last_error: None,
         })
         .expect("insert rss source");
+    db_ds
+        .set_rss_source_override(
+            &ideadig_core::RssSourceTarget::Ids(vec!["rss_global_test".to_owned()]),
+            ideadig_core::RssOverrideAction::Allow,
+        )
+        .expect("enable rss_global_test");
 
     // Two distinct LlmClient instances sharing ONE limiter (initial 8) — simulating
     // Interest Generation (ColdStart) and Daily Sync running concurrently.
@@ -1953,7 +1926,6 @@ fn db_tracks_rss_skip_until_search_quota_bookmark_totals_and_resets() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
@@ -2217,7 +2189,6 @@ fn bookmark_tree_and_clear_fetched_feed_preserve_bookmarks_and_reset_rss_cache()
         cursor: None,
         etag: Some("\"etag-123\"".to_owned()),
         last_modified: Some("Fri, 19 Dec 2026 10:00:00 GMT".to_owned()),
-        enabled: true,
         last_sync_at: Some("2026-12-20T09:00:00Z".to_owned()),
         last_error: Some("timeout".to_owned()),
     })
@@ -2357,7 +2328,6 @@ fn recommended_unread_first_rss_date_directory_and_feedback_vote_switching() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
@@ -2893,8 +2863,8 @@ fn schema_v2_clean_slate_upgrade_wipes_old_rec_state_and_preserves_assets() {
         ).expect("meta");
     }
 
-    let db = Database::open(&db_path).expect("upgrade to v2");
-    assert_eq!(TARGET_SCHEMA_VERSION, 2);
+    let db = Database::open(&db_path).expect("upgrade to v3");
+    assert_eq!(TARGET_SCHEMA_VERSION, 3);
 
     // Inspect raw SQLite schema & version.
     {
@@ -2902,7 +2872,20 @@ fn schema_v2_clean_slate_upgrade_wipes_old_rec_state_and_preserves_assets() {
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("user_version");
-        assert_eq!(uv, 2);
+        assert_eq!(uv, 3);
+        let enabled_rule_tags: HashSet<String> = {
+            let mut s = conn
+                .prepare("SELECT tag FROM rss_tag_rules WHERE effect = 'enabled'")
+                .expect("prepare");
+            s.query_map([], |r| r.get::<_, String>(0))
+                .expect("query")
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            enabled_rule_tags,
+            ["来源/用户上传"].into_iter().map(str::to_owned).collect()
+        );
 
         let has_entity_weights: bool = conn
             .query_row(
@@ -3599,20 +3582,20 @@ fn rss_source_config_codec_and_platform_constants_round_trip() {
     let cfg = RssSourceConfig {
         title: "Rust Blog".to_owned(),
         xml_url: "https://blog.rust-lang.org/feed.xml".to_owned(),
-        category: Some("tech".to_owned()),
+        html_url: Some("https://blog.rust-lang.org".to_owned()),
         profile_route: Some("  engineering  ".to_owned()),
     };
     let encoded = encode_rss_source_config(&cfg);
     let parsed = parse_rss_source_config(&encoded);
     assert_eq!(parsed.title, "Rust Blog");
     assert_eq!(parsed.xml_url, "https://blog.rust-lang.org/feed.xml");
-    assert_eq!(parsed.category.as_deref(), Some("tech"));
+    assert_eq!(parsed.html_url.as_deref(), Some("https://blog.rust-lang.org"));
     assert_eq!(parsed.profile_route.as_deref(), Some("engineering"));
 
     let legacy = parse_rss_source_config(r#"{"url":"https://legacy.example/rss.xml","title":""}"#);
     assert_eq!(legacy.xml_url, "https://legacy.example/rss.xml");
     assert_eq!(legacy.title, "https://legacy.example/rss.xml");
-    assert_eq!(legacy.category, None);
+    assert_eq!(legacy.html_url, None);
     assert_eq!(legacy.profile_route, None);
 }
 
@@ -3643,8 +3626,7 @@ fn standalone_reconcile_watched_dirs_ingests_and_marks_missing_without_llm() {
 #[test]
 fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
     use ideadig_core::{
-        ContentProfileCatalog, PlatformToggleDraft, RssFeedDraft, SettingsCommitDraft,
-        commit_settings,
+        ContentProfileCatalog, PlatformToggleDraft, SettingsCommitDraft, commit_settings,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3666,7 +3648,6 @@ fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
@@ -3676,7 +3657,7 @@ fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
     let secrets_before = std::fs::read(paths.secrets_path()).expect("secrets bytes");
     let sources_before = db.list_sources(Some("rss")).expect("sources before");
 
-    let base_draft = |rss_route: Option<&str>, search_route: Option<&str>| SettingsCommitDraft {
+    let base_draft = |search_route: Option<&str>| SettingsCommitDraft {
         schedule_cron: "0 7 * * *".to_owned(),
         daily_time: Some("07:00".to_owned()),
         rss_interval_mins: 60,
@@ -3711,14 +3692,6 @@ fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
         }],
         corpus_dirs: Vec::new(),
         skill_dirs: Vec::new(),
-        rss_feeds: vec![RssFeedDraft {
-            id: "rss_new".to_owned(),
-            title: "New".to_owned(),
-            xml_url: "https://new.example/feed.xml".to_owned(),
-            category: None,
-            enabled: true,
-            profile_route: rss_route.map(str::to_owned),
-        }],
         llm_api_key_input: Some("should-not-write".to_owned()),
         deeplx_token_input: None,
         asr_api_key_input: None,
@@ -3726,12 +3699,11 @@ fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
         local_asr_api_key_input: None,
     };
 
-    assert!(commit_settings(&paths, &secrets, &db, &catalog, base_draft(Some("no_such_route"), None)).is_err());
-    assert!(commit_settings(&paths, &secrets, &db, &catalog, base_draft(None, Some("no_such_route"))).is_err());
+    assert!(commit_settings(&paths, &secrets, &catalog, base_draft(Some("no_such_route"))).is_err());
 
-    let mut bad_rec = base_draft(None, None);
+    let mut bad_rec = base_draft(None);
     bad_rec.recommendation.rerank_budget_m = 0;
-    assert!(commit_settings(&paths, &secrets, &db, &catalog, bad_rec).is_err());
+    assert!(commit_settings(&paths, &secrets, &catalog, bad_rec).is_err());
 
     assert_eq!(std::fs::read(paths.settings_path()).expect("settings after"), settings_before);
     assert_eq!(std::fs::read(paths.secrets_path()).expect("secrets after"), secrets_before);
@@ -3741,8 +3713,8 @@ fn commit_settings_prewrite_failure_is_atomic_across_toml_secrets_and_sqlite() {
 #[test]
 fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
     use ideadig_core::{
-        ContentProfileCatalog, PlatformToggleDraft, RssFeedDraft, SettingsChangeSummary,
-        SettingsCommitDraft, all_urls_share_origin_with, commit_settings, split_deeplx_urls,
+        ContentProfileCatalog, PlatformToggleDraft, SettingsChangeSummary, SettingsCommitDraft,
+        all_urls_share_origin_with, commit_settings, split_deeplx_urls,
     };
 
     assert_eq!(
@@ -3766,6 +3738,19 @@ fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
     let secrets = SecretStore::encrypted_file(paths.secrets_path());
     let db = Database::open(&paths.db_path()).expect("open db");
     let catalog = ContentProfileCatalog::load(paths.clone(), None).expect("catalog");
+    db.upsert_source(&SourceRow {
+        id: "rss_untouched".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"Untouched","xml_url":"https://untouched.example/rss.xml"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("seed untouched rss");
+    let sources_before = db.list_sources(Some("rss")).expect("sources before");
 
     let mut initial = Settings::default();
     initial.llm_base_url = "https://openrouter.ai/api/v1".to_owned();
@@ -3816,21 +3801,13 @@ fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
         bookmark_platforms: vec![],
         corpus_dirs: vec![watched.display().to_string(), watched.display().to_string()],
         skill_dirs: vec![],
-        rss_feeds: vec![RssFeedDraft {
-            id: "rss_1".to_owned(),
-            title: "Feed 1".to_owned(),
-            xml_url: "https://feed1.example/rss.xml".to_owned(),
-            category: Some("ai".to_owned()),
-            enabled: true,
-            profile_route: None,
-        }],
         llm_api_key_input: Some("  ".to_owned()),
         deeplx_token_input: None,
         asr_api_key_input: Some("asr-new".to_owned()),
         local_llm_api_key_input: None,
         local_asr_api_key_input: None,
     };
-    let out1 = commit_settings(&paths, &secrets, &db, &catalog, draft1).expect("commit 1");
+    let out1 = commit_settings(&paths, &secrets, &catalog, draft1).expect("commit 1");
     assert_eq!(out1.saved.max_bookmarks_per_platform, 500);
     assert_eq!(out1.saved.active_search_max_per_hour, 1);
     assert_eq!(out1.saved.active_search_interval_mins, 60);
@@ -3850,7 +3827,7 @@ fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
     assert_eq!(secrets.get_asr_api_key().as_deref(), Some("asr-new"));
     assert_eq!(secrets.get_local_llm_api_key(), None);
     assert_eq!(secrets.get_local_asr_api_key().as_deref(), Some("lasr-old"));
-    assert_eq!(db.list_sources(Some("rss")).unwrap().len(), 1);
+    assert_eq!(db.list_sources(Some("rss")).unwrap(), sources_before);
 
     // Pass 2: empty DeepLX & empty LocalAsr & cross-origin CloudAsr/OpenRouter delete secrets.
     let draft2 = SettingsCommitDraft {
@@ -3880,14 +3857,13 @@ fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
         bookmark_platforms: vec![],
         corpus_dirs: vec![watched.display().to_string()],
         skill_dirs: vec![],
-        rss_feeds: vec![],
         llm_api_key_input: None,
         deeplx_token_input: None,
         asr_api_key_input: None,
         local_llm_api_key_input: None,
         local_asr_api_key_input: None,
     };
-    let out2 = commit_settings(&paths, &secrets, &db, &catalog, draft2).expect("commit 2");
+    let out2 = commit_settings(&paths, &secrets, &catalog, draft2).expect("commit 2");
     assert_eq!(out2.saved.max_bookmarks_per_platform, 1);
     assert_eq!(out2.saved.active_search_max_per_hour, 500);
     assert_eq!(out2.saved.active_search_interval_mins, 15);
@@ -3895,5 +3871,362 @@ fn commit_settings_applies_five_slot_secret_matrix_clamps_and_change_summary() {
     assert_eq!(secrets.get_deeplx_token(), None);
     assert_eq!(secrets.get_asr_api_key(), None);
     assert_eq!(secrets.get_local_asr_api_key(), None);
-    assert!(db.list_sources(Some("rss")).unwrap().is_empty());
+    assert_eq!(db.list_sources(Some("rss")).unwrap(), sources_before);
+}
+
+#[test]
+fn schema_v3_migration_matrix_m1_to_m10() {
+    use rusqlite::{Connection, params};
+    use std::collections::HashSet;
+
+    fn open_v2_db(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).expect("open v2 seed");
+        conn.execute_batch(
+            "CREATE TABLE corpus_docs (
+                id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL,
+                format TEXT NOT NULL, origin TEXT NOT NULL, title TEXT NOT NULL,
+                extracted_text TEXT NOT NULL, word_count INTEGER NOT NULL,
+                ingested_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active'
+            );
+            CREATE VIRTUAL TABLE corpus_docs_fts USING fts5(doc_id UNINDEXED, title, extracted_text, tokenize='unicode61');
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, platform TEXT NOT NULL,
+                config_json TEXT NOT NULL, cursor TEXT, etag TEXT, last_modified TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, last_sync_at TEXT, last_error TEXT, skip_until TEXT
+            );
+            CREATE TABLE feed_items (
+                id TEXT PRIMARY KEY, source_id TEXT, external_id TEXT NOT NULL,
+                canonical_url TEXT NOT NULL UNIQUE, cluster_id TEXT, cluster_primary_id TEXT,
+                simhash INTEGER, title TEXT NOT NULL, author TEXT, platform TEXT NOT NULL,
+                published_at TEXT, fetched_at TEXT NOT NULL, raw_text TEXT NOT NULL,
+                full_text_fetched INTEGER NOT NULL DEFAULT 0, summary_md TEXT, recommend_reason TEXT,
+                methodology_notes_json TEXT, profile_id TEXT, profile_score REAL, profile_reason TEXT,
+                tags_json TEXT, enrichment_blocks_json TEXT, summary_one_liner TEXT, features_json TEXT,
+                quality_score_10 REAL, importance_score_10 REAL, originality_score_10 REAL,
+                info_gain_score_10 REAL, quality_10 REAL, score_quality REAL, score_local_interest REAL,
+                score_llm_semantic REAL, score_info_gain REAL, score_explore REAL, score_freshness REAL,
+                score_penalty REAL, rank_score REAL NOT NULL DEFAULT 0.0, is_bookmark INTEGER NOT NULL DEFAULT 0,
+                in_pool INTEGER NOT NULL DEFAULT 0, read_state TEXT NOT NULL DEFAULT 'unread',
+                vote_state TEXT, dwell_secs REAL NOT NULL DEFAULT 0.0, scroll_progress REAL NOT NULL DEFAULT 0.0,
+                exposed_at TEXT, clicked_at TEXT, effective_read INTEGER NOT NULL DEFAULT 0,
+                feed_date TEXT, translated_title TEXT, translated_text TEXT,
+                widget_clicked INTEGER NOT NULL DEFAULT 0, matched_node TEXT
+            );
+            CREATE TABLE feed_item_sources (
+                platform TEXT NOT NULL, external_id TEXT NOT NULL,
+                feed_item_id TEXT NOT NULL, is_bookmark INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (platform, external_id)
+            );
+            CREATE TABLE feedback_item_state (
+                item_id TEXT PRIMARY KEY, vote_state TEXT, bookmarked_in_app INTEGER NOT NULL DEFAULT 0,
+                exposed_at TEXT, last_exposed_date TEXT, clicked_at TEXT, widget_clicked INTEGER NOT NULL DEFAULT 0,
+                dwell_secs REAL NOT NULL DEFAULT 0.0, scroll_progress REAL NOT NULL DEFAULT 0.0,
+                effective_read INTEGER NOT NULL DEFAULT 0, has_linucb_update INTEGER NOT NULL DEFAULT 0,
+                is_effective_interaction INTEGER NOT NULL DEFAULT 0, effective_at TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE feedback_events (
+                id TEXT PRIMARY KEY, item_id TEXT NOT NULL, action TEXT NOT NULL, note TEXT,
+                dwell_secs REAL, scroll_progress REAL, matched_node TEXT, author_key TEXT,
+                topics_json TEXT, created_at TEXT NOT NULL, wiki_synced INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE block_rules (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('source', 'topic')),
+                value TEXT NOT NULL, label TEXT, created_at TEXT NOT NULL, UNIQUE(kind, value)
+            );
+            CREATE TABLE platform_search_usage (
+                platform TEXT NOT NULL, hour_bucket TEXT NOT NULL,
+                search_count INTEGER NOT NULL DEFAULT 0, last_search_at TEXT,
+                PRIMARY KEY (platform, hour_bucket)
+            );
+            CREATE TABLE bookmark_platform_stats (
+                platform TEXT PRIMARY KEY, remote_total INTEGER, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE profile_suggestions (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+                source_ref TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL
+            );
+            CREATE TABLE studio_projects (
+                id TEXT PRIMARY KEY, topic TEXT NOT NULL, output_kind TEXT NOT NULL,
+                pi_session_id TEXT, blueprint_json TEXT, draft_md TEXT,
+                last_export_path TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE local_model_state (
+                id INTEGER PRIMARY KEY CHECK(id = 1), dim INTEGER NOT NULL, sparse_dim INTEGER NOT NULL,
+                rocchio_s_pos BLOB NOT NULL, rocchio_s_neg BLOB NOT NULL, rocchio_prototype BLOB NOT NULL,
+                effective_n INTEGER NOT NULL DEFAULT 0, adagrad_weights BLOB NOT NULL,
+                adagrad_bias REAL NOT NULL DEFAULT 0.0, adagrad_grad_sq BLOB NOT NULL,
+                adagrad_bias_grad_sq REAL NOT NULL DEFAULT 0.0, linucb_a_inv BLOB NOT NULL,
+                topic_penalties_json TEXT NOT NULL DEFAULT '{}', last_full_retrain_at TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE interest_persona_versions (
+                version INTEGER PRIMARY KEY AUTOINCREMENT, content_md TEXT NOT NULL,
+                structured_json TEXT, effective_n_baseline INTEGER NOT NULL DEFAULT 0,
+                trigger_reason TEXT NOT NULL DEFAULT 'auto', is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE profile_scoring_rules_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, version INTEGER NOT NULL,
+                rules_md TEXT NOT NULL, effective_n_baseline INTEGER NOT NULL DEFAULT 0,
+                trigger_reason TEXT NOT NULL DEFAULT 'auto', is_active INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, UNIQUE(profile_id, version)
+            );
+            CREATE TABLE recommender_daily_metrics (
+                metric_date TEXT PRIMARY KEY, pool_size INTEGER NOT NULL DEFAULT 0,
+                exposures INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0,
+                effective_reads INTEGER NOT NULL DEFAULT 0, likes INTEGER NOT NULL DEFAULT 0,
+                dislikes INTEGER NOT NULL DEFAULT 0, not_interested INTEGER NOT NULL DEFAULT 0,
+                disagrees INTEGER NOT NULL DEFAULT 0, bookmarks INTEGER NOT NULL DEFAULT 0,
+                topic_dedup_ratio REAL NOT NULL DEFAULT 0.0, avg_pairwise_cosine_distance REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE job_runs (
+                id TEXT PRIMARY KEY, job_kind TEXT NOT NULL, checkpoint_json TEXT,
+                started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL,
+                stats_json TEXT, error_summary TEXT
+            );
+            CREATE TABLE text_embeddings (
+                key TEXT PRIMARY KEY, model_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+                dim INTEGER NOT NULL, vector BLOB NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE app_meta (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 2;",
+        )
+        .expect("seed v2 schema");
+        conn
+    }
+
+    fn enabled_tags(path: &std::path::Path) -> HashSet<String> {
+        let conn = Connection::open(path).expect("inspect tags");
+        let mut stmt = conn
+            .prepare("SELECT tag FROM rss_tag_rules WHERE effect = 'enabled'")
+            .expect("prepare");
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .expect("query")
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn user_version(path: &std::path::Path) -> i32 {
+        Connection::open(path)
+            .expect("inspect uv")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("uv")
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // M1: empty DB -> user_version = 3, default enabled tags = starter + user uploaded.
+    let m1_path = tmp.path().join("m1.db");
+    let _m1 = Database::open(&m1_path).expect("open m1");
+    assert_eq!(user_version(&m1_path), 3);
+    assert_eq!(
+        enabled_tags(&m1_path),
+        ["合集/精选入门包", "来源/用户上传"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+
+    // M2: v2 DB with enabled + disabled RSS, articles, feedback, app_meta -> zero wipe,
+    // disabled becomes single_block, only 来源/用户上传 enabled.
+    let m2_path = tmp.path().join("m2.db");
+    {
+        let conn = open_v2_db(&m2_path);
+        conn.execute(
+            "INSERT INTO sources VALUES ('rss_on','rss','rss','{\"title\":\"On\",\"xml_url\":\"https://on.example/feed.xml\",\"category\":\"AI, /Tech\"}',NULL,NULL,NULL,1,'2026-12-20T00:00:00Z',NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sources VALUES ('rss_off','rss','rss','{\"title\":\"Off\",\"xml_url\":\"https://off.example/feed.xml\"}',NULL,NULL,NULL,0,NULL,NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO feed_items (id,source_id,external_id,canonical_url,title,platform,fetched_at,raw_text,is_bookmark,in_pool)
+             VALUES ('art_1','rss_on','e1','https://on.example/1','Art 1','rss','2026-12-20T00:00:00Z','body',0,1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO feedback_events (id,item_id,action,created_at) VALUES ('fb_1','art_1','like','2026-12-20T01:00:00Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO app_meta VALUES ('keep_key','keep_val','2026-12-20T00:00:00Z')",
+            [],
+        ).unwrap();
+    }
+    let _m2 = Database::open(&m2_path).expect("upgrade m2");
+    assert_eq!(user_version(&m2_path), 3);
+    assert_eq!(
+        enabled_tags(&m2_path),
+        ["来源/用户上传"].into_iter().map(str::to_owned).collect()
+    );
+    {
+        let conn = Connection::open(&m2_path).unwrap();
+        let art_n: i64 = conn.query_row("SELECT COUNT(*) FROM feed_items WHERE id='art_1'", [], |r| r.get(0)).unwrap();
+        let fb_n: i64 = conn.query_row("SELECT COUNT(*) FROM feedback_events WHERE id='fb_1'", [], |r| r.get(0)).unwrap();
+        let meta_v: String = conn.query_row("SELECT value FROM app_meta WHERE key='keep_key'", [], |r| r.get(0)).unwrap();
+        assert_eq!((art_n, fb_n, meta_v.as_str()), (1, 1, "keep_val"));
+        let (st_on, rs_on): (String, String) = conn
+            .query_row("SELECT status, reason FROM rss_source_state WHERE source_id='rss_on'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((st_on.as_str(), rs_on.as_str()), ("enabled", "enabled_tag"));
+        let (st_off, rs_off): (String, String) = conn
+            .query_row("SELECT status, reason FROM rss_source_state WHERE source_id='rss_off'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((st_off.as_str(), rs_off.as_str()), ("blocked", "single_block"));
+        let tags_on: HashSet<String> = {
+            let mut s = conn.prepare("SELECT tag FROM rss_source_tags WHERE source_id='rss_on'").unwrap();
+            s.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            tags_on,
+            ["来源/用户上传", "自定义/AI", "自定义/Tech"].into_iter().map(str::to_owned).collect()
+        );
+        let cfg_on: String = conn.query_row("SELECT config_json FROM sources WHERE id='rss_on'", [], |r| r.get(0)).unwrap();
+        assert!(!cfg_on.contains("\"category\""), "category must be stripped: {cfg_on}");
+    }
+
+    // M3: v2 DB with active-search article only, or platform_search_usage only -> upgrade.
+    let m3a = tmp.path().join("m3a.db");
+    {
+        let conn = open_v2_db(&m3a);
+        conn.execute(
+            "INSERT INTO feed_items (id,source_id,external_id,canonical_url,title,platform,fetched_at,raw_text)
+             VALUES ('s1',NULL,'e1','https://news.ycombinator.com/1','HN','hn','2026-12-20T00:00:00Z','body')",
+            [],
+        ).unwrap();
+    }
+    let _ = Database::open(&m3a).unwrap();
+    assert_eq!(enabled_tags(&m3a), ["来源/用户上传"].into_iter().map(str::to_owned).collect());
+
+    let m3b = tmp.path().join("m3b.db");
+    {
+        let conn = open_v2_db(&m3b);
+        conn.execute(
+            "INSERT INTO platform_search_usage VALUES ('hn','2026-12-20T10',1,'2026-12-20T10:00:00Z')",
+            [],
+        ).unwrap();
+    }
+    let _ = Database::open(&m3b).unwrap();
+    assert_eq!(enabled_tags(&m3b), ["来源/用户上传"].into_iter().map(str::to_owned).collect());
+
+    // M4: empty v2 DB -> fresh install (both tags enabled).
+    let m4 = tmp.path().join("m4.db");
+    {
+        let _conn = open_v2_db(&m4);
+    }
+    let _ = Database::open(&m4).unwrap();
+    assert_eq!(
+        enabled_tags(&m4),
+        ["合集/精选入门包", "来源/用户上传"].into_iter().map(str::to_owned).collect()
+    );
+
+    // M5: v0 active-search-only DB (via platform_search_usage) -> steps v2 then v3, only 来源/用户上传 enabled.
+    let m5 = tmp.path().join("m5.db");
+    {
+        let conn = Connection::open(&m5).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE platform_search_usage (
+                platform TEXT NOT NULL, hour_bucket TEXT NOT NULL,
+                search_count INTEGER NOT NULL DEFAULT 0, last_search_at TEXT,
+                PRIMARY KEY (platform, hour_bucket)
+            );
+            INSERT INTO platform_search_usage VALUES ('twitter','2026-12-20T10',2,'2026-12-20T10:00:00Z');",
+        ).unwrap();
+    }
+    let _ = Database::open(&m5).unwrap();
+    assert_eq!(user_version(&m5), 3);
+    assert_eq!(enabled_tags(&m5), ["来源/用户上传"].into_iter().map(str::to_owned).collect());
+
+    // M6: clearing rss_tag_rules persists across reopens.
+    {
+        let conn = Connection::open(&m1_path).unwrap();
+        conn.execute("DELETE FROM rss_tag_rules", []).unwrap();
+    }
+    drop(_m1);
+    drop(Database::open(&m1_path).unwrap());
+    drop(Database::open(&m1_path).unwrap());
+    assert!(enabled_tags(&m1_path).is_empty());
+
+    // M7 + M8 + M9 + M10: duplicate merging, block propagation, field union, NULL url_key untouched.
+    let m7 = tmp.path().join("m7.db");
+    {
+        let conn = open_v2_db(&m7);
+        // M7+M9: dup_a enabled with placeholder title & cat A; dup_b disabled with real title, cat B, profile_route.
+        conn.execute(
+            "INSERT INTO sources VALUES ('dup_b','rss','rss','{\"title\":\"Real Title\",\"xml_url\":\"http://EXAMPLE.COM:80/feed/#x\",\"category\":\"CatB\",\"profile_route\":\"tech-news\"}',NULL,NULL,NULL,0,'2026-12-21T00:00:00Z',NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sources VALUES ('dup_a','rss','rss','{\"title\":\"https://example.com/feed\",\"xml_url\":\"https://example.com/feed\",\"category\":\"CatA\"}',NULL,NULL,NULL,1,'2026-12-19T00:00:00Z',NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO feed_items (id,source_id,external_id,canonical_url,title,platform,fetched_at,raw_text)
+             VALUES ('it_a','dup_a','a','https://example.com/a','A','rss','2026-12-20T00:00:00Z','a'),
+                    ('it_b','dup_b','b','https://example.com/b','B','rss','2026-12-20T00:00:00Z','b')",
+            [],
+        ).unwrap();
+        // M8: another dup pair where dropped row has a block_rule.
+        conn.execute(
+            "INSERT INTO sources VALUES ('m8_keep','rss','rss','{\"title\":\"M8 Keep\",\"xml_url\":\"https://m8.example/rss\"}',NULL,NULL,NULL,1,NULL,NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sources VALUES ('m8_drop','rss','rss','{\"title\":\"M8 Drop\",\"xml_url\":\"http://m8.example/rss/\"}',NULL,NULL,NULL,0,NULL,NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO block_rules VALUES ('br_m8','source','m8_drop','M8 Drop','2026-12-20T00:00:00Z')",
+            [],
+        ).unwrap();
+        // M10: two NULL url_key rows must NOT be merged.
+        conn.execute(
+            "INSERT INTO sources VALUES ('null_1','rss','rss','{\"title\":\"Bad 1\",\"xml_url\":\"not-a-url\"}',NULL,NULL,NULL,1,NULL,NULL,NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO sources VALUES ('null_2','rss','rss','{\"title\":\"Bad 2\",\"xml_url\":\"ftp://bad.example/feed\"}',NULL,NULL,NULL,1,NULL,NULL,NULL)",
+            [],
+        ).unwrap();
+    }
+    let _ = Database::open(&m7).unwrap();
+    {
+        let conn = Connection::open(&m7).unwrap();
+        let dup_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM sources WHERE id IN ('dup_a','dup_b')", [], |r| r.get(0)).unwrap();
+        assert_eq!(dup_cnt, 1, "M7 duplicates merged");
+        let (kept_id, kept_cfg, kept_uts): (String, String, i64) = conn
+            .query_row("SELECT id, config_json, user_title_set FROM sources WHERE id IN ('dup_a','dup_b')", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(kept_id, "dup_a", "enabled row wins");
+        assert_eq!(kept_uts, 1, "M9 inherited real title sets user_title_set=1");
+        let v: serde_json::Value = serde_json::from_str(&kept_cfg).unwrap();
+        assert_eq!(v.get("title").and_then(|x| x.as_str()), Some("Real Title"));
+        assert_eq!(v.get("profile_route").and_then(|x| x.as_str()), Some("tech-news"));
+        assert!(v.get("category").is_none());
+        let dup_tags: HashSet<String> = {
+            let mut s = conn.prepare("SELECT tag FROM rss_source_tags WHERE source_id=?1").unwrap();
+            s.query_map(params![&kept_id], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(
+            dup_tags,
+            ["来源/用户上传", "自定义/CatA", "自定义/CatB"].into_iter().map(str::to_owned).collect()
+        );
+        let repointed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM feed_items WHERE id IN ('it_a','it_b') AND source_id=?1", params![&kept_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(repointed, 2, "M7 all feed_items repointed");
+        let m8_status: String = conn
+            .query_row("SELECT reason FROM rss_source_state WHERE source_id='m8_keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m8_status, "single_block", "M8 propagated block_rule");
+        let m8_leftover_br: i64 = conn
+            .query_row("SELECT COUNT(*) FROM block_rules WHERE kind='source' AND value='m8_drop'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(m8_leftover_br, 0, "M8 dropped row block_rule removed");
+        let null_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM sources WHERE id IN ('null_1','null_2')", [], |r| r.get(0)).unwrap();
+        assert_eq!(null_cnt, 2, "M10 NULL url_key rows untouched");
+    }
 }

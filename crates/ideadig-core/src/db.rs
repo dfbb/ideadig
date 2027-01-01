@@ -25,6 +25,7 @@ mod feed_items;
 mod feedback;
 mod intelligence;
 mod jobs;
+mod rss_sources;
 mod schema;
 mod sources;
 mod studio;
@@ -52,11 +53,18 @@ pub use intelligence::{
     MAX_RETAINED_VERSION_SNAPSHOTS, ProfileScoringRuleVersionRow,
 };
 pub use jobs::JobRunRow;
+pub use rss_sources::{
+    BuiltinSyncOutcome, CUSTOM_TAG_PREFIX, ImportOpmlSummary, ListRssSourcesQuery,
+    RssDeleteOutcome, RssOverrideAction, RssOverview, RssSourceFilter, RssSourcePage,
+    RssSourceReason, RssSourceRecord, RssSourceStatus, RssSourceTarget, RssTagEffect,
+    RssTagSummary, STARTER_BUNDLE_TAG, USER_UPLOADED_TAG, rss_url_key,
+};
 pub use schema::{
     META_INTEREST_INPUTS_DIRTY, TARGET_SCHEMA_VERSION, clear_legacy_filter_logs,
 };
-use schema::migrate_to_v2_clean_slate;
+use schema::{migrate_to_v2_clean_slate, migrate_to_v3_rss_rules};
 pub use sources::SourceRow;
+use sources::map_source_row;
 pub use studio::StudioProjectRow;
 
 /// Thread-safe SQLite database handle backed by WAL mode, FTS5, and `PRAGMA user_version`.
@@ -86,8 +94,11 @@ impl Database {
         )?;
 
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if user_version < TARGET_SCHEMA_VERSION {
+        if user_version < 2 {
             migrate_to_v2_clean_slate(&mut conn)?;
+        }
+        if user_version < 3 {
+            migrate_to_v3_rss_rules(&mut conn)?;
         }
 
         Ok(Self {

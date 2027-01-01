@@ -75,8 +75,12 @@ pub use db::{
     JobRunRow, LocalModelStateRow, MAX_RETAINED_VERSION_SNAPSHOTS, META_INTEREST_INPUTS_DIRTY,
     NewArticle, NewCorpusDoc, NewFeedItem, NewFeedbackEvent, NewProfileSuggestion,
     PoolOrderScoreUpdate, ProfileScoringRuleVersionRow, ProfileSuggestionRow, QuotaRow,
-    RssDirectoryEntryRow, SourceRow, StudioProjectRow, TARGET_SCHEMA_VERSION, UpsertOutcome,
-    clear_legacy_filter_logs,
+    BuiltinSyncOutcome, CUSTOM_TAG_PREFIX, ImportOpmlSummary, ListRssSourcesQuery,
+    RssDeleteOutcome, RssDirectoryEntryRow, RssOverrideAction, RssOverview, RssSourceFilter,
+    RssSourcePage, RssSourceReason, RssSourceRecord, RssSourceStatus, RssSourceTarget,
+    RssTagEffect, RssTagSummary, STARTER_BUNDLE_TAG, SourceRow, StudioProjectRow,
+    TARGET_SCHEMA_VERSION, USER_UPLOADED_TAG, UpsertOutcome, clear_legacy_filter_logs,
+    rss_url_key,
 };
 pub use dedupe::{
     ClusteredBatch, DedupeLayer, EVENT_CLUSTER_COSINE_THRESHOLD, EVENT_CLUSTER_WINDOW_HOURS,
@@ -144,9 +148,8 @@ pub use scheduler::{
     needs_catch_up, next_run_after, parse_schedule,
 };
 pub use settings_commit::{
-    PlatformToggleDraft, RssFeedDraft, SettingsChangeSummary, SettingsCommitDraft,
-    SettingsCommitOutcome, commit_settings, dedup_dir_paths, normalize_extra_skill_dirs,
-    same_dir_path,
+    PlatformToggleDraft, SettingsChangeSummary, SettingsCommitDraft, SettingsCommitOutcome,
+    commit_settings, dedup_dir_paths, normalize_extra_skill_dirs, same_dir_path,
 };
 pub use studio::{
     BlueprintCounterargument, BlueprintReference, BlueprintRequest, BlueprintSection,

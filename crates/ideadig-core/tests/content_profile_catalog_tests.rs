@@ -289,7 +289,6 @@ fn catalog_resolves_validates_routes_and_cascades_delete_cleanup() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: Some("2026-12-24T00:00:00Z".to_owned()),
         last_error: None,
     })
@@ -307,7 +306,6 @@ fn catalog_resolves_validates_routes_and_cascades_delete_cleanup() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })

@@ -714,7 +714,7 @@ impl InterestDomain {
         let profiles = self.collect_enabled_p27_profiles()?;
         let valid_ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
         let valid_id_refs: Vec<&str> = valid_ids.iter().map(String::as_str).collect();
-        let (blocked_sources, blocked_topics) = self.load_block_sets()?;
+        let (blocked_sources, blocked_topics) = self.db.load_effective_block_sets()?;
 
         let feedback_items = self.collect_p27_feedback_items(&blocked_sources, &blocked_topics)?;
         let feedback_items_count = feedback_items.len();
@@ -783,27 +783,6 @@ impl InterestDomain {
             });
         }
         Ok(out)
-    }
-
-    fn load_block_sets(&self) -> Result<(HashSet<String>, HashSet<String>)> {
-        let mut sources = HashSet::new();
-        let mut topics = HashSet::new();
-        for rule in self.db.list_block_rules(None)? {
-            let val = rule.value.trim();
-            if val.is_empty() {
-                continue;
-            }
-            match rule.kind.as_str() {
-                "source" => {
-                    sources.insert(val.to_owned());
-                }
-                "topic" => {
-                    topics.insert(val.to_ascii_lowercase());
-                }
-                _ => {}
-            }
-        }
-        Ok((sources, topics))
     }
 
     fn collect_p27_feedback_items(

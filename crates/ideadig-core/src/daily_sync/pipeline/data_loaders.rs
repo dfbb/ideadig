@@ -68,11 +68,14 @@ impl RecommenderPipeline {
         let mut wiki_vecs: Vec<Vec<f32>> = Vec::new();
         let mut exposed_articles: Vec<(String, Option<String>)> = Vec::new();
 
+        let blocked_sources = self.load_blocked_sources()?;
+
         // 1. Recent pool articles (last 7 days).
         let mut candidate_articles: HashMap<String, ArticleRow> = HashMap::new();
         if let Ok(rows) = self.db.list_recent_feed_items_since(&cutoff_iso, 300) {
             for row in rows {
                 if !exclude_ids.contains(&row.id)
+                    && !super::helpers::is_source_blocked(row.source_id.as_deref(), &blocked_sources)
                     && let Some(art) = self.db.get_article(&row.id)?
                 {
                     candidate_articles.insert(art.id.clone(), art);
@@ -89,7 +92,10 @@ impl RecommenderPipeline {
                 let recent = DateTime::parse_from_rfc3339(&st.updated_at)
                     .map(|dt| dt.with_timezone(&Utc) >= cutoff)
                     .unwrap_or(false);
-                if recent && let Some(art) = self.db.get_article(&st.item_id)? {
+                if recent
+                    && let Some(art) = self.db.get_article(&st.item_id)?
+                    && !super::helpers::is_source_blocked(art.source_id.as_deref(), &blocked_sources)
+                {
                     candidate_articles.insert(art.id.clone(), art);
                 }
             }
@@ -162,12 +168,8 @@ impl RecommenderPipeline {
     }
 
     pub(super) fn load_blocked_sources(&self) -> Result<HashSet<String>> {
-        let rows = self.db.list_block_rules(Some("source"))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| r.value.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect())
+        let (blocked, _) = self.db.load_effective_block_sets()?;
+        Ok(blocked)
     }
 
     pub(super) fn load_cross_day_refs(
@@ -176,6 +178,7 @@ impl RecommenderPipeline {
         just_persisted_rss_urls: &HashSet<String>,
         batch_cands: &[ThreeLayerCandidate],
     ) -> Result<Vec<ExistingArticleRef>> {
+        let blocked_sources = self.load_blocked_sources()?;
         let cutoff = now - chrono::Duration::hours(CROSS_DAY_DEDUPE_HOURS);
         let mut refs_by_id: HashMap<String, ArticleRow> = HashMap::new();
 
@@ -226,16 +229,49 @@ impl RecommenderPipeline {
             .get_embeddings_batch(self.local_model.model_id(), &keys)
             .unwrap_or_default();
 
+        let mut primary_blocked: HashMap<String, bool> = HashMap::new();
+        for row in refs_by_id.values() {
+            let Some(pid) = row
+                .cluster_primary_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if primary_blocked.contains_key(pid) {
+                continue;
+            }
+            let is_blk = if let Some(primary) = refs_by_id.get(pid) {
+                super::helpers::is_source_blocked(primary.source_id.as_deref(), &blocked_sources)
+            } else if let Some(primary) = self.db.get_article(pid)? {
+                super::helpers::is_source_blocked(primary.source_id.as_deref(), &blocked_sources)
+            } else {
+                false
+            };
+            primary_blocked.insert(pid.to_owned(), is_blk);
+        }
+
         Ok(refs_by_id
             .into_values()
             .map(|row| {
-                let embedding = cached.get(&format!("feed:{}", row.id)).map(|(_, v)| v.clone());
+                let blocked =
+                    super::helpers::is_source_blocked(row.source_id.as_deref(), &blocked_sources)
+                        || row
+                            .cluster_primary_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|pid| primary_blocked.get(pid).copied().unwrap_or(false));
+                let embedding = (!blocked)
+                    .then(|| cached.get(&format!("feed:{}", row.id)).map(|(_, v)| v.clone()))
+                    .flatten();
                 ExistingArticleRef {
                     article_id: row.id,
                     canonical_url: row.canonical_url,
                     platform: row.platform,
                     external_id: row.external_id,
-                    simhash: row.simhash,
+                    simhash: if blocked { None } else { row.simhash },
                     cluster_id: row.cluster_id,
                     cluster_primary_id: row.cluster_primary_id,
                     published_at: row.published_at,

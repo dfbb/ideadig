@@ -1137,11 +1137,15 @@ async fn cold_start_and_daily_sync_checkpoint_resume() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("insert rss source");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_mock".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_mock");
 
     let feedback = FeedbackService::new(paths.clone(), Arc::clone(&db), Some(updater));
     let test_model = Arc::new(
@@ -1705,11 +1709,15 @@ async fn daily_sync_short_circuits_duplicates_and_respects_sync_options() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_1".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_1");
 
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model").expect("llm");
     let test_model = Arc::new(
@@ -1833,11 +1841,15 @@ async fn daily_sync_blocks_when_no_interest_nodes_exist() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_blocked".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_blocked");
 
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model").expect("llm");
     let sync = DailySyncService::new(
@@ -2051,11 +2063,15 @@ async fn daily_sync_local_cpu_ranker_filters_bilingual_rss_without_jev() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss source");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_local_cpu".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_local_cpu");
 
     let llm = LlmClient::new(base_url.clone(), "test-token", "mock-model")
         .expect("llm")
@@ -2278,11 +2294,15 @@ async fn unreachable_rss_host_sets_24h_cooldown_and_skips_next_sync() {
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert dead rss");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_unreachable".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_unreachable");
 
     let llm = LlmClient::new("http://127.0.0.1:1/v1", "tok", "mock").expect("llm");
 
@@ -4227,11 +4247,15 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
         cursor: None,
         etag: Some("etag-paper".to_owned()),
         last_modified: Some("Mon, 26 Dec 2026 00:00:00 GMT".to_owned()),
-        enabled: true,
         last_sync_at: Some("2026-12-26T00:00:00Z".to_owned()),
         last_error: None,
     })
     .expect("upsert rss_paper");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_paper".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_paper");
     db.upsert_feed_item(&NewFeedItem {
         source_id: Some("rss_paper".to_owned()),
         platform: "rss".to_owned(),
@@ -4262,13 +4286,17 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
     .expect("upsert rss_manual");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_manual".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_manual");
 
-    // 3) RSS feed pointing to disabled profile (flightsim-news -> must be re-classified).
+    // 3) RSS feed pointing to nonexistent profile (must be re-classified).
     db.upsert_source(&SourceRow {
         id: "rss_stale".to_owned(),
         kind: "rss".to_owned(),
@@ -4276,17 +4304,77 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
         config_json: json!({
             "title": "Biotech Weekly",
             "xml_url": "https://example.com/bio.xml",
+            "profile_route": "does-not-exist"
+        })
+        .to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss_stale");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_stale".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_stale");
+
+    // 4) Enabled RSS feed pointing to disabled profile (flightsim-news -> must be skipped & preserved).
+    db.upsert_source(&SourceRow {
+        id: "rss_disabled_route".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "FlightSim Digest",
+            "xml_url": "https://example.com/flight.xml",
             "profile_route": "flightsim-news"
         })
         .to_string(),
         cursor: None,
         etag: None,
         last_modified: None,
-        enabled: true,
         last_sync_at: None,
         last_error: None,
     })
-    .expect("upsert rss_stale");
+    .expect("upsert rss_disabled_route");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_disabled_route".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss_disabled_route");
+
+    // 5) Silent RSS feed (must be ignored completely by P28).
+    db.upsert_source(&SourceRow {
+        id: "rss_silent".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({
+            "title": "Silent Feed",
+            "xml_url": "https://example.com/silent.xml"
+        })
+        .to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .expect("upsert rss_silent");
+
+    // Give rss_paper both a non-origin tag (included in P28) and 来源/用户上传 (excluded from P28).
+    db.import_user_opml(&[ideadig_connectors::OpmlFeed {
+        title: "PaperAgent".to_owned(),
+        xml_url: "https://example.com/paper.xml".to_owned(),
+        html_url: None,
+        category: Some("AI Papers".to_owned()),
+    }])
+    .expect("tag rss_paper");
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_paper".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("keep rss_paper enabled");
 
     let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_prompts_clone = Arc::clone(&seen_prompts);
@@ -4331,15 +4419,19 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
         .await
         .expect("classify_rss_sources");
 
-    assert_eq!(summary.total_rss, 3);
-    assert_eq!(summary.already_classified, 1);
+    assert_eq!(summary.total_rss, 4);
+    assert_eq!(summary.already_classified, 2);
     assert_eq!(summary.classified, 2);
     assert_eq!(summary.failed, 0);
 
     let captured = seen_prompts.lock().unwrap();
     assert_eq!(captured.len(), 1);
     assert!(captured[0].contains("Scaling Sparse Attention to 1M Context"));
+    assert!(captured[0].contains("自定义/AI Papers"));
+    assert!(!captured[0].contains(ideadig_core::USER_UPLOADED_TAG));
     assert!(!captured[0].contains("rss_manual"));
+    assert!(!captured[0].contains("rss_disabled_route"));
+    assert!(!captured[0].contains("rss_silent"));
     assert!(captured[0].contains("ai-creator"));
     assert!(captured[0].contains("AI创作者"));
     assert!(captured[0].contains("biomed-life-sciences"));
@@ -4352,7 +4444,6 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
     let paper_cfg: Value = serde_json::from_str(&paper.config_json).expect("paper json");
     assert_eq!(paper_cfg["profile_route"], "ai-research");
     assert_eq!(paper_cfg["title"], "PaperAgent");
-    assert_eq!(paper_cfg["category"], "AI Papers");
     assert_eq!(paper.etag.as_deref(), Some("etag-paper"));
     assert_eq!(
         paper.last_modified.as_deref(),
@@ -4362,6 +4453,10 @@ async fn cold_start_classifies_unrouted_rss_sources_and_preserves_manual_routes(
     let manual_cfg: Value =
         serde_json::from_str(&by_id["rss_manual"].config_json).expect("manual json");
     assert_eq!(manual_cfg["profile_route"], "hardware");
+
+    let disabled_cfg: Value =
+        serde_json::from_str(&by_id["rss_disabled_route"].config_json).expect("disabled json");
+    assert_eq!(disabled_cfg["profile_route"], "flightsim-news");
 
     let stale_cfg: Value =
         serde_json::from_str(&by_id["rss_stale"].config_json).expect("stale json");
@@ -4582,4 +4677,748 @@ async fn p25_and_p26_split_retry_recovers_from_shifted_llm_batch_without_corrupt
         assert_eq!(row.recommend_reason.as_deref(), Some(format!("理由:{title}").as_str()));
         assert_eq!(row.profile_id.as_deref(), Some("ai-research"));
     }
+}
+
+#[tokio::test]
+async fn daily_sync_fetches_only_enabled_and_skips_mid_sync_deleted_sources_d1_d9() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let d1_interests = InterestsConfig {
+        custom_keywords: Vec::new(),
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI Systems".to_owned(),
+            description: "Edge LLM inference and quantization".to_owned(),
+            weight: 1.0,
+            nodes: vec![InterestNode {
+                id: "node_edge".to_owned(),
+                name: "Edge Quantization".to_owned(),
+                description: "4-bit quantization and KV cache compression".to_owned(),
+                weight: 1.0,
+                source: "seed".to_owned(),
+            }],
+        }],
+        pending_candidates: Vec::new(),
+    };
+    save_interests(&paths, &d1_interests).expect("save interests");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+
+    let enabled_hits = Arc::new(AtomicUsize::new(0));
+    let silent_hits = Arc::new(AtomicUsize::new(0));
+    let blocked_hits = Arc::new(AtomicUsize::new(0));
+    let del_hits = Arc::new(AtomicUsize::new(0));
+
+    let en_c = Arc::clone(&enabled_hits);
+    let si_c = Arc::clone(&silent_hits);
+    let bl_c = Arc::clone(&blocked_hits);
+    let del_c = Arc::clone(&del_hits);
+    let db_for_handler = Arc::clone(&db);
+
+    let make_rss = |title: &str, url: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>{title}</title><link>https://example.com</link><item><guid>{title}-1</guid><title>{title} Article</title><link>{url}</link><description>Substantial article body discussing edge LLM quantization and inference benchmarking.</description></item></channel></rss>"#
+        )
+    };
+
+    let app = Router::new()
+        .route("/enabled.xml", get(move || {
+            let c = Arc::clone(&en_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                make_rss("Enabled", "https://en.example/item1")
+            }
+        }))
+        .route("/silent.xml", get(move || {
+            let c = Arc::clone(&si_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                make_rss("Silent", "https://si.example/item1")
+            }
+        }))
+        .route("/blocked.xml", get(move || {
+            let c = Arc::clone(&bl_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                make_rss("Blocked", "https://bl.example/item1")
+            }
+        }))
+        .route("/deleted_mid_sync.xml", get(move || {
+            let c = Arc::clone(&del_c);
+            let db_h = Arc::clone(&db_for_handler);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let _ = db_h.delete_rss_source("rss_del_mid");
+                make_rss("DeletedMid", "https://del.example/item1")
+            }
+        }))
+        .route("/v1/chat/completions", post(|| async {
+            Json(json!({ "choices": [{ "message": { "content": r#"{"results":[]}"# } }] }))
+        }));
+    let base_url = spawn_router(app).await;
+
+    for (id, path) in [
+        ("rss_en", "/enabled.xml"),
+        ("rss_si", "/silent.xml"),
+        ("rss_bl", "/blocked.xml"),
+        ("rss_del_mid", "/deleted_mid_sync.xml"),
+    ] {
+        db.upsert_source(&SourceRow {
+            id: id.to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: json!({ "title": id, "xml_url": format!("{base_url}{path}") }).to_string(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .unwrap();
+    }
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_en".to_owned(), "rss_del_mid".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .unwrap();
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_bl".to_owned()]),
+        ideadig_core::RssOverrideAction::Block,
+    )
+    .unwrap();
+
+    let llm = LlmClient::new(format!("{base_url}/v1"), "k", "m").unwrap().without_free_fallback();
+    let sync = DailySyncService::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        RssConnector::new().unwrap(),
+        None,
+        None,
+        None,
+    )
+    .with_interest_model(Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::new(HashTestEncoder::new("d1-d9")),
+            &db,
+        )
+        .unwrap(),
+    ));
+
+    let _ = sync
+        .run_daily_sync(SyncTrigger::Manual, None)
+        .await
+        .expect("daily sync d1/d9");
+
+    assert_eq!(enabled_hits.load(Ordering::SeqCst), 1, "enabled source must be fetched");
+    assert_eq!(del_hits.load(Ordering::SeqCst), 1, "mid-sync deleted source was fetched");
+    assert_eq!(silent_hits.load(Ordering::SeqCst), 0, "silent source must NOT be fetched");
+    assert_eq!(blocked_hits.load(Ordering::SeqCst), 0, "blocked source must NOT be fetched");
+
+    let items = db.query_feed(&ideadig_core::FeedFilter::default()).unwrap();
+    assert!(
+        items.iter().all(|r| r.canonical_url != "https://del.example/item1"),
+        "D9 mid-sync deleted source items must not be persisted"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_blocked_cross_day_keeps_l1_and_clears_l2_l3_d4() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let d1_interests = InterestsConfig {
+        custom_keywords: Vec::new(),
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI Systems".to_owned(),
+            description: "Edge LLM inference and quantization".to_owned(),
+            weight: 1.0,
+            nodes: vec![InterestNode {
+                id: "node_edge".to_owned(),
+                name: "Edge Quantization".to_owned(),
+                description: "4-bit quantization and KV cache compression".to_owned(),
+                weight: 1.0,
+                source: "seed".to_owned(),
+            }],
+        }],
+        pending_candidates: Vec::new(),
+    };
+    save_interests(&paths, &d1_interests).expect("save interests");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+
+    let now: chrono::DateTime<chrono::Utc> = "2026-12-30T10:00:00Z".parse().unwrap();
+    let encoder = Arc::new(HashTestEncoder::new("d4-enc"));
+    let model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(Arc::clone(&encoder) as Arc<dyn ideadig_core::TextEncoder>, &db)
+            .unwrap(),
+    );
+
+    db.upsert_source(&SourceRow {
+        id: "rss_hist_blk".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: r#"{"title":"Blocked Hist","xml_url":"https://bh.example/rss.xml"}"#.to_owned(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .unwrap();
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_hist_blk".to_owned()]),
+        ideadig_core::RssOverrideAction::Block,
+    )
+    .unwrap();
+
+    let shared_title = "Edge Quantization Benchmark Report 2026";
+    let shared_body = "Detailed benchmark evaluating 4-bit quantization and KV cache compression on Apple Silicon.";
+    let simhash = ideadig_core::compute_simhash(shared_title, shared_body);
+    let blk_art_id = db
+        .upsert_article(&ideadig_core::NewArticle {
+            id: Some("hist_blk_1".to_owned()),
+            source_id: Some("rss_hist_blk".to_owned()),
+            external_id: "bh_1".to_owned(),
+            canonical_url: "https://bh.example/same".to_owned(),
+            simhash: Some(simhash),
+            cluster_id: Some("cl_blk".to_owned()),
+            title: shared_title.to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some((now - chrono::Duration::hours(2)).to_rfc3339()),
+            fetched_at: Some((now - chrono::Duration::hours(2)).to_rfc3339()),
+            raw_text: shared_body.to_owned(),
+            feed_date: Some("2026-12-30".to_owned()),
+            in_pool: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let vec_hist = model
+        .embed_title_body_cached(
+            &db,
+            &[ideadig_core::EmbedCacheItem::article(blk_art_id.item_id(), shared_title, shared_body)],
+        )
+        .unwrap();
+    assert_eq!(vec_hist.len(), 1);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let sys = body["messages"][0]["content"].as_str().unwrap_or_default();
+            let content = if sys.contains("P25") || body["messages"][1]["content"].as_str().unwrap_or_default().contains("items") {
+                json!({ "results": [{ "index": 0, "profile_id": "ai-research", "quality_score_10": 8.5, "importance_score_10": 8.5, "originality_score_10": 8.0, "info_gain_score_10": 8.5, "translated_title": "中文标题", "summary_one_liner": "总结", "summary_md": "摘要", "topics": ["ai"], "enrichment_blocks": [] }] }).to_string()
+            } else {
+                json!({ "results": [{ "index": 0, "llm_semantic_score": 0.9, "recommend_reason": "推荐" }] }).to_string()
+            };
+            Json(json!({ "choices": [{ "message": { "content": content } }] }))
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(format!("{base_url}/v1"), "k", "m").unwrap().without_free_fallback();
+    let catalog = Arc::new(ideadig_core::ContentProfileCatalog::load(paths.clone(), None).unwrap());
+    let pipeline = ideadig_core::RecommenderPipeline::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        model,
+        catalog,
+        None,
+        None,
+    );
+
+    let stats = pipeline
+        .run(
+            ideadig_core::PipelineInput {
+                feed_date: "2026-12-30".to_owned(),
+                now,
+                run_id: "run_d4".to_owned(),
+                debug_log: false,
+                candidates: vec![
+                    // Same URL as blocked historical article -> L1 skips it.
+                    ideadig_core::PipelineCandidate {
+                        source_id: Some("rss_ok".to_owned()),
+                        source_title: None,
+                        raw: ideadig_connectors::RawFeedItem {
+                            external_id: "ok_dup".to_owned(),
+                            url: "https://bh.example/same".to_owned(),
+                            title: shared_title.to_owned(),
+                            author: None,
+                            platform: "rss".to_owned(),
+                            published_at: Some(now.to_rfc3339()),
+                            content: shared_body.to_owned(),
+                            is_bookmark: false,
+                            needs_full_text: false,
+                        },
+                        static_route_profile_id: None,
+                        is_just_persisted_rss: false,
+                    },
+                    // Different URL, identical text/embedding -> must NOT be swallowed by blocked L2/L3!
+                    ideadig_core::PipelineCandidate {
+                        source_id: Some("rss_ok".to_owned()),
+                        source_title: None,
+                        raw: ideadig_connectors::RawFeedItem {
+                            external_id: "ok_new".to_owned(),
+                            url: "https://ok.example/distinct".to_owned(),
+                            title: shared_title.to_owned(),
+                            author: None,
+                            platform: "rss".to_owned(),
+                            published_at: Some(now.to_rfc3339()),
+                            content: shared_body.to_owned(),
+                            is_bookmark: false,
+                            needs_full_text: false,
+                        },
+                        static_route_profile_id: None,
+                        is_just_persisted_rss: false,
+                    },
+                ],
+            },
+            None,
+        )
+        .await
+        .expect("pipeline d4");
+
+    assert_eq!(stats.exact_duplicates_skipped, 1, "same-URL article must be skipped by L1");
+    assert_eq!(stats.prefilter_kept, 1, "different-URL article must not be clustered/dropped by blocked L2/L3");
+}
+
+#[tokio::test]
+async fn p28_cas_does_not_overwrite_concurrent_user_route_d5() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+    let catalog = Arc::new(ideadig_core::ContentProfileCatalog::load(paths.clone(), None).unwrap());
+
+    db.upsert_source(&SourceRow {
+        id: "rss_cas".to_owned(),
+        kind: "rss".to_owned(),
+        platform: "rss".to_owned(),
+        config_json: json!({ "title": "CAS Feed", "xml_url": "https://cas.example/rss.xml" }).to_string(),
+        cursor: None,
+        etag: None,
+        last_modified: None,
+        last_sync_at: None,
+        last_error: None,
+    })
+    .unwrap();
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_cas".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .unwrap();
+
+    let db_h = Arc::clone(&db);
+    let cat_h = Arc::clone(&catalog);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let db_c = Arc::clone(&db_h);
+            let cat_c = Arc::clone(&cat_h);
+            async move {
+                // Simulate user concurrently pinning `hardware` while P28 LLM call is in flight.
+                db_c.set_rss_source_route("rss_cas", Some("hardware"), &cat_c).unwrap();
+                let resp = json!({
+                    "results": [{ "index": 0, "source_id": "rss_cas", "profile_id": "ai-research" }]
+                });
+                Json(json!({ "choices": [{ "message": { "content": resp.to_string() } }] }))
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(format!("{base_url}/v1"), "k", "m").unwrap().without_free_fallback();
+    let svc = ColdStartService::new(paths, Arc::clone(&db), llm, None, None)
+        .with_content_profile_catalog(catalog);
+
+    let summary = svc.classify_rss_sources(None).await.expect("classify cas");
+    assert_eq!(summary.classified, 0, "CAS must skip row modified concurrently");
+    let src = db.list_sources(Some("rss")).unwrap().pop().unwrap();
+    let cfg: Value = serde_json::from_str(&src.config_json).unwrap();
+    assert_eq!(cfg["profile_route"], "hardware");
+}
+
+#[tokio::test]
+async fn pipeline_enabled_sibling_of_blocked_primary_clears_l2_l3_s4() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let s4_interests = InterestsConfig {
+        custom_keywords: Vec::new(),
+        directions: vec![Direction {
+            id: "dir_ai".to_owned(),
+            name: "AI Systems".to_owned(),
+            description: "Edge LLM inference and quantization".to_owned(),
+            weight: 1.0,
+            nodes: vec![InterestNode {
+                id: "node_edge".to_owned(),
+                name: "Edge Quantization".to_owned(),
+                description: "4-bit quantization and KV cache compression".to_owned(),
+                weight: 1.0,
+                source: "seed".to_owned(),
+            }],
+        }],
+        pending_candidates: Vec::new(),
+    };
+    save_interests(&paths, &s4_interests).expect("save interests");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+    let now: chrono::DateTime<chrono::Utc> = "2026-12-30T10:00:00Z".parse().unwrap();
+    let encoder = Arc::new(HashTestEncoder::new("s4-enc"));
+    let model = Arc::new(
+        ideadig_core::LocalInterestModel::with_encoder(
+            Arc::clone(&encoder) as Arc<dyn ideadig_core::TextEncoder>,
+            &db,
+        )
+        .unwrap(),
+    );
+
+    for (id, url) in [
+        ("rss_blk_primary", "https://blk-a.example/rss.xml"),
+        ("rss_en_sibling", "https://en-b.example/rss.xml"),
+    ] {
+        db.upsert_source(&SourceRow {
+            id: id.to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: json!({ "title": id, "xml_url": url }).to_string(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .unwrap();
+    }
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_blk_primary".to_owned()]),
+        ideadig_core::RssOverrideAction::Block,
+    )
+    .unwrap();
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec!["rss_en_sibling".to_owned()]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .unwrap();
+
+    let shared_title = "Apple Silicon 4-bit KV Cache Compression Study";
+    let shared_body = "Detailed study measuring memory bandwidth and perplexity under 4-bit KV cache compression.";
+    let simhash = ideadig_core::compute_simhash(shared_title, shared_body);
+
+    // Article A: blocked primary article.
+    let art_a = db
+        .upsert_article(&ideadig_core::NewArticle {
+            id: Some("art_a_blocked".to_owned()),
+            source_id: Some("rss_blk_primary".to_owned()),
+            external_id: "a_1".to_owned(),
+            canonical_url: "https://blk-a.example/story".to_owned(),
+            simhash: Some(simhash),
+            cluster_id: Some("cl_shared".to_owned()),
+            title: shared_title.to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some((now - chrono::Duration::hours(3)).to_rfc3339()),
+            fetched_at: Some((now - chrono::Duration::hours(3)).to_rfc3339()),
+            raw_text: shared_body.to_owned(),
+            feed_date: Some("2026-12-30".to_owned()),
+            in_pool: false,
+            ..Default::default()
+        })
+        .unwrap();
+    // Article B: enabled sibling pointing to blocked primary A.
+    let art_b = db
+        .upsert_article(&ideadig_core::NewArticle {
+            id: Some("art_b_sibling".to_owned()),
+            source_id: Some("rss_en_sibling".to_owned()),
+            external_id: "b_1".to_owned(),
+            canonical_url: "https://en-b.example/story".to_owned(),
+            simhash: Some(simhash),
+            cluster_id: Some("cl_shared".to_owned()),
+            cluster_primary_id: Some("art_a_blocked".to_owned()),
+            title: shared_title.to_owned(),
+            platform: "rss".to_owned(),
+            published_at: Some((now - chrono::Duration::hours(2)).to_rfc3339()),
+            fetched_at: Some((now - chrono::Duration::hours(2)).to_rfc3339()),
+            raw_text: shared_body.to_owned(),
+            feed_date: Some("2026-12-30".to_owned()),
+            in_pool: false,
+            ..Default::default()
+        })
+        .unwrap();
+    model
+        .embed_title_body_cached(
+            &db,
+            &[
+                ideadig_core::EmbedCacheItem::article(art_a.item_id(), shared_title, shared_body),
+                ideadig_core::EmbedCacheItem::article(art_b.item_id(), shared_title, shared_body),
+            ],
+        )
+        .unwrap();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let sys = body["messages"][0]["content"].as_str().unwrap_or_default();
+            let content = if sys.contains("P25") || body["messages"][1]["content"].as_str().unwrap_or_default().contains("items") {
+                json!({ "results": [{ "index": 0, "profile_id": "ai-research", "quality_score_10": 8.5, "importance_score_10": 8.5, "originality_score_10": 8.0, "info_gain_score_10": 8.5, "translated_title": "中文标题", "summary_one_liner": "总结", "summary_md": "摘要", "topics": ["ai"], "enrichment_blocks": [] }] }).to_string()
+            } else {
+                json!({ "results": [{ "index": 0, "llm_semantic_score": 0.9, "recommend_reason": "推荐" }] }).to_string()
+            };
+            Json(json!({ "choices": [{ "message": { "content": content } }] }))
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(format!("{base_url}/v1"), "k", "m")
+        .unwrap()
+        .without_free_fallback();
+    let catalog = Arc::new(ideadig_core::ContentProfileCatalog::load(paths.clone(), None).unwrap());
+    let pipeline = ideadig_core::RecommenderPipeline::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        model,
+        catalog,
+        None,
+        None,
+    );
+
+    // Article C: new enabled article matching A/B's simhash/embedding with a distinct URL.
+    let stats = pipeline
+        .run(
+            ideadig_core::PipelineInput {
+                feed_date: "2026-12-30".to_owned(),
+                now,
+                run_id: "run_s4".to_owned(),
+                debug_log: false,
+                candidates: vec![ideadig_core::PipelineCandidate {
+                    source_id: Some("rss_en_sibling".to_owned()),
+                    source_title: None,
+                    raw: ideadig_connectors::RawFeedItem {
+                        external_id: "c_1".to_owned(),
+                        url: "https://en-c.example/story".to_owned(),
+                        title: shared_title.to_owned(),
+                        author: None,
+                        platform: "rss".to_owned(),
+                        published_at: Some(now.to_rfc3339()),
+                        content: shared_body.to_owned(),
+                        is_bookmark: false,
+                        needs_full_text: false,
+                    },
+                    static_route_profile_id: None,
+                    is_just_persisted_rss: false,
+                }],
+            },
+            None,
+        )
+        .await
+        .expect("pipeline s4");
+
+    assert_eq!(
+        stats.prefilter_kept, 1,
+        "S4 enabled article C must NOT be swallowed by blocked primary A via enabled sibling B"
+    );
+    let row_c = db
+        .query_feed(&ideadig_core::FeedFilter::default())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.canonical_url == "https://en-c.example/story")
+        .expect("article C persisted");
+    let art_c = db.get_article(&row_c.id).unwrap().expect("article C row");
+    assert_ne!(
+        art_c.cluster_primary_id.as_deref(),
+        Some("art_a_blocked"),
+        "article C must not attach to blocked primary A"
+    );
+}
+
+#[tokio::test]
+async fn p28_updates_empty_and_auto_literal_routes_via_cas_s6() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+    let catalog = Arc::new(ideadig_core::ContentProfileCatalog::load(paths.clone(), None).unwrap());
+
+    for (id, raw_route) in [("rss_empty_route", ""), ("rss_auto_route", "auto")] {
+        db.upsert_source(&SourceRow {
+            id: id.to_owned(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: json!({
+                "title": id,
+                "xml_url": format!("https://{id}.example/rss.xml"),
+                "profile_route": raw_route
+            })
+            .to_string(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .unwrap();
+    }
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(vec![
+            "rss_empty_route".to_owned(),
+            "rss_auto_route".to_owned(),
+        ]),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .unwrap();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let resp = json!({
+                "results": [
+                    { "index": 0, "source_id": "rss_auto_route", "profile_id": "hardware" },
+                    { "index": 1, "source_id": "rss_empty_route", "profile_id": "ai-research" }
+                ]
+            });
+            Json(json!({ "choices": [{ "message": { "content": resp.to_string() } }] }))
+        }),
+    );
+    let base_url = spawn_router(app).await;
+    let llm = LlmClient::new(format!("{base_url}/v1"), "k", "m")
+        .unwrap()
+        .without_free_fallback();
+    let svc = ColdStartService::new(paths, Arc::clone(&db), llm, None, None)
+        .with_content_profile_catalog(catalog);
+
+    let summary = svc.classify_rss_sources(None).await.expect("classify s6");
+    assert_eq!(summary.classified, 2, "P28 CAS must match literal \"\" and \"auto\"");
+
+    let by_id: std::collections::HashMap<String, Value> = db
+        .list_sources(Some("rss"))
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, serde_json::from_str(&s.config_json).unwrap()))
+        .collect();
+    assert_eq!(by_id["rss_auto_route"]["profile_route"], "hardware");
+    assert_eq!(by_id["rss_empty_route"]["profile_route"], "ai-research");
+}
+
+#[tokio::test]
+async fn daily_sync_limits_rss_per_host_concurrency_to_three() {
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = AppPaths::new(tmp.path().join("data"));
+    ensure_default_configs(&paths).expect("default configs");
+    let db = Arc::new(Database::open(&paths.db_path()).expect("open db"));
+
+    save_interests(
+        &paths,
+        &InterestsConfig {
+            custom_keywords: Vec::new(),
+            directions: vec![Direction {
+                id: "dir_rss".to_owned(),
+                name: "Systems".to_owned(),
+                description: "Systems engineering".to_owned(),
+                weight: 1.0,
+                nodes: vec![InterestNode {
+                    id: "n_rss".to_owned(),
+                    name: "Systems".to_owned(),
+                    description: "Systems".to_owned(),
+                    weight: 1.0,
+                    source: "seed".to_owned(),
+                }],
+            }],
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save interests");
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let total_calls = Arc::new(AtomicUsize::new(0));
+
+    let cur_c = Arc::clone(&in_flight);
+    let max_c = Arc::clone(&max_in_flight);
+    let tot_c = Arc::clone(&total_calls);
+
+    let app = Router::new().route(
+        "/feed/{id}",
+        get(move || {
+            let cur = Arc::clone(&cur_c);
+            let max = Arc::clone(&max_c);
+            let tot = Arc::clone(&tot_c);
+            async move {
+                tot.fetch_add(1, Ordering::SeqCst);
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+                (
+                    [(header::CONTENT_TYPE, "application/rss+xml")],
+                    "<rss version=\"2.0\"><channel><title>Mock</title></channel></rss>",
+                )
+            }
+        }),
+    );
+    let base_url = spawn_router(app).await;
+
+    let mut ids = Vec::new();
+    for i in 0..9 {
+        let id = format!("rss_host_{i}");
+        db.upsert_source(&SourceRow {
+            id: id.clone(),
+            kind: "rss".to_owned(),
+            platform: "rss".to_owned(),
+            config_json: json!({
+                "title": format!("Feed {i}"),
+                "xml_url": format!("{base_url}/feed/{i}")
+            })
+            .to_string(),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_error: None,
+        })
+        .expect("upsert rss source");
+        ids.push(id);
+    }
+    db.set_rss_source_override(
+        &ideadig_core::RssSourceTarget::Ids(ids),
+        ideadig_core::RssOverrideAction::Allow,
+    )
+    .expect("enable rss sources");
+
+    let llm = LlmClient::new(base_url, "test-token", "mock-model").expect("llm");
+    let sync = DailySyncService::new(
+        paths,
+        Arc::clone(&db),
+        llm,
+        RssConnector::new().expect("rss"),
+        None,
+        None,
+        None,
+    );
+
+    sync.run_daily_sync_with_options(
+        SyncTrigger::Manual,
+        SyncOptions {
+            force: true,
+            platforms: Some(vec!["rss".to_owned()]),
+        },
+        None,
+    )
+    .await
+    .expect("run rss sync");
+
+    assert_eq!(total_calls.load(Ordering::SeqCst), 9, "all 9 feeds must be fetched");
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= 3,
+        "per-host RSS concurrency must not exceed 3, observed peak={peak}"
+    );
+    assert_eq!(peak, 3, "same host should still run up to 3 concurrent requests");
 }

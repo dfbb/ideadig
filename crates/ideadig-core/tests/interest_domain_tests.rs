@@ -1233,3 +1233,89 @@ async fn rollback_resets_effective_n_baseline_and_waits_for_ten_new_interactions
 
     server.abort();
 }
+
+#[tokio::test]
+async fn p27_persona_evolution_excludes_tag_blocked_rss_source_d1() {
+    use ideadig_connectors::OpmlFeed;
+    use ideadig_core::db::RssTagEffect;
+
+    let h = setup_harness();
+    seed_profile_yaml(&h.paths);
+    save_interests(
+        &h.paths,
+        &InterestsConfig {
+            custom_keywords: Vec::new(),
+            directions: vec![Direction {
+                id: "dir_ai".to_owned(),
+                name: "AI Systems".to_owned(),
+                description: "Systems research".to_owned(),
+                weight: 0.5,
+                nodes: vec![InterestNode {
+                    id: "node_sys".to_owned(),
+                    name: "Distributed Inference".to_owned(),
+                    description: "Batching and scheduling".to_owned(),
+                    weight: 0.5,
+                    source: "seed".to_owned(),
+                }],
+            }],
+            pending_candidates: Vec::new(),
+        },
+    )
+    .expect("save interests");
+
+    h.db.import_user_opml(&[
+        OpmlFeed {
+            title: "Visible Src".to_owned(),
+            xml_url: "https://p27-vis.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("Keep".to_owned()),
+        },
+        OpmlFeed {
+            title: "Muted Src".to_owned(),
+            xml_url: "https://p27-mute.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("Mute".to_owned()),
+        },
+    ])
+    .expect("import opml");
+    let sources = h.db.list_sources(Some("rss")).unwrap();
+    let vis_id = sources.iter().find(|s| s.config_json.contains("p27-vis")).unwrap().id.clone();
+    let mute_id = sources.iter().find(|s| s.config_json.contains("p27-mute")).unwrap().id.clone();
+    h.db.set_rss_tag_rule("自定义/Mute", RssTagEffect::Blocked).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (base_url, server) = spawn_p27_stub(Arc::clone(&captured), |_seq, _payload| {
+        json!({
+            "interest_profile": {
+                "long_term_interests": "persona",
+                "short_term_interests": "focus",
+                "positive_preferences": "benchmarks",
+                "negative_preferences": "spam",
+                "quality_depth_innovation": "rigor",
+                "emerging_interests": "evals"
+            },
+            "profile_rules": []
+        })
+    })
+    .await;
+
+    let domain = make_domain(&h, &base_url);
+    let now = chrono::Utc::now().to_rfc3339();
+    let _ = domain.ensure_bootstrapped_for_sync().await.expect("bootstrap v1");
+    for i in 0..10 {
+        let id = format!("vis_{i}");
+        insert_article(&h.db, &id, &vis_id, "rss", &format!("VisibleSignal_{i}"), "body", false, true, &now);
+        h.db.apply_feedback_event(&id, FeedbackSignal::Vote { vote: "like".to_owned() }, None, None, &now).unwrap();
+    }
+    insert_article(&h.db, "muted_secret", &mute_id, "rss", "SECRET_TAG_BLOCKED_TOKEN", "body", false, true, &now);
+    h.db.apply_feedback_event("muted_secret", FeedbackSignal::Vote { vote: "like".to_owned() }, None, None, &now).unwrap();
+
+    let evolved = domain.maybe_evolve_persona().await.expect("evolve").expect("should evolve");
+    assert!(evolved.persona.version >= 1);
+    let prompts = captured.lock().unwrap();
+    let joined = prompts.join("\n");
+    assert!(joined.contains("VisibleSignal_0"), "visible liked article should be in P27 prompt");
+    assert!(!joined.contains("SECRET_TAG_BLOCKED_TOKEN"), "tag-blocked RSS article must be excluded from P27 prompt");
+
+    server.abort();
+}

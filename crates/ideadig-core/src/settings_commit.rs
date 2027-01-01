@@ -6,24 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    MAX_BOOKMARKS_HARD_CAP, RecommendationConfig, RssSourceConfig, SecretStore, Settings,
-    all_urls_share_origin_with, encode_rss_source_config, load_settings,
-    normalize_search_platform, same_url_origin, save_settings, split_deeplx_urls,
+    MAX_BOOKMARKS_HARD_CAP, RecommendationConfig, SecretStore, Settings,
+    all_urls_share_origin_with, load_settings, normalize_search_platform, same_url_origin,
+    save_settings, split_deeplx_urls,
 };
 use crate::content_profile::ContentProfileCatalog;
-use crate::db::{Database, SourceRow};
 use crate::error::{CoreError, Result};
 use crate::paths::AppPaths;
-
-#[derive(Debug, Clone)]
-pub struct RssFeedDraft {
-    pub id: String,
-    pub title: String,
-    pub xml_url: String,
-    pub category: Option<String>,
-    pub enabled: bool,
-    pub profile_route: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 pub struct PlatformToggleDraft {
@@ -60,7 +49,6 @@ pub struct SettingsCommitDraft {
     pub bookmark_platforms: Vec<PlatformToggleDraft>,
     pub corpus_dirs: Vec<String>,
     pub skill_dirs: Vec<String>,
-    pub rss_feeds: Vec<RssFeedDraft>,
     pub llm_api_key_input: Option<String>,
     pub deeplx_token_input: Option<String>,
     pub asr_api_key_input: Option<String>,
@@ -176,31 +164,19 @@ fn apply_secret_plan(secrets: &SecretStore, plan: &[SecretSlotPlan; 5]) -> Resul
     Ok(())
 }
 
-/// Validates and commits settings, RSS sources, and encrypted secret slots.
+/// Validates and commits settings and encrypted secret slots.
 ///
 /// Phase A runs purely in memory so any validation error aborts before modifying
-/// SQLite, `secrets.enc`, or `settings.toml`.
-/// Phase B persists in order: transactional RSS replacement, secret table update,
-/// then atomic `settings.toml` write.
+/// `secrets.enc` or `settings.toml`.
+/// Phase B persists in order: secret table update, then atomic `settings.toml` write.
 pub fn commit_settings(
     paths: &AppPaths,
     secrets: &SecretStore,
-    db: &Database,
     catalog: &ContentProfileCatalog,
     draft: SettingsCommitDraft,
 ) -> Result<SettingsCommitOutcome> {
     // Phase A: Pure pre-write validation & normalization (zero writes).
     let prev = load_settings(paths)?;
-    for feed in &draft.rss_feeds {
-        if let Some(ref route_id) = feed.profile_route {
-            catalog.validate_route(Some(route_id.as_str())).map_err(|e| {
-                CoreError::InvalidInput(format!(
-                    "RSS 源「{}」的内容 Profile 路由无效：{e}",
-                    feed.title
-                ))
-            })?;
-        }
-    }
     let mut next_search_platform_profiles = BTreeMap::new();
     for plat in &draft.active_search_platforms {
         if let Some(ref route_id) = plat.profile_route {
@@ -301,33 +277,7 @@ pub fn commit_settings(
         added_corpus_dirs,
     };
 
-    let rss_rows: Vec<SourceRow> = draft
-        .rss_feeds
-        .into_iter()
-        .map(|feed| {
-            let cfg_json = encode_rss_source_config(&RssSourceConfig {
-                title: feed.title,
-                xml_url: feed.xml_url,
-                category: feed.category,
-                profile_route: feed.profile_route,
-            });
-            SourceRow {
-                id: feed.id,
-                kind: "rss".to_owned(),
-                platform: "rss".to_owned(),
-                config_json: cfg_json,
-                cursor: None,
-                etag: None,
-                last_modified: None,
-                enabled: feed.enabled,
-                last_sync_at: None,
-                last_error: None,
-            }
-        })
-        .collect();
-
-    // Phase B: Ordered persistence (SQLite tx -> secrets -> atomic settings.toml).
-    db.replace_rss_sources(&rss_rows)?;
+    // Phase B: Ordered persistence (secrets -> atomic settings.toml).
     secrets.purge_legacy_translate_keys()?;
     apply_secret_plan(secrets, &secret_plan)?;
     save_settings(paths, &next)?;

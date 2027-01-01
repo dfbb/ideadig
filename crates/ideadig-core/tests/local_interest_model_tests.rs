@@ -644,3 +644,79 @@ fn bundled_blink_encoder_smoke_test_loads_256_dim_and_scores_cross_lingually() {
     );
     assert!((relevant.explore - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn full_retrain_and_filter_exclude_tag_blocked_rss_source_d1() {
+    use ideadig_core::db::{RssTagEffect, SourceRow};
+    use ideadig_connectors::OpmlFeed;
+
+    let db = Database::open_in_memory().expect("db");
+    let now: DateTime<Utc> = "2026-12-30T10:00:00Z".parse().unwrap();
+    let weights = FeedbackSignalWeights::default();
+
+    db.import_user_opml(&[
+        OpmlFeed {
+            title: "Visible Feed".to_owned(),
+            xml_url: "https://vis.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("KeepTag".to_owned()),
+        },
+        OpmlFeed {
+            title: "TagBlocked Feed".to_owned(),
+            xml_url: "https://tblk.example/rss.xml".to_owned(),
+            html_url: None,
+            category: Some("MuteTag".to_owned()),
+        },
+    ])
+    .expect("import opml");
+    let sources: Vec<SourceRow> = db.list_sources(Some("rss")).unwrap();
+    let vis_id = sources.iter().find(|s| s.config_json.contains("vis.example")).unwrap().id.clone();
+    let tblk_id = sources.iter().find(|s| s.config_json.contains("tblk.example")).unwrap().id.clone();
+    db.set_rss_tag_rule("自定义/MuteTag", RssTagEffect::Blocked)
+        .expect("block tag");
+
+    for (id, sid, title) in [
+        ("v1", &vis_id, "Visible Like"),
+        ("b1", &tblk_id, "TagBlocked Like"),
+    ] {
+        db.upsert_article(&NewArticle {
+            id: Some(id.to_owned()),
+            source_id: Some(sid.clone()),
+            external_id: id.to_owned(),
+            canonical_url: format!("https://example.com/{id}"),
+            title: title.to_owned(),
+            platform: "rss".to_owned(),
+            fetched_at: Some(now.to_rfc3339()),
+            raw_text: "body".to_owned(),
+            in_pool: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.apply_feedback_event(
+            id,
+            FeedbackSignal::Vote {
+                vote: "like".to_owned(),
+            },
+            None,
+            None,
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+    }
+
+    let model = LocalInterestModel::with_encoder(Arc::new(CountingTestEncoder::new("d1-tag-blk")), &db).unwrap();
+    let report = model
+        .full_retrain(&db, &InterestsConfig::default(), &weights, now)
+        .expect("retrain");
+    assert_eq!(report.skipped_blocked_samples, 1, "tag-blocked RSS source must be excluded from full_retrain");
+    assert_eq!(report.positive_samples, 1);
+
+    let kept = model
+        .filter_blocked_sources(
+            &db,
+            vec![Some(vis_id.clone()), Some(tblk_id)],
+            |s| s.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(kept, vec![Some(vis_id)]);
+}

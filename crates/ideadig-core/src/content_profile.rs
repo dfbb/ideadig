@@ -836,18 +836,7 @@ fn purge_dangling_routes(paths: &AppPaths, db: &Database, id: &str) -> Result<()
         save_settings(paths, &settings)?;
     }
 
-    for mut src in db.list_sources(Some("rss"))? {
-        if let Ok(serde_json::Value::Object(mut map)) =
-            serde_json::from_str::<serde_json::Value>(&src.config_json)
-            && parse_profile_route(map.get("profile_route")).as_deref() == Some(id)
-        {
-            map.remove("profile_route");
-            src.config_json = serde_json::Value::Object(map).to_string();
-            src.last_sync_at = None;
-            src.last_error = None;
-            db.upsert_source(&src)?;
-        }
-    }
+    db.purge_rss_source_route(id)?;
     Ok(())
 }
 

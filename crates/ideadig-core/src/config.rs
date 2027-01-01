@@ -1244,7 +1244,7 @@ pub struct RssSourceConfig {
     #[serde(default)]
     pub xml_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
+    pub html_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_route: Option<String>,
 }
@@ -1265,9 +1265,11 @@ pub fn parse_rss_source_config(raw: &str) -> RssSourceConfig {
         .map(str::to_owned)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| xml_url.clone());
-    let category = parsed
-        .get("category")
+    let html_url = parsed
+        .get("html_url")
         .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let profile_route = parsed
         .get("profile_route")
@@ -1278,7 +1280,7 @@ pub fn parse_rss_source_config(raw: &str) -> RssSourceConfig {
     RssSourceConfig {
         title,
         xml_url,
-        category,
+        html_url,
         profile_route,
     }
 }
@@ -1288,7 +1290,12 @@ pub fn encode_rss_source_config(cfg: &RssSourceConfig) -> String {
     let normalized = RssSourceConfig {
         title: cfg.title.clone(),
         xml_url: cfg.xml_url.clone(),
-        category: cfg.category.clone(),
+        html_url: cfg
+            .html_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         profile_route: cfg
             .profile_route
             .as_deref()

@@ -113,7 +113,6 @@ pub struct RssDirectoryEntryRow {
     pub id: String,
     pub source_id: Option<String>,
     pub source_title: String,
-    pub source_category: Option<String>,
     pub feed_date: String,
     pub title: String,
     pub author: Option<String>,
@@ -173,6 +172,8 @@ pub struct FeedFilter {
     pub matched_node: Option<String>,
     #[serde(default)]
     pub matched_nodes: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_blocked_sources: bool,
     pub min_info_gain: Option<f64>,
     pub search_query: Option<String>,
     pub limit: Option<usize>,
@@ -299,7 +300,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT profile_id, matched_node, tags_json, source_id, platform
              FROM feed_items
-             WHERE feed_date = ?1 AND in_pool = 1 AND is_bookmark = 0",
+             WHERE feed_date = ?1 AND in_pool = 1 AND is_bookmark = 0
+               AND TRIM(COALESCE(source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)",
         )?;
         let rows = stmt.query_map(params![feed_date], |row| {
             Ok(QuotaRow {
@@ -947,6 +949,12 @@ impl Database {
         }
         if filter.exclude_useless {
             clauses.push("read_state != 'useless'".to_owned());
+        }
+        if filter.exclude_blocked_sources {
+            clauses.push(
+                "TRIM(COALESCE(source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)"
+                    .to_owned(),
+            );
         }
         if let Some(is_bookmark) = filter.is_bookmark {
             clauses.push("is_bookmark = ?".to_owned());
@@ -1731,7 +1739,8 @@ impl Database {
                     COALESCE(f.rank_score, 0.0)
              FROM feed_items f
              LEFT JOIN sources s ON f.source_id = s.id
-             WHERE f.is_bookmark = 0 AND f.platform = 'rss' AND f.feed_date = ?1";
+             WHERE f.is_bookmark = 0 AND f.platform = 'rss' AND f.feed_date = ?1
+               AND TRIM(COALESCE(f.source_id, '')) NOT IN (SELECT source_id FROM blocked_source_ids)";
 
         let order_by = "ORDER BY
             CASE WHEN f.published_at GLOB '[0-9][0-9][0-9][0-9]-*' THEN 0 ELSE 1 END ASC,
@@ -1745,18 +1754,11 @@ impl Database {
             let is_rec: i64 = row.get(9)?;
 
             let mut source_title = None;
-            let mut source_category = None;
             if let Some(raw_cfg) = cfg_json.as_deref()
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_cfg)
             {
                 source_title = val
                     .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                source_category = val
-                    .get("category")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1776,7 +1778,6 @@ impl Database {
                 id: row.get(0)?,
                 source_id,
                 source_title: resolved_source,
-                source_category,
                 feed_date: row.get(3)?,
                 title: row.get(4)?,
                 author,

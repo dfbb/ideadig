@@ -767,7 +767,7 @@ impl FeedPoolAndFeedback {
             .and_then(normalize_feedback_filter);
         let apply_blocks = query.view != FeedView::Bookmarks;
         let (blocked_sources, blocked_topics) = if apply_blocks {
-            load_block_sets(db)?
+            db.load_effective_block_sets()?
         } else {
             (HashSet::new(), HashSet::new())
         };
@@ -809,6 +809,7 @@ impl FeedPoolAndFeedback {
                     _ => None,
                 },
                 search_query: query.search_query.clone(),
+                exclude_blocked_sources: apply_blocks,
                 limit: Some(candidate_cap),
                 offset: Some(0),
                 ..Default::default()
@@ -861,6 +862,14 @@ impl FeedPoolAndFeedback {
         let Some(pair) = db.get_article_with_bookmark_state(item_id)? else {
             return Ok(None);
         };
+        if !pair.0.is_bookmark
+            && let Some(src) = pair.0.source_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let (blocked_sources, _) = db.load_effective_block_sets()?;
+            if blocked_sources.contains(src) {
+                return Ok(None);
+            }
+        }
         let mut list = hydrate_projections(db, vec![pair])?;
         Ok(list.pop())
     }
@@ -1409,23 +1418,6 @@ fn article_matches_search(row: &ArticleRow, needle_lower: &str) -> bool {
         .any(|f| f.to_ascii_lowercase().contains(needle_lower))
 }
 
-fn load_block_sets(db: &Database) -> Result<(HashSet<String>, HashSet<String>)> {
-    let mut sources = HashSet::new();
-    let mut topics = HashSet::new();
-    for rule in db.list_block_rules(None)? {
-        match rule.kind.as_str() {
-            "source" => {
-                sources.insert(rule.value);
-            }
-            "topic" => {
-                topics.insert(rule.value);
-            }
-            _ => {}
-        }
-    }
-    Ok((sources, topics))
-}
-
 fn matches_block_sets(
     source_id: Option<&str>,
     topics: &[String],
@@ -1441,7 +1433,7 @@ fn matches_block_sets(
 }
 
 fn is_article_blocked(db: &Database, article: &ArticleRow, topics: &[String]) -> Result<bool> {
-    let (blocked_sources, blocked_topics) = load_block_sets(db)?;
+    let (blocked_sources, blocked_topics) = db.load_effective_block_sets()?;
     Ok(matches_block_sets(
         article.source_id.as_deref(),
         topics,
