@@ -17,7 +17,7 @@ use super::rss_sources::{
 use crate::error::Result;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const TARGET_SCHEMA_VERSION: i32 = 3;
+pub const TARGET_SCHEMA_VERSION: i32 = 4;
 
 const META_ACTIVE_SEARCH_INITIAL_30D_DONE: &str = "active_search_initial_30d_done";
 const META_FILTER_LOGS_CLEANUP_PENDING: &str = "filter_logs_cleanup_pending";
@@ -895,6 +895,25 @@ pub(super) fn migrate_to_v3_rss_rules(conn: &mut Connection) -> Result<()> {
 
     // Step 9: commit v3 marker atomically.
     tx.execute_batch("PRAGMA user_version = 3;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Migrates schema v3 -> v4 by creating the `wiki_ingest_ledger` idempotency table.
+pub(super) fn migrate_to_v4_wiki_ingest_ledger(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wiki_ingest_ledger (
+            locator_norm        TEXT    NOT NULL,
+            content_sha256      TEXT    NOT NULL,
+            max_permission_tier INTEGER NOT NULL CHECK (max_permission_tier IN (1, 2)),
+            last_commit_hash    TEXT    NOT NULL,
+            touched_slugs       TEXT    NOT NULL,
+            updated_at          TEXT    NOT NULL,
+            PRIMARY KEY (locator_norm, content_sha256)
+        );
+        PRAGMA user_version = 4;",
+    )?;
     tx.commit()?;
     Ok(())
 }

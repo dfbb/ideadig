@@ -1936,6 +1936,8 @@ impl Database {
         tx.execute("DELETE FROM profile_suggestions", [])?;
         tx.execute("DELETE FROM job_runs WHERE job_kind = 'cold_start'", [])?;
         tx.execute("UPDATE feedback_events SET wiki_synced = 0", [])?;
+        tx.execute("DELETE FROM wiki_ingest_ledger", [])?;
+        tx.execute("DELETE FROM text_embeddings WHERE key LIKE 'wiki:%'", [])?;
         tx.commit()?;
         Ok((deleted_bookmarks, deleted_docs))
     }
@@ -1954,6 +1956,8 @@ impl Database {
         tx.execute("DELETE FROM profile_suggestions", [])?;
         tx.execute("DELETE FROM job_runs WHERE job_kind = 'cold_start'", [])?;
         tx.execute("UPDATE feedback_events SET wiki_synced = 0", [])?;
+        tx.execute("DELETE FROM wiki_ingest_ledger", [])?;
+        tx.execute("DELETE FROM text_embeddings WHERE key LIKE 'wiki:%'", [])?;
         tx.commit()?;
         Ok(deleted_docs)
     }

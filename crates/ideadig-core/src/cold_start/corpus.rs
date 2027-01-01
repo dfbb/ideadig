@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{ColdStartService, DOC_MAP_MAX_CHARS};
 use crate::db::{CorpusDocRow, Database, NewCorpusDoc};
 use crate::error::{CoreError, Result};
-use crate::wiki::{WikiEvolveJob, WikiSourcePayload, WikiTriggerKind};
+use crate::wiki::{WikiCommitReport, WikiEvolveJob, WikiSourcePayload, WikiTriggerKind};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcileCorpusReport {
@@ -85,7 +85,10 @@ fn upsert_parsed_doc_in_db(db: &Database, doc: &ParsedDocument, origin: &str) ->
 
 impl ColdStartService {
     /// and optionally enqueues a `UserUpload` evolution job into `WikiUpdater`.
-    pub async fn ingest_uploaded_doc(&self, source_path: &Path) -> Result<CorpusDocRow> {
+    pub async fn ingest_uploaded_doc(
+        &self,
+        source_path: &Path,
+    ) -> Result<(CorpusDocRow, Option<WikiCommitReport>)> {
         self.paths.ensure_dirs()?;
         if !source_path.is_file() {
             return Err(CoreError::NotFound(format!(
@@ -117,7 +120,7 @@ impl ColdStartService {
             .get_corpus_doc(&doc_id)?
             .ok_or_else(|| CoreError::Internal("uploaded corpus doc missing after upsert".to_owned()))?;
 
-        if let Some(updater) = &self.wiki_updater {
+        let wiki_report = if let Some(updater) = &self.wiki_updater {
             let job = WikiEvolveJob {
                 trigger_kind: WikiTriggerKind::UserUpload,
                 source: WikiSourcePayload {
@@ -130,11 +133,14 @@ impl ColdStartService {
                     user_note: None,
                 },
                 hint_query: Some(row.title.clone()),
+                doc_sha256: Some(row.sha256.clone()),
             };
-            updater.enqueue(job).await?;
-        }
+            Some(updater.enqueue(job).await?)
+        } else {
+            None
+        };
 
-        Ok(row)
+        Ok((row, wiki_report))
     }
 
     /// Reconciles watched directories against `corpus_docs`:

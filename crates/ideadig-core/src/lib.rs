@@ -170,7 +170,8 @@ pub use translation_queue::{
 pub use wiki::{
     DEFAULT_WIKI_NAME, EMPTY_STANCE_PLACEHOLDER, SECTION_AI_INFERENCE, SECTION_EVOLUTION,
     SECTION_EXT_VIEW, SECTION_FACT, SECTION_MY_STANCE, WIKI_PAGE_TYPES, WIKI_PAGES_SUBDIR,
-    WikiCommitReport, WikiEvolveJob, WikiGraphSnapshot, WikiHistoryCommit, WikiPage,
-    WikiPageSummary, WikiPatchOperation, WikiPatchPlan, WikiProfileSuggestion, WikiSearchHit,
-    WikiSourcePayload, WikiStore, WikiTriggerKind, WikiUpdater,
+    WikiCommitReport, WikiConsolidationPlan, WikiEvolveJob, WikiGraphSnapshot, WikiHistoryCommit,
+    WikiMergeGroup, WikiMergeReason, WikiPage, WikiPageSummary, WikiPatchOperation, WikiPatchPlan,
+    WikiProfileSuggestion, WikiRepairKind, WikiSearchHit, WikiSemanticStatus, WikiSourcePayload,
+    WikiStore, WikiStructuralRepair, WikiTriggerKind, WikiUpdater, slug_matches_type, type_dir,
 };

@@ -138,6 +138,15 @@ impl EmbedCacheItem {
             body: description.trim().to_owned(),
         }
     }
+
+    pub fn wiki_page(slug: &str, title: &str, body: &str) -> Self {
+        Self {
+            key: format!("wiki:{slug}"),
+            tag: "wiki".to_owned(),
+            title: title.trim().to_owned(),
+            body: truncate_chars(body.trim(), 1200),
+        }
+    }
 }
 
 /// Metadata and text input for scoring or updating an article inside [`LocalInterestModel`].
@@ -667,6 +676,140 @@ impl ModelParams {
     }
 }
 
+/// Encodes `(title, body)` pairs using the shared `TITLE_POOL_WEIGHT` blend without caching.
+pub(crate) fn encode_title_body_pairs(
+    encoder: &dyn TextEncoder,
+    pairs: &[(&str, &str)],
+) -> Vec<Vec<f32>> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let dim = encoder.dim();
+    let mut title_indices = Vec::new();
+    let mut title_texts = Vec::new();
+    let mut body_indices = Vec::new();
+    let mut body_texts = Vec::new();
+
+    for (i, (title, body)) in pairs.iter().enumerate() {
+        let t = title.trim();
+        if !t.is_empty() {
+            title_indices.push(i);
+            title_texts.push(t.to_owned());
+        }
+        let b = body.trim();
+        if !b.is_empty() {
+            body_indices.push(i);
+            body_texts.push(b.to_owned());
+        }
+    }
+
+    let mut title_vecs = encoder.encode_batch(&title_texts);
+    for v in &mut title_vecs {
+        l2_normalize_in_place(v);
+    }
+    let mut body_vecs = encoder.encode_batch(&body_texts);
+    for v in &mut body_vecs {
+        l2_normalize_in_place(v);
+    }
+
+    let mut titles_by_idx: Vec<Option<Vec<f32>>> = vec![None; pairs.len()];
+    for (idx, vec) in title_indices.into_iter().zip(title_vecs) {
+        titles_by_idx[idx] = Some(vec);
+    }
+    let mut bodies_by_idx: Vec<Option<Vec<f32>>> = vec![None; pairs.len()];
+    for (idx, vec) in body_indices.into_iter().zip(body_vecs) {
+        bodies_by_idx[idx] = Some(vec);
+    }
+
+    let mut out = Vec::with_capacity(pairs.len());
+    for i in 0..pairs.len() {
+        let combined = match (&titles_by_idx[i], &bodies_by_idx[i]) {
+            (Some(vt), Some(vb)) => {
+                blend_vectors(vt, TITLE_POOL_WEIGHT, vb, 1.0 - TITLE_POOL_WEIGHT)
+            }
+            (Some(vt), None) => vt.clone(),
+            (None, Some(vb)) => vb.clone(),
+            (None, None) => vec![0.0; dim],
+        };
+        out.push(combined);
+    }
+    out
+}
+
+/// Encodes `(title, body)` pairs using the single canonical hash and SQLite `text_embeddings`
+/// cache, invoking `encoder` only for cache misses.
+pub(crate) fn embed_title_body_cached(
+    encoder: &dyn TextEncoder,
+    db: &Database,
+    items: &[EmbedCacheItem],
+) -> Result<Vec<Vec<f32>>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dim = encoder.dim();
+    let model_id = encoder.model_id();
+    let hashes: Vec<String> = items
+        .iter()
+        .map(|it| canonical_embedding_hash(&it.tag, &it.title, &it.body))
+        .collect();
+
+    let mut unique_keys = Vec::new();
+    let mut seen = HashSet::new();
+    for it in items {
+        if seen.insert(it.key.clone()) {
+            unique_keys.push(it.key.clone());
+        }
+    }
+    let cached = db.get_embeddings_batch(model_id, &unique_keys)?;
+
+    let mut results: Vec<Option<Vec<f32>>> = vec![None; items.len()];
+    let mut miss_positions: Vec<usize> = Vec::new();
+    let mut miss_pairs: Vec<(&str, &str)> = Vec::new();
+    let mut miss_pair_to_pos: HashMap<(&str, &str), usize> = HashMap::new();
+
+    for (idx, (item, hash)) in items.iter().zip(hashes.iter()).enumerate() {
+        if let Some((cached_hash, vec)) = cached.get(&item.key)
+            && cached_hash == hash
+            && vec.len() == dim
+        {
+            results[idx] = Some(vec.clone());
+            continue;
+        }
+        if miss_pair_to_pos.contains_key(&(item.key.as_str(), hash.as_str())) {
+            continue;
+        }
+        miss_pair_to_pos.insert((item.key.as_str(), hash.as_str()), miss_positions.len());
+        miss_positions.push(idx);
+        miss_pairs.push((item.title.as_str(), item.body.as_str()));
+    }
+
+    if !miss_pairs.is_empty() {
+        let encoded = encode_title_body_pairs(encoder, &miss_pairs);
+        let mut to_upsert = Vec::with_capacity(encoded.len());
+        let mut computed: HashMap<(&str, &str), Vec<f32>> = HashMap::with_capacity(encoded.len());
+        for (&orig_idx, vec) in miss_positions.iter().zip(encoded) {
+            let item = &items[orig_idx];
+            let hash = &hashes[orig_idx];
+            to_upsert.push((item.key.clone(), hash.clone(), vec.clone()));
+            computed.insert((item.key.as_str(), hash.as_str()), vec);
+        }
+        db.upsert_embeddings_batch(model_id, &to_upsert)?;
+
+        for (idx, (item, hash)) in items.iter().zip(hashes.iter()).enumerate() {
+            if results[idx].is_none()
+                && let Some(vec) = computed.get(&(item.key.as_str(), hash.as_str()))
+            {
+                results[idx] = Some(vec.clone());
+            }
+        }
+    }
+
+    Ok(results
+        .into_iter()
+        .map(|opt| opt.unwrap_or_else(|| vec![0.0; dim]))
+        .collect())
+}
+
 /// Resident local interest model combining a single `TextEncoder` seam, canonical SQLite embedding
 /// cache, Rocchio prototype, AdaGrad logistic regression, and LinUCB exploration.
 #[derive(Clone)]
@@ -710,60 +853,12 @@ impl LocalInterestModel {
         self.encoder.dim()
     }
 
+    pub fn encoder(&self) -> Arc<dyn TextEncoder> {
+        Arc::clone(&self.encoder)
+    }
+
     fn encode_title_body_pairs(&self, pairs: &[(&str, &str)]) -> Vec<Vec<f32>> {
-        if pairs.is_empty() {
-            return Vec::new();
-        }
-        let dim = self.dim();
-        let mut title_indices = Vec::new();
-        let mut title_texts = Vec::new();
-        let mut body_indices = Vec::new();
-        let mut body_texts = Vec::new();
-
-        for (i, (title, body)) in pairs.iter().enumerate() {
-            let t = title.trim();
-            if !t.is_empty() {
-                title_indices.push(i);
-                title_texts.push(t.to_owned());
-            }
-            let b = body.trim();
-            if !b.is_empty() {
-                body_indices.push(i);
-                body_texts.push(b.to_owned());
-            }
-        }
-
-        let mut title_vecs = self.encoder.encode_batch(&title_texts);
-        for v in &mut title_vecs {
-            l2_normalize_in_place(v);
-        }
-        let mut body_vecs = self.encoder.encode_batch(&body_texts);
-        for v in &mut body_vecs {
-            l2_normalize_in_place(v);
-        }
-
-        let mut titles_by_idx: Vec<Option<Vec<f32>>> = vec![None; pairs.len()];
-        for (idx, vec) in title_indices.into_iter().zip(title_vecs) {
-            titles_by_idx[idx] = Some(vec);
-        }
-        let mut bodies_by_idx: Vec<Option<Vec<f32>>> = vec![None; pairs.len()];
-        for (idx, vec) in body_indices.into_iter().zip(body_vecs) {
-            bodies_by_idx[idx] = Some(vec);
-        }
-
-        let mut out = Vec::with_capacity(pairs.len());
-        for i in 0..pairs.len() {
-            let combined = match (&titles_by_idx[i], &bodies_by_idx[i]) {
-                (Some(vt), Some(vb)) => {
-                    blend_vectors(vt, TITLE_POOL_WEIGHT, vb, 1.0 - TITLE_POOL_WEIGHT)
-                }
-                (Some(vt), None) => vt.clone(),
-                (None, Some(vb)) => vb.clone(),
-                (None, None) => vec![0.0; dim],
-            };
-            out.push(combined);
-        }
-        out
+        encode_title_body_pairs(self.encoder.as_ref(), pairs)
     }
 
     /// Encodes `(title, body)` pairs using the single canonical hash and SQLite `text_embeddings`
@@ -773,71 +868,7 @@ impl LocalInterestModel {
         db: &Database,
         items: &[EmbedCacheItem],
     ) -> Result<Vec<Vec<f32>>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let dim = self.dim();
-        let hashes: Vec<String> = items
-            .iter()
-            .map(|it| canonical_embedding_hash(&it.tag, &it.title, &it.body))
-            .collect();
-
-        let mut unique_keys = Vec::new();
-        let mut seen = HashSet::new();
-        for it in items {
-            if seen.insert(it.key.clone()) {
-                unique_keys.push(it.key.clone());
-            }
-        }
-        let cached = db.get_embeddings_batch(self.model_id(), &unique_keys)?;
-
-        let mut results: Vec<Option<Vec<f32>>> = vec![None; items.len()];
-        let mut miss_positions: Vec<usize> = Vec::new();
-        let mut miss_pairs: Vec<(&str, &str)> = Vec::new();
-        let mut miss_pair_to_pos: HashMap<(&str, &str), usize> = HashMap::new();
-
-        for (idx, (item, hash)) in items.iter().zip(hashes.iter()).enumerate() {
-            if let Some((cached_hash, vec)) = cached.get(&item.key)
-                && cached_hash == hash
-                && vec.len() == dim
-            {
-                results[idx] = Some(vec.clone());
-                continue;
-            }
-            if miss_pair_to_pos.contains_key(&(item.key.as_str(), hash.as_str())) {
-                continue;
-            }
-            miss_pair_to_pos.insert((item.key.as_str(), hash.as_str()), miss_positions.len());
-            miss_positions.push(idx);
-            miss_pairs.push((item.title.as_str(), item.body.as_str()));
-        }
-
-        if !miss_pairs.is_empty() {
-            let encoded = self.encode_title_body_pairs(&miss_pairs);
-            let mut to_upsert = Vec::with_capacity(encoded.len());
-            let mut computed: HashMap<(&str, &str), Vec<f32>> =
-                HashMap::with_capacity(encoded.len());
-            for (&orig_idx, vec) in miss_positions.iter().zip(encoded) {
-                let item = &items[orig_idx];
-                let hash = &hashes[orig_idx];
-                to_upsert.push((item.key.clone(), hash.clone(), vec.clone()));
-                computed.insert((item.key.as_str(), hash.as_str()), vec);
-            }
-            db.upsert_embeddings_batch(self.model_id(), &to_upsert)?;
-
-            for (idx, (item, hash)) in items.iter().zip(hashes.iter()).enumerate() {
-                if results[idx].is_none()
-                    && let Some(vec) = computed.get(&(item.key.as_str(), hash.as_str()))
-                {
-                    results[idx] = Some(vec.clone());
-                }
-            }
-        }
-
-        Ok(results
-            .into_iter()
-            .map(|opt| opt.unwrap_or_else(|| vec![0.0; dim]))
-            .collect())
+        embed_title_body_cached(self.encoder.as_ref(), db, items)
     }
 
     /// Computes the non-decaying cold-start prior `S_0` as the normalized mean of interest

@@ -1318,7 +1318,7 @@ impl DailySyncService {
                     .await
                 {
                     Ok(res) => {
-                        if res.wiki_report.is_some() {
+                        if res.wiki_report.as_ref().is_some_and(|r| !r.skipped) {
                             stats.bookmark_wiki_commits += 1;
                         }
                     }

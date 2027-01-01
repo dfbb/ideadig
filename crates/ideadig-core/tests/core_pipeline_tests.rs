@@ -161,16 +161,32 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let user_msg = body["messages"][1]["content"].as_str().unwrap_or("");
                     let is_bm = user_msg.contains("\"external_bookmark\"");
+                    let already_exists = user_msg.contains("claims/local-agent-test");
                     // Deliberately attempt a `[MY_STANCE]` violation on external_bookmark to prove hard-block!
                     let stance = if is_bm {
                         "- 我非常认同这个外部收藏的结论（违规测试）"
                     } else {
                         "- 支持本地优先架构，减少云端同步冲突。"
                     };
-                    let plan = json!({
-                        "commit_summary": "wiki(feedback): test update",
-                        "methodologies_used": ["第一性原理 First Principles"],
-                        "operations": [{
+                    let op = if already_exists {
+                        json!({
+                            "action": "append",
+                            "slug": "claims/local-agent-test",
+                            "add_sources": [{
+                                "ref_id": "S2",
+                                "kind": "rss",
+                                "title": "本地优先 Agent 测试",
+                                "locator": "https://example.com/article",
+                                "captured_at": "2026-12-19T10:00:00Z"
+                            }],
+                            "append_sections": {
+                                "fact": ["- 实测 SQLite WAL 支持并发读。[S2]"],
+                                "my_stance": [stance],
+                                "evolution_log": ["- 2026-12-19: 收到用户反馈更新。"]
+                            }
+                        })
+                    } else {
+                        json!({
                             "action": "upsert",
                             "slug": "claims/local-agent-test",
                             "frontmatter": sample_frontmatter(
@@ -187,7 +203,12 @@ async fn feedback_signals_enforce_weights_and_stance_isolation() {
                                 "约束在 I/O 延迟而非算力。",
                                 "收到用户反馈更新。"
                             )
-                        }],
+                        })
+                    };
+                    let plan = json!({
+                        "commit_summary": "wiki(feedback): test update",
+                        "methodologies_used": ["第一性原理 First Principles"],
+                        "operations": [op],
                         "profile_suggestions": []
                     });
                     Json(json!({
@@ -407,6 +428,7 @@ async fn wiki_updater_serializes_writes_validates_schema_and_commits_git2() {
             user_note: None,
         },
         hint_query: None,
+        doc_sha256: None,
     };
     let job2 = WikiEvolveJob {
         trigger_kind: WikiTriggerKind::PersonalDoc,
@@ -420,6 +442,7 @@ async fn wiki_updater_serializes_writes_validates_schema_and_commits_git2() {
             user_note: None,
         },
         hint_query: None,
+        doc_sha256: None,
     };
 
     // Enqueue 2 jobs concurrently to test serialized writer queue.
@@ -583,6 +606,7 @@ async fn profile_reconcile_updates_only_impacted_claims() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect("seed local agent claim");
@@ -600,6 +624,7 @@ async fn profile_reconcile_updates_only_impacted_claims() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect("seed quantum claim");
@@ -729,6 +754,7 @@ async fn deleted_watched_file_marks_source_missing_preserving_wiki() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect("write digest");
@@ -1272,9 +1298,9 @@ async fn wiki_rejects_duplicate_my_stance_heading_bypass() {
                 let plan = json!({
                     "operations": [{
                         "action": "create",
-                        "slug": "dup-stance-bypass",
+                        "slug": "digests/dup-stance-bypass",
                         "frontmatter": sample_frontmatter(
-                            "dup-stance-bypass",
+                            "digests/dup-stance-bypass",
                             "digest",
                             "Dup Stance Bypass",
                             0.7,
@@ -1310,6 +1336,7 @@ async fn wiki_rejects_duplicate_my_stance_heading_bypass() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect_err("duplicate [MY_STANCE] heading must be rejected");
@@ -1318,7 +1345,7 @@ async fn wiki_rejects_duplicate_my_stance_heading_bypass() {
         "expected duplicate heading error, got: {err}"
     );
     assert!(
-        store.read("dup-stance-bypass").is_err(),
+        store.read("digests/dup-stance-bypass").is_err(),
         "rejected page must not be persisted"
     );
 }
@@ -1348,9 +1375,9 @@ async fn wiki_rejects_lowercase_my_stance_heading_on_external_bookmark() {
                 let plan = json!({
                     "operations": [{
                         "action": "create",
-                        "slug": "lower-stance-bypass",
+                        "slug": "digests/lower-stance-bypass",
                         "frontmatter": sample_frontmatter(
-                            "lower-stance-bypass",
+                            "digests/lower-stance-bypass",
                             "digest",
                             "Lowercase Stance Bypass",
                             0.7,
@@ -1386,6 +1413,7 @@ async fn wiki_rejects_lowercase_my_stance_heading_on_external_bookmark() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect_err("lowercase ## [my_stance] heading on ExternalBookmark must be rejected");
@@ -1394,7 +1422,7 @@ async fn wiki_rejects_lowercase_my_stance_heading_on_external_bookmark() {
         "expected stance rejection error, got: {err}"
     );
     assert!(
-        store.read("lower-stance-bypass").is_err(),
+        store.read("digests/lower-stance-bypass").is_err(),
         "rejected page must not be persisted"
     );
 }
@@ -1438,9 +1466,9 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                     json!({
                         "operations": [{
                             "action": "create",
-                            "slug": "existing-page",
+                            "slug": "concepts/existing-page",
                             "frontmatter": sample_frontmatter(
-                                "existing-page",
+                                "concepts/existing-page",
                                 "concept",
                                 "Existing Page",
                                 0.8,
@@ -1457,9 +1485,9 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                         "operations": [
                             {
                                 "action": "update",
-                                "slug": "existing-page",
+                                "slug": "concepts/existing-page",
                                 "frontmatter": sample_frontmatter(
-                                    "existing-page",
+                                    "concepts/existing-page",
                                     "concept",
                                     "Existing Page Updated",
                                     0.9,
@@ -1469,9 +1497,9 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                             },
                             {
                                 "action": "create",
-                                "slug": "transient-new-page",
+                                "slug": "concepts/transient-new-page",
                                 "frontmatter": sample_frontmatter(
-                                    "transient-new-page",
+                                    "concepts/transient-new-page",
                                     "concept",
                                     "Transient New Page",
                                     0.7,
@@ -1481,9 +1509,9 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                             },
                             {
                                 "action": "create",
-                                "slug": "ro-dir/child-page",
+                                "slug": "concepts/ro-dir/child-page",
                                 "frontmatter": sample_frontmatter(
-                                    "ro-dir/child-page",
+                                    "concepts/ro-dir/child-page",
                                     "concept",
                                     "Blocked Child",
                                     0.7,
@@ -1521,15 +1549,16 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect("initial seed succeeds");
 
-    let original_bytes = fs::read(store.wiki_root().join("existing-page.md")).expect("read orig");
+    let original_bytes = fs::read(store.wiki_root().join("concepts/existing-page.md")).expect("read orig");
 
-    // Make `<wiki_root>/ro-dir` readable/traversable (so snapshot sees ENOENT) but non-writable
+    // Make `<wiki_root>/concepts/ro-dir` readable/traversable (so snapshot sees ENOENT) but non-writable
     // so op 1 & op 2 write to disk, op 3 fails write_file_atomic, and rollback restores op 1 & deletes op 2.
-    let ro_dir = store.wiki_root().join("ro-dir");
+    let ro_dir = store.wiki_root().join("concepts/ro-dir");
     fs::create_dir_all(&ro_dir).expect("create ro-dir");
     #[cfg(unix)]
     {
@@ -1550,6 +1579,7 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
                 user_note: None,
             },
             hint_query: None,
+            doc_sha256: None,
         })
         .await
         .expect_err("multi-page write must fail when one target cannot be written");
@@ -1561,13 +1591,13 @@ async fn wiki_rolls_back_multipage_batch_on_write_failure() {
         let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
     }
 
-    let restored_bytes = fs::read(store.wiki_root().join("existing-page.md")).expect("read after");
+    let restored_bytes = fs::read(store.wiki_root().join("concepts/existing-page.md")).expect("read after");
     assert_eq!(
         restored_bytes, original_bytes,
         "existing page must be restored to exact original bytes on rollback"
     );
     assert!(
-        !store.wiki_root().join("transient-new-page.md").exists(),
+        !store.wiki_root().join("concepts/transient-new-page.md").exists(),
         "newly created sibling page must be deleted on rollback"
     );
 }

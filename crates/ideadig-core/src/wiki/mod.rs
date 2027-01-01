@@ -1,5 +1,6 @@
 //! AI-only LLM Wiki engine wrapping `llm-wiki-engine` + embedded `git2` and a serialized `WikiUpdater`.
 
+mod consolidate;
 mod diff;
 mod patch;
 mod schema;
@@ -7,6 +8,11 @@ mod store;
 mod updater;
 #[cfg(test)]
 mod tests;
+
+pub use consolidate::{
+    WikiConsolidationPlan, WikiMergeGroup, WikiMergeReason, WikiRepairKind, WikiSemanticStatus,
+    WikiStructuralRepair,
+};
 
 pub use store::{
     WikiGraphSnapshot, WikiHistoryCommit, WikiPage, WikiPageSummary, WikiSearchHit, WikiStore,
@@ -26,6 +32,29 @@ pub const WIKI_PAGE_TYPES: [&str; 6] = [
     "contradiction",
     "opportunity",
 ];
+
+/// Maps a canonical Wiki page `type` to its required subdirectory prefix.
+pub fn type_dir(page_type: &str) -> Option<&'static str> {
+    match page_type {
+        "direction" => Some("directions"),
+        "concept" => Some("concepts"),
+        "claim" => Some("claims"),
+        "digest" => Some("digests"),
+        "contradiction" => Some("contradictions"),
+        "opportunity" => Some("opportunities"),
+        _ => None,
+    }
+}
+
+/// Returns true iff `slug` begins with `<type_dir(page_type)>/` followed by a non-empty tail.
+pub fn slug_matches_type(slug: &str, page_type: &str) -> bool {
+    let Some(dir) = type_dir(page_type) else {
+        return false;
+    };
+    slug.strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|tail| !tail.trim().is_empty())
+}
 
 pub const SECTION_FACT: &str = "## 客观事实 [FACT]";
 pub const SECTION_EXT_VIEW: &str = "## 外部观点 [EXT_VIEW]";

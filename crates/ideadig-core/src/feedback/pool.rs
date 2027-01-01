@@ -1370,6 +1370,7 @@ fn build_pending_wiki(
                 user_note: user_note.map(str::to_owned),
             },
             hint_query: Some(article.title.clone()),
+            doc_sha256: None,
         },
     }
 }

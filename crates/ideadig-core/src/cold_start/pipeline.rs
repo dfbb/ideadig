@@ -156,6 +156,7 @@ impl ColdStartService {
                                     user_note: None,
                                 },
                                 hint_query: Some(row.title),
+                                doc_sha256: Some(row.sha256),
                             })
                             .await;
                     }
@@ -974,21 +975,27 @@ impl ColdStartService {
                             user_note: None,
                         },
                         hint_query: Some(doc.title.clone()),
+                        doc_sha256: Some(doc.sha256.clone()),
                     };
-                    if let Err(err) = updater.enqueue(job).await {
-                        warn!(doc_id = %doc.id, "cold-start wiki seed failed: {err}");
-                        self.save_job_state(
-                            &job_id,
-                            &started_at,
-                            "failed",
-                            &checkpoint,
-                            None,
-                            Some(err.to_string()),
-                        )?;
-                        return Err(err);
-                    }
+                    let doc_report = match updater.enqueue(job).await {
+                        Ok(report) => report,
+                        Err(err) => {
+                            warn!(doc_id = %doc.id, "cold-start wiki seed failed: {err}");
+                            self.save_job_state(
+                                &job_id,
+                                &started_at,
+                                "failed",
+                                &checkpoint,
+                                None,
+                                Some(err.to_string()),
+                            )?;
+                            return Err(err);
+                        }
+                    };
                     checkpoint.processed_doc_ids.push(doc.id.clone());
-                    checkpoint.wiki_seeded_count += 1;
+                    if !doc_report.skipped {
+                        checkpoint.wiki_seeded_count += 1;
+                    }
                     completed_wiki_steps += 1;
                     self.save_job_state(
                         &job_id,
@@ -1041,23 +1048,29 @@ impl ColdStartService {
                             user_note: None,
                         },
                         hint_query: None,
+                        doc_sha256: None,
                     };
-                    if let Err(err) = updater.enqueue(job).await {
-                        warn!(
-                            batch = batch_idx + 1,
-                            "cold-start bookmark wiki seed failed: {err}"
-                        );
-                        self.save_job_state(
-                            &job_id,
-                            &started_at,
-                            "failed",
-                            &checkpoint,
-                            None,
-                            Some(err.to_string()),
-                        )?;
-                        return Err(err);
+                    let bm_report = match updater.enqueue(job).await {
+                        Ok(report) => report,
+                        Err(err) => {
+                            warn!(
+                                batch = batch_idx + 1,
+                                "cold-start bookmark wiki seed failed: {err}"
+                            );
+                            self.save_job_state(
+                                &job_id,
+                                &started_at,
+                                "failed",
+                                &checkpoint,
+                                None,
+                                Some(err.to_string()),
+                            )?;
+                            return Err(err);
+                        }
+                    };
+                    if !bm_report.skipped {
+                        checkpoint.wiki_seeded_count += 1;
                     }
-                    checkpoint.wiki_seeded_count += 1;
                     checkpoint.step_b_bookmark_batches_done = batch_idx + 1;
                     completed_wiki_steps += 1;
                     self.save_job_state(

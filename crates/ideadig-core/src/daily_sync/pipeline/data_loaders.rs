@@ -125,12 +125,11 @@ impl RecommenderPipeline {
             let mut wiki_items = Vec::new();
             for summary in pages {
                 if let Ok(page) = wiki.read(&summary.slug) {
-                    wiki_items.push(EmbedCacheItem {
-                        key: format!("wiki:{}", page.slug),
-                        tag: "wiki".to_owned(),
-                        title: page.title,
-                        body: page.body_md.chars().take(1200).collect(),
-                    });
+                    wiki_items.push(EmbedCacheItem::wiki_page(
+                        &page.slug,
+                        &page.title,
+                        &page.body_md,
+                    ));
                 }
             }
             if !wiki_items.is_empty()

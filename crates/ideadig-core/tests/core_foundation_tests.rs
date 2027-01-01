@@ -2863,8 +2863,8 @@ fn schema_v2_clean_slate_upgrade_wipes_old_rec_state_and_preserves_assets() {
         ).expect("meta");
     }
 
-    let db = Database::open(&db_path).expect("upgrade to v3");
-    assert_eq!(TARGET_SCHEMA_VERSION, 3);
+    let db = Database::open(&db_path).expect("upgrade to v4");
+    assert_eq!(TARGET_SCHEMA_VERSION, 4);
 
     // Inspect raw SQLite schema & version.
     {
@@ -2872,7 +2872,15 @@ fn schema_v2_clean_slate_upgrade_wipes_old_rec_state_and_preserves_assets() {
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("user_version");
-        assert_eq!(uv, 3);
+        assert_eq!(uv, 4);
+        let has_ledger: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'wiki_ingest_ledger'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("ledger table check");
+        assert_eq!(has_ledger, 1);
         let enabled_rule_tags: HashSet<String> = {
             let mut s = conn
                 .prepare("SELECT tag FROM rss_tag_rules WHERE effect = 'enabled'")
@@ -4017,10 +4025,10 @@ fn schema_v3_migration_matrix_m1_to_m10() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
 
-    // M1: empty DB -> user_version = 3, default enabled tags = starter + user uploaded.
+    // M1: empty DB -> user_version = 4, default enabled tags = starter + user uploaded.
     let m1_path = tmp.path().join("m1.db");
     let _m1 = Database::open(&m1_path).expect("open m1");
-    assert_eq!(user_version(&m1_path), 3);
+    assert_eq!(user_version(&m1_path), 4);
     assert_eq!(
         enabled_tags(&m1_path),
         ["合集/精选入门包", "来源/用户上传"]
@@ -4057,7 +4065,7 @@ fn schema_v3_migration_matrix_m1_to_m10() {
         ).unwrap();
     }
     let _m2 = Database::open(&m2_path).expect("upgrade m2");
-    assert_eq!(user_version(&m2_path), 3);
+    assert_eq!(user_version(&m2_path), 4);
     assert_eq!(
         enabled_tags(&m2_path),
         ["来源/用户上传"].into_iter().map(str::to_owned).collect()
@@ -4137,7 +4145,7 @@ fn schema_v3_migration_matrix_m1_to_m10() {
         ).unwrap();
     }
     let _ = Database::open(&m5).unwrap();
-    assert_eq!(user_version(&m5), 3);
+    assert_eq!(user_version(&m5), 4);
     assert_eq!(enabled_tags(&m5), ["来源/用户上传"].into_iter().map(str::to_owned).collect());
 
     // M6: clearing rss_tag_rules persists across reopens.

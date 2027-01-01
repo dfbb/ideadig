@@ -29,6 +29,7 @@ mod rss_sources;
 mod schema;
 mod sources;
 mod studio;
+mod wiki_ingest;
 #[cfg(test)]
 mod tests;
 
@@ -62,10 +63,15 @@ pub use rss_sources::{
 pub use schema::{
     META_INTEREST_INPUTS_DIRTY, TARGET_SCHEMA_VERSION, clear_legacy_filter_logs,
 };
-use schema::{migrate_to_v2_clean_slate, migrate_to_v3_rss_rules};
+use schema::{
+    migrate_to_v2_clean_slate, migrate_to_v3_rss_rules, migrate_to_v4_wiki_ingest_ledger,
+};
 pub use sources::SourceRow;
 use sources::map_source_row;
 pub use studio::StudioProjectRow;
+pub use wiki_ingest::{
+    META_WIKI_INGEST_BACKFILL_DONE, WikiIngestBackfillEntry, WikiIngestLedgerRow,
+};
 
 /// Thread-safe SQLite database handle backed by WAL mode, FTS5, and `PRAGMA user_version`.
 pub struct Database {
@@ -99,6 +105,9 @@ impl Database {
         }
         if user_version < 3 {
             migrate_to_v3_rss_rules(&mut conn)?;
+        }
+        if user_version < 4 {
+            migrate_to_v4_wiki_ingest_ledger(&mut conn)?;
         }
 
         Ok(Self {
