@@ -36,3 +36,5 @@ crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/*
 !crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/
 crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/*
 !crates/pi_agent_rust/legacy_pi_mono_code/pi-mono/packages/ai/src/models.generated.ts
+GEMINI.md
+GLOSSARY.md
